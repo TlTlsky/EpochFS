@@ -22,7 +22,7 @@
 EpochFS 坚持 **工作区挂载点内部零侵入** 原则，不在工作树或 `.git/` 目录中混放版本库内部文件。所有状态统一持久化于旁路存储目录 `~/.epochfs/workspaces/<ws_uuid>/`（或 `--store <dir>` 指定路径）：
 
 - `meta.sqlite`（及 `meta.sqlite-wal`、`meta.sqlite-shm`）：SQLite WAL 事务元数据、工作区代际号、纪元与分支模型、树快照、归因事件流及冲突记录。
-- `cas/blobs/<2char>/<2char>/<blake3_64hex>`：已通过刷盘验证并由原子重命名发布的只读内容对象（权限 `0o444`）。
+- `cas/blobs/<2char>/<2char>/<blake3_64hex>`：已通过刷盘验证并由原子重命名发布的只读内容对象（权限 `0400`）。
 - `cas/staging/<tmp_uuid>.part`：**EpochFS 自建内部未提交暂存区，为崩溃恢复时唯一允许自动清扫的临时对象目录，严禁触碰工作区内的用户或构建工具临时文件**。
 - `backing/main/` 与 `backing/branches/<branch_id>/`：Loopback-Backed FUSE 候选方案的底层受管工作树存储目录（绕过挂载点直接读写该目录属于 `Unsupported Usage`）。
 - `locks/restore_intent.json`：`epoch restore` 两阶段恢复预写意图锁与中断态恢复控制文件。
@@ -246,7 +246,7 @@ CREATE TABLE IF NOT EXISTS conflict_records (
 3. **Step 3（去重判定、只读化与目录项持久化发布）**：
    - 计算目标路径 `target = cas/blobs/<h[0..2]>/<h[2..4]>/<h>`。
    - 若 `target` 已存在且通过元数据长度（及可选校验）验证一致，视为 **去重命中**：直接 `unlink("cas/staging/<tmp_uuid>.part")` 释放暂存空间；
-   - 若 `target` 不存在，则先调用 `fchmod` 将暂存文件置为只读（`0o444`），随后调用 `rename("cas/staging/<tmp_uuid>.part", target)` 执行原子发布，并立即对 `target` 所在二级子目录句柄（`cas/blobs/<h[0..2]>/<h[2..4]>`，以及初次创建该二级目录时的上级目录）调用 **`fsync(dir_fd)`**，确保目录项指针持久落盘。
+   - 若 `target` 不存在，则先调用 `fchmod` 将暂存文件置为所有者只读（`0400`），随后调用 `rename("cas/staging/<tmp_uuid>.part", target)` 执行原子发布，并立即对 `target` 所在二级子目录句柄（`cas/blobs/<h[0..2]>/<h[2..4]>`，以及初次创建该二级目录时的上级目录）调用 **`fsync(dir_fd)`**，确保目录项指针持久落盘。
 4. **Step 4（SQLite WAL 单事务提交元数据）**：当某次提交批次的全部新增对象均完成 Step 3 后，在 `crates/epoch-core` 唯一写协程内开启 `BEGIN IMMEDIATE` 事务：
    - 对每个关联 `blob_hash` 执行 `INSERT INTO blob_objects ... ON CONFLICT(blob_hash) DO UPDATE SET ref_count = ref_count + 1`（或新版本合并计数）；
    - 插入 `epochs` 新行、`tree_entries` 增量条目，更新 `branch_head_state` 与 `branches.head_epoch_id`，并写入关联 `attribution_events`；

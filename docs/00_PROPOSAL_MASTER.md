@@ -236,7 +236,7 @@ flowchart TD
 工作区挂载点 `<mnt_dir>` 内绝不混入任何版本系统元文件；EpochFS 全部状态集中存储于旁路目录 `~/.epochfs/workspaces/<ws_uuid>/`（必须位于 WSL2 原生 `ext4` 分区且与 `<mnt_dir>` 同分区或显式指定 `--store <dir>`）：
 
 - `meta.sqlite`、`meta.sqlite-wal`、`meta.sqlite-shm`：SQLite WAL 模式（`PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`）事务元数据库；
-- `cas/blobs/<2char>/<2char>/<blake3_64hex>`：经过流式校验与物理刷盘后通过原子 `rename(2)` 发布的只读内容对象（`0400` / `0o444`）；
+- `cas/blobs/<2char>/<2char>/<blake3_64hex>`：经过流式校验与物理刷盘后通过原子 `rename(2)` 发布的只读内容对象（权限 `0400`）；
 - `cas/staging/<tmp_uuid>.part`：**EpochFS 自建内部未提交暂存区，为崩溃恢复自动清理动作唯一允许删改的临时对象目录，严禁触碰工作区内任何用户或构建工具临时文件**；
 - `backing/main/` 与 `backing/branches/<branch_id>/`：Loopback-Backed FUSE 底层受管工作树存储目录（同文件系统内的 `cas/staging/` 与 `cas/blobs/` 保证原子重命名；分支间采用同目录文件系统硬链接结合对称 `cow_break_if_shared` 写时复制断链）；
 - `locks/restore_intent.json`：`epoch restore` 两阶段恢复预写意图与中断状态锁定文件；

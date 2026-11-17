@@ -52,7 +52,7 @@
 
 工作区挂载点 `<mnt_dir>` 内部保持干净（仅呈现用户工作树与 `.git/`）；EpochFS 全部状态统一存放于旁路存储目录 `~/.epochfs/workspaces/<ws_uuid>/`（或 `--store <dir>` 指定路径）：
 - `meta.sqlite`（及 `meta.sqlite-wal`、`meta.sqlite-shm`）：SQLite WAL（`PRAGMA synchronous = FULL`）事务元数据。
-- `cas/blobs/<2char>/<2char>/<blake3_64hex>`：刷盘校验后经原子重命名发布的只读内容对象（权限 `0400` / `0o444`）。
+- `cas/blobs/<2char>/<2char>/<blake3_64hex>`：刷盘校验后经原子重命名发布的只读内容对象（权限 `0400`）。
 - `cas/staging/<tmp_uuid>.part`：**EpochFS 自建内部未提交暂存区（崩溃恢复唯一允许自动清扫的临时目录，严禁触碰工作区内的用户或工具临时文件）**。
 - `backing/main/` 与 `backing/branches/<branch_id>/`：Loopback-Backed FUSE 的底层受管工作树存储目录（绕过挂载点直接读写属 `Unsupported Usage`）。
 - `locks/restore_intent.json`：`epoch restore` 两阶段恢复预写意图锁与中断状态标记文件。
