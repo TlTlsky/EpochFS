@@ -38,19 +38,22 @@
 
 #### 1.2.2 方案 R-B 选型细则与页缓存边界控制
 
-选定 **方案 R-B（`open` 建立意图 + 首次载荷 `read` 确认）** 作为 `[P0]` 基线实现，具体运行规则如下：
+选定 **方案 R-B（`open` 仅登记句柄上下文 + `read` 实际返回字节时按内容版本入账）** 作为 `[P0]` 基线实现（对齐跨模块交接契约 **`H-01`**），具体运行规则如下：
 
-1. **阶段一：`open` 意图登记（不写数据库）**
+1. **阶段一：`open` 仅在内存登记句柄与主体上下文（不提前锁定哈希，不写数据库）**
    - 当 FUSE `open(ino, flags)` 收到普通受管文件请求且打开模式包含读权限（`O_RDONLY` 或 `O_RDWR`，排除纯写截断且未读场景）时，从分册一归因解析器获取当前调用链上下文 `(PrincipalID, session_id, task_id, tool_exec)`。
-   - 查询分册二元数据状态取得该 inode 当前已提交稳定版本的 `(rel_path, inode_gen, current_blob_hash, current_epoch)`（若文件尚未在当前纪元落盘哈希，则在只读快照或安全读锁下惰性计算并缓存其 `BLAKE3` 摘要）。
-   - 在 FUSE 句柄表中创建内存对象 `OpenReadIntent` 绑定至文件句柄 `fh`，此时**不写入 `meta.sqlite`**。
-   - **页缓存穿透控制 `[D][H]`**：若调用主体识别为受追踪智能体会话（`agent:*`）或显式通过 `epoch run` 启动的分析任务，且目标文件非高频派生构建目录，FUSE 在 `open` 应答标志中不强制启用无校验跨打开缓存复用（即通过合理设置 `entry/attr TTL` 与按需控制 `FOPEN_KEEP_CACHE` 清除陈旧页缓存，而非强制所有读走高开销的 `FOPEN_DIRECT_IO`）。这样保证每次新 `open` 后的**首次载荷读取**能够进入用户态 `FUSE::read` 回调以确认 `bytes_read > 0`；一旦该 `fh` 已置位 `confirmed = true`，同一句柄后续的分片读取可继续利用内核页缓存加速，避免逐次系统调用穿透开销。
-   - **边界诚实披露**：对于未通过 `epoch run` 注入身份且因极端情况复用内核页缓存而不经过用户态 `read()` 的场景，或在 `mmap` 共享映射场景下缺页首次进入 `read` 后由内核页缓存接管后续访存的情形，一旦首次缺页加载触发 `FUSE::read` 即视为完整消费意图登记（并在 `byte_range_summary` 中标记映射访问特征）。
+   - 在 FUSE 句柄表中创建内存对象 `OpenReadIntent` 绑定至文件句柄 `fh`，仅登记路径/inode 与主体上下文，**严禁在 `open` 阶段提前锁定可能随后被并发写覆写而过期的 `blob_hash` 或 `EpochID`**，此时亦**不写入 `meta.sqlite`**。
+   - **页缓存穿透控制 `[D][H]`**：若调用主体识别为受追踪智能体会话（`agent:*`）或显式通过 `epoch run` 启动的分析任务，且目标文件非高频派生构建目录，FUSE 在 `open` 应答标志中不强制启用无校验跨打开缓存复用（即通过合理设置 `entry/attr TTL` 与按需控制 `FOPEN_KEEP_CACHE` 清除陈旧页缓存，而非强制所有读走高开销的 `FOPEN_DIRECT_IO`）。这样保证每次新 `open` 后的**首次载荷读取**能够进入用户态 `FUSE::read` 回调以确认 `bytes_read > 0` 并按实际返回字节核算内容版本；一旦该 `fh` 已置位 `confirmed = true` 且未发生底层版本变化，同一句柄后续的分片读取可继续利用内核页缓存加速，避免逐次系统调用穿透开销。
+   - **边界诚实披露**：对于未通过 `epoch run` 注入身份且因极端情况复用内核页缓存而不经过用户态 `read()` 的场景，或在 `mmap` 共享映射场景下缺页首次进入 `read` 后由内核页缓存接管后续访存的情形，一旦首次缺页加载触发 `FUSE::read` 即登记映射访问特征；若遇未校验映射页或并发极速覆写窗口导致无法确认返回字节对应哈希，必须按阶段二规则置 `hash_verified = false`（`0`），绝不盲填推测哈希。
 
-2. **阶段二：`read` 载荷确认与 `flush/release` 合并提交**
-   - 当 `FUSE::read(fh, offset, size)` 成功返回有效数据（`bytes_read > 0`）时，更新内存中的 `OpenReadIntent`：将 `confirmed = true`，扩展字节偏移摘要 `[first_offset, max_end_offset]` 并累加 `total_bytes_read` 与 `read_calls`。
+2. **阶段二：`read` 实际返回字节定版本确认与 `flush/release` 合并提交**
+   - 当 `FUSE::read(fh, offset, size)`（或映射页读取回调）**实际向调用方返回有效字节**（`bytes_read > 0`）时，依据所返回字节所属的实际内容版本记录 `ReadEntry` 状态（而非沿用 `open` 时刻的旧状态）：
+     - **已提交干净态**：若返回字节属于已提交稳定版本，记录对应的 `blob_hash`（`Some(hash)`）、`read_at_epoch = Some(epoch_id)` 与 `hash_verified = true`；
+     - **未封存写突发窗口（Dirty-Burst Window）**：若文件已被修改（已能确认当前返回字节对应的 `blob_hash`），但所属自动微纪元尚处于静默合并窗等待封存、尚无对应的已提交 `EpochID`，**必须置 `read_at_epoch = NULL`（Rust `None`），严禁将新内容错误挂靠到旧的已提交 `EpochID` 上**，同时置 `hash_verified = true`；
+     - **并发极端窗口或未校验映射页降级**：若因并发极速连续改写窗口或未校验映射页读取而无法确认所返回字节所属内容哈希，则置 **`hash_verified = false`（SQLite `0`，此时允许 `blob_hash = NULL`、`read_at_epoch = NULL`）**；
+     - 同步更新内存中的 `OpenReadIntent`：将 `confirmed = true`，扩展字节偏移摘要 `[first_offset, max_end_offset]` 并累加 `total_bytes_read` 与 `read_calls`。
    - **批量延迟写库**：不在每次 4KB/8KB `read()` 回调中执行 SQLite 事务（防止拖慢顺序读吞吐），而是在 `flush`、`release` 关闭句柄、或距首次确认超过合并窗口（如 `500 ms`）以及显式调用 `epoch knowledge record` / `epoch checkpoint create` 前的栅栏排空点，将 `confirmed == true` 的意图汇总并按去噪键合并写入 `meta.sqlite`。
-   - **回退触发条件**：若在 M1/M4 门禁 `[HV-03]` 实测中，针对 `agent:*` 会话禁用 `FOPEN_KEEP_CACHE` 导致大型 Python/Rust 项目扫描耗时退化超过预设基线（如相对于裸 `ext4` 超过可接受阈值），则自动或通过配置开关回退至“对标记为 `agent:*` 的关键工作树文本文件采用 `open(O_RDONLY|O_RDWR)` 结合文件大小阈值启发式直接确认”，并在评测报告中如实披露对 `open`-only 误捕率的影响。
+   - **回退触发条件**：若在 M1/M4 门禁 `[HV-03]` 实测中，针对 `agent:*` 会话禁用 `FOPEN_KEEP_CACHE` 导致大型 Python/Rust 项目扫描耗时退化超过预设基线（如相对于裸 `ext4` 超过可接受阈值），则自动或通过配置开关回退至“对标记为 `agent:*` 的关键工作树文本文件采用 `open(O_RDONLY|O_RDWR)` 结合文件大小阈值启发式并在实际返回字节窗口复核版本确认”，并在评测报告中如实披露对误捕率的影响。
 
 ### 1.3 去噪过滤规则与采集边界 `[R][D]`
 
@@ -87,7 +90,7 @@ pub struct ByteRangeSummary {
     pub read_calls: u32,
 }
 
-/// 单条去噪后的读取依赖记录
+/// 单条去噪后的读取依赖记录（对齐 H-01 时点与未封存/未核验语义）
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadEntry {
     pub entry_id: i64,
@@ -95,8 +98,9 @@ pub struct ReadEntry {
     pub session_id: String,         // 会话唯一标识
     pub task_id: String,            // 任务标识（未显式切分时默认绑定为 session_id）
     pub rel_path: String,           // 相对工作区根目录的规范化路径
-    pub blob_hash: String,          // 64位十六进制 BLAKE3，或敏感文件受控标记
-    pub read_at_epoch: u64,         // 读取发生时刻对应的工作区 EpochID
+    pub blob_hash: Option<String>,  // 64位十六进制 BLAKE3 或敏感文件受控标记；hash_verified == false 无法确认时可为 None
+    pub read_at_epoch: Option<u64>, // 已提交 EpochID；未封存写突发窗口读取时为 None（严禁挂靠旧纪元）
+    pub hash_verified: bool,        // false 表示并发极端窗口或未校验映射页无法确认内容哈希，禁用于绑定 KnowledgeArtifact
     pub byte_range_summary: ByteRangeSummary,
     pub mono_ts_ns: u64,            // 首次确认读取单调时钟（纳秒）
     pub wall_ts_ns: u64,            // 挂钟时间戳（纳秒）
@@ -124,8 +128,9 @@ CREATE TABLE IF NOT EXISTS read_set_entries (
     session_id             TEXT NOT NULL,
     task_id                TEXT NOT NULL,
     rel_path               TEXT NOT NULL,
-    blob_hash              TEXT NOT NULL,
-    read_at_epoch          INTEGER NOT NULL,
+    blob_hash              TEXT NULL,
+    read_at_epoch          INTEGER NULL REFERENCES epochs(epoch_id),
+    hash_verified          INTEGER NOT NULL DEFAULT 1 CHECK (hash_verified IN (0, 1)),
     first_offset           INTEGER NOT NULL,
     max_end_offset         INTEGER NOT NULL,
     total_bytes_read       INTEGER NOT NULL,
@@ -135,6 +140,7 @@ CREATE TABLE IF NOT EXISTS read_set_entries (
     mono_ts_ns             INTEGER NOT NULL,
     wall_ts_ns             INTEGER NOT NULL,
     is_sensitive_redacted  INTEGER NOT NULL DEFAULT 0 CHECK (is_sensitive_redacted IN (0, 1)),
+    CHECK (hash_verified = 0 OR blob_hash IS NOT NULL),
     UNIQUE (session_id, task_id, rel_path, blob_hash)
 );
 
@@ -145,14 +151,18 @@ CREATE INDEX IF NOT EXISTS idx_readset_path_hash
     ON read_set_entries (rel_path, blob_hash);
 ```
 
+> **未核验记录与未封存写突发窗口的知识绑定红线（`H-01` 硬约束）**：
+> 1. **`hash_verified = false`（SQLite `0`）严禁绑定知识**：当并发极端窗口或未校验映射页导致无法确认所返回字节对应内容哈希时，对应 `read_set_entries` 记录仅用于操作审计与覆盖率统计，**严禁用于绑定或验证 `KnowledgeArtifact` 有效**（`epoch knowledge record --from-readset` 必须将其剔除或拒绝把未核验依赖写入 `knowledge_deps`）。
+> 2. **`hash_verified = true` 但 `read_at_epoch IS NULL` 的未封存窗口前置同步封存核验**：当读取发生在文件已修改但自动微纪元尚未封存的写突发窗口时，`read_at_epoch` 保持 `NULL`（严禁错误挂靠旧的已提交 `EpochID`）；在执行 `epoch knowledge record` 绑定前，**须先触发当前挂起突发同步封存为已提交纪元，并核实目标文件在已提交纪元中仍为该 `blob_hash`**（若封存前已被再次覆写导致已提交版本不等于该 `blob_hash`，则拒绝绑定该过期瞬态读取并提示重新核验读取）。
+
 ### 1.5 `ReadSet` 捕获与去噪机制五要素契约
 
 | 机制要素 | 契约规范说明 |
 | :--- | :--- |
-| **输入** | FUSE `open(ino, flags)`、`read(fh, offset, len)`、`flush`/`release` 系统调用序列；当前 `PrincipalID` / `session_id` / `task_id` 归因结果；当前文件 `EpochID` 与 `BLAKE3` 内容哈希 |
+| **输入** | FUSE `open(ino, flags)`、`read(fh, offset, len)`、`flush`/`release` 系统调用序列；当前 `PrincipalID` / `session_id` / `task_id` 归因结果；实际返回字节所属内容 `BLAKE3` 哈希及对应工作区已提交 `EpochID`（未封存窗口可空） |
 | **输出** | 落库至 `read_set_entries` 的去噪后 `ReadEntry` 记录集合；供知识记录命令提取的有序 `ReadSet` 快照 |
-| **状态变化** | `open` 阶段在内存中插入未确认 `OpenReadIntent`；首次 `bytes_read > 0` 将句柄置为 `confirmed` 并合并区间；关闭或排空点通过 `INSERT ... ON CONFLICT(session_id, task_id, rel_path, blob_hash) DO UPDATE` 原子合并入 SQLite WAL |
-| **失败行为** | 若文件在 `open` 与读取确认之间被并发删除/覆写，以当前句柄实际绑定的稳定版本对象或重新核算的快照版本为准；若 SQLite 短暂锁争用超阈值，内存缓冲区保留待落库记录并在下一排空点重试，或向上层知识捕获命令返回 `E_READSET_SYNC_RETRY` 防止遗漏最新读取 |
+| **状态变化** | `open` 阶段仅在内存插入句柄与主体上下文 `OpenReadIntent`（不提前锁哈希）；`read` 实际返回有效字节时按所返回字节所属内容版本置 `confirmed = true`、记录 `blob_hash`、`read_at_epoch`（未封存写突发窗口为 `NULL`）与 `hash_verified`，关闭或排空点通过 `INSERT ... ON CONFLICT(session_id, task_id, rel_path, blob_hash) DO UPDATE` 原子合并入 SQLite WAL |
+| **失败行为** | 若文件在 `open` 与 `read` 之间被并发改写，严格以 `read` 实际向调用方返回字节时所属内容版本为准（禁止沿用 `open` 旧哈希）；若遇并发极端窗口或未校验映射页无法确认内容哈希，降级置 `hash_verified = false`（仅审计不绑知识）；若 SQLite 短暂锁争用超阈值，内存缓冲区保留待落库记录并在下一排空点重试，或向上层知识捕获命令返回 `E_READSET_SYNC_RETRY` 防止遗漏最新读取 |
 | **适用条件** | 适用于通过 FUSE 挂载点发起的受管普通文件读取；挂载点外系统路径与直接绕过挂载点修改 `backing/main/` 不在保障范围内；页缓存命中场景下的首次确认依赖受控缓存控制策略（关联 `[HV-03]`） |
 
 ---
@@ -404,7 +414,7 @@ fn propagate_invalidation(
 
 1. **`epoch knowledge record`**
    - 签名：`epoch knowledge record --kind <summary|risk_analysis|test_verdict> --title <str> [--scope <str>] [--session <sid>] [--task <tid>] [--from-readset] [--dep <rel_path>...] [--body <str> | --body-file <path>]`
-   - 行为：从当前工作区最新 `EpochID` 锁定依赖列表（优先读取 `--session`/`--task` 对应的去噪 `ReadSet` 并叠加显式 `--dep`），计算 `dependency_set_digest` 后写入 `knowledge_artifacts` 与 `knowledge_deps`，返回新分配的 `artifact_id` 与初始状态 `VALID`。
+   - 行为：从当前工作区最新已提交 `EpochID` 锁定依赖列表（优先读取 `--session`/`--task` 对应的去噪 `ReadSet` 并叠加显式 `--dep`），计算 `dependency_set_digest` 后写入 `knowledge_artifacts` 与 `knowledge_deps`，返回新分配的 `artifact_id` 与初始状态 `VALID`。**绑定准入校验（对齐 `H-01`）**：① 严格过滤剔除 `hash_verified = false` 的未核验读取记录（严禁用于绑定或验证知识有效）；② 若 `--from-readset` 中包含 `hash_verified = true` 但 `read_at_epoch IS NULL`（处于未封存写突发窗口）的记录，绑定前必须先触发当前挂起写突发同步封存为已提交 `EpochID` 并核实目标文件在已提交纪元中仍为该 `blob_hash`，若封存前已被再次覆写则拒绝绑定过期瞬态内容。
 2. **`epoch knowledge query`（防误判硬阻断接口）**
    - 签名：`epoch knowledge query [--scope <str>] [--path <rel_path>] [--kind <...>] [--only-valid | --include-stale] [--json]`
    - **阻断机制**：
@@ -526,11 +536,13 @@ flowchart TD
 
 ---
 
-## 4. `[P2]` 面向多智能体协作与可观测性的架构扩展预留
+## 4. `[P2]` 架构扩展预留与 `[P1-Stretch]` 独立显示层例外边界
 
-> **范围与工期声明**：本节所有组件均归属 **`[P2 — 纯架构扩展设计预留]`**。设计目的在于确保 `crates/epoch-core` 与 `crates/epoch-cli` 的 Trait 与数据契约具备良好演化边界，**明确不纳入 2026-12-11 前的编码实施承诺**，不影响 `[P0]` 基础闭环在 `M1 ~ M4` 周期内的团队主力投入。
+> **范围与工期声明**：
+> 1. **`[P2 — 纯架构扩展设计预留]`（`2026-12-11` 前不编码）**：本节 `§4.1` `TaskHandoffBundle` 多智能体交接包、以及 `§4.2` 中的 MCP 工具封装与守护进程 Unix Domain Socket DTO 聚合服务，均仍属 **`[P2]` 纯架构扩展预留**，设计目的在于保证 `crates/epoch-core` 与 `crates/epoch-cli` 的 Trait 与数据契约具备良好演化边界，**明确不纳入 `2026-12-11` 前的编码实施承诺**，不影响 `[P0]` 基础闭环在 `M1 ~ M4` 周期内的团队主力投入。
+> 2. **`[P1-Stretch]` 独立显示层冻结例外项（`viewer/`）**：与上述 `[P2]` 守护进程实时 Socket 服务严格区分，独立目录 **`viewer/`** 列为受 `M3`（`2026-12-04 24:00`）核心/CLI 功能冻结门禁管控的唯一显示层例外项（详情见 `§4.3`）。
 
-### 4.1 多智能体受控任务交接协议（`TaskHandoffBundle`）
+### 4.1 多智能体受控任务交接协议（`TaskHandoffBundle`，`[P2]`）
 
 当 `Agent-A` 在独立分支或工作区完成问题定位与初步修改后，若直接将海量对话文本塞给 `Agent-B`，极易丢失精确的文件版本基线与过期状态判断。为此在 `crates/epoch-core` 的 `knowledge::handoff` 模块预留 `TaskHandoffBundle` 契约结构体：
 
@@ -567,18 +579,29 @@ pub struct TaskHandoffBundle {
 1. 若原任务关联的知识条目已被反向依赖引擎标为 `STALE`，自动将其从 `valid_knowledge_ids` 剔除并记入 `excluded_stale_knowledge_ids`，阻止过期分析在多智能体流水线中链式传染；
 2. 对任何匹配敏感规则的文件，仅在 `sensitive_files_omitted` 中保留提示，绝不在交接 JSON 中内嵌敏感内容或无盐特征。
 
-### 4.2 MCP 工具封装与轻量可观测面板查询 API 契约
+### 4.2 MCP 工具封装与守护进程 Socket DTO 查询契约（`[P2]`）
 
-1. **MCP（Model Context Protocol）工具封装预留**：
+1. **MCP（Model Context Protocol）工具封装预留（`[P2]`，12·11 前不编码）**：
    - 为便于支持 MCP 的智能体（如 `Antigravity`、`Codex CLI`）以标准 Tool Call 形态消费工作区历史与知识状态，在 `crates/epoch-cli` 预留只读与受控操作映射关系：
      - 只读工具（低风险，可直接授权智能体自动调用）：`epoch_history_query`、`epoch_diff_inspect`、`epoch_audit_tail`、`epoch_knowledge_query`；
      - 状态记录工具（受控写）：`epoch_checkpoint_create`、`epoch_knowledge_record`、`epoch_knowledge_revalidate`；
      - 高影响变更工具（必须挂载人工审批确认门控 Human-in-the-Loop Gate，禁止无人值守直接破坏现场）：`epoch_restore`、`epoch_fork`。
-2. **轻量 Web / TUI 可观测视图查询 API 契约**：
-   - 预留本地只读查询服务接口（绑定权限为 `0600` 的 Unix Domain Socket，绝不默认暴露未鉴权公网 TCP 端口），向前端 TUI/Web 面板输出以下三类聚合 DTO：
+2. **守护进程 Unix Domain Socket DTO 查询服务契约（`[P2]`，12·11 前不编码）**：
+   - 预留本地只读查询服务接口（绑定权限为 `0600` 的 Unix Domain Socket，绝不默认暴露未鉴权公网 TCP 端口），向未来实时面板输出以下三类聚合 DTO：
      - `TimelineViewResponse`：按 `EpochID` 倒序返回纪元流、主体分布标签及并发冲突标记；
      - `ReadWriteHeatmapDto`：按文件路径聚合不同 `PrincipalID` 的读取频次、修改次数及交叉冲突热点；
      - `KnowledgeHealthSummary`：实时统计当前工作区 `VALID`、`STALE` 与 `SUPERSEDED` 条目数，列出需优先重验证的高影响过期结论及其致变 `EpochID`。
+
+### 4.3 `[P1-Stretch]` 独立显示层冻结例外项（`viewer/`）边界规范
+
+为在不影响 `crates/*` 核心质量且不耦合 `[P2]` 守护进程 Socket 服务的前提下提供可选只读展示能力，独立目录 `viewer/` 按如下受控边界定义（对齐分册四排期及契约 `H-04`）：
+
+1. **`M3`（`12-04`）核心/CLI 功能冻结与 `viewer/` 例外准入条件**：
+   - **`2026-12-04 24:00`（`G3`）** 严格冻结 `crates/*` 核心系统实现与全部 CLI 接口签名；
+   - 独立目录 **`viewer/`** 为唯一的显示层冻结例外项，仅当 `12-04` 满足“核心链路全通 + 六维评测与故障注入脚本已完整试跑 + 成员 B 有富余独立工时”三项门禁条件时方于 **`12-05 ~ 12-07`** 窗口启动；若 `M4` 正式评测跑分需要成员 B 工时或至 `12-07 24:00` 仍未收口，立即触发止损裁剪，绝不挤占 `M5`（`12-09 ~ 12-11`）封板期。
+2. **严格消费已承诺 CLI 导出文件（禁止直连内部表与未承诺 JSON 接口）**：
+   - 最小可用版 `viewer/` **仅消费 CLI 既有规格已承诺结构化输出的接口/导出文件**——即 `epoch history --json`、`epoch knowledge list` 结构化输出与 `epoch audit --export <jsonl>` 导出文件；
+   - **明确禁止**：① 直接读取或耦合 `meta.sqlite` 内部私有表；② 依赖 `[P2]` 守护进程 Unix Domain Socket DTO 服务；③ 假设当前未承诺 `--json` 结构化输出的 **`epoch diff`**。
 
 ---
 
@@ -590,7 +613,7 @@ pub struct TaskHandoffBundle {
 | :--- | :--- | :--- | :--- |
 | **任务 6：读取依赖追踪与派生知识过期识别** | 第 1 节 `open+read` 两阶段 `ReadSet` 捕获与去噪模型；第 2 节 `KnowledgeArtifact`、`knowledge_deps` 反向依赖传播、策略 A 保守重激活与 `revalidate` CLI | 依赖分册一提供的 `PrincipalID`/`session_id` 归因及 Git 变更捕获；依赖分册二提供的 `EpochID` 与 `BLAKE3` `BlobHash` | M2 阶段单元测试（哈希不变仅改 `mtime` 不误失效）与 M3 场景 `S4` 端到端走通；`[HV-03]` 评估读确认缓存策略耗时影响 |
 | **端到端场景 `S4`** | 第 2.5.2 节完整推演：`Agent-A` 读 `{f1@h1, f2@h2}` 记入 `KA-101` -> Git 变基改写 `f2` -> 自动 `STALE` -> `git fsck` 通过 -> `Agent-B` 查询阻断 | 与分册一 `.git/*.lock` 感知机制协同保证 Git 操作前后完整 | M3 功能冻结门禁（`2026-12-04`）前完成自动化回归验证 |
-| **特征 5/6/7：低额外成本、增量演化与安全合规** | 第 1.2 节延迟批合并控开销；第 3 节 `.env`/私钥防入库、`restore` 保本地、`fork` 不扩散、`0700` 权限、脱敏导出与开源复用边界；第 4 节 `[P2]` 扩展接口 | 与分册二崩溃恢复逻辑协同（严格仅自动清扫 `cas/staging/`）；为分册四提供安全与知识失效量化验证用例 | M1 首周 `[HV-01]`/`[HV-02]` 验证智能体接入归因连通；M4 全量复现实验与脚本检查 |
+| **特征 5/6/7：低额外成本、增量演化与安全合规** | 第 1.2 节延迟批合并控开销；第 3 节 `.env`/私钥防入库、`restore` 保本地、`fork` 不扩散、`0700` 权限、脱敏导出与开源复用边界；第 4 节 `[P1-Stretch]` `viewer/` 边界与 `[P2]` 扩展接口 | 与分册二崩溃恢复逻辑协同（严格仅自动清扫 `cas/staging/`）；为分册四提供安全与知识失效量化验证用例 | M1 首周 `[HV-01]`/`[HV-02]` 验证智能体接入归因连通；M4 全量复现实验与脚本检查 |
 
 ### 5.2 本分册设计不变量核查表
 

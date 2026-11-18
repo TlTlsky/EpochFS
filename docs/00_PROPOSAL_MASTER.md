@@ -3,17 +3,18 @@
 ## 参赛项目总体方案规划书
 
 > [!IMPORTANT]
-> **当前阶段交付定位声明（`M0` 纯文档规划与设计阶段 `eng_doc`）**
-> 本文档为 **EpochFS（纪元工作区）** 在 **`M0` 方案规划与详细设计阶段（2026-11-17 至 2026-11-18）** 产出的总体方案规划书主报告，与仓库根导航 [README.md](../README.md) 及分册一至分册四（[分册一](./01_VFS_AND_ATTRIBUTION.md)、[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md)、[分册三](./03_READSET_KNOWLEDGE_SECURITY.md)、[分册四](./04_BENCHMARK_AND_DELIVERY_PLAN.md)）共同构成 **纯文档交付物（`eng_doc`）**。
-> **本阶段不交付任何系统原型源码，也不包含或虚构任何尚未执行的原型实测跑分结果**：文中出现的性能目标区间、存储写放大边界、归因准确率门槛及故障恢复判据，均属指导后续双人团队编码与 `M4` 实机验证的工程规格与实验判定标准；全部代码实现与实测数据将在后续 `M1 ~ M5` 阶段（`2026-11-19` 至 `2026-12-11`）完成开发并经独立自动化脚本产出。
+> **当前阶段交付定位声明（`M0` 纯文档规划与协同治理底座阶段 `eng_doc`）**
+> 本文档为 **EpochFS（纪元工作区）** 在 **`M0` 方案规划与详细设计阶段（2026-11-17 至 2026-11-18）** 产出的总体方案规划书主报告，与仓库根导航 [README.md](../README.md)、双端 AI 协同宪章 [AGENTS.md](../AGENTS.md)、分册一至分册五（[分册一](./01_VFS_AND_ATTRIBUTION.md)、[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md)、[分册三](./03_READSET_KNOWLEDGE_SECURITY.md)、[分册四](./04_BENCHMARK_AND_DELIVERY_PLAN.md)、[docs/05_TEAM_AND_GITHUB_WORKFLOW.md](./05_TEAM_AND_GITHUB_WORKFLOW.md)）及 `.github/` 治理套件共同构成 **纯文档与治理规范交付物（`eng_doc`）**。
+> **本阶段不交付任何系统原型源码，也不包含或虚构任何尚未执行的原型实测跑分结果**：文中出现的性能目标区间、存储写放大边界、归因准确率门槛及故障恢复判据，均属指导后续双人团队编码与 `M4` 实机验证的工程规格与实验判定标准；全部代码实现与实测数据将在后续 `M1 ~ M5` 阶段（`2026-11-19` 至 `2026-12-11`，共 23 个自然日研发交付窗口）完成开发并经独立自动化脚本产出。
 
 | 项目基础信息 | 锁定规格与客观工程约束 |
 | :--- | :--- |
 | **项目代号与定位** | **EpochFS（纪元工作区）** —— 面向编码智能体的版本化与可溯源工作区系统 |
-| **Run ID** | `run-20261117-010700` |
+| **Run ID** | `run-20261119-004800` |
+| **GitHub 远端主仓** | `https://github.com/TlTlsky/EpochFS.git`（受保护主干分支 `refs/heads/main`，仅接受快进单亲线性提交） |
 | **竞赛赛道** | 操作系统方向设计赛（面向智能体的版本化工作区） |
-| **团队规模与现有订阅** | **双人参赛（2 名开发者协同）**；复用现有 **`Antigravity (Gemini Ultra)`** 作为主力辅助研发与主被测智能体，复用 **`ChatGPT Plus (Codex CLI)`** 作为辅助独立代码审查与第二异构被测智能体 |
-| **全周期时间预算** | **2026-11-17 至 2026-12-11（共 25 个自然日）**——涵盖本 `M0` 文档冻结与后续 `M1` 首周可行性门禁、`M2` 核心研发、`M3` 联调冻结、`M4` 量化评测及 `M5` 提交封板全周期，不重复计算工期 |
+| **团队编制、工时假设与现有订阅** | **双人参赛（2 名开发者协同：`65%` 成员 A 队长 `@TlTlsky` : `35%` 成员 B 队友 `@partner-b` 占位符有效工时假设 `[H]`，`M1` 开机前须将 `@partner-b` 替换为具备本仓库 Write 权限的真实 GitHub 账号）**；复用现有 **`Antigravity (Gemini Ultra)`** 作为主力辅助研发与主被测智能体，复用 **`ChatGPT Plus (Codex CLI)`** 作为辅助独立代码审查与第二异构被测智能体 |
+| **全周期时间预算与交付窗口** | **全周期 `2026-11-17` 至 `2026-12-11`（含首尾共 25 个自然日）**（含 `M0` `2026-11-17 ~ 2026-11-18`）；自本轮协同重规划起算的研发与交付窗口为 **`2026-11-19` 至 `2026-12-11`（含首尾共 23 个自然日）**——涵盖 `M1` 首周可行性门禁与 GitHub 协同验收、`M2` 核心研发与交接联调、`M3` 联调与 **`12-04 24:00` 核心/CLI 冻结**、`M4` 量化评测（及受门禁管控的 **`12-05 ~ 12-07` `viewer/` 显示层例外窗**）及 `M5` 提交封板全周期，不重复计算工期 |
 | **开发语言与主平台** | **Rust**；主验收平台锁定 **Linux `x86_64`（本机 WSL2 Ubuntu Kernel 6.18 原生 `ext4` 分区，严禁 `/mnt/c` 9P 挂载）**；无 macOS 与 `aarch64` 实机设备 |
 | **总体技术方向** | **Linux FUSE 用户态文件系统 + 进程级多主体归因 + 内容寻址对象存储（CAS）与 SQLite WAL 事务元数据** |
 
@@ -41,13 +42,14 @@
 | **`[D-候选设计]`** | 在已确认大方向下优先评估的具体实现子方案 | **不得未评先判或将组件组合直接等同于正确性证明**；必须给出替代方案横向对比、选择依据、成立前提及回退触发条件 | Loopback-Backed FUSE vs 虚拟 Inode/OverlayFS；整文件 BLAKE3 CAS vs `FastCDC`/Delta；三态降级归因融合策略；三大写冲突策略；默认工作树 `restore` vs 整仓恢复；保守单向重激活策略 |
 | **`[H-待验证假设]`** | 依赖目标权限环境、外部智能体形态或原型实测确认的事项 | 全部登记于统一台账（`[HV-01]`~`[HV-04]`），标明验证节点、影响范围与降级对策；高风险项前移至 `M1` 首周验证 | `[HV-01]` `Antigravity` 在 WSL2 挂载点进程形态与归因连通；`[HV-02]` 无 `root`/`CAP_BPF` 下 `cgroup v2` 与 `/proc` 可用性；`[HV-03]` 性能/存储开销区间；`[HV-04]` 截点排空与 `-ESTALE` 行为 |
 
-### 1.3 面向 `2026-12-11` 交付的范围分级裁剪（`P0` / `P1` / `P2`）
+### 1.3 面向 `2026-12-11` 交付的范围分级裁剪（`P0` / `P1` / `P1-Stretch` / `P2`）
 
 | 能力层级 | 交付承诺定位 | 纳入范围的核心能力、模块与命令 |
 | :--- | :--- | :--- |
-| **`[P0]` 必交基础闭环** | **2026-12-11 截止前全力保通并完成完整量化评测的编码范围** | 单主平台 **Linux `x86_64`（WSL2 原生 `ext4`）** 完整实现赛题任务 1~8；包含 `crates/epoch-core`、`crates/epoch-fuse`、`crates/epoch-ebpf`（可选增强，无 `CAP_BPF` 自动降级）、`crates/epoch-cli` 四模块及 9 个核心子命令（`mount`、`run`、`history`、`diff`、`checkpoint`、`restore`、`fork`、`knowledge`、`audit`）；端到端走通 `S1 ~ S4` |
+| **`[P0]` 必交基础闭环** | **`2026-12-04 24:00`（`G3`）冻结核心与 CLI 接口；`2026-12-11` 截止前全力保通并完成完整量化评测的编码范围** | 单主平台 **Linux `x86_64`（WSL2 原生 `ext4`）** 完整实现赛题任务 1~8；包含 `crates/epoch-core`、`crates/epoch-fuse`、`crates/epoch-ebpf`（可选增强，无 `CAP_BPF` 自动降级）、`crates/epoch-cli` 四模块及 9 个核心子命令（`mount`、`run`、`history`、`diff`、`checkpoint`、`restore`、`fork`、`knowledge`、`audit`）；端到端走通 `S1 ~ S4` |
 | **`[P1]` 高性价比优化** | **仅在 P0 核心闭环验证稳定后切入；若 `M3` 进度滞后则触发二级止损裁撤以保 P0** | 高频构建派生目录过滤规则（`epoch mount --filter-profile build-bypass`，覆盖 `target/`、`__pycache__/` 等，**评测报告强制并列披露所用规则与双组数据**）、写突发合并参数调优、以及冷历史安全清理命令 **`epoch gc`** |
-| **`[P2]` 纯架构扩展预留** | **仅在本阶段文档与 `crates/epoch-core` Trait 契约中完成接口抽象，明确不纳入 2026-12-11 前编码承诺** | Windows 宿主机适配扩展设计（`crates/epoch-winfsp` + `crates/epoch-etw` + `Job Object`）、结构化三路合并辅助、`TaskHandoffBundle` 多智能体交接协议、MCP 工具封装与只读 Web/TUI 可观测面板 API 契约 |
+| **`[P1-Stretch]` 显示层冻结例外项** | **受 `12-04` 核心/CLI 冻结门禁管控的唯一独立显示层例外；仅在 `12-04` 门禁全绿、六维评测与故障脚本已完整试跑且成员 B 具备富余独立工时时，于 `12-05 ~ 12-07`（`12-07 24:00` 强制封口）实施；若 `M4` 评测需要工时或未收口则立即整目录裁剪，绝不挤占 `M5` 封板** | 独立目录 `viewer/`，**仅消费既有已承诺结构化输出的 CLI JSON/JSONL 导出**：`epoch history --json`、`epoch knowledge list` 结构化输出与 `epoch audit --export <jsonl_path>`（**不含未承诺 `--json` 输出的 `epoch diff`，严禁直连 `meta.sqlite` 内部私有表**） |
+| **`[P2]` 纯架构扩展预留** | **仅在本阶段文档与 `crates/epoch-core` Trait 契约中完成接口抽象，明确不纳入 2026-12-11 前编码承诺** | Windows 宿主机适配扩展设计（`crates/epoch-winfsp` + `crates/epoch-etw` + `Job Object`）、结构化三路合并辅助、`TaskHandoffBundle` 多智能体交接协议、MCP 工具封装与守护进程 Unix Domain Socket DTO 查询服务 API 契约 |
 
 ---
 
@@ -83,7 +85,7 @@
 
 - **参与者与前置条件**：`Agent-A` 经由 FUSE 读取工作树文件 `{f1@h1, f2@h2}` 后，调用 `epoch knowledge record` 保存一条绑定当前版本指纹的模块风险分析或测试结论 `KA-101`（初始状态 `VALID`）；随后 `User` 在工作区执行 `git commit`、`git switch`、`git reset` 或 `git rebase` 使 `f2` 内容变为 `h2'`（而 `f1` 内容哈希维持 `h1` 不变）。
 - **操作过程**：`Agent-B` 调用 `epoch knowledge query` 查询模块历史结论，同时 `User` 运行 `git fsck --full --strict` 验证仓库健康度，并测试在 Git 操作前后执行工作树恢复与 `--include-git` 整仓恢复的边界交互。
-- **预期结果**：① 全部 Git 命令在 `.git/*.lock` 感知下正常完成，`git fsck --full --strict` 全程零错误；明确 Git 语义锚点历史（存储于 `.git/`）与 EpochFS 连续操作审计历史（存储于旁路 `~/.epochfs/`）的正交互补关系，且默认 `epoch restore` 仅恢复工作树以保护近期 Git 提交，需要挽救失败变基时通过 `--include-git` 整仓还原；② 反向依赖引擎在提交 `f2 -> h2'` 的同一 SQLite 事务中将 `KA-101` 原子标记为 **`STALE`** 并记录致变纪元、致变主体与变化路径（`f2: h2 -> h2'`），同时跳过内容未变的 `f1`（免疫纯 `mtime`/`chmod` 改动的误失效）；`Agent-B` 查询时收到 `"trustworthy_for_current_head": false` 明确阻断提示，防止把旧结论误当成当前代码版本事实。
+- **预期结果**：① 全部 Git 命令在 `.git/*.lock` 感知下正常完成，`git fsck --full --strict` 全程零错误；明确 Git 语义锚点历史（存储于 `.git/`）与 EpochFS 连续操作审计历史（存储于旁路 `~/.epochfs/`）的正交互补关系，且默认 `epoch restore` 仅恢复工作树以保护近期 Git 提交，需要挽救失败变基时通过 `--include-git` 整仓还原；② 反向依赖引擎在提交 `f2 -> h2'` 的**同一个 SQLite WAL 写事务内、执行 `COMMIT` 之前（`H-02`）**同步将 `KA-101` 原子标记为 **`STALE`**（若写事务回滚则保持 `VALID`）并记录致变纪元、致变主体与变化路径（`f2: h2 -> h2'`），同时跳过内容未变的 `f1`（免疫纯 `mtime`/`chmod` 改动的误失效）；`Agent-B` 查询时收到 `"trustworthy_for_current_head": false` 明确阻断提示，防止把旧结论误当成当前代码版本事实。
 - **失败与边界行为**：若后续执行 `git reset --hard` 或 `epoch restore` 使工作树重新回到 `{f1@h1, f2@h2}`，EpochFS 比较“保守单向失效 + 显式重验证（策略 A）”与“全依赖匹配自动重激活（策略 B）”后，选定 **策略 A 作为默认统一语义**——`KA-101` 保持 `STALE` 但置位 `can_fast_revalidate = true` 提示，需经 `epoch knowledge revalidate` 核验后方恢复 `VALID`，防止底层宿主环境变量或未受管外部状态变化引发过期 `test_verdict` 误复燃。（详设落点：[分册一](./01_VFS_AND_ATTRIBUTION.md) §5；[分册三](./03_READSET_KNOWLEDGE_SECURITY.md) §1~§2）
 
 | 场景编号 | 对应赛题任务 | 核心交互与关键机制 | 失败与边界处置摘要 | 详设分册落点与验收段 |
@@ -91,7 +93,7 @@
 | **`S1`** | 任务 1、2 | `User` + `Agent-A (Antigravity)` + `Agent-B (Codex CLI)` + `git`/`pytest`/`cargo`，六要素 `AttributionEvent` | 挂载点外 `Out-of-Scope`；无信标脱钩进程如实标 `UNKNOWN_SESSION` 入账 | [分册一](./01_VFS_AND_ATTRIBUTION.md) §3~§4；`demo_e2e.sh` S1 |
 | **`S2`** | 任务 3、4 | 基线 `V1` 并发写冲突（`Shadow-Diverge`/`Strict-CAS`/`Audited-LWW`）、`diff`、`restore` | 预检失败保持原状；物化中断记 `locks/restore_intent.json` 强制续/撤恢复 | [分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md) §2.3、§3.2~3.3；`demo_e2e.sh` S2 |
 | **`S3`** | 任务 3、4、5 | 活动进程 `checkpoint C1`（`Cut-off Point`）、`SIGKILL` 崩溃恢复、`fork` 派生独立测试 | 仅清旁路 `cas/staging/` 保留用户/工具临时文件；`restore` 递增 `mount_gen` 拦截旧句柄 `-ESTALE` | [分册一](./01_VFS_AND_ATTRIBUTION.md) §2.2；[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md) §3.3、§4.2~4.3；`demo_e2e.sh` S3 |
-| **`S4`** | 任务 6、7 | `ReadSet` 绑定 `KA-101`、Git 变基改写 `f2`、`STALE` 自动传播、`git fsck` 全程通过 | 默认仅恢复工作树（`--include-git` 整仓）；回退后采用策略 A 保守失效与显式重验证 | [分册一](./01_VFS_AND_ATTRIBUTION.md) §5；[分册三](./03_READSET_KNOWLEDGE_SECURITY.md) §1~§2；`demo_e2e.sh` S4 |
+| **`S4`** | 任务 6、7 | `H-01` `ReadSet` 绑定 `KA-101`、Git 变基改写 `f2`、`H-02` 同事务 `COMMIT` 前 `STALE` 传播、`git fsck` 全程通过 | 默认仅恢复工作树（`--include-git` 整仓）；回退后采用策略 A 保守失效与显式重验证 | [分册一](./01_VFS_AND_ATTRIBUTION.md) §5；[分册三](./03_READSET_KNOWLEDGE_SECURITY.md) §1~§2；`demo_e2e.sh` S4 |
 
 ---
 
@@ -107,11 +109,11 @@
 | **2. 高频微版本与写突发合并** | **人工显式驱动**：两次提交之间连续改写全部丢失；强行高频自动 `git commit` 会令 `.git/objects` 膨胀且锁死用户操作 | **定时或显式快照粒度**：`Btrfs subvolume` 快照难按跨主体操作语义边界自动切片 | **逐系统调用级微日志**：对每次 `write`/`unlink` 记录逆向操作日志，但高频编译/缓冲写易造成日志急剧膨胀 | **侧重因果边而非工作树回滚**：记录全系统海量细粒度因果边，查询与存储膨胀控制难度大 | **虚拟文件层按表更新**：适合 Agent 结构化沙盒，对大型原生构建流缺乏面向宿主工作树的自适应突发边界划分 | **语义屏障 + 250ms 静默窗突发合并**：主体切换、`fsync`、`.git/*.lock` 强制切分，既折叠缓冲写碎片又保证单 `EpochID` 主体纯洁 |
 | **3. 共享工作区多写者并发协调** | **不支持同工作树在线并发协调**：多智能体同时改写同一文件直接物理覆盖，甚至触发 `.git/index.lock` 互撞报错 | **无读取基线冲突检测**：后写者静默覆盖先写者；`OverlayFS` 仅支持单 `upperdir` 层 | **单写者模型**：缺乏“读取基线版本追踪 + 可配置冲突处理”与并发句柄代际隔离 | **仅事后因果追踪**：可事后查明谁覆盖了谁，但不提供在线防冲突策略选择 | **依赖 SDK 单会话锁**：对并发 OS 进程间共享同一真实目录的同文件基线冲突缺少多策略可控协同 | **乐观读取基线 + 三大可控策略 + `C1~C5` 状态机**：`Shadow-Diverge`/`Strict-CAS`/`Audited-LWW` 与旧代际写 `-ESTALE` 隔离 |
 | **4. 活动进程安全恢复与 Git 共存** | **本身即仓库层**：`git reset --hard` 会抹除未提交中间态且无法对正在写锁中的并发工作流做两阶段安全中断恢复 | **回滚粗粒度且孤立**：回滚整个子卷会连带把用户新提交的 `.git/` 对象与本地 `.env` 密钥一并抹回旧态 | **无 `.git` 事务感知与中断保护**：回滚过程若遇 `.git/*.lock` 或崩盘缺少两阶段意图锁，且无敏感文件保本地语义 | **非面向即时回滚的工作区工具**：重点在取证查询，缺少与 Git 协同的局部工作树/整仓恢复协议 | **与原生宿主 Git 工具链生态耦合弱**：面向专用沙盒容器，难以直接在现有本地 Git 工作树无缝复用开发者的普通终端与 `git rebase` | **`.git/*.lock` 感知 + 两阶段可中断恢复**：默认工作树恢复与 `--include-git` 解耦、`locks/restore_intent.json`、`cas/staging/` 仅限清理与敏感文件保护 |
-| **5. `ReadSet` 与派生知识自动过期** | **无**：不采集读操作集合，无法感知哪个历史结论依赖哪些已变更文件 | **无**：存储层不知道上层智能体消费了哪些文件 | **无**：只管文件历史版本还原 | **有事后影响追踪，无语义知识状态机**：可查询血缘传播受影响节点，但未原生抽象面向编码智能体的 `ReadSet` 去噪、`STALE` 查询阻断与保守重验证协议 | **依赖外部记忆框架提示词**：多为向量检索或显式记忆标记，脱离文件真实内容哈希绑定后易出现“改了文件但记忆未失效”幻觉 | **两阶段 `ReadSet` + 同事务 `knowledge_deps` 反向失效**：纯 `mtime` 改动免误报、策略 A 保守失效与 `"trustworthy_for_current_head"` 阻断 |
+| **5. `ReadSet` 与派生知识自动过期** | **无**：不采集读操作集合，无法感知哪个历史结论依赖哪些已变更文件 | **无**：存储层不知道上层智能体消费了哪些文件 | **无**：只管文件历史版本还原 | **有事后影响追踪，无语义知识状态机**：可查询血缘传播受影响节点，但未原生抽象面向编码智能体的 `ReadSet` 去噪、`STALE` 查询阻断与保守重验证协议 | **依赖外部记忆框架提示词**：多为向量检索或显式记忆标记，脱离文件真实内容哈希绑定后易出现“改了文件但记忆未失效”幻觉 | **`H-01` 实读定版 `ReadSet` + `H-02` 同事务 `COMMIT` 前 `knowledge_deps` 反向失效**：纯 `mtime` 改动免误报、策略 A 保守失效与 `"trustworthy_for_current_head"` 阻断 |
 
 ### 3.2 基于对比提炼的核心工程技术增量与务实取舍
 
-不堆砌空洞概念口号，本方案从上述五维缺口出发，围绕 **“双人小队 25 日可稳定交付 + 普通用户 WSL2 可验证”** 提炼出以下五项具体且可独立检验的系统工程增量：
+不堆砌空洞概念口号，本方案从上述五维缺口出发，围绕 **“双人小队（`65%` A : `35%` B）25 日全周期 / 23 日研发交付窗口可稳定交付 + 普通用户 WSL2 可验证”** 提炼出以下五项具体且可独立检验的系统工程增量：
 
 1. **免疫 `yama.ptrace_scope = 1` 的三态渐进降级归因体系**：
    - *针对缺口*：`PASS` 等内核级归因依赖特权部署，而单纯靠读取 `/proc/<pid>/environ` 在 Ubuntu/WSL2 默认 `yama.ptrace_scope = 1` 跨终端场景下会被内核拒绝（`EACCES`）。
@@ -131,7 +133,7 @@
    - *验证方式*：`CMP-GIT-WORKFLOW`（全阶段 `git fsck --full --strict`）与 `FI-07`。
 5. **去噪 `ReadSet` 与同事务反向依赖知识失效引擎**：
    - *针对缺口*：传统版本系统与大语言模型记忆割裂，难以防止纯 `mtime` 刷新引发误失效或回退后忽略外部副作用导致误激活。
-   - *工程增量*：采用 `open` 意图 + 首次 `read` 载荷确认两阶段去噪模型，将知识依赖锚定至具体 `BLAKE3` 内容哈希而非文件名或时间戳；在新纪元提交的同一 SQLite 事务内以 $O(k(\log |K_{\text{deps}}| + d))$ 复杂度同步完成失效标记，并采用保守单向失效策略 A 配合 `"trustworthy_for_current_head": false` 阻断过期误用。
+   - *工程增量*：采用 `open` 仅建句柄上下文 + `read` 实际返回字节定版本入账模型（`H-01`，未封存写突发窗口允许 `read_at_epoch` 为空，无法核验时置 `hash_verified = false` 且禁绑知识），将知识依赖锚定至具体 `BLAKE3` 内容哈希而非文件名或时间戳；在产生内容变更的同一 SQLite WAL 写事务内、`COMMIT` 之前（`H-02`）同步以 $O(k(\log |K_{\text{deps}}| + d))$ 复杂度同步完成失效标记，并采用保守单向失效策略 A 配合 `"trustworthy_for_current_head": false` 阻断过期误用。
    - *验证方式*：场景 `S4` 回归、纯元数据防误报单元测试与 `epoch knowledge query` 状态断言。
 
 ### 3.3 开源基础库复用清单、原创边界及安全隐私摘要 `[R-赛题硬要求]`
@@ -208,7 +210,7 @@ flowchart TD
 
 ### 4.2 Cargo Workspace 模块职责与 `[P2]` 跨平台预留边界
 
-遵循 `01_SPEC.md` 与总体架构契约，代码仓库采用精简四模块 Cargo Workspace 布局（全文所有规划代码路径均严格限定于 `crates/...`）：
+遵循全局架构与路径分区契约（[README.md](../README.md) §1.3 与 [docs/05_TEAM_AND_GITHUB_WORKFLOW.md](./05_TEAM_AND_GITHUB_WORKFLOW.md)），代码仓库采用精简四模块 Cargo Workspace 布局（业务核心代码均严格限定于 `crates/...`，独立显示层例外项 `[P1-Stretch]` 位于 `viewer/`）：
 
 - **`crates/epoch-core` `[P0]`**：平台无关核心引擎，封装整文件 BLAKE3 CAS 对象库（两阶段写盘与校验）、SQLite WAL 状态机（`epochs`、`branches`、`tree_entries`、`attribution_events`、`conflict_records`、`read_set_entries`、`knowledge_artifacts`、`knowledge_deps`）、`WriteBurst` 自适应突发合并器、并发冲突仲裁器、`ReadSet` 与反向依赖失效引擎、敏感文件策略、两阶段 `restore` 与仅清扫内部 `cas/staging/` 的崩溃恢复状态机，以及面向平台解耦的 `WorkspaceVfsBackend` 和 `LineageCollector` Trait（详见 [分册一](./01_VFS_AND_ATTRIBUTION.md) §6.2）。
 - **`crates/epoch-fuse` `[P0]`**：Linux `/dev/fuse` 拦截层，基于 `fuser` 实现 Loopback-Backed FUSE；维护动态 `InodeTable`（支持打开期 `unlink` 隔离）、per-`fh` `OpenHandleTable`（消除多 FD 与内核 refcount 歧义）、`GitLockMonitor`（感知 `.git/*.lock`）、检查点 `vfs_op_gate` 排空栅栏与恢复 `min_valid_write_epoch`（`mount_gen`）代际隔离。
@@ -244,7 +246,7 @@ flowchart TD
 
 ### 4.4 统一《采集、归档、恢复与外部边界声明表》
 
-为确保规划总册、各详细设计分册与后续评测报告在过滤、恢复、敏感文件与越界处置上口径 100% 一致，表 4-2 确立全系统统一的六类对象行为边界（严格对齐 `01_SPEC.md` §1.3）：
+为确保规划总册、各详细设计分册与后续评测报告在过滤、恢复、敏感文件与越界处置上口径 100% 一致，表 4-2 确立全系统统一的六类对象行为边界（严格对齐 [README.md](../README.md) §5.2、[分册一](./01_VFS_AND_ATTRIBUTION.md) §2.3/§5、[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md) §2.3 与 [分册三](./03_READSET_KNOWLEDGE_SECURITY.md) §3）：
 
 | 对象类别 | 事件采集与归因范围 | 内容版本归档策略 | `restore / fork` 恢复与派生行为 | 越界或异常处置原则 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -274,7 +276,7 @@ flowchart TD
 | **`M-05` 五阶段可中断 `restore` 与硬链 CoW `fork`** | `<target_ref>`、`--include-git`、`--abort/resume-unfinished` | 还原的工作树/整仓，或隔离分支挂载点 | `restore` 执行 `Phase 0~5`：预检 -> 打锚点 `PreRestoreAutoBackup` -> 落盘 `locks/restore_intent.json` -> 物化（保本地敏感文件）-> 递增 `mount_gen`；`fork` 创建 $O(1)$ 分支元记录+硬链接并前置 `cow_break_if_shared` 断链 | 预检失败（缺失 Blob/空间不足/`.git/*.lock`）零改写保持原状；物化崩溃留意图文件阻断常规写，支持幂等撤销或续完成 | 底层同文件系统硬链接；`fork` 默认跳过敏感凭据明文拷贝（[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md) §2.3） |
 | **`M-06` 五大并发场景状态机（`C1~C5`）** | 并发读/写/重命名/删除请求及活动期 `checkpoint`/`restore` | 确定系统调用响应、影子/拒绝/覆盖结果及冲突审计 | `C1` Per-Inode 稳定快照防跨主体撕裂；`C2` 乐观基线冲突按策略分发；`C3` 拓扑定序防重命名死锁与 `TOMBSTONE`；`C4` 截点 `T_cut` 排空与 `mount_gen` 旧 FD 拦截；`C5` 分支隔离 | `C3` 迟到者返回 `-ENOENT`；`C4` 排空超时 `DRAIN_TIMEOUT_MS=3000 ms` 返回 `E_DRAIN_TIMEOUT` 且不打半完成标签；`restore` 后旧 FD 写返回 `-ESTALE` | 保证文件系统时间点一致性，区分于代码业务可编译性（[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md) §3.2~3.3） |
 | **`M-07` 四级持久化与仅清内部暂存恢复** | 守护进程重启初始化参数与 `store_dir` | 恢复报告与一致性挂载工作区 | 执行 `Step R1~R5`：`R1` SQLite WAL 自动重放；`R2` **严格且仅清扫 `cas/staging/*.part`**；`R3` 检出未完成 `restore_intent.json` 进入挂起保护；`R4` 核验关键 Blob 并吸收断电前突发窗口未提交漂移；`R5` 递增 `mount_gen` | 若关键历史 CAS 对象损坏则中止挂载报 `CorruptedCasObject`；严禁依据后缀猜测删除工作区内用户或工具临时文件 | 依赖正常 `ext4` 硬件刷盘；未满 250ms 突发窗整机掉电在 `R4` 对齐保留已落盘文件（[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md) §4.1~4.2） |
-| **`M-08` `ReadSet` 两阶段捕获与反向失效** | FUSE `open`/`read`/`flush` 序列与新提交纪元净变更集 `net_changes` | 去噪 `read_set_entries` 与置位 `STALE` 的知识条目 | `open` 建意图 + 首次 `bytes_read > 0` 确认，按 `(session, task, path, hash)` 合并；提交期凭 `idx_kdeps_path_hash` 仅对哈希实变路径触发 $O(k(\log\lvert K_{\text{deps}}\rvert + d))$ 同事务失效；支持策略 A 保守 `revalidate` | SQLite 暂忙保留缓冲重试或报 `E_READSET_SYNC_RETRY`；`revalidate` 哈希不匹配返回 `E_DEPS_HASH_MISMATCH`；`query` 置 `"trustworthy_for_current_head": false` | 聚焦工作区受管文件哈希变更；纯 `mtime`/`chmod` 变动不误触发（[分册三](./03_READSET_KNOWLEDGE_SECURITY.md) §1~§2） |
+| **`M-08` `ReadSet` 两阶段捕获与反向失效** | FUSE `open`/`read`/`flush` 序列与新提交纪元净变更集 `net_changes` | 去噪 `read_set_entries` 与置位 `STALE` 的知识条目 | `open` 仅建句柄意图 + `read` 实际返回字节按所属版本入账（`H-01`，允许未封存突发窗 `read_at_epoch` 为空，`hash_verified = false` 禁绑知识，未封存绑定先触发同步封存核实），按 `(session, task, path, hash)` 合并；提交期凭 `idx_kdeps_path_hash` 仅对哈希实变路径在**同一 WAL 写事务 `COMMIT` 前同步触发（`H-02`）** $O(k(\log\lvert K_{\text{deps}}\rvert + d))$ 同事务失效；支持策略 A 保守 `revalidate` | SQLite 暂忙保留缓冲重试或报 `E_READSET_SYNC_RETRY`；`revalidate` 哈希不匹配返回 `E_DEPS_HASH_MISMATCH`；`query` 置 `"trustworthy_for_current_head": false` | 聚焦工作区受管文件哈希变更；纯 `mtime`/`chmod` 变动不误触发（[分册三](./03_READSET_KNOWLEDGE_SECURITY.md) §1~§2） |
 | **`M-09` `.git/*.lock` 感知与正交共存** | VFS 命中 `.git/` 锁创建/重命名/删除与活跃 Git 写进程 | `GitTxState` 与锁保护拒止状态 | `GitLockMonitor` 实时追踪 `.git/*.lock` 与 `.git/rebase-merge/` 等多步态；`restore` 预检同步进行底层磁盘锁兜底扫描 | 活跃 Git 锁期间 `epoch restore` 立即拒绝返回 `E_GIT_LOCK_ACTIVE`（非零退出码），保证 `.git/` 全程通过 `git fsck` | 标准 Git 锁协议（[分册一](./01_VFS_AND_ATTRIBUTION.md) §5） |
 
 表 5-1：核心子系统机制五要素汇总契约
@@ -302,9 +304,9 @@ sequenceDiagram
     participant Store as CAS 与 SQLite WAL
     participant CLI as epoch 控制与知识命令
 
-    AgA->>VFS: 读取 f1 与 f2 获取版本 h1 与 h2
-    VFS->>Store: 两阶段 ReadSet 确认并合并入库
-    CLI->>Store: epoch knowledge record 绑定 KA-101 为 VALID
+    AgA->>VFS: 读取 f1 与 f2 获取实际返回内容版本 h1 与 h2
+    VFS->>Store: H-01 按实际返回字节记录 ReadSet（read_at_epoch 可空）
+    CLI->>Store: epoch knowledge record 同步封存核验并绑定 KA-101 为 VALID
     Note over AgA,CLI: 活动进程写入期间触发检查点与并发恢复隔离
     AgA->>VFS: 打开写句柄持续写部分字节流
     CLI->>VFS: 调用 checkpoint C1 建立非破坏性写栅栏至 T_cut
@@ -312,7 +314,7 @@ sequenceDiagram
     VFS-->>AgA: 释放栅栏后原写句柄继续保持有效
     Note over AgB,Store: Git 变基或并发改写触发 STALE 与代际隔离
     AgB->>VFS: 运行 git rebase 修改 f2 为 h2_new
-    VFS->>Store: 提交新纪元并同事务传播 KA-101 置为 STALE
+    VFS->>Store: H-02 同写事务 COMMIT 前同步置 KA-101 为 STALE
     CLI->>VFS: 执行 epoch restore C1 递增 mount_gen
     AgA->>VFS: 旧代际写句柄继续发起残留 write
     VFS-->>AgA: 检出 fh_gen 低于 mount_gen 返回 ESTALE 拦截覆盖
@@ -335,50 +337,80 @@ sequenceDiagram
    - **维度二（多主体与工具链操作归因）**：通过确定性交叉读写生成器（混合写入载荷令牌与读/重命名/删除多维指纹对齐）产生 Ground Truth，强制拆分 **标准增强模式** 与 **无特权降级模式（禁用 `CAP_BPF` 与 `cgroup` 写入）** 独立验证任务 2 达标能力。所有 `UNKNOWN_SESSION` 事件 **全额计入 $FN$ 与 $\text{UnknownRate}$**，假阳性率采用标准 One-vs-Rest 公式 $\text{FPR}_c = \frac{FP_c}{FP_c + TN_c}$ 计算 $\text{FPR}_{\text{macro}}$ 与 $\text{FPR}_{\text{micro}}$（严禁将 $TP$ 放入分母或剔除未知事件美化得分）。
    - **维度三（I/O 与开发工具链性能）**：设置 **同机器、同 `ext4` 分区、同工具链版本、无 `EpochFS` 的原生裸 `ext4` 基线（`bare_ext4`）**，覆盖微基准（`MB-SEQ-IO` `128 MiB` 顺序流、`MB-RAND-4K`、`MB-META-SMALL`、`MB-STAT-MIX`）与宏基准（`MB-MACRO-GIT`、`MB-MACRO-CARGO`、`MB-MACRO-PYTEST`），计算相对均值/中位数耗时开销比与吞吐折损，用于闭合验证 `[HV-03]`。
    - **维度四（存储空间开销、写放大与去重比）**：严格分离测量“局部微改导致整文件拷贝写放大上限（`ST-MICRO-EDIT`，含爆发合并折叠效果）”与“内容寻址复用去重收益（`ST-DEDUP-REVERT` / `ST-DEDUP-FORK`）”，以及增量构建双配置对照（`ST-CARGO-PROFILE`），精确统计 $\text{SAF}_{\text{worktree}}$、$\text{SAF}_{\text{total}}$、$\text{WAF}$ 与 $\text{DedupRatio}$。
-   - **维度五（故障注入、活动检查点与崩溃恢复完整性）**：采用“测试特性开关确定性阶段钩子 + 无钩子 Release 二进制随机异步 `SIGKILL`”混合注入全覆盖 `FI-01 ~ FI-07`（含客户端崩溃、CAS 暂存写入期崩溃、WAL 提交临界崩溃、活动写者检查点截点与旧句柄隔离、恢复中途中断续/撤测试、`ENOSPC` 预检保持原状、`.git/*.lock` 并发恢复拒止），强校验 `RPO = 0`、`DanglingRefCount = 0`、`StagingCleanupRate = 100%`（无注入时剩余为 0）、`UserTempFileSurvivalRate = 100%` 与 `SensitiveFileSurvivalRate = 100%`。
+   - **维度五（故障注入、活动检查点与崩溃恢复完整性）**：采用“测试特性开关确定性阶段钩子（全仓统一环境变量 **`EPOCH_FAULT_POINT`**，对应 `H-04`） + 无钩子 Release 二进制随机异步 `SIGKILL`”混合注入全覆盖 `FI-01 ~ FI-07`（含客户端崩溃、CAS 暂存写入期崩溃、WAL 提交临界崩溃、活动写者检查点截点与旧句柄隔离、恢复中途中断续/撤测试、`ENOSPC` 预检保持原状、`.git/*.lock` 并发恢复拒止），强校验 `RPO = 0`、`DanglingRefCount = 0`、`StagingCleanupRate = 100%`（无注入时剩余为 0）、`UserTempFileSurvivalRate = 100%` 与 `SensitiveFileSurvivalRate = 100%`。
    - **维度六（文件规模、并发与历史深度扩展性）**：测定 `1k -> 10k -> 50k` 文件、`1 -> 2 -> 4` 并发会话与 `100 -> 1,000 -> 10,000` Epoch 的 `P50/P95/P99` 分位数延迟斜率。
 3. **自动化交付脚本规划**：在后续编码期落地 `scripts/check_env.sh`、`scripts/build.sh`、`scripts/test_all.sh`、`scripts/fault_inject.sh`、`scripts/run_benchmarks.sh`、`scripts/plot_benchmarks.py` 与 `scripts/demo_e2e.sh`（当前 `M0` 阶段仅完成接口与判定规范设计）。
 
-### 6.2 双人团队并行研发分工与 `2026-11-17 ~ 2026-12-11` 全周期排期
+### 6.2 双人 `65:35` 团队分工、跨模块交接契约、GitHub 三态治理与全周期排期
 
-针对“2 名开发者 + 25 个自然日”约束，团队依托 Cargo Workspace 的正交模块边界采用 **“双人解耦并行 + 人机分层协同”** 研发模式：
-- **成员 A（系统拦截与归因方向）**：主责 `crates/epoch-fuse`（Loopback-Backed FUSE 文件操作拦截、非破坏性检查点排空栅栏、`mount_gen` 恢复代际隔离、`.git/*.lock` 并发保护）与 `crates/epoch-ebpf` / `procfs` 多主体归因通道，牵头首周 `[HV-01]`、`[HV-02]` 可行性门禁验证及场景 `S1`、`S4` Git 共存联调；
-- **成员 B（存储状态机、知识引擎与量化评测方向）**：主责 `crates/epoch-core`（整文件 BLAKE3 CAS、两阶段原子发布与 SQLite WAL 事务、并发冲突协调、`locks/restore_intent.json` 与 `cas/staging/` 崩溃恢复、`ReadSet` 反向依赖失效及敏感文件过滤）、`crates/epoch-cli` 命令行交互及 `scripts/` 六维自动化基准与故障注入脚本，牵头 `[HV-03]`、`[HV-04]` 压测及场景 `S2`、`S3` 联调；
-- **AI 辅助协同角色**：复用现有 **`Antigravity (Gemini Ultra)`** 担任主力工程助手（跨模块脚手架实现、单测生成及主被测编码智能体）；复用 **`Codex CLI (ChatGPT Plus)`** 担任独立静态审查助手（对关键 Unsafe FFI、SQLite 事务锁与并发边界做交叉审查，并作为第二异构被测智能体参与 `S1`/`S2` 验证）。
+#### 6.2.1 `65:35` 分阶段职责重构（纠偏初版草案）
 
-表 6-1 将当前 `M0` 规划文档阶段与后续 `M1 ~ M5` 开发评测交付统一纳入同一 25 日时间预算，明确区分各阶段 **退出门禁（`G0 ~ G5`）** 与 **滞后止损裁剪线（`CL1 ~ CL3`）**：
+针对“双人协同 + `2026-11-17 ~ 2026-12-11`（25 个自然日全周期）/ `2026-11-19 ~ 2026-12-11`（23 个自然日研发交付窗口）”约束，团队按 **`65%（成员 A 队长 @TlTlsky） : 35%（成员 B 队友 @partner-b，M1 开机前须替换为具备仓库 Write 权限的真实 GitHub 账号）`** 可投入有效工时假设 `[H]`，依托 `.github/zone_ownership.json` 的整文件互斥边界实施 **“解耦并行 + 交接契约驱动 + 人机分层协同”** 研发模式（详细逐阶段人时表与解耦预案见 [docs/05_TEAM_AND_GITHUB_WORKFLOW.md](./05_TEAM_AND_GITHUB_WORKFLOW.md)）：
 
-| 阶段 | 日期区间（天数） | 核心研发与验证任务 | 退出门禁（Exit Gate） | 止损裁剪线（Cut-Line） |
+- **成员 A（队长 `@TlTlsky`，约 `65%` 有效工时，`zone_a`）**：主责高耦合系统底层与存储恢复主干，包括 `crates/epoch-fuse`（Loopback-Backed FUSE 拦截、检查点 `vfs_op_gate` 排空栅栏、`mount_gen` 恢复代际隔离、`GitLockMonitor` `.git/*.lock` 保护）、`crates/epoch-core` 存储/并发/恢复主干（`cas.rs` 两阶段原子发布、`wal_store.rs` 单协程 WAL 事务及 **`H-02` `COMMIT` 前同步失效触发**、`epoch_dag.rs`、`concurrency.rs` `C1~C5` 与三大策略、`recovery.rs` 仅清内部 `cas/staging/` 崩溃恢复、`restore_fork.rs` 五阶段可中断恢复与硬链 CoW，并**随存储/恢复功能同步交付与分册四严格同名的 `EPOCH_FAULT_POINT` 确定性故障注入钩子 `fault_point.rs` 与恢复断言日志**）、`crates/epoch-cli` 写路径命令（`cmd_{mount,checkpoint,restore,fork,gc}.rs`）与 `docs/notes_a/**`；在 `M1` 主牵头 **`[HV-01]`**，并主导 `S2`/`S3` 联调。
+- **成员 B（队友 `@partner-b`，约 `35%` 有效工时，`zone_b`）**：
+  - **`M1` 独立牵头 `[HV-02]` 与裸机基线脚本**：**不等待成员 A 的 FUSE 挂载完工**，直接独立构建并实测 `epoch run` 会话信标、普通用户权限下 `/proc/<pid>/stat` 读取与 `cgroup v2` 委派探测及 `Mode-Minimal` 降级归因原型，同时率先搭建无本系统依赖的**裸 `ext4`（`bare_ext4`）基准测量脚本与交叉读写 Ground-Truth 发生器**；
+  - **`M2` 独立交付逻辑子模块与渐进式评测接入**：负责 `crates/epoch-core` 中的 **`ReadSet` 去噪记录器（`readset.rs`，`H-01`）、`KnowledgeArtifact` 反向依赖失效引擎（`knowledge.rs`，`H-02`）与敏感文件分类器（`security_filter.rs`，`H-03`）**、负责 `crates/epoch-cli` 启动/查询子命令（`cmd_{run,history,diff,audit,knowledge}.rs`）及可选增强 `crates/epoch-ebpf`、以及 `scripts/**`、`benches/**`、`docs/notes_b/**`；随成员 A 暴露的 `EPOCH_FAULT_POINT` 同步接入 `scripts/fault_inject.sh`、`scripts/test_all.sh` 与六维评测复核脚本，并主导 `S1`/`S4` 联调；
+  - **受门禁管控的 `[P1-Stretch]` 显示层例外项（`viewer/`）**：仅当 `12-04` 满足核心与 CLI 冻结门禁全绿、评测与故障脚本已完整试跑且成员 B 有余力时，于 `12-05 ~ 12-07`（`12-07 24:00` 强制封口）实施。
+- **AI 辅助协同角色**：复用现有 **`Antigravity (Gemini Ultra)`** 与 **`Codex CLI (ChatGPT Plus)`** 开展跨模块实现、独立并发/SQLite 审查及 `S1`/`S2` 异构被测验证；双方工作流由根目录 [AGENTS.md](../AGENTS.md) 前置引导按区作业，**最终权限与合入判定一律以 `.github/scripts/ci_guard.py` 确定性检查为准**。
+
+#### 6.2.2 跨模块运行期交接契约（`H-01 ~ H-04`）与共享夹具规范
+
+| 契约编号 | 交接边界 | 精确调用时点、数据类型与失败/降级约束 |
+| :--- | :--- | :--- |
+| **`H-01`** | `epoch-fuse`（A） $\rightarrow$ `epoch-core::readset`（B） | 1. **按实际返回字节定版本**：`open` 仅登记句柄上下文，**严禁在 `open` 阶段锁死可能过期的哈希**；必须在 `read`（或映射页读取）实际向调用方返回字节时，按返回字节所属实际内容版本入账。<br>2. **未封存写突发窗口**：若文件已改写并确认新 `blob_hash` 但自动微纪元尚在合并窗等待封存、尚无已提交 `EpochID`，**允许 `read_at_epoch` 为空（Rust `Option<u64>` / SQLite `INTEGER NULL`），严禁错挂旧纪元**。<br>3. **降级与知识绑定红线**：并发极端窗口或未校验映射页无法确认哈希时置 `hash_verified = false`（SQLite `0`，`blob_hash` 可为 `NULL`）。**`hash_verified = false` 仅作审计与覆盖率统计，严禁用于绑定或验证 `KnowledgeArtifact`；`hash_verified = true` 但 `read_at_epoch IS NULL` 的记录执行 `epoch knowledge record` 前必须先触发挂起突发同步封存，并核实目标文件在已提交纪元中仍为该 `blob_hash` 方可绑定**。 |
+| **`H-02`** | `epoch-core::wal_store`（A） $\rightarrow$ `epoch-core::knowledge`（B） | **同事务 `COMMIT` 前同步失效**：必须在产生工作树实质内容变更的**同一个 SQLite WAL 写事务（`BEGIN IMMEDIATE`）内、执行 `COMMIT` 之前**同步调用并完成 `KnowledgeArtifact` 失效更新（`VALID -> STALE`）；若该写事务因任何异常回滚，关联 `KnowledgeArtifact` 状态原样保持变更前原值（如 `VALID`）。 |
+| **`H-03`** | `cas` / `restore_fork` / `fuse`（A） $\rightarrow$ `security_filter`（B） | 输入相对路径与可选前 4 KiB 采样字节：敏感文件拒绝明文写入 CAS（改为带盐摘要 `REDACTED_SENSITIVE:<keyed_digest>`）；`restore` 默认保留本地现存敏感文件并提示；`fork` 默认跳过明文拷贝并告警；规则初始化失败 Fail-Closed 拒挂。 |
+| **`H-04`** | `fault_point.rs`（A） & `cmd_{history,knowledge,audit}`（B） $\rightarrow$ 评测 / `viewer/`（B） | 全仓统一故障注入环境变量 **`EPOCH_FAULT_POINT`**（禁用异名）；`viewer/` 仅消费已承诺结构化输出的 `epoch history --json`、`epoch knowledge list` 与 `epoch audit --export <jsonl>`（**不含未承诺 JSON 的 `epoch diff`，严禁直连 `meta.sqlite` 内部表**）。 |
+
+- **共享标准夹具 `fixtures/handover_trace_v1.jsonl`（归属 `contract_zone`）**：覆盖正常贯通流及两个强制反例——**反例 `N1`**（`open` 后、`read` 前文件被并发覆写，断言 `ReadSet` 记录 `read` 实际返回的新版本哈希而非 `open` 旧哈希）与 **反例 `N2`**（纪元写事务在执行 `H-02` 后、`COMMIT` 前因 `EPOCH_FAULT_POINT=wal_before_commit` 或异常 `ROLLBACK`，断言 `KnowledgeArtifact` 保持 `VALID`）以及 `hash_verified = false` 禁绑断言；在 `M2` 中期通过 `crates/epoch-core` 无 FUSE 模拟单测、**`M2` 末（`12-01` 前）真实挂载两步贯通**。
+
+#### 6.2.3 三态线性 GitHub 协同治理、`12-04` 冻结例外门禁与全周期排期
+
+1. **三态协同门禁与主干线性铁律**：
+   - **纯线性快进历史**：`refs/heads/main` 仅接受快进式单亲线性提交（所有拉取执行 `git pull --rebase`，所有 PR 合入统一使用 **Squash Merge**）；**本地 `pre-push` 与云端 `main-push` 均拦截 `--min-parents=2` 合并提交防 Evil Merge**。
+   - **单一分区优先级（`.github/zone_ownership.json`）**：加载即校验 `zone_a` 与 `zone_b` 互斥（重叠报 `CONFIG_OVERLAP_ERROR`）；判定顺序为 **`contract_zone` 最高优先级 $\rightarrow$ `zone_a`/`zone_b` 独占区 $\rightarrow$ `unclassified`（等同契约区，禁直推）**；日常手记隔离于 `docs/notes_a/**` 与 `docs/notes_b/**`，主文档与 `crates/*/Cargo.toml` 整文件归契约区。
+   - **三态检查行为与退出码**：① **本地 `pre-push`**：读取 `stdin` refspec，仅对 `refs/heads/main` 逐提交检查 `diff-tree -z --root -M`，拦截越界直推；② **云端 `pull_request`（`pr`）**：放行契约/跨区修改并运行分区自检、Markdown/Mermaid L1 门禁及条件 Cargo 检查，契约/跨区 PR 须经提交人之外的**另一名成员（异人审核）**对最新 Commit `Approve` 后 Squash Merge；③ **云端 `main-push` 巡检**：若单亲提交触及契约/跨区/对方区/未分类，调用 GitHub API 核验关联 PR 同时满足 `merged_at != null`、`base.ref == "main"` 且 `merge_commit_sha == sha`（合规返回 **`0`**，违规返回 **`1 POLICY_VIOLATION`**，API 异常返回 **`2 VERIFICATION_API_ERROR`**）。
+   - **主干回退规程（目标 $\le 10$ 分钟）**：严禁 `git reset --hard` + `force-push`，统一采用 `git revert <bad_sha>`（仅涉己方独占区直推，涉 `contract_zone` 或跨区则发起 `hotfix/revert-<sha>` 紧急 PR Squash Merge）。
+2. **`2026-12-04 24:00`（`G3`）核心/CLI 冻结与 `[P1-Stretch]` `viewer/` 例外门禁**：
+   - `2026-12-04 24:00` 严格冻结全部 `crates/*` 核心实现、SQLite Schema 与 CLI 接口签名；
+   - 独立目录 **`viewer/`** 为唯一的显示层冻结例外项，仅当 `12-04` 满足“核心 `S1~S4` 全通 + 六维评测与故障注入脚本已完整试跑 + 成员 B 具备富余独立工时”三前提时方于 **`12-05 ~ 12-07`** 实施，且 **`12-07 24:00` 强制封口**；若 `M4` 评测需支援或未收口立即整目录裁剪，绝不挤占 `M5` 封板期。
+
+表 6-1 将 `M0` 规划与后续 `M1 ~ M5`（`2026-11-19 ~ 2026-12-11`，23 个自然日）统一纳入 `25` 日全周期预算，明确双人按 `65:35` 分阶段交付物、**退出门禁（`G0 ~ G5`）** 与 **止损裁剪线（`CL1 ~ CL3`）**：
+
+| 阶段（预计人时） | 日期区间（天数） | 核心研发与双人独立交付物（`65%` A : `35%` B） | 退出门禁（Exit Gate） | 止损裁剪线（Cut-Line） |
 | :--- | :--- | :--- | :--- | :--- |
-| **`M0`** | `2026-11-17` — `2026-11-18`（2 天） | **方案规划与详细设计冻结**：完成 `README.md`、`docs/00_PROPOSAL_MASTER.md` 及分册 `01 ~ 04` 定稿与跨分册口径一致性审计 | **`G0`（11-18）**：L1 排版与 Mermaid 校验及 L2 内容完备性审查通过 | 无裁剪；确保设计与接口边界冻结 |
-| **`M1`** | `2026-11-19` — `2026-11-22`（4 天） | **首周可行性门禁与脚手架搭建**：初始化 `crates/` Workspace，跑通 `fuser` Loopback 最小挂载；**优先执行 `[HV-01]`（11-19~20）与 `[HV-02]`（11-21~22）** | **`G1`（11-22）**：基础 Git/`cargo`/`pytest` 挂载运行成功；双权限（含降级模式）受控归因验证达标 | **`CL1`（11-22 24:00）**：若遇无 `CAP_BPF` 或 IDE 共享守护进程盲区，立即止损放弃特权追踪与 IDE 钩子逆向，锁定 `epoch run` CLI 主路径 + `Mode-Minimal` 推进 |
-| **`M2`** | `2026-11-23` — `2026-12-01`（9 天） | **P0 核心闭环开发**：`11-23~25` 整文件 CAS + 原子重命名 + SQLite WAL + 敏感规则；`11-26~28` 时间旅行 CLI + `restore_intent.json` + `.git/*.lock`；`11-29~12-01` 五大并发、`Cut-off Point`、仅清 `cas/staging/` 崩溃恢复、`ReadSet` 失效与 `[HV-04]` 集成压测 | **`G2`（12-01）**：`cargo test --workspace` 全部通过；核心并发恢复与知识失效集成测试跑通 | **`CL2` 预检（12-01 24:00）**：若核心 P0 收口出现滞后迹象，立即冻结暂缓全部 `[P1]` 任务准备 |
-| **`M3`** | `2026-12-02` — `2026-12-04`（3 天） | **端到端联调与功能冻结**：打通场景 `S1 ~ S4` 与 `scripts/demo_e2e.sh`；若进度超前则合入 `[P1]` `build-bypass` 与 `epoch gc` | **`G3`（12-04 24:00 功能冻结）**：`S1 ~ S4` 自动化流程连续跑通，冻结功能代码 | **`CL2` 终断（12-04 24:00）**：若进度滞后立即砍掉全部 `[P1]` 与 `[P2]` 扩展代码，100% 集中保 `P0` 稳定冻结 |
-| **`M4`** | `2026-12-05` — `2026-12-08`（4 天） | **六维量化评测与纯净复现演练**：运行 `scripts/run_benchmarks.sh`（裸 `ext4` $\ge 3$ 次推荐 5 次重复）、交叉读写 Ground Truth、`FI-01~07` 注入与梯度测试，关闭 `[HV-03]`/`[HV-04]` 并出图；仅修复稳定性 Bug | **`G4`（12-08）**：全部原始数据（`trials_raw.jsonl`、`attribution_matrix.json`、`fault_injection.jsonl`、`summary_metrics.csv`）与图表产出且纯净环境一键复现脚本跑通 | **`CL3`（12-07 24:00）**：若 `50k` 文件/`10k` Epoch 最高档规模梯度耗时超预算，缩减最高档重复次数或降档标明运行参数，坚守核心 `D1~D5` 全量与 `D6` 中小档完备性以保障按期在 12-08 收口 `G4` |
-| **`M5`** | `2026-12-09` — `2026-12-11`（3 天） | **交付封板与提交**：依 `[OQ-01]` 核对最终打包格式，回填实测报告章节、录制高清演示视频并校验四件套复现性 | **`G5`（2026-12-11 硬死线）**：正式提交完整参赛作品包 | 无扩展窗口；`12-09` 必须准时切入整理封板 |
+| **`M0`**<br>规划冻结基线 | `2026-11-17` — `2026-11-18`（2 天） | **方案规划、详细设计与治理底座冻结**：完成 `README.md`、`docs/00` ~ `docs/05`、`AGENTS.md` 及 `.github/` 门禁套件定稿与跨分册对齐 | **`G0`（11-18）**：L1/L2、Mermaid 及三态门禁沙箱验证全部通过 | 无裁剪；确保设计与契约边界冻结 |
+| **`M1`**<br>A: `20~26 h`<br>B: `11~14 h` | `2026-11-19` — `2026-11-22`（4 天） | **首周门禁、脚手架与 GitHub 协同验收**：<br>• **A**：PR 初始化 `crates/` Workspace 与契约文件，跑通 `fuser` 最小挂载，**主牵头 `[HV-01]`**<br>• **B**：**不等 FUSE 完工，独立牵头 `[HV-02]`**（`epoch run`/降级归因原型）并率先完成**裸 `ext4` 基线脚本与交叉读写生成器** | **`G1`（11-22）**：Git/`cargo`/`pytest` 挂载连通；`[HV-02]` 双权限达标；**GitHub `M1` 演练**：替换 `@partner-b` 真实账号并完成双人独占区直推 + 契约 PR 异人 Review Squash Merge 绿灯留证 | **`CL1`（11-22 24:00）**：无 `CAP_BPF` 或遇 IDE 共享宿主盲区立即锁定 `epoch run` CLI 主路径 + `Mode-Minimal` 推进 |
+| **`M2`**<br>A: `42~56 h`<br>B: `23~30 h` | `2026-11-23` — `2026-12-01`（9 天） | **P0 核心闭环并行研发与真实挂载联调**：<br>• **A**：`cas.rs`/`wal_store.rs`（`H-02` `COMMIT` 前失效）/`C1~C5`/仅清 `cas/staging/` 恢复/`restore_fork.rs`/写路径 CLI + **`fault_point.rs`（`EPOCH_FAULT_POINT`）**<br>• **B**：`readset.rs`（`H-01`）/`knowledge.rs`（`H-02`）/`security_filter.rs`（`H-03`）/查询启动 CLI/可选 `epoch-ebpf` + 故障/评测脚本接入 | **`G2`（12-01）**：`cargo test --workspace` 全绿；`FI-01~05` 跑通；`fixtures/handover_trace_v1.jsonl`（含 `N1`/`N2`）于模拟单测及 **`M2` 末（`12-01` 前）真实 FUSE 挂载两步贯通** | **`CL2` 预检（12-01 24:00）**：若 P0 核心收敛滞后，立即暂缓全部 `[P1]` 准备 |
+| **`M3`**<br>A: `14~19 h`<br>B: `8~11 h` | `2026-12-02` — `2026-12-04`（3 天） | **端到端联调与核心/CLI 冻结**：A 主导 `S2`/`S3` 联调与可选 `[P1]` 评估；B 主导 `S1`/`S4`、`scripts/demo_e2e.sh` 与六维/故障脚本完整试跑，固化 CLI JSON/JSONL 导出契约 | **`G3`（12-04 24:00 功能冻结）**：`S1 ~ S4` 连续全通；**冻结全部 `crates/*` 核心实现与 CLI 接口**；核验 `[P1-Stretch]` `viewer/` 三前提 | **`CL2` 终断（12-04 24:00）**：未稳妥收口或试跑未毕则砍掉全部 `[P1]`/`[P2]` 与 `viewer/` 资格，全力保 `P0` 冻结 |
+| **`M4`**<br>A: `18~24 h`<br>B: `10~14 h` | `2026-12-05` — `2026-12-08`（4 天） | **六维量化评测与 `[P1-Stretch]` 例外窗**：<br>• **B**：主导运行 `scripts/run_benchmarks.sh`（裸 `ext4` $\ge 3$ 次推荐 5 次重复）、交叉读写 Ground Truth、`FI-01~07` 注入与梯度测试，关闭 `[HV-03]`/`[HV-04]` 并出图；满足三前提时于 **`12-05 ~ 12-07`** 实施 `viewer/`（仅消费已承诺 CLI 导出，不含 `epoch diff`）<br>• **A**：仅修复暴露的稳定性 Bug（禁加核心功能） | **`G4`（12-08）**：全部原始数据（`trials_raw.jsonl`、`attribution_matrix.json`、`fault_injection.jsonl`、`summary_metrics.csv`）与图表产出且纯净环境一键复现脚本跑通 | **`CL3`（12-07 24:00）**：大规模梯度超时则降档最高档保 `D1~D5`；`viewer/` 至 `12-07 24:00` 未收口或 `M4` 需 B 支援则立即整目录裁剪 |
+| **`M5`**<br>A: `12~16 h`<br>B: `6~9 h` | `2026-12-09` — `2026-12-11`（3 天） | **交付封板与提交**：A 与 B 协同依 `[OQ-01]` 核对打包格式，回填实测报告章节、录制高清演示视频并校验四件套复现性（`viewer/` 绝不挤占本阶段） | **`G5`（2026-12-11 硬死线）**：正式提交完整参赛作品包 | 无扩展窗口；`12-09` 准时切入整理封板 |
 
-表 6-1：`2026-11-17` 至 `2026-12-11` 统一排期、门禁与止损线总表
+表 6-1：`2026-11-17` 至 `2026-12-11`（25 天全周期 / 23 天研发窗口）`65:35` 排期、门禁与止损线总表
 
 ```mermaid
 flowchart LR
-    M0["M0 设计冻结 11-17 至 11-18"] --> G0{"G0 文档通过"}
-    G0 --> M1["M1 脚手架与首周门禁 11-19 至 11-22"]
+    M0["M0 设计与治理底座 11-17 至 11-18"] --> G0{"G0 文档与沙箱通过"}
+    G0 --> M1["M1 65-35并行与HV-01/02/GitHub演练 11-19 至 11-22"]
     M1 --> CL1{"CL1 11-22 权限或宿主代理受阻?"}
-    CL1 -->|"常规达标 G1"| M2["M2 P0 核心闭环开发 11-23 至 12-01"]
+    CL1 -->|"G1 达标含真实PR留证"| M2["M2 核心开发与12-01真挂载贯通H-01至H-04"]
     CL1 -->|"触发 CL1 切换 CLI 与保底归因"| M2
-    M2 --> G2{"G2 12-01 单元与恢复通过"}
-    G2 --> M3["M3 S1-S4 联调 12-02 至 12-04"]
-    M3 --> CL2{"CL2 12-04 进度评估"}
-    CL2 -->|"P0 提前稳妥 合入 P1 并冻结 G3"| M4["M4 六维量化评测 12-05 至 12-08"]
-    CL2 -->|"存在延期 砍掉 P1 保 P0 冻结 G3"| M4
-    M4 --> CL3{"CL3 12-07 极大规模梯度是否超时?"}
-    CL3 -->|"正常完成全矩阵"| G4["G4 12-08 评测退出门禁通过"]
-    CL3 -->|"触发 CL3 降档最高档保 D1-D5"| G4
+    M2 --> G2{"G2 12-01 单元夹具与恢复全通"}
+    G2 --> M3["M3 S1-S4联调与脚本试跑 12-02 至 12-04"]
+    M3 --> G3{"G3 12-04 24:00 核心CLI冻结与viewer准入"}
+    G3 -->|"条件全满足 启用12-05至12-07 viewer"| VIEW["B独立窗口开发 viewer 仅消费CLI导出"]
+    G3 -->|"存在滞后或试跑未毕 触发CL2"| DROP["砍掉P1与viewer 保P0冻结"]
+    VIEW --> CL3{"CL3 12-07 评测梯度与viewer收口?"}
+    CL3 -->|"均达标"| G4["G4 12-08 六维评测退出门禁通过"]
+    CL3 -->|"未收口或M4需支援"| TRIM["立即裁剪viewer并保D1-D5"]
+    DROP --> G4
+    TRIM --> G4
     G4 --> M5["M5 交付封板 12-09 至 12-11"]
     M5 --> G5["G5 2026-12-11 硬死线提交"]
 ```
 
-图 6-1：全周期里程碑（`M0~M5`）、门禁（`G0~G5`）与三级止损线（`CL1~CL3`）决策流图
+图 6-1：全周期里程碑（`M0~M5`）、`12-04` 核心/CLI 冻结、`viewer/` 例外准入与三级止损线决策流图
 
 ### 6.3 全局待确认事项与待验证假设台账（`[OQ]` / `[HV]`）
 

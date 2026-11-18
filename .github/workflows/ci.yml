@@ -1,0 +1,71 @@
+name: EpochFS Governance & Quality CI
+
+"on":
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  governance-and-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history for linear & per-commit checks)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run PR governance and documentation gate
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 .github/scripts/ci_guard.py --mode pr --check-docs
+
+      - name: Run main branch linear history and ownership patrol
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/ci_guard.py \
+            --mode main-push \
+            --before "${{ github.event.before }}" \
+            --after "${{ github.sha }}" \
+            --actor "${{ github.actor }}" \
+            --repo "${{ github.repository }}" \
+            --check-docs
+
+      - name: Detect Rust Cargo workspace
+        id: cargo_detect
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install FUSE3 system headers for Rust build
+        if: steps.cargo_detect.outputs.exists == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse3-dev pkg-config
+
+      - name: Install stable Rust toolchain
+        if: steps.cargo_detect.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run Cargo formatting, clippy, and workspace tests
+        if: steps.cargo_detect.outputs.exists == 'true'
+        run: |
+          python3 .github/scripts/ci_guard.py --check-cargo
