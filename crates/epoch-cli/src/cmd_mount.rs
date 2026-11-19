@@ -446,4 +446,78 @@ mod tests {
 
         drop(session);
     }
+
+    #[test]
+    fn parent_workspace_root_store_with_backing_main_mounts_cleanly_and_rejects_internal_subpath_overlap(
+    ) {
+        let dir = tempdir().unwrap();
+        let ws_root = dir.path().join("ws_uuid_layout");
+        let backing_main = ws_root.join("backing/main");
+        let mnt = dir.path().join("independent_mnt");
+        std::fs::create_dir_all(&backing_main).unwrap();
+        std::fs::create_dir_all(&mnt).unwrap();
+
+        // First verify genuine conflict (`workspace = <ws_root>/cas`) fails BEFORE touching staging or creating DB!
+        let cas_dir = ws_root.join("cas");
+        let cas_staging = cas_dir.join("staging");
+        std::fs::create_dir_all(&cas_staging).unwrap();
+        let keep_part = cas_staging.join("keep_conflict.part");
+        std::fs::write(&keep_part, b"must-remain-intact").unwrap();
+
+        let conflict_args = MountArgs {
+            workspace: cas_dir,
+            mountpoint: mnt.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+        assert!(
+            start_mounted_session(&conflict_args, Some(&ws_root)).is_err(),
+            "using <store>/cas as backing workspace must be rejected pre-flight"
+        );
+        assert_eq!(std::fs::read(&keep_part).unwrap(), b"must-remain-intact");
+        assert!(!ws_root.join("meta.sqlite").exists());
+        std::fs::remove_file(&keep_part).unwrap();
+
+        // Now verify the documented README §1.3 / docs/02 §1 layout (`--store <ws_root>`, `backing/main/`, independent `mnt`)!
+        let valid_args = MountArgs {
+            workspace: backing_main.clone(),
+            mountpoint: mnt.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+
+        let (_canon_ws, _canon_mnt, layout, _wal, _rec, session) =
+            start_mounted_session(&valid_args, Some(&ws_root))
+                .expect("documented --store <ws_root> with backing/main/ must mount cleanly");
+
+        std::fs::write(mnt.join("src_file.rs"), b"pub fn ok() -> bool { true }\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mnt.join("src_file.rs")).unwrap(),
+            "pub fn ok() -> bool { true }\n"
+        );
+
+        // Internal store artifacts (`meta.sqlite`, `cas`, `m1_vfs_audit.jsonl`) MUST NOT appear in mounted view!
+        let visible_entries: Vec<String> = std::fs::read_dir(&mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(visible_entries, vec!["src_file.rs".to_string()]);
+        assert!(std::fs::metadata(mnt.join("meta.sqlite")).is_err());
+        assert!(std::fs::metadata(mnt.join("cas")).is_err());
+        assert!(std::fs::metadata(mnt.join("m1_vfs_audit.jsonl")).is_err());
+
+        drop(session);
+
+        assert!(!backing_main.join(".epoch").exists());
+        let canon_store = ws_root.canonicalize().unwrap();
+        assert_eq!(layout.epoch_dir, canon_store);
+        assert!(canon_store.join("meta.sqlite").is_file());
+        assert!(canon_store.join("m1_vfs_audit.jsonl").is_file());
+    }
 }

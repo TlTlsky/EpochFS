@@ -7,6 +7,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -29,6 +30,12 @@ use crate::inode::{
     rel_path_to_string, InodeTable, INTERNAL_EPOCH_DIR,
 };
 
+/// Asynchronous `(ino, offset, len)` cache-invalidation message dispatched to `epoch-fuse-inval`.
+pub type InvalRangeMsg = (u64, i64, i64);
+
+/// Shared channel slot wired by `spawn_loopback_mount` and closed on `Filesystem::destroy`.
+pub type InvalSenderSlot = Arc<Mutex<Option<Sender<InvalRangeMsg>>>>;
+
 /// Pure-Rust POSIX loopback FUSE filesystem for EpochFS (`zone_a`).
 pub struct EpochFuseFs {
     inodes: Arc<InodeTable>,
@@ -45,6 +52,7 @@ pub struct EpochFuseFs {
     mount_gen: MountGen,
     attr_ttl: Duration,
     init_signal: Option<Arc<(Mutex<bool>, Condvar)>>,
+    inval_tx_slot: InvalSenderSlot,
 }
 
 impl std::fmt::Debug for EpochFuseFs {
@@ -93,6 +101,7 @@ impl EpochFuseFs {
             mount_gen: 1,
             attr_ttl: Duration::ZERO,
             init_signal: None,
+            inval_tx_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -138,6 +147,21 @@ impl EpochFuseFs {
     pub fn with_init_signal(mut self, signal: Arc<(Mutex<bool>, Condvar)>) -> Self {
         self.init_signal = Some(signal);
         self
+    }
+
+    /// Returns the shared channel slot used by `spawn_loopback_mount` to attach the dedicated
+    /// asynchronous `epoch-fuse-inval` worker (`FUSE_NOTIFY_INVAL_INODE`) without ever blocking
+    /// the single-threaded FUSE request loop.
+    pub fn inval_tx_slot(&self) -> &InvalSenderSlot {
+        &self.inval_tx_slot
+    }
+
+    fn invalidate_inode_cache(&self, ino: u64, offset: i64, len: i64) {
+        if let Ok(guard) = self.inval_tx_slot.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send((ino, offset, len));
+            }
+        }
     }
 
     pub fn inodes(&self) -> &Arc<InodeTable> {
@@ -284,6 +308,9 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn destroy(&mut self) {
+        if let Ok(mut guard) = self.inval_tx_slot.lock() {
+            guard.take();
+        }
         tracing::debug!(
             backing_root = %self.inodes.backing_root().display(),
             "FUSE filesystem destroyed"
@@ -875,15 +902,12 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        // Enable FOPEN_DIRECT_IO on all writable handles (`O_WRONLY` and `O_RDWR`):
-        // 1. On `O_RDWR` handles, subsequent `read`/`pread` calls bypass cached `PageUptodate`
-        //    pages (`fuse_direct_read_iter`) and always enter `EpochFuseFs::read()` (`H-01`);
-        // 2. On both `O_WRONLY` and `O_RDWR` handles, `write`/`pwrite` runs `fuse_direct_write_iter`,
-        //    which synchronously calls `invalidate_inode_pages2_range` before returning to userspace
-        //    so separate already-open `O_RDONLY` handles also re-enter `EpochFuseFs::read()`;
-        // 3. Pure `O_RDONLY` handles keep `open_out_flags = 0` so read-only page caching and
-        //    `PROT_READ`/`PROT_EXEC` `mmap` (`git` packfiles, `rustc` `.rmeta`, binaries) remain intact.
-        let open_out_flags = if is_writable {
+        // Keep `O_RDONLY` and `O_RDWR` on kernel page-cache mode (`open_out_flags = 0`) so
+        // `MAP_PRIVATE` AND `MAP_SHARED` (`PROT_READ` / `PROT_READ | PROT_WRITE`) memory mappings
+        // work natively (`docs/01` §2.3), while `O_WRONLY` uses `FOPEN_DIRECT_IO` and `O_RDWR`
+        // writes/flushes/fsyncs explicitly evict cached kernel pages via `Notifier::inval_inode`
+        // so subsequent reads always re-enter `EpochFuseFs::read()` (`H-01`).
+        let open_out_flags = if accmode == libc::O_WRONLY {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             0
@@ -1096,20 +1120,38 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
+        let is_rdwr = (entry.context.open_flags & libc::O_ACCMODE) == libc::O_RDWR;
+        let is_append = entry.is_append;
         let written_u32 = u32::try_from(written).unwrap_or(u32::MAX);
         reply.written(written_u32);
+
+        // After replying to `FUSE_WRITE` (allowing kernel `fuse_perform_write` to unlock the folio),
+        // invalidate cached pages for `O_RDWR` writes so subsequent `read`/`pread` on either the
+        // same `O_RDWR` handle or an already-open `O_RDONLY` handle re-enters `EpochFuseFs::read()`.
+        if is_rdwr && written > 0 {
+            if is_append {
+                self.invalidate_inode_cache(ino, 0, 0);
+            } else {
+                let inv_off = i64::try_from(start_off).unwrap_or(0);
+                let inv_len = i64::try_from(written).unwrap_or(0);
+                self.invalidate_inode_cache(ino, inv_off, inv_len);
+            }
+        }
     }
 
     fn flush(
         &mut self,
         _req: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         fh: u64,
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
         if let Some(entry) = self.handles.get(fh) {
-            entry.dirty_since_open.store(false, Ordering::Release);
+            let was_dirty = entry.dirty_since_open.swap(false, Ordering::AcqRel);
+            if was_dirty && (entry.context.open_flags & libc::O_ACCMODE) == libc::O_RDWR {
+                self.invalidate_inode_cache(ino, 0, 0);
+            }
             reply.ok();
         } else {
             reply.error(libc::EBADF);
@@ -1133,7 +1175,7 @@ impl Filesystem for EpochFuseFs {
         reply.ok();
     }
 
-    fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+    fn fsync(&mut self, _req: &Request<'_>, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
         let Some(entry) = self.handles.get(fh) else {
             reply.error(libc::EBADF);
             return;
@@ -1144,7 +1186,12 @@ impl Filesystem for EpochFuseFs {
             entry.file.sync_all()
         };
         match res {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if (entry.context.open_flags & libc::O_ACCMODE) != libc::O_RDONLY {
+                    self.invalidate_inode_cache(ino, 0, 0);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(io_err_to_errno(&err)),
         }
     }
@@ -1400,8 +1447,7 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        let is_writable = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
-        let open_out_flags = if is_writable {
+        let open_out_flags = if accmode == libc::O_WRONLY {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             0

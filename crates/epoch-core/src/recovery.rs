@@ -13,6 +13,14 @@ use crate::wal_store::WalStore;
 
 const MAX_SYMLINK_HOPS: usize = 40;
 const DEFAULT_EPOCH_DIR_NAME: &str = ".epoch";
+const INTERNAL_STORE_SUBDIRS: &[&str] = &["cas", "cas/blobs", "cas/staging", "locks", "run"];
+const INTERNAL_STORE_FILES: &[&str] = &[
+    "meta.sqlite",
+    "meta.sqlite-wal",
+    "meta.sqlite-shm",
+    "meta.sqlite-journal",
+    "m1_vfs_audit.jsonl",
+];
 
 /// Result of resolving a candidate filesystem path without creating or mutating any files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +57,12 @@ fn push_path_steps_front(path: &Path, queue: &mut VecDeque<PathStep>) {
 
 /// Resolves `raw_path` into its canonical effective path (expanding all existing symlinks and
 /// normalizing `.` / `..` as well as non-existent trailing segments) WITHOUT touching disk.
-pub fn resolve_effective_path_no_touch(raw_path: &Path) -> EpochResult<ResolvedPathInfo> {
+///
+/// When `require_dir` is `true`, an existing final target that is not a directory returns an error.
+fn resolve_effective_path_inner(
+    raw_path: &Path,
+    require_dir: bool,
+) -> EpochResult<ResolvedPathInfo> {
     if raw_path.as_os_str().is_empty() {
         return Err(EpochError::InvalidArgument(
             "path must not be empty".to_string(),
@@ -126,7 +139,7 @@ pub fn resolve_effective_path_no_touch(raw_path: &Path) -> EpochResult<ResolvedP
                         push_path_steps_front(&target, &mut queue);
                     }
                     Ok(meta) => {
-                        if !meta.is_dir() {
+                        if (!queue.is_empty() || require_dir) && !meta.is_dir() {
                             return Err(EpochError::InvalidArgument(format!(
                                 "store path is not a directory: {}",
                                 next.display()
@@ -150,15 +163,29 @@ pub fn resolve_effective_path_no_touch(raw_path: &Path) -> EpochResult<ResolvedP
     })
 }
 
+/// Resolves a directory path (such as `--store`) without creating or mutating any files on disk.
+pub fn resolve_effective_path_no_touch(raw_path: &Path) -> EpochResult<ResolvedPathInfo> {
+    resolve_effective_path_inner(raw_path, true)
+}
+
 /// Validates the effective `--store` directory (or default `<workspace>/.epoch`) against
-/// `canon_workspace` and optional `canon_mountpoint` WITHOUT creating directories, databases,
-/// or running staging cleanup.
+/// `canon_workspace` (`backing`) and optional `canon_mountpoint` WITHOUT creating directories,
+/// databases, or running staging cleanup.
+///
+/// Permits:
+/// - Default hidden `<canon_workspace>/.epoch`;
+/// - External disjoint `--store <dir>`;
+/// - Documented parent workspace store layout (`README.md` §1.3 / `docs/02` §1) where `--store <ws_root>`
+///   is an ancestor of `backing` (e.g. `<ws_root>/backing/main/`) and all concrete internal store
+///   subpaths (`cas/`, `locks/`, `run/`, `meta.sqlite*`, `m1_vfs_audit.jsonl`) remain strictly
+///   disjoint from `canon_workspace`.
 ///
 /// Rejects:
-/// 1. Any store equal to or containing `canon_workspace`;
-/// 2. Any store inside `canon_workspace` (directly or via symlink) other than `<canon_workspace>/.epoch`,
-///    or traversing any visible non-`.epoch` symlink inside `canon_workspace`;
-/// 3. Any store equal to, inside, or containing `canon_mountpoint` (or traversing a symlink inside it).
+/// 1. `effective_store == canon_workspace`;
+/// 2. `effective_store` inside `canon_workspace` other than `<canon_workspace>/.epoch` (or traversing
+///    a visible non-`.epoch` symlink inside `canon_workspace`);
+/// 3. Overlap between `canon_workspace` and any concrete internal store artifact/directory;
+/// 4. Any overlap between `effective_store` (or its internal artifacts) and `canon_mountpoint`.
 pub fn validate_store_against_workspace_and_mount(
     canon_workspace: &Path,
     canon_mountpoint: Option<&Path>,
@@ -179,16 +206,9 @@ pub fn validate_store_against_workspace_and_mount(
             canon_workspace.display()
         )));
     }
-    if canon_workspace.starts_with(&effective_store) {
-        return Err(EpochError::InvalidArgument(format!(
-            "--store directory '{}' must not contain workspace backing root '{}'",
-            effective_store.display(),
-            canon_workspace.display()
-        )));
-    }
     if effective_store.starts_with(canon_workspace) && effective_store != default_hidden_epoch {
         return Err(EpochError::InvalidArgument(format!(
-            "--store directory '{}' resides inside workspace backing root '{}' and would appear in the mounted view; use default '.epoch' or an external disjoint directory",
+            "--store directory '{}' resides inside workspace backing root '{}' and would appear in the mounted view; use default '.epoch', a parent store root (e.g. with backing/main/), or an external disjoint directory",
             effective_store.display(),
             canon_workspace.display()
         )));
@@ -200,6 +220,64 @@ pub fn validate_store_against_workspace_and_mount(
                 sym.display(),
                 canon_workspace.display()
             )));
+        }
+    }
+
+    // Check concrete internal store subpaths (`cas`, `locks`, `run`, `meta.sqlite*`, `m1_vfs_audit.jsonl`)
+    // so parent `--store <ws_root>` with `backing = <ws_root>/backing/main/` succeeds cleanly while
+    // genuine collisions (e.g. `backing = <ws_root>/cas` or symlinked `cas` inside `backing`) fail pre-flight.
+    if effective_store != default_hidden_epoch {
+        for rel_sub in INTERNAL_STORE_SUBDIRS {
+            let sub_resolved = resolve_effective_path_inner(&effective_store.join(rel_sub), true)?;
+            let sub_eff = sub_resolved.effective_path;
+            if canon_workspace == sub_eff || canon_workspace.starts_with(&sub_eff) {
+                return Err(EpochError::InvalidArgument(format!(
+                    "--store internal directory '{}' overlaps workspace backing root '{}'",
+                    sub_eff.display(),
+                    canon_workspace.display()
+                )));
+            }
+            if sub_eff.starts_with(canon_workspace) && !sub_eff.starts_with(&default_hidden_epoch) {
+                return Err(EpochError::InvalidArgument(format!(
+                    "--store internal directory '{}' resolves inside workspace backing root '{}'",
+                    sub_eff.display(),
+                    canon_workspace.display()
+                )));
+            }
+            if let Some(mnt) = canon_mountpoint {
+                if sub_eff == mnt || sub_eff.starts_with(mnt) || mnt.starts_with(&sub_eff) {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "--store internal directory '{}' and mountpoint '{}' must be disjoint",
+                        sub_eff.display(),
+                        mnt.display()
+                    )));
+                }
+            }
+        }
+
+        for rel_file in INTERNAL_STORE_FILES {
+            let file_resolved =
+                resolve_effective_path_inner(&effective_store.join(rel_file), false)?;
+            let file_eff = file_resolved.effective_path;
+            if file_eff == canon_workspace
+                || (file_eff.starts_with(canon_workspace)
+                    && !file_eff.starts_with(&default_hidden_epoch))
+            {
+                return Err(EpochError::InvalidArgument(format!(
+                    "--store internal artifact '{}' resolves inside workspace backing root '{}'",
+                    file_eff.display(),
+                    canon_workspace.display()
+                )));
+            }
+            if let Some(mnt) = canon_mountpoint {
+                if file_eff == mnt || file_eff.starts_with(mnt) {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "--store internal artifact '{}' and mountpoint '{}' must be disjoint",
+                        file_eff.display(),
+                        mnt.display()
+                    )));
+                }
+            }
         }
     }
 
@@ -463,5 +541,38 @@ mod tests {
                 .is_err()
         );
         assert!(!backing.join("state").exists());
+
+        // 5. Documented parent store layout (`--store <ws_root>` with `backing = <ws_root>/backing/main`)
+        //    succeeds, whereas `backing = <ws_root>/cas` fails pre-flight without touching staging!
+        let ws_root = dir.path().join("ws_doc_layout");
+        let doc_backing = ws_root.join("backing/main");
+        let doc_mnt = dir.path().join("doc_mnt");
+        fs::create_dir_all(&doc_backing).unwrap();
+        fs::create_dir_all(&doc_mnt).unwrap();
+
+        let cas_staging = ws_root.join("cas/staging");
+        fs::create_dir_all(&cas_staging).unwrap();
+        let cas_sentinel = cas_staging.join("survive.part");
+        fs::write(&cas_sentinel, b"keep-staging").unwrap();
+
+        let canon_cas = ws_root.join("cas").canonicalize().unwrap();
+        let canon_doc_mnt = doc_mnt.canonicalize().unwrap();
+        assert!(validate_store_against_workspace_and_mount(
+            &canon_cas,
+            Some(&canon_doc_mnt),
+            Some(&ws_root),
+        )
+        .is_err());
+        assert_eq!(fs::read(&cas_sentinel).unwrap(), b"keep-staging");
+        assert!(!ws_root.join("meta.sqlite").exists());
+
+        let canon_doc_backing = doc_backing.canonicalize().unwrap();
+        let eff = validate_store_against_workspace_and_mount(
+            &canon_doc_backing,
+            Some(&canon_doc_mnt),
+            Some(&ws_root),
+        )
+        .expect("README/docs02 parent store layout with backing/main must pass");
+        assert_eq!(eff, ws_root.canonicalize().unwrap());
     }
 }

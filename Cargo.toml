@@ -12,7 +12,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-fuser = { version = "0.15", default-features = false }
+fuser = { version = "0.15", default-features = false, features = ["abi-7-12"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 blake3 = "1.5"
 zstd = "0.13"

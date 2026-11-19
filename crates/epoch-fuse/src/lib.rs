@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use epoch_core::types::{EpochError, EpochResult};
-pub use fuser::{BackgroundSession, MountOption};
+pub use fuser::{BackgroundSession, MountOption, Notifier};
 
 pub use attribution::{ProcessAttributionCache, VfsAuditLogger, VfsAuditRecord};
 pub use fs::EpochFuseFs;
@@ -103,7 +103,9 @@ pub fn validate_mount_config(cfg: &LoopbackMountConfig) -> EpochResult<()> {
     Ok(())
 }
 
-/// Mounts `fs` onto `cfg.mountpoint` using `fuser::spawn_mount2` and writes `cfg.ready_file` if set.
+/// Mounts `fs` onto `cfg.mountpoint` using `fuser::Session` (spawning a dedicated background
+/// `epoch-fuse-inval` notification worker so `inval_inode` never blocks the FUSE main loop)
+/// and writes `cfg.ready_file` if set.
 pub fn spawn_loopback_mount(
     cfg: &LoopbackMountConfig,
     fs: EpochFuseFs,
@@ -112,12 +114,34 @@ pub fn spawn_loopback_mount(
     validate_mount_config(cfg)?;
 
     let init_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let inval_tx_slot = Arc::clone(fs.inval_tx_slot());
     let fs = fs.with_init_signal(Arc::clone(&init_signal));
 
     let options = default_mount_options();
-    let session = fuser::spawn_mount2(fs, &cfg.mountpoint, &options).with_context(|| {
+    let session_obj = fuser::Session::new(fs, &cfg.mountpoint, &options).with_context(|| {
         format!(
             "failed to mount EpochFS loopback FUSE on '{}'",
+            cfg.mountpoint.display()
+        )
+    })?;
+
+    let notifier = session_obj.notifier();
+    let (inval_tx, inval_rx) = std::sync::mpsc::channel::<(u64, i64, i64)>();
+    if let Ok(mut guard) = inval_tx_slot.lock() {
+        *guard = Some(inval_tx);
+    }
+    std::thread::Builder::new()
+        .name("epoch-fuse-inval".to_string())
+        .spawn(move || {
+            while let Ok((ino, offset, len)) = inval_rx.recv() {
+                let _ = notifier.inval_inode(ino, offset, len);
+            }
+        })
+        .context("failed to spawn epoch-fuse-inval background worker")?;
+
+    let session = session_obj.spawn().with_context(|| {
+        format!(
+            "failed to spawn EpochFS loopback FUSE session on '{}'",
             cfg.mountpoint.display()
         )
     })?;
