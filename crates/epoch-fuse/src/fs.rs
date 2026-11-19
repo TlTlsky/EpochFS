@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io::ErrorKind;
@@ -5,12 +6,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+use epoch_core::fault_point;
 use epoch_core::traits::{BasicPathSensitiveFilter, ReadSetRecorder, SensitiveFilterEngine};
 use epoch_core::types::{now_ms, MountGen, ReadSetEntry};
+use epoch_core::wal_store::WalStore;
 use fuser::{
     FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
@@ -18,8 +21,8 @@ use fuser::{
 
 use crate::attribution::{ProcessAttributionCache, ResolvedAttribution, VfsAuditLogger};
 use crate::handle::{
-    hash_read_bytes, DirEntrySnapshot, DirHandleTable, OpenHandleEntry, OpenHandleSpec,
-    OpenHandleTable, ReadObservation, ReadTelemetryCallback,
+    hash_read_bytes, snapshot_verified_whole_file_hash, DirEntrySnapshot, DirHandleTable,
+    OpenHandleEntry, OpenHandleSpec, OpenHandleTable, ReadObservation, ReadTelemetryCallback,
 };
 use crate::inode::{
     is_hidden_internal_name, is_hidden_rel_path, metadata_to_file_attr, path_to_cstring,
@@ -31,10 +34,13 @@ pub struct EpochFuseFs {
     inodes: Arc<InodeTable>,
     handles: Arc<OpenHandleTable>,
     dir_handles: Arc<DirHandleTable>,
+    inode_io_locks: Mutex<HashMap<u64, Arc<RwLock<u64>>>>,
     attribution: Arc<ProcessAttributionCache>,
     audit_logger: Arc<VfsAuditLogger>,
     read_hook: Option<ReadTelemetryCallback>,
     readset_recorder: Option<Arc<dyn ReadSetRecorder>>,
+    wal_store: Option<Arc<WalStore>>,
+    force_unverified_reads: Option<Arc<AtomicBool>>,
     sensitive_filter: Arc<dyn SensitiveFilterEngine>,
     mount_gen: MountGen,
     attr_ttl: Duration,
@@ -53,25 +59,41 @@ impl std::fmt::Debug for EpochFuseFs {
 }
 
 impl EpochFuseFs {
-    /// Creates a new loopback FUSE filesystem backed by `backing_root`.
+    /// Creates a new loopback FUSE filesystem backed by `backing_root` using `<backing_root>/.epoch` for audit logs.
     pub fn new(backing_root: impl AsRef<Path>) -> std::io::Result<Self> {
         let inodes = Arc::new(InodeTable::new(backing_root)?);
-        let audit_logger = Arc::new(VfsAuditLogger::open_if_epoch_dir_exists(
-            inodes.backing_root(),
-        ));
-        Ok(Self {
+        let default_store = inodes.backing_root().join(INTERNAL_EPOCH_DIR);
+        Ok(Self::from_inodes_and_store(inodes, &default_store))
+    }
+
+    /// Creates a new loopback FUSE filesystem backed by `backing_root`, directing VFS audit logs
+    /// to an explicit resolved `store_dir` (`--store <dir>` or `<backing_root>/.epoch`).
+    pub fn new_with_store_dir(
+        backing_root: impl AsRef<Path>,
+        store_dir: impl AsRef<Path>,
+    ) -> std::io::Result<Self> {
+        let inodes = Arc::new(InodeTable::new(backing_root)?);
+        Ok(Self::from_inodes_and_store(inodes, store_dir.as_ref()))
+    }
+
+    fn from_inodes_and_store(inodes: Arc<InodeTable>, store_dir: &Path) -> Self {
+        let audit_logger = Arc::new(VfsAuditLogger::open_in_store_dir(store_dir));
+        Self {
             inodes,
             handles: Arc::new(OpenHandleTable::new()),
             dir_handles: Arc::new(DirHandleTable::new()),
+            inode_io_locks: Mutex::new(HashMap::new()),
             attribution: Arc::new(ProcessAttributionCache::new()),
             audit_logger,
             read_hook: None,
             readset_recorder: None,
+            wal_store: None,
+            force_unverified_reads: None,
             sensitive_filter: Arc::new(BasicPathSensitiveFilter),
             mount_gen: 1,
             attr_ttl: Duration::ZERO,
             init_signal: None,
-        })
+        }
     }
 
     /// Registers an optional telemetry callback invoked on `read()` with actual returned bytes (`H-01`).
@@ -83,6 +105,20 @@ impl EpochFuseFs {
     /// Registers an optional `epoch_core::traits::ReadSetRecorder` for `H-01` read tracking.
     pub fn with_readset_recorder(mut self, recorder: Arc<dyn ReadSetRecorder>) -> Self {
         self.readset_recorder = Some(recorder);
+        self
+    }
+
+    /// Attaches a `WalStore` so verified `read()` versions resolve committed `EpochId`s
+    /// (while keeping unsealed Dirty-Burst Window versions at `read_at_epoch = None` per `H-01`).
+    pub fn with_wal_store(mut self, wal_store: Arc<WalStore>) -> Self {
+        self.wal_store = Some(wal_store);
+        self
+    }
+
+    /// Attaches a test/fault toggle forcing `read()` to take the `H-01` unverified fallback path
+    /// (`hash_verified = false, blob_hash = None, read_at_epoch = None`).
+    pub fn with_force_unverified_reads(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.force_unverified_reads = Some(flag);
         self
     }
 
@@ -112,8 +148,44 @@ impl EpochFuseFs {
         &self.handles
     }
 
+    fn inode_io_lock(&self, ino: u64) -> Arc<RwLock<u64>> {
+        let mut map = self
+            .inode_io_locks
+            .lock()
+            .expect("inode_io_locks mutex poisoned");
+        Arc::clone(map.entry(ino).or_insert_with(|| Arc::new(RwLock::new(0))))
+    }
+
     fn resolve_attr(&self, req: &Request<'_>) -> ResolvedAttribution {
         self.attribution.resolve(req.pid(), req.uid(), req.gid())
+    }
+
+    /// Resolves attribution for an operation on an already-open `OpenHandleEntry`.
+    ///
+    /// When the Linux kernel issues asynchronous readahead or page-cache writeback with
+    /// `req.pid() == 0`, falls back to the handle's `open()`-time `PrincipalContext` so
+    /// `ReadSet` and VFS audit events are attributed to the handle owner rather than `kernel (pid=0)`.
+    fn resolve_attr_for_handle(
+        &self,
+        req: &Request<'_>,
+        entry: &OpenHandleEntry,
+    ) -> ResolvedAttribution {
+        if req.pid() == 0 {
+            return ResolvedAttribution {
+                principal: entry.context.principal.clone(),
+                gid: entry.gid,
+                starttime_ticks: 0,
+                ancestry: vec![entry.context.principal.tool_exec.clone()],
+            };
+        }
+        let mut resolved = self.resolve_attr(req);
+        if resolved.principal.principal_id == "UNKNOWN_SESSION"
+            && entry.context.principal.principal_id != "UNKNOWN_SESSION"
+        {
+            resolved.principal.principal_id = entry.context.principal.principal_id.clone();
+            resolved.principal.session_id = entry.context.principal.session_id.clone();
+        }
+        resolved
     }
 
     fn current_rel_string(&self, ino: u64, fallback: &str) -> String {
@@ -373,6 +445,8 @@ impl Filesystem for EpochFuseFs {
         }
 
         if let Some(new_size) = size {
+            let io_lock = self.inode_io_lock(ino);
+            let mut wguard = io_lock.write().expect("inode_io_lock write poisoned");
             let res = if let Some(entry) = active_entry_ref {
                 entry.dirty_since_open.store(true, Ordering::Release);
                 entry
@@ -398,6 +472,8 @@ impl Filesystem for EpochFuseFs {
             } else {
                 Err(libc::ENOENT)
             };
+            *wguard = wguard.wrapping_add(1);
+            drop(wguard);
             if let Err(errno) = res {
                 reply.error(errno);
                 return;
@@ -742,7 +818,18 @@ impl Filesystem for EpochFuseFs {
             os_flags |= libc::O_TRUNC;
         }
 
-        let fd = unsafe { libc::open(c_path.as_ptr(), os_flags) };
+        let initial_dirty = is_writable && (flags & libc::O_TRUNC) != 0;
+        let fd = if initial_dirty {
+            let io_lock = self.inode_io_lock(ino);
+            let mut wguard = io_lock.write().expect("inode_io_lock write poisoned");
+            let opened_fd = unsafe { libc::open(c_path.as_ptr(), os_flags) };
+            if opened_fd >= 0 {
+                *wguard = wguard.wrapping_add(1);
+            }
+            opened_fd
+        } else {
+            unsafe { libc::open(c_path.as_ptr(), os_flags) }
+        };
         if fd < 0 {
             reply.error(last_errno());
             return;
@@ -756,7 +843,6 @@ impl Filesystem for EpochFuseFs {
             .sensitive_filter
             .inspect(&rel_path, None)
             .is_sensitive();
-        let initial_dirty = is_writable && (flags & libc::O_TRUNC) != 0;
 
         let ctx = self.handles.insert(
             file,
@@ -789,7 +875,16 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        reply.opened(ctx.fh, 0);
+        // Use FOPEN_DIRECT_IO on write-only handles so concurrent overwrites evict cached
+        // kernel pages (`invalidate_inode_pages2_range`) instead of marking new pages
+        // `PageUptodate` and bypassing `FUSE_READ` (`H-01`) on already-open reader FDs,
+        // while keeping `O_RDONLY`/`O_RDWR` page-cache/mmap (`MAP_SHARED`/`PROT_EXEC`) intact.
+        let open_out_flags = if accmode == libc::O_WRONLY {
+            fuser::consts::FOPEN_DIRECT_IO
+        } else {
+            0
+        };
+        reply.opened(ctx.fh, open_out_flags);
     }
 
     fn read(
@@ -812,6 +907,10 @@ impl Filesystem for EpochFuseFs {
             return;
         };
 
+        let io_lock = self.inode_io_lock(ino);
+        let rguard = io_lock.read().expect("inode_io_lock read poisoned");
+        let write_gen_before = *rguard;
+
         let mut buf = vec![0u8; size as usize];
         let mut total = 0usize;
         let start_off = offset as u64;
@@ -824,6 +923,7 @@ impl Filesystem for EpochFuseFs {
                 Ok(n) => total += n,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
+                    drop(rguard);
                     reply.error(io_err_to_errno(&err));
                     return;
                 }
@@ -831,9 +931,26 @@ impl Filesystem for EpochFuseFs {
         }
         let actual = &buf[..total];
 
-        let need_telemetry = self.read_hook.is_some()
-            || self.readset_recorder.is_some()
-            || self.audit_logger.is_enabled();
+        let need_version_snapshot = self.read_hook.is_some() || self.readset_recorder.is_some();
+        let snapshot_version = if need_version_snapshot {
+            let unverified_injected = self
+                .force_unverified_reads
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || fault_point::check("fuse_read_unverified_race").is_err();
+
+            if unverified_injected {
+                None
+            } else {
+                snapshot_verified_whole_file_hash(&entry.file, start_off, buf.len(), actual)
+                    .filter(|_| *rguard == write_gen_before)
+            }
+        } else {
+            None
+        };
+        drop(rguard);
+
+        let need_telemetry = need_version_snapshot || self.audit_logger.is_enabled();
         if need_telemetry {
             let rel_path_buf = self
                 .inodes
@@ -841,11 +958,20 @@ impl Filesystem for EpochFuseFs {
                 .map(|(p, _)| p)
                 .unwrap_or_else(|| PathBuf::from(&entry.context.rel_path));
             let rel_str = rel_path_to_string(&rel_path_buf);
-            let resolved = self.resolve_attr(req);
+            let resolved = self.resolve_attr_for_handle(req, &entry);
 
-            if self.read_hook.is_some() || self.readset_recorder.is_some() {
-                let blob_hash = hash_read_bytes(actual);
+            if need_version_snapshot {
+                let slice_hash = hash_read_bytes(actual);
+                let hash_verified = snapshot_version.is_some();
+                let read_at_epoch = match (&snapshot_version, &self.wal_store) {
+                    (Some(whole_hash), Some(wal)) => wal
+                        .resolve_committed_epoch_for_blob(&rel_str, whole_hash)
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                };
                 let ts = now_ms();
+
                 if let Some(ref hook) = self.read_hook {
                     hook(&ReadObservation {
                         fh,
@@ -853,7 +979,10 @@ impl Filesystem for EpochFuseFs {
                         rel_path: rel_path_buf,
                         offset: start_off,
                         bytes: actual.to_vec(),
-                        blob_hash: blob_hash.clone(),
+                        slice_hash,
+                        file_blob_hash: snapshot_version.clone(),
+                        hash_verified,
+                        read_at_epoch,
                         principal: resolved.principal.clone(),
                         gid: resolved.gid,
                         observed_at_ms: ts,
@@ -866,9 +995,9 @@ impl Filesystem for EpochFuseFs {
                         principal_id: resolved.principal.principal_id.clone(),
                         pid: resolved.principal.pid,
                         rel_path: rel_str.clone(),
-                        read_at_epoch: None,
-                        blob_hash: Some(blob_hash),
-                        hash_verified: true,
+                        read_at_epoch,
+                        blob_hash: snapshot_version,
+                        hash_verified,
                         byte_offset: start_off,
                         byte_len: total as u64,
                         recorded_at_ms: ts,
@@ -915,6 +1044,9 @@ impl Filesystem for EpochFuseFs {
             return;
         };
 
+        let io_lock = self.inode_io_lock(ino);
+        let mut wguard = io_lock.write().expect("inode_io_lock write poisoned");
+
         let start_off = offset as u64;
         let mut written = 0usize;
         while written < data.len() {
@@ -925,12 +1057,16 @@ impl Filesystem for EpochFuseFs {
             };
             match entry.file.write_at(&data[written..], write_off) {
                 Ok(0) => {
+                    *wguard = wguard.wrapping_add(1);
+                    drop(wguard);
                     reply.error(libc::EIO);
                     return;
                 }
                 Ok(n) => written += n,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
+                    *wguard = wguard.wrapping_add(1);
+                    drop(wguard);
                     reply.error(io_err_to_errno(&err));
                     return;
                 }
@@ -938,10 +1074,12 @@ impl Filesystem for EpochFuseFs {
         }
 
         entry.dirty_since_open.store(true, Ordering::Release);
+        *wguard = wguard.wrapping_add(1);
+        drop(wguard);
 
         if self.audit_logger.is_enabled() {
             let rel_str = self.current_rel_string(ino, &entry.context.rel_path);
-            let resolved = self.resolve_attr(req);
+            let resolved = self.resolve_attr_for_handle(req, &entry);
             self.audit_logger.log_event(
                 "write",
                 ino,
@@ -1258,7 +1396,12 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        reply.created(&self.attr_ttl, &attr, 0, ctx.fh, 0);
+        let open_out_flags = if accmode == libc::O_WRONLY {
+            fuser::consts::FOPEN_DIRECT_IO
+        } else {
+            0
+        };
+        reply.created(&self.attr_ttl, &attr, 0, ctx.fh, open_out_flags);
     }
 }
 

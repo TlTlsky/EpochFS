@@ -1,14 +1,22 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use epoch_core::types::{now_ms, BlobHash, MountGen, OpenFileContext, PrincipalContext};
+use epoch_core::types::{now_ms, BlobHash, EpochId, MountGen, OpenFileContext, PrincipalContext};
 use fuser::FileType;
 
+const WHOLE_FILE_SNAPSHOT_CHUNK: usize = 64 * 1024;
+
 /// Telemetry payload emitted exclusively at `read()` time with the actual returned bytes (`H-01`).
+///
+/// Slice digest (`slice_hash`) is strictly separated from the whole-file CAS version
+/// (`file_blob_hash` + `hash_verified` + `read_at_epoch`) so partial/chunked reads never
+/// masquerade slice digests as verified whole-file versions.
 #[derive(Debug, Clone)]
 pub struct ReadObservation {
     pub fh: u64,
@@ -16,7 +24,14 @@ pub struct ReadObservation {
     pub rel_path: PathBuf,
     pub offset: u64,
     pub bytes: Vec<u8>,
-    pub blob_hash: BlobHash,
+    /// BLAKE3 digest of the returned byte slice `bytes` (telemetry-only, NOT whole-file CAS version).
+    pub slice_hash: BlobHash,
+    /// Verified whole-file BLAKE3 digest consistent with `bytes`, or `None` when unverified (`H-01`).
+    pub file_blob_hash: Option<BlobHash>,
+    /// True iff `file_blob_hash` was verified from a snapshot consistent with the returned `bytes`.
+    pub hash_verified: bool,
+    /// Committed `EpochId` matching `(rel_path, file_blob_hash)`, or `None` during Dirty-Burst Window.
+    pub read_at_epoch: Option<EpochId>,
     pub principal: PrincipalContext,
     pub gid: u32,
     pub observed_at_ms: u64,
@@ -28,6 +43,104 @@ pub type ReadTelemetryCallback = Arc<dyn Fn(&ReadObservation) + Send + Sync>;
 /// Computes the canonical lowercase hex BLAKE3 digest of `bytes`.
 pub fn hash_read_bytes(bytes: &[u8]) -> BlobHash {
     BlobHash::new(blake3::hash(bytes).to_hex().to_string())
+}
+
+fn read_at_retry(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    loop {
+        match file.read_at(buf, offset) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Verifies and computes the whole-file BLAKE3 digest consistent with a `read()` slice
+/// `slice_bytes` served from `[slice_offset .. slice_offset + slice_bytes.len()]` (`H-01`).
+///
+/// Returns `Some(whole_file_hash)` ONLY if:
+/// 1. `fstat` before and after snapshot streaming observes identical `(ino, len, mtime, ctime)`;
+/// 2. `slice_bytes.len()` matches the expected read length for `requested_size` at `slice_offset`;
+/// 3. Streaming `[0 .. size_before]` matches `slice_bytes` byte-for-byte across the overlapping range
+///    and confirms EOF at `size_before`.
+///
+/// Otherwise returns `None` so callers record `hash_verified = false, blob_hash = None`.
+pub fn snapshot_verified_whole_file_hash(
+    file: &File,
+    slice_offset: u64,
+    requested_size: usize,
+    slice_bytes: &[u8],
+) -> Option<BlobHash> {
+    let meta_before = file.metadata().ok()?;
+    let size_before = meta_before.len();
+
+    if slice_offset < size_before {
+        let remaining = usize::try_from(size_before - slice_offset).unwrap_or(usize::MAX);
+        let expected_len = requested_size.min(remaining);
+        if slice_bytes.len() != expected_len {
+            return None;
+        }
+    } else if !slice_bytes.is_empty() {
+        return None;
+    }
+
+    let candidate_hash = if slice_offset == 0 && slice_bytes.len() as u64 == size_before {
+        let mut eof_probe = [0u8; 1];
+        if read_at_retry(file, &mut eof_probe, size_before).ok()? != 0 {
+            return None;
+        }
+        hash_read_bytes(slice_bytes)
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; WHOLE_FILE_SNAPSHOT_CHUNK];
+        let mut pos = 0u64;
+        let slice_end = slice_offset.saturating_add(slice_bytes.len() as u64);
+
+        while pos < size_before {
+            let to_read = usize::try_from(size_before - pos)
+                .unwrap_or(WHOLE_FILE_SNAPSHOT_CHUNK)
+                .min(WHOLE_FILE_SNAPSHOT_CHUNK);
+            let n = read_at_retry(file, &mut buf[..to_read], pos).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let chunk = &buf[..n];
+            hasher.update(chunk);
+
+            let chunk_end = pos + n as u64;
+            let ov_start = pos.max(slice_offset);
+            let ov_end = chunk_end.min(slice_end);
+            if ov_start < ov_end {
+                let c_from = (ov_start - pos) as usize;
+                let c_to = (ov_end - pos) as usize;
+                let s_from = (ov_start - slice_offset) as usize;
+                let s_to = (ov_end - slice_offset) as usize;
+                if chunk[c_from..c_to] != slice_bytes[s_from..s_to] {
+                    return None;
+                }
+            }
+            pos = chunk_end;
+        }
+
+        let mut eof_probe = [0u8; 1];
+        if read_at_retry(file, &mut eof_probe, size_before).ok()? != 0 {
+            return None;
+        }
+        BlobHash::new(hasher.finalize().to_hex().to_string())
+    };
+
+    let meta_after = file.metadata().ok()?;
+    let unchanged = meta_after.ino() == meta_before.ino()
+        && meta_after.len() == size_before
+        && meta_after.mtime() == meta_before.mtime()
+        && meta_after.mtime_nsec() == meta_before.mtime_nsec()
+        && meta_after.ctime() == meta_before.ctime()
+        && meta_after.ctime_nsec() == meta_before.ctime_nsec();
+    if !unchanged {
+        return None;
+    }
+
+    Some(candidate_hash)
 }
 
 /// Open file handle tracked by `EpochFuseFs` (`H-01`: no `blob_hash` cached at `open()`).
@@ -180,9 +293,37 @@ impl DirHandleTable {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use tempfile::NamedTempFile;
 
     use super::*;
+
+    #[test]
+    fn snapshot_verified_whole_file_hash_unifies_partial_slices_and_detects_tampering() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let payload = b"0123456789abcdef_whole_file_payload";
+        tmp.write_all(payload).unwrap();
+        tmp.flush().unwrap();
+
+        let expected_whole = hash_read_bytes(payload);
+        let reader = File::open(tmp.path()).unwrap();
+
+        // Non-zero offset partial slices produce identical whole-file digest.
+        let h_head = snapshot_verified_whole_file_hash(&reader, 0, 6, &payload[0..6]).unwrap();
+        let h_mid = snapshot_verified_whole_file_hash(&reader, 6, 10, &payload[6..16]).unwrap();
+        let h_tail = snapshot_verified_whole_file_hash(&reader, 16, 4096, &payload[16..]).unwrap();
+        let h_eof =
+            snapshot_verified_whole_file_hash(&reader, payload.len() as u64, 4096, b"").unwrap();
+
+        assert_eq!(h_head, expected_whole);
+        assert_eq!(h_mid, expected_whole);
+        assert_eq!(h_tail, expected_whole);
+        assert_eq!(h_eof, expected_whole);
+        assert_ne!(hash_read_bytes(&payload[6..16]), expected_whole);
+
+        // Simulated mid-read concurrent overwrite (slice bytes disagree with current file bytes) -> None!
+        assert!(snapshot_verified_whole_file_hash(&reader, 6, 10, b"stale_data").is_none());
+    }
 
     #[test]
     fn open_handle_table_allocates_monotonic_fh_without_hashing() {

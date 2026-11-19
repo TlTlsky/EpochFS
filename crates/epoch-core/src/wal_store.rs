@@ -522,6 +522,52 @@ impl WalStore {
             Ok(out)
         })
     }
+
+    /// Resolves the committed `EpochId` if the latest committed epoch (`HEAD`) contains
+    /// `(rel_path, FILE, blob_hash == expected_hash)` (`H-01`).
+    ///
+    /// Returns `Ok(None)` when no epoch has been committed yet or when `rel_path`'s verified
+    /// whole-file hash differs from the latest committed epoch (Dirty-Burst Window — never
+    /// pins newly written unsealed bytes to a stale `EpochId`).
+    pub fn resolve_committed_epoch_for_blob(
+        &self,
+        rel_path: &str,
+        expected_hash: &BlobHash,
+    ) -> EpochResult<Option<EpochId>> {
+        self.with_connection(|conn| {
+            let head_epoch_i64: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(epoch_id) FROM epochs WHERE status = 'COMMITTED'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+
+            let Some(epoch_i64) = head_epoch_i64 else {
+                return Ok(None);
+            };
+
+            let recorded_hash: Option<String> = conn
+                .query_row(
+                    "SELECT blob_hash
+                     FROM epoch_tree_entries
+                     WHERE epoch_id = ?1
+                       AND rel_path = ?2
+                       AND entry_kind = 'FILE'",
+                    params![epoch_i64, rel_path],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+
+            if recorded_hash.as_deref() == Some(expected_hash.as_str()) {
+                Ok(Some(to_u64(epoch_i64, "epoch_id")?))
+            } else {
+                Ok(None)
+            }
+        })
+    }
 }
 
 impl EpochStorageEngine for WalStore {

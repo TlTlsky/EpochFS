@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use epoch_core::recovery::{reconcile_workspace, RecoveryReport, WorkspaceLayout};
+use epoch_core::traits::EpochStorageEngine;
 use epoch_core::wal_store::WalStore;
-use epoch_fuse::{EpochFuseFs, LoopbackMountConfig};
+use epoch_fuse::{BackgroundSession, EpochFuseFs, LoopbackMountConfig};
 
 use crate::cli_args::MountArgs;
 
@@ -32,44 +34,58 @@ pub fn install_shutdown_channel() -> Result<Receiver<()>> {
     Ok(rx)
 }
 
-/// Initializes `.epoch/` (`cas/blobs`, `cas/staging`, `meta.sqlite` in WAL + `synchronous = FULL`),
-/// runs startup crash reconciliation, and optionally initializes `--store` if provided.
+/// Resolves the single effective store layout (`--store <dir>` if provided, else `<workspace>/.epoch`),
+/// initializes `cas/blobs`, `cas/staging`, and `meta.sqlite` (WAL + `synchronous = FULL`),
+/// and runs startup crash reconciliation against that single store directory.
 pub(crate) fn init_mount_store(
     canon_workspace: &Path,
     store: Option<&Path>,
-) -> Result<(WorkspaceLayout, RecoveryReport)> {
-    let layout = WorkspaceLayout::init(canon_workspace).with_context(|| {
-        format!(
-            "initialize workspace layout '{}'",
-            canon_workspace.display()
-        )
-    })?;
-    let _wal = WalStore::open(&layout.meta_db_path)
-        .with_context(|| format!("open WalStore '{}'", layout.meta_db_path.display()))?;
-    let recovery = reconcile_workspace(&layout)
-        .with_context(|| format!("reconcile workspace '{}'", canon_workspace.display()))?;
-
+) -> Result<(WorkspaceLayout, Arc<WalStore>, RecoveryReport)> {
     if let Some(store_dir) = store {
         if store_dir.exists() && !store_dir.is_dir() {
             bail!("--store path is not a directory: {}", store_dir.display());
         }
-        std::fs::create_dir_all(store_dir)
-            .with_context(|| format!("create store directory '{}'", store_dir.display()))?;
-        std::fs::create_dir_all(store_dir.join("cas").join("blobs"))
-            .with_context(|| format!("create store cas/blobs in '{}'", store_dir.display()))?;
-        std::fs::create_dir_all(store_dir.join("cas").join("staging"))
-            .with_context(|| format!("create store cas/staging in '{}'", store_dir.display()))?;
-        let store_db = store_dir.join("meta.sqlite");
-        let _store_wal = WalStore::open(&store_db)
-            .with_context(|| format!("open store WalStore '{}'", store_db.display()))?;
     }
 
-    Ok((layout, recovery))
+    let layout = WorkspaceLayout::init_with_store(canon_workspace, store).with_context(|| {
+        format!(
+            "initialize workspace store layout for '{}'",
+            canon_workspace.display()
+        )
+    })?;
+
+    if layout.epoch_dir == canon_workspace {
+        bail!(
+            "--store directory '{}' must not equal workspace backing root '{}'",
+            layout.epoch_dir.display(),
+            canon_workspace.display()
+        );
+    }
+
+    let recovery = reconcile_workspace(&layout)
+        .with_context(|| format!("reconcile workspace store '{}'", layout.epoch_dir.display()))?;
+    let wal = Arc::new(
+        layout
+            .open_wal_store()
+            .with_context(|| format!("open WalStore '{}'", layout.meta_db_path.display()))?,
+    );
+
+    Ok((layout, wal, recovery))
 }
 
-/// Executes `epoch mount`: initializes `.epoch/`, mounts FUSE, writes `ready_file`, and
-/// holds the session until `SIGINT`/`SIGTERM` (or external unmount).
-pub fn execute(args: MountArgs, store: Option<&Path>) -> Result<()> {
+/// Initializes the unified store layout, constructs `EpochFuseFs` sharing that exact store
+/// for WAL epoch resolution and VFS JSONL auditing, and spawns the FUSE mount session.
+pub(crate) fn start_mounted_session(
+    args: &MountArgs,
+    store: Option<&Path>,
+) -> Result<(
+    PathBuf,
+    PathBuf,
+    WorkspaceLayout,
+    Arc<WalStore>,
+    RecoveryReport,
+    BackgroundSession,
+)> {
     if !args.workspace.exists() {
         bail!(
             "workspace path does not exist: {}",
@@ -104,15 +120,6 @@ pub fn execute(args: MountArgs, store: Option<&Path>) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("canonicalize mountpoint '{}'", args.mountpoint.display()))?;
 
-    let (layout, recovery) = init_mount_store(&canon_workspace, store)?;
-    tracing::debug!(
-        meta_db = %layout.meta_db_path.display(),
-        cas_dir = %layout.cas_dir.display(),
-        cleaned_staging = recovery.cleaned_staging_parts,
-        aborted_pending = recovery.aborted_pending_epochs,
-        "initialized EpochFS WAL and CAS layout"
-    );
-
     let cfg = LoopbackMountConfig {
         workspace: canon_workspace.clone(),
         mountpoint: canon_mountpoint.clone(),
@@ -121,14 +128,57 @@ pub fn execute(args: MountArgs, store: Option<&Path>) -> Result<()> {
     };
     epoch_fuse::validate_mount_config(&cfg)?;
 
-    let shutdown_rx = install_shutdown_channel()?;
-    let fs = EpochFuseFs::new(&canon_workspace)
-        .with_context(|| format!("initialize EpochFuseFs for '{}'", canon_workspace.display()))?;
+    let (layout, wal, recovery) = init_mount_store(&canon_workspace, store)?;
+    if layout.epoch_dir == canon_mountpoint
+        || layout.epoch_dir.starts_with(&canon_mountpoint)
+        || canon_mountpoint.starts_with(&layout.epoch_dir)
+    {
+        bail!(
+            "--store directory '{}' and mountpoint '{}' must be disjoint",
+            layout.epoch_dir.display(),
+            canon_mountpoint.display()
+        );
+    }
+
+    let mount_gen = wal
+        .current_mount_gen()
+        .context("read persisted mount_gen from WalStore")?;
+
+    let fs = EpochFuseFs::new_with_store_dir(&canon_workspace, &layout.epoch_dir)
+        .with_context(|| format!("initialize EpochFuseFs for '{}'", canon_workspace.display()))?
+        .with_mount_gen(mount_gen)
+        .with_wal_store(Arc::clone(&wal));
 
     let session = epoch_fuse::spawn_loopback_mount(&cfg, fs)?;
+    Ok((
+        canon_workspace,
+        canon_mountpoint,
+        layout,
+        wal,
+        recovery,
+        session,
+    ))
+}
+
+/// Executes `epoch mount`: initializes the effective store (`--store` or `<workspace>/.epoch`),
+/// mounts FUSE, writes `ready_file`, and holds the session until `SIGINT`/`SIGTERM` (or external unmount).
+pub fn execute(args: MountArgs, store: Option<&Path>) -> Result<()> {
+    let shutdown_rx = install_shutdown_channel()?;
+    let (canon_workspace, canon_mountpoint, layout, _wal, recovery, session) =
+        start_mounted_session(&args, store)?;
+
+    tracing::debug!(
+        store_dir = %layout.epoch_dir.display(),
+        meta_db = %layout.meta_db_path.display(),
+        cas_dir = %layout.cas_dir.display(),
+        cleaned_staging = recovery.cleaned_staging_parts,
+        aborted_pending = recovery.aborted_pending_epochs,
+        "initialized EpochFS WAL and CAS layout"
+    );
     tracing::info!(
         workspace = %canon_workspace.display(),
         mountpoint = %canon_mountpoint.display(),
+        store = %layout.epoch_dir.display(),
         foreground = args.foreground,
         conflict_policy = ?args.conflict_policy,
         filter_profile = ?args.filter_profile,
@@ -173,7 +223,7 @@ mod tests {
             conflict_policy: ConflictPolicyArg::AuditedLww,
             filter_profile: FilterProfileArg::Full,
         };
-        assert!(execute(args, None).is_err());
+        assert!(start_mounted_session(&args, None).is_err());
     }
 
     #[test]
@@ -182,7 +232,7 @@ mod tests {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
-        let (layout, recovery) = init_mount_store(&ws, None).unwrap();
+        let (layout, wal, recovery) = init_mount_store(&ws, None).unwrap();
         assert!(layout.cas_blobs_dir.is_dir());
         assert!(layout.cas_staging_dir.is_dir());
         assert!(layout.meta_db_path.is_file());
@@ -192,18 +242,76 @@ mod tests {
         let journal_mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
-        let synchronous: i64 = conn
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .unwrap();
         assert_eq!(journal_mode.to_lowercase(), "wal");
-        // In SQLite connection pragma, synchronous=FULL is configured per-connection in WalStore::open;
-        // verify WalStore::open enforces synchronous=FULL (2).
         drop(conn);
-        let wal = WalStore::open(&layout.meta_db_path).unwrap();
+
         let wal_sync: i64 = wal
             .with_connection(|c| Ok(c.pragma_query_value(None, "synchronous", |row| row.get(0))?))
             .unwrap();
         assert_eq!(wal_sync, 2);
-        let _ = synchronous;
+    }
+
+    #[test]
+    fn explicit_store_mount_writes_db_and_audit_only_to_store_dir() {
+        let dir = tempdir().unwrap();
+        let backing = dir.path().join("backing");
+        let mnt = dir.path().join("mnt");
+        let store = dir.path().join("out_of_band_store");
+        let ready = dir.path().join("ready.marker");
+        std::fs::create_dir_all(&backing).unwrap();
+        std::fs::create_dir_all(&mnt).unwrap();
+
+        let args = MountArgs {
+            workspace: backing.clone(),
+            mountpoint: mnt.clone(),
+            foreground: true,
+            ready_file: Some(ready.clone()),
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+
+        let (_canon_ws, _canon_mnt, layout, _wal, _recovery, session) =
+            start_mounted_session(&args, Some(&store)).expect("mount with explicit --store");
+
+        assert_eq!(std::fs::read_to_string(&ready).unwrap(), "ready\n");
+        std::fs::write(mnt.join("hello_store.txt"), b"explicit-store-payload\n")
+            .expect("write file inside mountpoint");
+        assert_eq!(
+            std::fs::read_to_string(mnt.join("hello_store.txt")).unwrap(),
+            "explicit-store-payload\n"
+        );
+
+        drop(session);
+
+        // Neither meta.sqlite nor m1_vfs_audit.jsonl may leak into <backing>/.epoch!
+        assert!(
+            !backing.join(".epoch").exists(),
+            "backing/.epoch must not be created when --store is explicitly provided"
+        );
+
+        let canon_store = store.canonicalize().unwrap();
+        assert_eq!(layout.epoch_dir, canon_store);
+        assert!(canon_store.join("meta.sqlite").is_file());
+        assert!(canon_store.join("cas/blobs").is_dir());
+        assert!(canon_store.join("cas/staging").is_dir());
+
+        let audit_path = canon_store.join("m1_vfs_audit.jsonl");
+        assert!(
+            audit_path.is_file(),
+            "expected m1_vfs_audit.jsonl inside explicit --store directory"
+        );
+        let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+        let records: Vec<epoch_fuse::VfsAuditRecord> = audit_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse audit json"))
+            .collect();
+        assert!(
+            records
+                .iter()
+                .any(|r| r.op == "write" && r.rel_path == "hello_store.txt"),
+            "expected write audit record in <store>/m1_vfs_audit.jsonl, got: {records:?}"
+        );
     }
 }

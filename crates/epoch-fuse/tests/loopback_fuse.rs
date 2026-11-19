@@ -344,3 +344,237 @@ fn git_toolchain_and_session_attribution_inside_mountpoint() {
         "expected git subprocess attribution with EPOCH_SESSION_ID=sess-git-m1"
     );
 }
+
+#[test]
+fn h01_partial_reads_n1_overwrite_dirty_burst_and_unverified_fallback() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use epoch_core::traits::{NoopKnowledgeInvalidator, ReadSetRecorder};
+    use epoch_core::types::{
+        CasCompression, CasObjectMeta, ChangedFileChange, EntryKind, EpochError, EpochKind,
+        EpochTreeEntry,
+    };
+    use epoch_core::wal_store::WalStore;
+    use epoch_fuse::handle::hash_read_bytes;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backing = tmp.path().join("backing");
+    let mnt = tmp.path().join("mnt");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mnt).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    let v1_bytes: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let v1_whole_hash = hash_read_bytes(&v1_bytes);
+    std::fs::write(backing.join("module.bin"), &v1_bytes).unwrap();
+
+    // Initialize out-of-band WalStore and commit E#1 containing module.bin @ v1_whole_hash.
+    let wal = Arc::new(WalStore::open(store_dir.join("meta.sqlite")).expect("open WalStore"));
+    wal.upsert_cas_object(&CasObjectMeta {
+        blob_hash: v1_whole_hash.clone(),
+        raw_size: v1_bytes.len() as u64,
+        stored_size: v1_bytes.len() as u64,
+        compression: CasCompression::None,
+        created_at_ms: 100,
+        ref_count: 1,
+    })
+    .unwrap();
+    let e1 = wal
+        .commit_epoch_with_invalidation(
+            EpochKind::ManualCheckpoint,
+            "seed v1",
+            "user:tester",
+            &[EpochTreeEntry {
+                epoch_id: 1,
+                rel_path: "module.bin".into(),
+                entry_kind: EntryKind::File,
+                mode: 0o100644,
+                size: v1_bytes.len() as u64,
+                mtime_ns: 1000,
+                blob_hash: Some(v1_whole_hash.clone()),
+                symlink_target: None,
+                is_sensitive: false,
+            }],
+            &[ChangedFileChange {
+                rel_path: "module.bin".into(),
+                old_blob_hash: None,
+                new_blob_hash: Some(v1_whole_hash.clone()),
+                entry_kind: EntryKind::File,
+                is_sensitive: false,
+            }],
+            &NoopKnowledgeInvalidator,
+        )
+        .expect("commit E#1");
+    assert_eq!(e1.epoch_id, 1);
+
+    let observations: Arc<Mutex<Vec<ReadObservation>>> = Arc::new(Mutex::new(Vec::new()));
+    let obs_clone = Arc::clone(&observations);
+    let hook: ReadTelemetryCallback = Arc::new(move |obs: &ReadObservation| {
+        obs_clone.lock().unwrap().push(obs.clone());
+    });
+    let force_unverified = Arc::new(AtomicBool::new(false));
+    let recorder: Arc<dyn ReadSetRecorder> = Arc::clone(&wal) as Arc<dyn ReadSetRecorder>;
+
+    let fs = EpochFuseFs::new_with_store_dir(&backing, &store_dir)
+        .expect("init EpochFuseFs")
+        .with_wal_store(Arc::clone(&wal))
+        .with_readset_recorder(recorder)
+        .with_read_hook(hook)
+        .with_force_unverified_reads(Arc::clone(&force_unverified));
+
+    let cfg = LoopbackMountConfig {
+        workspace: backing.clone(),
+        mountpoint: mnt.clone(),
+        allow_non_empty: false,
+        ready_file: None,
+    };
+    let session = spawn_loopback_mount(&cfg, fs).expect("spawn mount");
+
+    // 1. Multi-chunk / non-zero-offset partial FUSE reads across distinct 64 KiB / 192 KiB regions
+    //    (exceeding kernel page size so FUSE receives genuine partial non-zero-offset reads!):
+    //    slice_hash differs per chunk, whereas ReadSetEntry.blob_hash is ALWAYS v1_whole_hash
+    //    with hash_verified = true and read_at_epoch = Some(1)!
+    let off_b: u64 = 64 * 1024;
+    let off_c: u64 = 192 * 1024;
+    {
+        let f = File::open(mnt.join("module.bin")).unwrap();
+        let mut c1 = [0u8; 64];
+        let mut c2 = [0u8; 64];
+        let mut c3 = [0u8; 64];
+        assert_eq!(f.read_at(&mut c1, 0).unwrap(), 64);
+        assert_eq!(f.read_at(&mut c2, off_b).unwrap(), 64);
+        assert_eq!(f.read_at(&mut c3, off_c).unwrap(), 64);
+        assert_eq!(&c1[..], &v1_bytes[0..64]);
+        assert_eq!(&c2[..], &v1_bytes[off_b as usize..off_b as usize + 64]);
+        assert_eq!(&c3[..], &v1_bytes[off_c as usize..off_c as usize + 64]);
+    }
+
+    let obs_snapshot = observations.lock().unwrap().clone();
+    let module_obs: Vec<&ReadObservation> = obs_snapshot
+        .iter()
+        .filter(|o| o.rel_path == Path::new("module.bin"))
+        .collect();
+    assert!(
+        module_obs.len() >= 3,
+        "expected >=3 partial FUSE reads across disjoint offsets, got {}",
+        module_obs.len()
+    );
+    assert!(
+        module_obs.iter().any(|o| o.offset > 0),
+        "expected non-zero offset FUSE read observation"
+    );
+    assert_ne!(module_obs[0].slice_hash, module_obs[1].slice_hash);
+    for obs in &module_obs {
+        assert!(
+            obs.bytes.len() < v1_bytes.len(),
+            "each FUSE read must be a partial slice of the 256 KiB file"
+        );
+        assert_ne!(obs.slice_hash, v1_whole_hash);
+        assert_eq!(obs.file_blob_hash.as_ref(), Some(&v1_whole_hash));
+        assert!(obs.hash_verified);
+        assert_eq!(obs.read_at_epoch, Some(1));
+    }
+
+    let pid_session = module_obs[0].principal.session_id.clone();
+    let entries_v1 = wal.list_read_set_entries_for_session(&pid_session).unwrap();
+    assert!(entries_v1.len() >= 3);
+    for entry in &entries_v1 {
+        assert_eq!(entry.blob_hash.as_ref(), Some(&v1_whole_hash));
+        assert!(entry.hash_verified);
+        assert_eq!(entry.read_at_epoch, Some(1));
+        entry
+            .can_bind_knowledge()
+            .expect("committed whole-file verified read must be eligible for knowledge binding");
+    }
+
+    // 2. Counterexample N1 + Dirty-Burst Window:
+    //    Open reader handle while file is v1, concurrently overwrite with v2 (unsealed — no E#2),
+    //    then issue a non-zero-offset partial read (at 128 KiB) on the already-open reader handle!
+    let v2_bytes: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 17 + 99) % 253) as u8)
+        .collect();
+    let v2_whole_hash = hash_read_bytes(&v2_bytes);
+    let off_n1: u64 = 128 * 1024;
+    let reader_n1 = File::open(mnt.join("module.bin")).expect("open reader before N1 overwrite");
+    // Prime kernel page cache at `off_n1` with `v1` on `reader_n1` before concurrent overwrite.
+    let mut pre_v1 = [0u8; 64];
+    assert_eq!(reader_n1.read_at(&mut pre_v1, off_n1).unwrap(), 64);
+    assert_eq!(
+        &pre_v1[..],
+        &v1_bytes[off_n1 as usize..off_n1 as usize + 64]
+    );
+    let count_before_n1_overwrite = wal
+        .list_read_set_entries_for_session(&pid_session)
+        .unwrap()
+        .len();
+    {
+        // In-place overwrite without O_TRUNC on an O_WRONLY handle: must evict primed v1 page
+        // cache and force `reader_n1`'s subsequent partial read to hit `EpochFuseFs::read()`.
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .open(mnt.join("module.bin"))
+            .expect("open concurrent writer");
+        writer.write_all(&v2_bytes).unwrap();
+        writer.sync_all().unwrap();
+    }
+    let mut partial_v2 = [0u8; 64];
+    assert_eq!(reader_n1.read_at(&mut partial_v2, off_n1).unwrap(), 64);
+    assert_eq!(
+        &partial_v2[..],
+        &v2_bytes[off_n1 as usize..off_n1 as usize + 64]
+    );
+    drop(reader_n1);
+
+    let entries_after_n1 = wal.list_read_set_entries_for_session(&pid_session).unwrap();
+    assert!(
+        entries_after_n1.len() > count_before_n1_overwrite,
+        "post-overwrite read on already-open reader handle must trigger FUSE_READ and append ReadSetEntry"
+    );
+    let n1_entry = entries_after_n1.last().expect("N1 read entry recorded");
+    assert!(n1_entry.byte_offset > 0);
+    assert!((n1_entry.byte_len as usize) < v2_bytes.len());
+    assert_eq!(
+        n1_entry.blob_hash.as_ref(),
+        Some(&v2_whole_hash),
+        "N1 partial read must record v2 whole-file hash, neither stale v1 nor partial page hash"
+    );
+    assert!(n1_entry.hash_verified);
+    assert_eq!(
+        n1_entry.read_at_epoch, None,
+        "Dirty-Burst unsealed v2 read must leave read_at_epoch = None, never pinned to stale E#1"
+    );
+    assert!(matches!(
+        n1_entry.can_bind_knowledge(),
+        Err(EpochError::DirtyBurstUnsealedBindingRejected)
+    ));
+
+    // 3. Unverified race fallback (`hash_verified = false`, `blob_hash = None`, `read_at_epoch = None`).
+    force_unverified.store(true, Ordering::Release);
+    {
+        let f = File::open(mnt.join("module.bin")).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(f.read_at(&mut buf, 0).unwrap(), 64);
+    }
+    force_unverified.store(false, Ordering::Release);
+
+    let entries_after_unverified = wal.list_read_set_entries_for_session(&pid_session).unwrap();
+    let unverified_entry = entries_after_unverified
+        .last()
+        .expect("unverified read entry");
+    assert!(!unverified_entry.hash_verified);
+    assert_eq!(unverified_entry.blob_hash, None);
+    assert_eq!(unverified_entry.read_at_epoch, None);
+    assert!(matches!(
+        unverified_entry.can_bind_knowledge(),
+        Err(EpochError::UnverifiedReadBindingRejected)
+    ));
+
+    drop(session);
+    assert!(!is_mountpoint_in_proc_mounts(&mnt));
+    assert!(!backing.join(".epoch").exists());
+    assert!(store_dir.join("m1_vfs_audit.jsonl").is_file());
+}

@@ -253,16 +253,15 @@ pub struct VfsAuditLogger {
 }
 
 impl VfsAuditLogger {
-    /// Opens `.epoch/m1_vfs_audit.jsonl` in append mode only if `<backing_root>/.epoch` already exists.
-    pub fn open_if_epoch_dir_exists(backing_root: &Path) -> Self {
-        let epoch_dir = backing_root.join(".epoch");
-        if !epoch_dir.is_dir() {
+    /// Opens `<store_dir>/m1_vfs_audit.jsonl` in append mode if `store_dir` exists as a directory.
+    pub fn open_in_store_dir(store_dir: &Path) -> Self {
+        if !store_dir.is_dir() {
             return Self {
                 seq: AtomicU64::new(1),
                 file: None,
             };
         }
-        let log_path = epoch_dir.join("m1_vfs_audit.jsonl");
+        let log_path = store_dir.join("m1_vfs_audit.jsonl");
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -276,6 +275,11 @@ impl VfsAuditLogger {
             seq: AtomicU64::new(1),
             file,
         }
+    }
+
+    /// Opens `.epoch/m1_vfs_audit.jsonl` in append mode only if `<backing_root>/.epoch` already exists.
+    pub fn open_if_epoch_dir_exists(backing_root: &Path) -> Self {
+        Self::open_in_store_dir(&backing_root.join(".epoch"))
     }
 
     pub fn is_enabled(&self) -> bool {
