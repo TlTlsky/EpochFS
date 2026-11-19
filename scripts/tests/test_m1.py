@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import runpy
+from select import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -82,6 +85,43 @@ class M1Tests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 7, result.stderr)
 
+    def test_launcher_beacon_matches_registered_session_and_can_be_disabled(self):
+        for options in ([], ["--no-env-beacon"]):
+            with self.subTest(options=options):
+                registry = self.work / str(len(options))
+                registry.mkdir()
+                result = self.invoke(
+                    "scripts/probe_attribution.py", "run", *options, "--registry", registry,
+                    "--principal", "user:test", "--", sys.executable,
+                    "-c", "import os; print(os.environ.get('EPOCH_SESSION_TOKEN', ''))",
+                )
+                observed = self.output(result).strip()
+                manifest, = registry.glob("*.json")
+                expected = "" if options else json.loads(manifest.read_text())["session_id"]
+                self.assertEqual(observed, expected)
+
+    def test_nested_launcher_resolves_inner_without_affecting_unrelated_pids(self):
+        script = REPO / "scripts/probe_attribution.py"
+        with subprocess.Popen(
+            [sys.executable, script, "run", "--registry", self.work, "--principal", "agent:outer", "--",
+             sys.executable, script, "run", "--registry", self.work, "--principal", "agent:inner", "--",
+             sys.executable, "-c", "import os,sys; print(os.getpid(), os.getppid(), flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
+        ) as process:
+            try:
+                self.assertTrue(select([process.stdout], [], [], 10)[0], "nested child did not report PID")
+                pid, inner_wrapper = map(int, process.stdout.readline().split())
+                for candidate, expected in ((pid, "agent:inner"), (inner_wrapper, "agent:inner"),
+                                            (process.pid, "agent:outer"), (os.getpid(), "UNKNOWN_SESSION")):
+                    result = self.invoke("scripts/probe_attribution.py", "resolve", "--registry", self.work,
+                                         "--pid", candidate)
+                    self.assertEqual(json.loads(self.output(result))["principal_id"], expected)
+                (self.work / "broken.json").write_text("{")
+                result = self.invoke("scripts/probe_attribution.py", "resolve", "--registry", self.work, "--pid", pid)
+                self.assertEqual(json.loads(self.output(result))["principal_id"], "agent:inner")
+            finally:
+                process.communicate(timeout=10)
+
     def test_same_pid_with_wrong_starttime_is_unknown(self):
         stat = Path(f"/proc/{os.getpid()}/stat").read_text()
         starttime = int(stat[stat.rfind(")") + 1 :].split()[19])
@@ -91,6 +131,24 @@ class M1Tests(unittest.TestCase):
         }))
         result = self.invoke("scripts/probe_attribution.py", "resolve", "--registry", self.work, "--pid", os.getpid())
         self.assertEqual(json.loads(self.output(result))["principal_id"], "UNKNOWN_SESSION")
+
+    def test_cgroup_probe_timeout_kills_the_worker_group_and_reports_cleanup_failure(self):
+        probe = runpy.run_path(str(REPO / "scripts/probe_attribution.py"))["cgroup_probe"]
+        root = mock.MagicMock()
+        group = root.__truediv__.return_value.__truediv__.return_value
+        group.rmdir.side_effect = OSError(16, "cgroup remained busy")
+        worker = mock.MagicMock(pid=12345)
+        worker.communicate.side_effect = subprocess.TimeoutExpired("worker fixture", 10)
+        with (mock.patch.dict(probe.__globals__, {"Path": lambda value: root if value == "/sys/fs/cgroup" else Path(value)}),
+              mock.patch.object(subprocess, "Popen") as launch, mock.patch("os.killpg") as kill):
+            launch.return_value.__enter__.return_value = worker
+            report = probe()
+        self.assertTrue(launch.call_args.kwargs["start_new_session"])
+        kill.assert_called_once_with(worker.pid, signal.SIGKILL)
+        worker.wait.assert_called_once()
+        self.assertEqual(report["operation"], "move_or_read")
+        self.assertIn("timed out", report["reason"])
+        self.assertIn("cgroup remained busy", report["cleanup_error"])
 
     def test_bare_ext4_measures_seeded_repeats_without_touching_existing_files(self):
         marker = self.work / "existing.txt"
@@ -142,11 +200,12 @@ class M1Tests(unittest.TestCase):
                 return
             self.assertEqual(record[record.rfind(")") + 1:].split()[0], "Z")
 
-    def score(self, truth, audit):
+    def score(self, truth, audit, *options):
         for name, rows in [("truth", truth), ("audit", audit)]:
             (self.work / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
         return self.invoke(
             "benches/attribution_ground_truth.py", "score", "--truth", self.work / "truth", "--audit", self.work / "audit",
+            *options,
         )
 
     @staticmethod
@@ -178,6 +237,30 @@ class M1Tests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(result.stdout, result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "ambiguous")
+
+    def test_false_positives_include_observed_and_declared_classes_without_truth_rows(self):
+        truth = [self.truth_row(0, "user:u"), self.truth_row(1, "agent:a")]
+        audit = [self.audit_row(i, "agent:b") for i in (0, 1, 9)]
+        data = json.loads(self.output(self.score(truth, audit)))
+        self.assertEqual(data["per_principal"]["agent:b"], dict(tp=0, fn=0, fp=3, tn=0, fpr=1.0))
+        self.assertAlmostEqual(data["macro_fpr"], 1 / 3)
+        self.assertAlmostEqual(data["fpr_micro"], 3 / 7)
+        self.assertEqual(data["unexpected_principals"], ["agent:b"])
+        fixed = json.loads(self.output(self.score(truth, audit, "--principal", "agent:idle")))
+        self.assertEqual(fixed["per_principal"]["agent:idle"]["tn"], 3)
+        self.assertEqual(fixed["precision_named"], 0.0)
+        self.assertEqual(fixed["fdr_named"], 1.0)
+        self.assertEqual(fixed["spurious_rate"], 0.5)
+
+    def test_pairing_reports_both_directions_in_an_overlapping_conflict(self):
+        first = self.truth_row(0, "user:u")
+        second = {**first, "op_id": "1", "mono_start_ns": 15}
+        late = self.audit_row(0, "user:u")
+        early = {**late, "mono_ts_ns": 12}
+        data = json.loads(self.score([first, second], [late, early]).stdout)
+        self.assertEqual(data["status"], "ambiguous")
+        self.assertIn({"op_id": "0", "audit_indices": [0, 1]}, data["conflicts"])
+        self.assertIn({"op_ids": ["0", "1"], "audit_indices": [0]}, data["conflicts"])
 
 
 if __name__ == "__main__":

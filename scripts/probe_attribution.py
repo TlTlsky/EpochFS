@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -36,9 +37,10 @@ def publish_json(path, value):
     temp.replace(path)
 
 
-def command_wrapper(registry, principal, command):
+def command_wrapper(registry, principal, command, *, env_beacon=True):
     if not registry.is_dir():
         raise ValueError(f"registry must be an existing directory: {registry}")
+    session = uuid.uuid4().hex
     read_fd, write_fd = os.pipe()
     try:
         child = os.fork()
@@ -53,7 +55,11 @@ def command_wrapper(registry, principal, command):
             os.close(read_fd)
             if ack != b"1":
                 os._exit(125)
-            os.execvp(command[0], command)
+            env = os.environ.copy()
+            env.pop("EPOCH_SESSION_TOKEN", None)
+            if env_beacon:
+                env["EPOCH_SESSION_TOKEN"] = session
+            os.execvpe(command[0], command, env)
         except OSError as error:
             os.write(2, f"{command[0]}: {error}\n".encode(errors="replace"))
             os._exit(127 if isinstance(error, FileNotFoundError) else 126)
@@ -68,9 +74,9 @@ def command_wrapper(registry, principal, command):
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, forward)
     try:
-        session = uuid.uuid4().hex
         manifest = {"session_id": session, "principal_id": principal,
-                    "anchors": [asdict(read_stat(pid)) for pid in (os.getpid(), child)]}
+                    "anchors": [{**asdict(read_stat(os.getpid())), "role": "wrapper"},
+                                {**asdict(read_stat(child)), "role": "child"}]}
         publish_json(registry / f"{session}.json", manifest)
         os.write(write_fd, b"1")
     finally:
@@ -83,12 +89,20 @@ def command_wrapper(registry, principal, command):
 def resolve(registry, pid):
     by_instance = {}
     for path in registry.glob("*.json"):
-        session = json.loads(path.read_text(encoding="utf-8"))
-        for root in session["anchors"]:
-            key = (root["pid"], root["starttime_ticks"])
-            if key in by_instance:
-                raise ValueError(f"duplicate process instance in registry: {key}")
-            by_instance[key] = session
+        try:
+            session = json.loads(path.read_text(encoding="utf-8"))
+            owner = (session["principal_id"], session["session_id"])
+            anchors = [((root["pid"], root["starttime_ticks"]), root.get("role", "child" if i else "wrapper"))
+                       for i, root in enumerate(session["anchors"])]
+            if not all(isinstance(value, str) and value for value in owner) or not all(
+                type(key[0]) is int and type(key[1]) is int and role in ("wrapper", "child")
+                for key, role in anchors
+            ):
+                continue
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        for key, role in anchors:
+            by_instance.setdefault(key, {}).setdefault(role, set()).add(owner)
 
     chain = []
     seen = set()
@@ -101,9 +115,14 @@ def resolve(registry, pid):
         if chain and process.starttime_ticks > chain[-1].starttime_ticks:
             break
         chain.append(process)
-        session = by_instance.get((process.pid, process.starttime_ticks))
-        if session is not None:
-            return {"principal_id": session["principal_id"], "session_id": session["session_id"],
+        owners_by_role = by_instance.get((process.pid, process.starttime_ticks))
+        if owners_by_role is not None:
+            # A nested launcher's wrapper is also the outer launcher's first child.
+            owners = owners_by_role.get("wrapper") or owners_by_role["child"]
+            if len(owners) != 1:
+                break
+            principal, session = next(iter(owners))
+            return {"principal_id": principal, "session_id": session,
                     "source": "ProcStatRootAnchor", "chain": [asdict(item) for item in chain]}
         pid = process.ppid
     return {"principal_id": "UNKNOWN_SESSION", "session_id": None, "source": "unknown",
@@ -137,25 +156,34 @@ def cgroup_probe():
         group.mkdir()
     except OSError as error:
         return {"status": "unavailable", "operation": "mkdir", "errno": error.errno, "reason": error.strerror}
+    report = {}
     try:
         code = ("import sys, subprocess; sys.stdin.read(); "
                 "subprocess.run([sys.executable, '-c', 'print(open(\"/proc/self/cgroup\").read(), end=\"\")'], check=True)")
         with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True) as worker:
+                              stdout=subprocess.PIPE, text=True, start_new_session=True) as worker:
             try:
                 (group / "cgroup.procs").write_text(f"{worker.pid}\n", encoding="ascii")
                 inherited, _ = worker.communicate("", timeout=10)
-            finally:
-                if worker.poll() is None:
-                    worker.kill()
-                    worker.wait()
+            except BaseException:
+                try:
+                    os.killpg(worker.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                worker.wait()
+                raise
         if worker.returncode != 0 or not inherited.rstrip().endswith(f"/{group.name}"):
-            return {"status": "unavailable", "reason": "child cgroup inheritance was not observed"}
-        return {"status": "delegated", "inheritance_verified": True}
+            report.update(status="unavailable", reason="child cgroup inheritance was not observed")
+        else:
+            report.update(status="delegated", inheritance_verified=True)
     except (OSError, subprocess.SubprocessError) as error:
-        return {"status": "unavailable", "operation": "move_or_read", "reason": str(error)}
+        report.update(status="unavailable", operation="move_or_read", reason=str(error))
     finally:
-        group.rmdir()
+        try:
+            group.rmdir()
+        except OSError as error:
+            report["cleanup_error"] = str(error)
+    return report
 
 
 def stop_workload(process):
@@ -178,7 +206,8 @@ def observe(registry, workload):
         resolved = resolve(registry, pid)
         observed_tool = resolved["chain"][0]["comm"] if resolved["chain"] else None
         tool_matches = observed_tool == tool or (
-            tool == "python3" and observed_tool is not None and observed_tool.startswith("python3")
+            tool == "python3" and observed_tool is not None
+            and re.fullmatch(r"python3\.\d+t?", observed_tool) is not None
         )
         cases.append({**item, **resolved, "observed_tool": observed_tool, "process_session": os.getsid(pid),
                       "matched": resolved["principal_id"] == item["expected_principal"] and tool_matches})
@@ -217,7 +246,8 @@ def verify(workdir):
             for index, principal in enumerate(principals):
                 ready = root / f"ready-{index}.json"
                 process = subprocess.Popen(
-                    [sys.executable, script, "run", "--registry", registry, "--principal", principal, "--",
+                    [sys.executable, script, "run", "--no-env-beacon", "--registry", registry,
+                     "--principal", principal, "--",
                      sys.executable, script, "hold-tools", ready],
                     stdin=subprocess.PIPE, start_new_session=True, env=env,
                 )
@@ -259,6 +289,7 @@ def main():
     run = sub.add_parser("run", help="register a root before starting a command")
     run.add_argument("--registry", required=True, type=Path)
     run.add_argument("--principal", required=True)
+    run.add_argument("--no-env-beacon", action="store_true", help="exercise only the procfs root anchor")
     run.add_argument("command", nargs=argparse.REMAINDER)
     observer = sub.add_parser("resolve", help="resolve a PID from a separate observer")
     observer.add_argument("--registry", required=True, type=Path)
@@ -274,7 +305,7 @@ def main():
         command = args.command[1:] if args.command[:1] == ["--"] else args.command
         if not command or not args.principal:
             parser.error("run needs a principal and a command")
-        return command_wrapper(args.registry, args.principal, command)
+        return command_wrapper(args.registry, args.principal, command, env_beacon=not args.no_env_beacon)
     if args.action == "resolve":
         print(json.dumps(resolve(args.registry, args.pid)))
         return 0

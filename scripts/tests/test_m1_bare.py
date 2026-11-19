@@ -90,3 +90,38 @@ class BareExt4Tests(unittest.TestCase):
             self.assertEqual(row["status"], "failed")
             self.assertEqual(row["exit_code"], 23)
             self.assertIn("intentional fixture failure", row["stderr"])
+
+    def test_pytest_cli_fallback_is_used_when_module_is_unavailable(self):
+        bin_dir = self.scratch / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "sitecustomize.py").write_text(
+            "import sys\nsys.modules['pytest'] = None\n", encoding="utf-8",
+        )
+        cargo = bin_dir / "cargo"
+        cargo.write_text('#!/bin/sh\necho "cargo test stub"\n', encoding="utf-8")
+        cargo.chmod(0o755)
+        pytest = bin_dir / "pytest"
+        pytest.write_text('#!/bin/sh\n[ "$1" != --version ] || { echo "pytest CLI fixture"; exit 0; }\n'
+                          '[ "$1" = -q ] && [ -f test_fixture.py ]\n', encoding="utf-8")
+        pytest.chmod(0o755)
+        self.env.update(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}", PYTHONPATH=str(bin_dir))
+
+        preflight = subprocess.run(
+            ["bash", BENCH.parent.parent / "scripts/check_env.sh", "--workdir", self.workdir,
+             "--store", self.workdir], env=self.env, text=True, capture_output=True, timeout=40,
+        )
+        self.assertEqual(preflight.returncode, 0, preflight.stderr)
+        self.assertIn('pytest = "pytest CLI fixture"', preflight.stdout)
+        result = self.invoke("--toolchain")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        pytest_rows = [row for row in rows if row["benchmark_id"] == "MB-MACRO-PYTEST"]
+        self.assertEqual([row["status"] for row in pytest_rows], ["ok", "ok"])
+
+    def test_sequential_timing_covers_only_the_write_and_read(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        for row in rows:
+            if row["benchmark_id"] == "MB-SEQ-IO":
+                self.assertEqual(row["elapsed_ns"], row["write_ns"] + row["read_ns"])

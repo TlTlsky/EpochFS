@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Emit an M1 environment manifest. Full mode adds formal preflight gates.
 set -euo pipefail
-exec python3 - "$@" <<'PY'
+exec "${EPOCHFS_PREFLIGHT_PYTHON:-python3}" -B - "${BASH_SOURCE[0]}" "$@" <<'PY'
 import argparse
 import json
 import math
@@ -13,6 +13,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(sys.argv.pop(1)).resolve().parent))
+from m1_tools import find_pytest, probe_version, pytest_environment
 
 
 MIN_FREE_BYTES = 20 * 1024**3
@@ -57,15 +60,6 @@ def check_directory(label, candidate, report, errors, *, live=False, formal=Fals
         errors.append(f"{label} needs at least 20 GiB free, found {free_bytes} bytes: {path}")
 
 
-def probe_version(command):
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return "unavailable"
-    lines = (result.stdout.strip() or result.stderr.strip()).splitlines()
-    return lines[0] if result.returncode == 0 and lines else "unavailable"
-
-
 def main():
     parser = argparse.ArgumentParser(prog="check_env.sh", description="Verify native ext4 and emit an M1 TOML environment manifest")
     parser.add_argument("--workdir", required=True, type=Path, help="existing backing or bare benchmark directory")
@@ -101,11 +95,9 @@ def main():
             errors.append(f"1-minute load {load1:g} must be below {args.max_load1:g} for full mode")
 
     commands = {"git": ["git", "--version"], "rustc": ["rustc", "--version"],
-                "cargo": ["cargo", "--version"], "pytest": [sys.executable, "-m", "pytest", "--version"],
-                "fusermount3": ["fusermount3", "--version"]}
+                "cargo": ["cargo", "--version"], "fusermount3": ["fusermount3", "--version"]}
     report.update({tool: probe_version(command) for tool, command in commands.items()})
-    if report["pytest"] == "unavailable":
-        report["pytest"] = probe_version(["pytest", "--version"])
+    _, report["pytest"] = find_pytest(pytest_environment())
     report["python"] = platform.python_version()
     report["sqlite"] = sqlite3.sqlite_version
     # The pure-Rust FUSE backend uses fusermount3 without linking libfuse3.
@@ -124,7 +116,7 @@ def main():
     report["cap_perfmon"] = bool(int(caps, 16) & (1 << 38))
     report["cgroup_v2"] = Path("/sys/fs/cgroup/cgroup.controllers").is_file()
 
-    required = commands if formal else ("git",)
+    required = (*commands, "pytest") if formal else ("git",)
     for tool in required:
         if report[tool] == "unavailable":
             errors.append(f"missing {tool} for {args.mode} mode")

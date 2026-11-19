@@ -13,6 +13,10 @@ import sys
 import tempfile
 import time
 
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from m1_tools import find_pytest, pytest_environment
+
 
 def seq_io(root, payload):
     path = root / "sequential.bin"
@@ -27,7 +31,7 @@ def seq_io(root, payload):
     read_ns = time.monotonic_ns() - start
     if observed != payload:
         raise ValueError("sequential payload did not round-trip")
-    return {"write_ns": write_ns, "read_ns": read_ns, "bytes_written": len(payload),
+    return {"elapsed_ns": write_ns + read_ns, "write_ns": write_ns, "read_ns": read_ns, "bytes_written": len(payload),
             "cache_condition": "warm_read_after_write", "payload_sha256": hashlib.sha256(payload).hexdigest()}
 
 
@@ -90,12 +94,15 @@ def cargo_workflow(root):
     env = {key: value for key, value in os.environ.items() if not key.startswith("CARGO_")}
     env.update(CARGO_HOME=str(folder / "cargo-home"), CARGO_TARGET_DIR=str(folder / "target"),
                RUSTUP_AUTO_INSTALL="0")
+    start = time.monotonic_ns()
     run_command(["cargo", "check", "--offline", "--locked"], folder, env, timeout=120)
     run_command(["cargo", "test", "--offline", "--locked"], folder, env, timeout=120)
-    return {"scenario": "offline_locked_check_test"}
+    return {"elapsed_ns": time.monotonic_ns() - start, "scenario": "offline_locked_check_test"}
 
 
-def pytest_workflow(root):
+def pytest_workflow(root, command, env):
+    if command is None:
+        raise ValueError("pytest is unavailable as a Python module and as a command")
     folder = root / "pytest"
     folder.mkdir()
     (folder / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
@@ -106,11 +113,10 @@ def pytest_workflow(root):
         "    assert fixture.read_text(encoding='utf-8') == 'baseline'\n",
         encoding="utf-8",
     )
-    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
-    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-    run_command([sys.executable, "-m", "pytest", "-q", "-c", "pytest.ini", "--confcutdir=.",
+    start = time.monotonic_ns()
+    run_command([*command, "-q", "-c", "pytest.ini", "--confcutdir=.",
                  "--basetemp", str(folder / "tmp"), "test_fixture.py"], folder, env, timeout=120)
-    return {"scenario": "pytest_file_round_trip"}
+    return {"elapsed_ns": time.monotonic_ns() - start, "scenario": "pytest_file_round_trip"}
 
 
 def main():
@@ -126,8 +132,8 @@ def main():
         parser.error("--repeats, --seq-mib and --files must be positive")
 
     workdir = args.workdir.resolve(strict=True)
-    preflight = Path(__file__).resolve().parents[1] / "scripts/check_env.sh"
-    subprocess.run(["bash", preflight, "--workdir", workdir, "--store", workdir],
+    subprocess.run(["bash", SCRIPTS / "check_env.sh", "--workdir", workdir, "--store", workdir],
+                   env={**os.environ, "EPOCHFS_PREFLIGHT_PYTHON": sys.executable},
                    stdout=subprocess.DEVNULL, check=True, timeout=60)
     payload = random.Random(args.seed).randbytes(args.seq_mib * 1024 * 1024)
     workloads = (
@@ -136,7 +142,10 @@ def main():
         ("MB-MACRO-GIT", git_workflow),
     )
     if args.toolchain:
-        workloads += (("MB-MACRO-CARGO", cargo_workflow), ("MB-MACRO-PYTEST", pytest_workflow))
+        pytest_env = pytest_environment()
+        pytest_command, _ = find_pytest(pytest_env)
+        workloads += (("MB-MACRO-CARGO", cargo_workflow),
+                      ("MB-MACRO-PYTEST", lambda root: pytest_workflow(root, pytest_command, pytest_env)))
     failed = False
     for trial in range(args.repeats + 1):
         with tempfile.TemporaryDirectory(prefix="epochfs-bare-", dir=workdir) as folder:

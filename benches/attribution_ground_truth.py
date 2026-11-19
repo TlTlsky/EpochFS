@@ -2,7 +2,7 @@
 """Generate independent M1 events or score normalized audit JSONL against them."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
@@ -88,7 +88,7 @@ def ratio(numerator, denominator):
     return numerator / denominator if denominator else None
 
 
-def score(truth, audit, tolerance_ns):
+def score(truth, audit, tolerance_ns, declared_principals=()):
     op_ids = [row["op_id"] for row in truth]
     if not op_ids or len(set(op_ids)) != len(op_ids):
         return {"status": "invalid_truth_ids", "truth": len(truth), "audit": len(audit)}
@@ -100,7 +100,7 @@ def score(truth, audit, tolerance_ns):
     for index, event in enumerate(audit):
         by_object[object_key(event)].append((index, event))
     pairs = {}
-    reverse = {}
+    reverse = defaultdict(list)
     ambiguous = []
     for item in truth:
         digest = item.get("expected_blob_hash")
@@ -110,11 +110,11 @@ def score(truth, audit, tolerance_ns):
         if len(matches) > 1:
             ambiguous.append({"op_id": item["op_id"], "audit_indices": matches})
         elif matches:
-            index = matches[0]
-            if index in reverse:
-                ambiguous.append({"op_ids": [reverse[index], item["op_id"]], "audit_indices": matches})
-            pairs[item["op_id"]] = index
-            reverse[index] = item["op_id"]
+            pairs[item["op_id"]] = matches[0]
+        for index in matches:
+            reverse[index].append(item["op_id"])
+    ambiguous.extend({"op_ids": contenders, "audit_indices": [index]}
+                     for index, contenders in reverse.items() if len(contenders) > 1)
     if ambiguous:
         return {"status": "ambiguous", "truth": len(truth), "audit": len(audit), "conflicts": ambiguous}
 
@@ -138,19 +138,35 @@ def score(truth, audit, tolerance_ns):
             counts["wrong"] += 1
     classified.extend((None, event["principal_id"]) for i, event in enumerate(audit) if i not in reverse)
 
+    expected_counts = Counter(row["expected_principal"] for row in truth)
+    actual_counts = Counter(actual for _, actual in classified if actual and actual != "UNKNOWN_SESSION")
+    correct_counts = Counter(expected for expected, actual in classified if expected == actual and expected is not None)
+    roster = set(declared_principals) | expected_counts.keys()
+    observed = actual_counts.keys()
     per_principal = {}
-    for principal in sorted({row["expected_principal"] for row in truth}):
-        negatives = [actual for expected, actual in classified if expected != principal]
-        fp = negatives.count(principal)
-        per_principal[principal] = {"fp": fp, "tn": len(negatives) - fp, "fpr": ratio(fp, len(negatives))}
+    for principal in sorted(roster | observed):
+        tp = correct_counts[principal]
+        positives = expected_counts[principal]
+        negatives = len(classified) - positives
+        fp = actual_counts[principal] - tp
+        per_principal[principal] = {"tp": tp, "fn": positives - tp, "fp": fp, "tn": negatives - fp,
+                                    "fpr": ratio(fp, negatives)}
     valid_fprs = [row["fpr"] for row in per_principal.values() if row["fpr"] is not None]
+    total_fp = sum(row["fp"] for row in per_principal.values())
+    total_negatives = sum(row["fp"] + row["tn"] for row in per_principal.values())
+    precision = ratio(counts["correct"], counts["correct"] + total_fp)
     denominator = len(truth) + counts["extra"]
     return {"status": "ok", "counts": counts, "pairs": pairs, "per_principal": per_principal,
+            "unexpected_principals": sorted(observed - roster),
             "accuracy": ratio(counts["correct"], denominator),
             "joint_accuracy": ratio(counts["joint_correct"], denominator),
+            "recall_global": ratio(counts["correct"], len(truth)),
             "fnr": ratio(counts["missing"] + counts["unknown"] + counts["wrong"], len(truth)),
             "unknown_rate": ratio(counts["unknown"], len(truth)),
-            "macro_fpr": ratio(sum(valid_fprs), len(valid_fprs))}
+            "macro_fpr": ratio(sum(valid_fprs), len(valid_fprs)),
+            "fpr_micro": ratio(total_fp, total_negatives),
+            "precision_named": precision, "fdr_named": 1 - precision if precision is not None else None,
+            "spurious_rate": ratio(counts["extra"], len(truth))}
 
 
 def main():
@@ -164,6 +180,8 @@ def main():
     compare.add_argument("--truth", required=True, type=Path)
     compare.add_argument("--audit", required=True, type=Path)
     compare.add_argument("--tolerance-ns", type=int, default=0)
+    compare.add_argument("--principal", action="append", default=[],
+                         help="include a named participant even when absent from the truth stream (repeatable)")
     args = parser.parse_args()
     if args.action == "generate":
         if args.rounds < 1:
@@ -171,7 +189,9 @@ def main():
         return generate(args.workdir.resolve(strict=True), args.seed, args.rounds)
     if args.tolerance_ns < 0:
         parser.error("--tolerance-ns must be non-negative")
-    result = score(read_jsonl(args.truth), read_jsonl(args.audit), args.tolerance_ns)
+    if any(not principal or principal == "UNKNOWN_SESSION" for principal in args.principal):
+        parser.error("--principal requires a named participant")
+    result = score(read_jsonl(args.truth), read_jsonl(args.audit), args.tolerance_ns, args.principal)
     print(json.dumps(result, indent=2))
     return 0 if result["status"] == "ok" else 1
 
