@@ -875,11 +875,15 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        // Use FOPEN_DIRECT_IO on write-only handles so concurrent overwrites evict cached
-        // kernel pages (`invalidate_inode_pages2_range`) instead of marking new pages
-        // `PageUptodate` and bypassing `FUSE_READ` (`H-01`) on already-open reader FDs,
-        // while keeping `O_RDONLY`/`O_RDWR` page-cache/mmap (`MAP_SHARED`/`PROT_EXEC`) intact.
-        let open_out_flags = if accmode == libc::O_WRONLY {
+        // Enable FOPEN_DIRECT_IO on all writable handles (`O_WRONLY` and `O_RDWR`):
+        // 1. On `O_RDWR` handles, subsequent `read`/`pread` calls bypass cached `PageUptodate`
+        //    pages (`fuse_direct_read_iter`) and always enter `EpochFuseFs::read()` (`H-01`);
+        // 2. On both `O_WRONLY` and `O_RDWR` handles, `write`/`pwrite` runs `fuse_direct_write_iter`,
+        //    which synchronously calls `invalidate_inode_pages2_range` before returning to userspace
+        //    so separate already-open `O_RDONLY` handles also re-enter `EpochFuseFs::read()`;
+        // 3. Pure `O_RDONLY` handles keep `open_out_flags = 0` so read-only page caching and
+        //    `PROT_READ`/`PROT_EXEC` `mmap` (`git` packfiles, `rustc` `.rmeta`, binaries) remain intact.
+        let open_out_flags = if is_writable {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             0
@@ -1396,7 +1400,8 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        let open_out_flags = if accmode == libc::O_WRONLY {
+        let is_writable = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
+        let open_out_flags = if is_writable {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             0

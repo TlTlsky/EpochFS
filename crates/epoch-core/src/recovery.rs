@@ -1,12 +1,231 @@
 //! Workspace layout bootstrap and startup crash recovery (`zone_a`).
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::types::{EpochError, EpochResult};
 use crate::wal_store::WalStore;
+
+const MAX_SYMLINK_HOPS: usize = 40;
+const DEFAULT_EPOCH_DIR_NAME: &str = ".epoch";
+
+/// Result of resolving a candidate filesystem path without creating or mutating any files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPathInfo {
+    /// Symlink-expanded absolute path (preserving normalized non-existent trailing segments).
+    pub effective_path: PathBuf,
+    /// Canonical paths of symbolic links traversed during resolution.
+    pub visited_symlinks: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+enum PathStep {
+    Root,
+    Cur,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_path_steps_front(path: &Path, queue: &mut VecDeque<PathStep>) {
+    let steps: Vec<PathStep> = path
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Prefix(_) => None,
+            Component::RootDir => Some(PathStep::Root),
+            Component::CurDir => Some(PathStep::Cur),
+            Component::ParentDir => Some(PathStep::Parent),
+            Component::Normal(os) => Some(PathStep::Normal(os.to_os_string())),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
+/// Resolves `raw_path` into its canonical effective path (expanding all existing symlinks and
+/// normalizing `.` / `..` as well as non-existent trailing segments) WITHOUT touching disk.
+pub fn resolve_effective_path_no_touch(raw_path: &Path) -> EpochResult<ResolvedPathInfo> {
+    if raw_path.as_os_str().is_empty() {
+        return Err(EpochError::InvalidArgument(
+            "path must not be empty".to_string(),
+        ));
+    }
+
+    let mut current = if raw_path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()?.canonicalize()?
+    };
+
+    let mut queue = VecDeque::new();
+    push_path_steps_front(raw_path, &mut queue);
+
+    let mut visited_symlinks = Vec::new();
+    let mut missing_tail_depth: usize = 0;
+    let mut symlink_hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Root => {
+                current = PathBuf::from("/");
+                missing_tail_depth = 0;
+            }
+            PathStep::Cur => {
+                if missing_tail_depth == 0 && !fs::metadata(&current)?.is_dir() {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "path component is not a directory: {}",
+                        current.display()
+                    )));
+                }
+            }
+            PathStep::Parent => {
+                if missing_tail_depth > 0 {
+                    current.pop();
+                    missing_tail_depth -= 1;
+                } else {
+                    if !fs::metadata(&current)?.is_dir() {
+                        return Err(EpochError::InvalidArgument(format!(
+                            "path component is not a directory: {}",
+                            current.display()
+                        )));
+                    }
+                    current.pop();
+                }
+            }
+            PathStep::Normal(name) => {
+                if missing_tail_depth > 0 {
+                    current.push(&name);
+                    missing_tail_depth += 1;
+                    continue;
+                }
+
+                if !fs::metadata(&current)?.is_dir() {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "parent path component is not a directory: {}",
+                        current.display()
+                    )));
+                }
+
+                let next = current.join(&name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_SYMLINK_HOPS {
+                            return Err(EpochError::InvalidArgument(format!(
+                                "too many symbolic link levels while resolving '{}'",
+                                raw_path.display()
+                            )));
+                        }
+                        visited_symlinks.push(next.clone());
+                        let target = fs::read_link(&next)?;
+                        push_path_steps_front(&target, &mut queue);
+                    }
+                    Ok(meta) => {
+                        if !meta.is_dir() {
+                            return Err(EpochError::InvalidArgument(format!(
+                                "store path is not a directory: {}",
+                                next.display()
+                            )));
+                        }
+                        current = next;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        current = next;
+                        missing_tail_depth = 1;
+                    }
+                    Err(err) => return Err(EpochError::Io(err)),
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedPathInfo {
+        effective_path: current,
+        visited_symlinks,
+    })
+}
+
+/// Validates the effective `--store` directory (or default `<workspace>/.epoch`) against
+/// `canon_workspace` and optional `canon_mountpoint` WITHOUT creating directories, databases,
+/// or running staging cleanup.
+///
+/// Rejects:
+/// 1. Any store equal to or containing `canon_workspace`;
+/// 2. Any store inside `canon_workspace` (directly or via symlink) other than `<canon_workspace>/.epoch`,
+///    or traversing any visible non-`.epoch` symlink inside `canon_workspace`;
+/// 3. Any store equal to, inside, or containing `canon_mountpoint` (or traversing a symlink inside it).
+pub fn validate_store_against_workspace_and_mount(
+    canon_workspace: &Path,
+    canon_mountpoint: Option<&Path>,
+    store_dir: Option<&Path>,
+) -> EpochResult<PathBuf> {
+    let default_hidden_epoch = canon_workspace.join(DEFAULT_EPOCH_DIR_NAME);
+    let candidate_raw = store_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_hidden_epoch.clone());
+
+    let resolved = resolve_effective_path_no_touch(&candidate_raw)?;
+    let effective_store = resolved.effective_path;
+
+    if effective_store == canon_workspace {
+        return Err(EpochError::InvalidArgument(format!(
+            "--store directory '{}' must not equal workspace backing root '{}'",
+            effective_store.display(),
+            canon_workspace.display()
+        )));
+    }
+    if canon_workspace.starts_with(&effective_store) {
+        return Err(EpochError::InvalidArgument(format!(
+            "--store directory '{}' must not contain workspace backing root '{}'",
+            effective_store.display(),
+            canon_workspace.display()
+        )));
+    }
+    if effective_store.starts_with(canon_workspace) && effective_store != default_hidden_epoch {
+        return Err(EpochError::InvalidArgument(format!(
+            "--store directory '{}' resides inside workspace backing root '{}' and would appear in the mounted view; use default '.epoch' or an external disjoint directory",
+            effective_store.display(),
+            canon_workspace.display()
+        )));
+    }
+    for sym in &resolved.visited_symlinks {
+        if sym.starts_with(canon_workspace) && sym != &default_hidden_epoch {
+            return Err(EpochError::InvalidArgument(format!(
+                "--store path traverses visible workspace symlink '{}' inside backing root '{}'",
+                sym.display(),
+                canon_workspace.display()
+            )));
+        }
+    }
+
+    if let Some(mnt) = canon_mountpoint {
+        if effective_store == mnt
+            || effective_store.starts_with(mnt)
+            || mnt.starts_with(&effective_store)
+        {
+            return Err(EpochError::InvalidArgument(format!(
+                "--store directory '{}' and mountpoint '{}' must be disjoint",
+                effective_store.display(),
+                mnt.display()
+            )));
+        }
+        for sym in &resolved.visited_symlinks {
+            if sym == mnt || sym.starts_with(mnt) {
+                return Err(EpochError::InvalidArgument(format!(
+                    "--store path traverses mountpoint '{}' and must be disjoint",
+                    mnt.display()
+                )));
+            }
+        }
+    }
+
+    Ok(effective_store)
+}
 
 /// Canonical directory and database layout for a workspace's metadata & CAS store
 /// (either `<workspace_root>/.epoch/` by default or an explicit out-of-band `--store <dir>`).
@@ -60,26 +279,14 @@ impl WorkspaceLayout {
         workspace_root: impl AsRef<Path>,
         store_dir: Option<&Path>,
     ) -> EpochResult<Self> {
-        let workspace_root = workspace_root.as_ref();
-        let resolved_store = match store_dir {
-            Some(explicit) => {
-                if explicit.exists() && !explicit.is_dir() {
-                    return Err(EpochError::InvalidArgument(format!(
-                        "store path is not a directory: {}",
-                        explicit.display()
-                    )));
-                }
-                fs::create_dir_all(explicit)?;
-                explicit.canonicalize()?
-            }
-            None => {
-                let default_dir = workspace_root.join(".epoch");
-                fs::create_dir_all(&default_dir)?;
-                default_dir.canonicalize().unwrap_or(default_dir)
-            }
-        };
+        let canon_workspace = workspace_root.as_ref().canonicalize()?;
+        let effective_store =
+            validate_store_against_workspace_and_mount(&canon_workspace, None, store_dir)?;
 
-        let layout = Self::from_store_dir(workspace_root, resolved_store);
+        fs::create_dir_all(&effective_store)?;
+        let resolved_store = effective_store.canonicalize().unwrap_or(effective_store);
+
+        let layout = Self::from_store_dir(&canon_workspace, resolved_store);
         fs::create_dir_all(&layout.cas_blobs_dir)?;
         fs::create_dir_all(&layout.cas_staging_dir)?;
         let _store = WalStore::open(&layout.meta_db_path)?;
@@ -198,5 +405,63 @@ mod tests {
             layout.audit_log_path(),
             layout.epoch_dir.join("m1_vfs_audit.jsonl")
         );
+    }
+
+    #[test]
+    fn resolve_and_validate_store_rejects_overlaps_and_symlinks_without_side_effects() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("create tempdir");
+        let backing = dir.path().join("backing");
+        let store_wrapping_mnt = dir.path().join("store_root");
+        let mnt_inside_store = store_wrapping_mnt.join("mnt");
+        fs::create_dir_all(&backing).unwrap();
+        fs::create_dir_all(&mnt_inside_store).unwrap();
+
+        // Pre-seed a staging file inside `store_wrapping_mnt/cas/staging/` before validation.
+        let staging_dir = store_wrapping_mnt.join("cas/staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let sentinel = staging_dir.join("preserve_me.part");
+        fs::write(&sentinel, b"must-survive-rejected-mount").unwrap();
+
+        let canon_backing = backing.canonicalize().unwrap();
+        let canon_mnt = mnt_inside_store.canonicalize().unwrap();
+
+        // 1. Store containing mountpoint -> rejected with zero side effects.
+        let err = validate_store_against_workspace_and_mount(
+            &canon_backing,
+            Some(&canon_mnt),
+            Some(&store_wrapping_mnt),
+        )
+        .expect_err("store containing mountpoint must fail");
+        assert!(err.to_string().contains("must be disjoint"));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"must-survive-rejected-mount");
+        assert!(!store_wrapping_mnt.join("meta.sqlite").exists());
+
+        // 2. Non-existent nested leaf via symlink into mountpoint -> rejected without mkdir.
+        let link_to_mnt = dir.path().join("sym_mnt");
+        symlink(&mnt_inside_store, &link_to_mnt).unwrap();
+        let missing_leaf_in_mnt = link_to_mnt.join("nested_a/nested_b");
+        assert!(validate_store_against_workspace_and_mount(
+            &canon_backing,
+            Some(&canon_mnt),
+            Some(&missing_leaf_in_mnt),
+        )
+        .is_err());
+        assert!(!mnt_inside_store.join("nested_a").exists());
+
+        // 3. Direct custom store inside backing (`<backing>/state`) -> rejected without creating dir/db.
+        let in_backing_store = backing.join("state");
+        assert!(WorkspaceLayout::init_with_store(&backing, Some(&in_backing_store)).is_err());
+        assert!(!in_backing_store.exists());
+
+        // 4. External symlink pointing to `<backing>/state/sub` -> rejected without creating dir/db.
+        let sym_into_backing = dir.path().join("sym_into_backing");
+        symlink(backing.join("state"), &sym_into_backing).unwrap();
+        assert!(
+            WorkspaceLayout::init_with_store(&backing, Some(&sym_into_backing.join("sub")))
+                .is_err()
+        );
+        assert!(!backing.join("state").exists());
     }
 }

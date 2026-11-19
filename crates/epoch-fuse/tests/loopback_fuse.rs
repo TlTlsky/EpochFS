@@ -578,3 +578,269 @@ fn h01_partial_reads_n1_overwrite_dirty_burst_and_unverified_fallback() {
     assert!(!backing.join(".epoch").exists());
     assert!(store_dir.join("m1_vfs_audit.jsonl").is_file());
 }
+
+#[test]
+fn h01_o_rdwr_inplace_overwrite_records_readset_and_audit_on_same_and_readonly_handles() {
+    use std::os::unix::fs::FileExt;
+
+    use epoch_core::traits::{NoopKnowledgeInvalidator, ReadSetRecorder};
+    use epoch_core::types::{
+        CasCompression, CasObjectMeta, ChangedFileChange, EntryKind, EpochKind, EpochTreeEntry,
+    };
+    use epoch_core::wal_store::WalStore;
+    use epoch_fuse::handle::hash_read_bytes;
+    use epoch_fuse::VfsAuditRecord;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backing = tmp.path().join("backing");
+    let mnt = tmp.path().join("mnt");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mnt).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    // Seed two 16 KiB files (`same_rdwr.bin` and `cross_rdwr.bin`) committed at E#1.
+    let page_off: usize = 4096;
+    let page_len: usize = 4096;
+    let file_len: usize = 16 * 1024;
+
+    let a1_bytes: Vec<u8> = (0..file_len).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let a2_bytes: Vec<u8> = (0..file_len).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+    let a1_hash = hash_read_bytes(&a1_bytes);
+    let a2_hash = hash_read_bytes(&a2_bytes);
+
+    std::fs::write(backing.join("same_rdwr.bin"), &a1_bytes).unwrap();
+    std::fs::write(backing.join("cross_rdwr.bin"), &a2_bytes).unwrap();
+
+    let wal = Arc::new(WalStore::open(store_dir.join("meta.sqlite")).expect("open WalStore"));
+    for (h, raw_len) in [(&a1_hash, file_len), (&a2_hash, file_len)] {
+        wal.upsert_cas_object(&CasObjectMeta {
+            blob_hash: h.clone(),
+            raw_size: raw_len as u64,
+            stored_size: raw_len as u64,
+            compression: CasCompression::None,
+            created_at_ms: 100,
+            ref_count: 1,
+        })
+        .unwrap();
+    }
+    wal.commit_epoch_with_invalidation(
+        EpochKind::ManualCheckpoint,
+        "seed E#1 for O_RDWR N1 regression",
+        "user:tester",
+        &[
+            EpochTreeEntry {
+                epoch_id: 1,
+                rel_path: "same_rdwr.bin".into(),
+                entry_kind: EntryKind::File,
+                mode: 0o100644,
+                size: file_len as u64,
+                mtime_ns: 1000,
+                blob_hash: Some(a1_hash.clone()),
+                symlink_target: None,
+                is_sensitive: false,
+            },
+            EpochTreeEntry {
+                epoch_id: 1,
+                rel_path: "cross_rdwr.bin".into(),
+                entry_kind: EntryKind::File,
+                mode: 0o100644,
+                size: file_len as u64,
+                mtime_ns: 1000,
+                blob_hash: Some(a2_hash.clone()),
+                symlink_target: None,
+                is_sensitive: false,
+            },
+        ],
+        &[
+            ChangedFileChange {
+                rel_path: "same_rdwr.bin".into(),
+                old_blob_hash: None,
+                new_blob_hash: Some(a1_hash.clone()),
+                entry_kind: EntryKind::File,
+                is_sensitive: false,
+            },
+            ChangedFileChange {
+                rel_path: "cross_rdwr.bin".into(),
+                old_blob_hash: None,
+                new_blob_hash: Some(a2_hash.clone()),
+                entry_kind: EntryKind::File,
+                is_sensitive: false,
+            },
+        ],
+        &NoopKnowledgeInvalidator,
+    )
+    .expect("commit E#1");
+
+    let recorder: Arc<dyn ReadSetRecorder> = Arc::clone(&wal) as Arc<dyn ReadSetRecorder>;
+    let fs = EpochFuseFs::new_with_store_dir(&backing, &store_dir)
+        .expect("init EpochFuseFs")
+        .with_wal_store(Arc::clone(&wal))
+        .with_readset_recorder(recorder);
+
+    let cfg = LoopbackMountConfig {
+        workspace: backing,
+        mountpoint: mnt.clone(),
+        allow_non_empty: false,
+        ready_file: None,
+    };
+    let session = spawn_loopback_mount(&cfg, fs).expect("spawn mount");
+
+    let count_audit_reads = |rel: &str| -> usize {
+        let raw = std::fs::read_to_string(store_dir.join("m1_vfs_audit.jsonl")).unwrap_or_default();
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<VfsAuditRecord>(l).unwrap())
+            .filter(|r| r.op == "read" && r.rel_path == rel)
+            .count()
+    };
+
+    // =========================================================================
+    // Scenario 1: Same `O_RDWR` handle (`pread` A @ 4 KiB -> `pwrite` B @ 4 KiB + `fsync` -> `pread` B @ 4 KiB)
+    // =========================================================================
+    let rdwr_same = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mnt.join("same_rdwr.bin"))
+        .expect("open O_RDWR handle");
+
+    let mut page_buf = vec![0u8; page_len];
+    assert_eq!(
+        rdwr_same.read_at(&mut page_buf, page_off as u64).unwrap(),
+        page_len
+    );
+    assert_eq!(&page_buf[..], &a1_bytes[page_off..page_off + page_len]);
+
+    let same_reads_before = count_audit_reads("same_rdwr.bin");
+    assert_eq!(
+        same_reads_before, 1,
+        "initial O_RDWR pread must record 1 FUSE read"
+    );
+
+    let patch_b1 = vec![0xB1u8; page_len];
+    let mut b1_whole = a1_bytes.clone();
+    b1_whole[page_off..page_off + page_len].copy_from_slice(&patch_b1);
+    let b1_whole_hash = hash_read_bytes(&b1_whole);
+
+    assert_eq!(
+        rdwr_same.write_at(&patch_b1, page_off as u64).unwrap(),
+        page_len
+    );
+    rdwr_same.sync_all().unwrap();
+
+    let mut page_after_b1 = vec![0u8; page_len];
+    assert_eq!(
+        rdwr_same
+            .read_at(&mut page_after_b1, page_off as u64)
+            .unwrap(),
+        page_len
+    );
+    assert_eq!(&page_after_b1[..], &patch_b1[..]);
+    drop(rdwr_same);
+
+    let same_reads_after = count_audit_reads("same_rdwr.bin");
+    assert_eq!(
+        same_reads_after, 2,
+        "O_RDWR same-handle pread after overwrite+fsync must advance FUSE read audit count 1 -> 2"
+    );
+
+    // =========================================================================
+    // Scenario 2: Separate already-open `O_RDONLY` handle + `O_RDWR` in-place writer
+    // =========================================================================
+    let ro_reader = File::open(mnt.join("cross_rdwr.bin")).expect("open O_RDONLY reader");
+    let rdwr_writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mnt.join("cross_rdwr.bin"))
+        .expect("open O_RDWR writer");
+
+    let mut ro_page_before = vec![0u8; page_len];
+    assert_eq!(
+        ro_reader
+            .read_at(&mut ro_page_before, page_off as u64)
+            .unwrap(),
+        page_len
+    );
+    assert_eq!(
+        &ro_page_before[..],
+        &a2_bytes[page_off..page_off + page_len]
+    );
+
+    let cross_reads_before = count_audit_reads("cross_rdwr.bin");
+    assert!(
+        cross_reads_before >= 1,
+        "initial O_RDONLY pread must record at least 1 FUSE read"
+    );
+
+    let patch_b2 = vec![0xB2u8; page_len];
+    let mut b2_whole = a2_bytes.clone();
+    b2_whole[page_off..page_off + page_len].copy_from_slice(&patch_b2);
+    let b2_whole_hash = hash_read_bytes(&b2_whole);
+
+    assert_eq!(
+        rdwr_writer.write_at(&patch_b2, page_off as u64).unwrap(),
+        page_len
+    );
+    rdwr_writer.sync_all().unwrap();
+
+    let mut ro_page_after = vec![0u8; page_len];
+    assert_eq!(
+        ro_reader
+            .read_at(&mut ro_page_after, page_off as u64)
+            .unwrap(),
+        page_len
+    );
+    assert_eq!(&ro_page_after[..], &patch_b2[..]);
+    drop(ro_reader);
+    drop(rdwr_writer);
+
+    let cross_reads_after = count_audit_reads("cross_rdwr.bin");
+    assert!(
+        cross_reads_after > cross_reads_before,
+        "O_RDONLY pread after O_RDWR overwrite+fsync must trigger a new FUSE read ({cross_reads_before} -> {cross_reads_after})"
+    );
+
+    // Verify ReadSet entries in WalStore for both scenarios!
+    let audit_raw = std::fs::read_to_string(store_dir.join("m1_vfs_audit.jsonl")).unwrap();
+    let sample_rec: VfsAuditRecord =
+        serde_json::from_str(audit_raw.lines().next().unwrap()).unwrap();
+    let all_entries = wal
+        .list_read_set_entries_for_session(&sample_rec.session_id)
+        .unwrap();
+
+    let same_entries: Vec<_> = all_entries
+        .iter()
+        .filter(|e| e.rel_path == "same_rdwr.bin")
+        .collect();
+    assert_eq!(same_entries.len(), 2);
+    assert_eq!(same_entries[0].blob_hash.as_ref(), Some(&a1_hash));
+    assert!(same_entries[0].hash_verified);
+    assert_eq!(same_entries[0].read_at_epoch, Some(1));
+    assert_eq!(same_entries[1].blob_hash.as_ref(), Some(&b1_whole_hash));
+    assert!(same_entries[1].hash_verified);
+    assert_eq!(
+        same_entries[1].read_at_epoch, None,
+        "unsealed O_RDWR overwrite on same handle must record read_at_epoch = None"
+    );
+
+    let cross_entries: Vec<_> = all_entries
+        .iter()
+        .filter(|e| e.rel_path == "cross_rdwr.bin")
+        .collect();
+    assert!(cross_entries.len() >= 2);
+    assert_eq!(
+        cross_entries.first().unwrap().blob_hash.as_ref(),
+        Some(&a2_hash)
+    );
+    assert_eq!(cross_entries.first().unwrap().read_at_epoch, Some(1));
+    let latest_cross = cross_entries.last().unwrap();
+    assert_eq!(latest_cross.blob_hash.as_ref(), Some(&b2_whole_hash));
+    assert!(latest_cross.hash_verified);
+    assert_eq!(
+        latest_cross.read_at_epoch, None,
+        "unsealed O_RDWR overwrite observed via open O_RDONLY handle must record read_at_epoch = None"
+    );
+
+    drop(session);
+    assert!(!is_mountpoint_in_proc_mounts(&mnt));
+}

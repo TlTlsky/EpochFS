@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use epoch_core::recovery::{reconcile_workspace, RecoveryReport, WorkspaceLayout};
+use epoch_core::recovery::{
+    reconcile_workspace, validate_store_against_workspace_and_mount, RecoveryReport,
+    WorkspaceLayout,
+};
 use epoch_core::traits::EpochStorageEngine;
 use epoch_core::wal_store::WalStore;
 use epoch_fuse::{BackgroundSession, EpochFuseFs, LoopbackMountConfig};
@@ -126,19 +129,11 @@ pub(crate) fn start_mounted_session(
         allow_non_empty: args.allow_non_empty,
         ready_file: args.ready_file.clone(),
     };
+    epoch_fuse::ensure_fuse_available()?;
     epoch_fuse::validate_mount_config(&cfg)?;
+    validate_store_against_workspace_and_mount(&canon_workspace, Some(&canon_mountpoint), store)?;
 
     let (layout, wal, recovery) = init_mount_store(&canon_workspace, store)?;
-    if layout.epoch_dir == canon_mountpoint
-        || layout.epoch_dir.starts_with(&canon_mountpoint)
-        || canon_mountpoint.starts_with(&layout.epoch_dir)
-    {
-        bail!(
-            "--store directory '{}' and mountpoint '{}' must be disjoint",
-            layout.epoch_dir.display(),
-            canon_mountpoint.display()
-        );
-    }
 
     let mount_gen = wal
         .current_mount_gen()
@@ -313,5 +308,142 @@ mod tests {
                 .any(|r| r.op == "write" && r.rel_path == "hello_store.txt"),
             "expected write audit record in <store>/m1_vfs_audit.jsonl, got: {records:?}"
         );
+    }
+
+    #[test]
+    fn rejected_mount_preserves_existing_staging_files_and_never_creates_db() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let backing = dir.path().join("backing");
+        let store = dir.path().join("store_parent");
+        let mnt_inside_store = store.join("empty_mnt");
+        std::fs::create_dir_all(&backing).unwrap();
+        std::fs::create_dir_all(&mnt_inside_store).unwrap();
+
+        // Pre-populate `<store>/cas/staging/keep.part` exactly as in PR #3 review reproduction.
+        let staging = store.join("cas/staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let staging_file = staging.join("keep.part");
+        std::fs::write(&staging_file, b"do-not-delete-on-rejected-mount").unwrap();
+
+        let args = MountArgs {
+            workspace: backing.clone(),
+            mountpoint: mnt_inside_store.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+
+        let err = match start_mounted_session(&args, Some(&store)) {
+            Ok(_) => panic!("mount must fail when --store contains mountpoint"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("must be disjoint"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&staging_file).unwrap(),
+            b"do-not-delete-on-rejected-mount",
+            "rejected mount must not delete pre-existing staging files"
+        );
+        assert!(
+            !store.join("meta.sqlite").exists(),
+            "rejected mount must not create meta.sqlite"
+        );
+
+        // Also test symlinked + non-existent leaf path inside mountpoint.
+        let ext_mnt = dir.path().join("standalone_mnt");
+        std::fs::create_dir_all(&ext_mnt).unwrap();
+        let sym_to_mnt = dir.path().join("mnt_alias");
+        symlink(&ext_mnt, &sym_to_mnt).unwrap();
+        let missing_sub_store = sym_to_mnt.join("new_store/leaf");
+
+        let args2 = MountArgs {
+            workspace: backing,
+            mountpoint: ext_mnt.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+        assert!(start_mounted_session(&args2, Some(&missing_sub_store)).is_err());
+        assert!(
+            !ext_mnt.join("new_store").exists(),
+            "rejected mount must not create directories inside mountpoint"
+        );
+    }
+
+    #[test]
+    fn custom_store_inside_backing_direct_or_symlink_is_rejected_while_default_dot_epoch_stays_hidden(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let backing = dir.path().join("backing");
+        let mnt = dir.path().join("mnt");
+        std::fs::create_dir_all(&backing).unwrap();
+        std::fs::create_dir_all(&mnt).unwrap();
+
+        let base_args = MountArgs {
+            workspace: backing.clone(),
+            mountpoint: mnt.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+
+        // 1. Direct `--store <backing>/state` (both non-existent and pre-existing with sentinel) -> rejected!
+        let direct_in_backing = backing.join("state");
+        assert!(start_mounted_session(&base_args, Some(&direct_in_backing)).is_err());
+        assert!(!direct_in_backing.exists());
+
+        std::fs::create_dir_all(direct_in_backing.join("cas/staging")).unwrap();
+        let sentinel = direct_in_backing.join("cas/staging/user_file.txt");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        assert!(start_mounted_session(&base_args, Some(&direct_in_backing)).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+        assert!(!direct_in_backing.join("meta.sqlite").exists());
+        std::fs::remove_dir_all(&direct_in_backing).unwrap();
+
+        // 2. External symlink `--store <tmp>/sym_state` -> `<backing>/state` -> rejected!
+        let sym_into_backing = dir.path().join("sym_state");
+        symlink(backing.join("state_via_sym"), &sym_into_backing).unwrap();
+        assert!(start_mounted_session(&base_args, Some(&sym_into_backing)).is_err());
+        assert!(!backing.join("state_via_sym").exists());
+
+        // 3. Symlink inside backing `--store <backing>/visible_link` -> `<tmp>/ext_store` -> rejected!
+        let ext_target = dir.path().join("ext_target");
+        std::fs::create_dir_all(&ext_target).unwrap();
+        let visible_link = backing.join("visible_link");
+        symlink(&ext_target, &visible_link).unwrap();
+        assert!(start_mounted_session(&base_args, Some(&visible_link)).is_err());
+        assert!(!ext_target.join("meta.sqlite").exists());
+        std::fs::remove_file(&visible_link).unwrap();
+
+        // 4. Default store (`None` -> `<backing>/.epoch`) succeeds and stays hidden from user mount view!
+        std::fs::write(backing.join("README.md"), b"ok\n").unwrap();
+        let (_ws, _mnt, layout, _wal, _rec, session) =
+            start_mounted_session(&base_args, None).expect("default .epoch mount must succeed");
+        assert_eq!(
+            layout.epoch_dir,
+            backing.canonicalize().unwrap().join(".epoch")
+        );
+        assert!(layout.meta_db_path.is_file());
+
+        let visible_names: Vec<String> = std::fs::read_dir(&mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(visible_names, vec!["README.md".to_string()]);
+        assert!(std::fs::metadata(mnt.join(".epoch")).is_err());
+
+        drop(session);
     }
 }
