@@ -29,7 +29,7 @@ EpochFS 坚持 **工作区挂载点内部零侵入** 原则，不在工作树或
 
 本分册与其余分册的契约交接边界：
 - **与分册一（`docs/01_VFS_AND_ATTRIBUTION.md`）衔接**：接收分册一输出的操作归因上下文（`PrincipalID`、`tool_exec`、`lamport_seq`）与 `.git/*.lock` 事务活动感知信号；由本分册提供 Per-Inode 并发控制锁、写入期快照触发与 `AttributionEvent` 原子入库事务。
-- **与分册三（`docs/03_READSET_KNOWLEDGE_SECURITY.md`）衔接**：每次提交新 `EpochID` 后向读依赖引擎发布变更路径与前/后 `BlobHash` 列表以驱动 `KnowledgeArtifact` 过期判定；遵循敏感文件（`.env`、`*.pem`、私钥等）不写入 `cas/blobs/`、恢复时保留本地现有文件、派生时不复制明文凭据的统一安全规则。
+- **与分册三（`docs/03_READSET_KNOWLEDGE_SECURITY.md`）衔接**：对齐跨模块交接契约 `H-02`，在产生文件实质内容变更的同一个 SQLite WAL 写事务（`BEGIN IMMEDIATE ... COMMIT`）内、执行 `COMMIT` 之前同步调用读依赖失效引擎，传递分支 ID、新 `EpochID`、致变主体及变更路径与前/后 `BlobHash` 列表以完成 `KnowledgeArtifact` 状态更新（事务回滚则知识状态保持不变）；遵循敏感文件（`.env`、`*.pem`、私钥等）不写入 `cas/blobs/`、恢复时保留本地现有文件、派生时不复制明文凭据的统一安全规则。
 - **与分册四（`docs/04_BENCHMARK_AND_DELIVERY_PLAN.md`）衔接**：提供 `[HV-03]`、`[HV-04]` 基准测试采样字段及 `FI-01`~`FI-05` 故障注入验收判定标准。
 
 ---
@@ -226,9 +226,9 @@ CREATE TABLE IF NOT EXISTS conflict_records (
     resolved_status     TEXT NOT NULL DEFAULT 'UNRESOLVED' CHECK (resolved_status IN ('UNRESOLVED', 'RESOLVED'))
 );
 
--- 注：ReadSet 采集表（readset_accesses）与派生知识表（knowledge_artifacts / artifact_dependencies）
--- 由分册三详细定义，并通过外键锚定至本模式的 epochs(epoch_id) 与 blob_objects(blob_hash)，
--- 供 [P1] epoch gc 在计算活跃知识 Pin Set 时跨表联合查询。
+-- 注：ReadSet 采集表（read_set_entries，含可空 read_at_epoch REFERENCES epochs(epoch_id)、可空 blob_hash 与 hash_verified）
+-- 与派生知识表（knowledge_artifacts / knowledge_deps）由分册三详细定义，并通过外键锚定至本模式的 epochs(epoch_id)，
+-- 供 [P1] epoch gc 在计算活跃知识 Pin Set 及 H-02 同事务知识失效传播时跨表联合查询。
 ```
 
 > **Keyframe 周期基线机制**：`tree_entries` 默认仅记录单次 `EpochID` 发生变动的文件条目以保证日常提交开销为 $O(\Delta)$（仅受变更文件数影响）。每隔固定间隔（默认 $K = 64$ 个纪元）或在 `CHECKPOINT` / `FORK_BASE` 节点设置 `is_keyframe = 1`，全量镜像写入该时刻分支活跃树条目。由此，查询任意历史 `EpochID` 完整目录树时，仅需定位最近前驱关键帧并正向叠加最多 $K - 1$ 个增量纪元，时间复杂度受控为 $O(N_{active} + K \cdot \bar{\delta})$（假设单纪元平均变更文件数 $\bar{\delta}$ 有限），避免全历史重放退化。
@@ -247,11 +247,12 @@ CREATE TABLE IF NOT EXISTS conflict_records (
    - 计算目标路径 `target = cas/blobs/<h[0..2]>/<h[2..4]>/<h>`。
    - 若 `target` 已存在且通过元数据长度（及可选校验）验证一致，视为 **去重命中**：直接 `unlink("cas/staging/<tmp_uuid>.part")` 释放暂存空间；
    - 若 `target` 不存在，则先调用 `fchmod` 将暂存文件置为所有者只读（`0400`），随后调用 `rename("cas/staging/<tmp_uuid>.part", target)` 执行原子发布，并立即对 `target` 所在二级子目录句柄（`cas/blobs/<h[0..2]>/<h[2..4]>`，以及初次创建该二级目录时的上级目录）调用 **`fsync(dir_fd)`**，确保目录项指针持久落盘。
-4. **Step 4（SQLite WAL 单事务提交元数据）**：当某次提交批次的全部新增对象均完成 Step 3 后，在 `crates/epoch-core` 唯一写协程内开启 `BEGIN IMMEDIATE` 事务：
+4. **Step 4（SQLite WAL 单事务提交元数据并同步更新知识失效状态，对齐 `H-02`）**：当某次提交批次的全部新增对象均完成 Step 3 后，在 `crates/epoch-core` 唯一写协程内开启 `BEGIN IMMEDIATE` 事务：
    - 对每个关联 `blob_hash` 执行 `INSERT INTO blob_objects ... ON CONFLICT(blob_hash) DO UPDATE SET ref_count = ref_count + 1`（或新版本合并计数）；
    - 插入 `epochs` 新行、`tree_entries` 增量条目，更新 `branch_head_state` 与 `branches.head_epoch_id`，并写入关联 `attribution_events`；
+   - **在执行 `COMMIT` 之前、于当前同一个 `BEGIN IMMEDIATE ... COMMIT` SQLite WAL 写事务内同步调用分册三 `KnowledgeArtifact` 失效状态更新**（传递 `branch_id`、新 `EpochID`、致变主体及存在实质内容变更的 `(rel_path, old_hash, new_hash)` 列表），将受影响且状态为 `VALID` 的知识条目原子标记为 `STALE`（已 `STALE` 条目追加致变路径）；若事务在 `COMMIT` 前因任何异常回滚，纪元记录与 `KnowledgeArtifact` 状态同事务一并回滚，确保知识状态绝不发生脏变或滞后不一致窗口；
    - 执行 `COMMIT`（在 `PRAGMA synchronous = FULL` 下由 SQLite 完成 `meta.sqlite-wal` 帧校验和写入与 `fsync`）。
-5. **Step 5（内存态与下游通知）**：更新内存活跃树缓存、递增工作区状态并通知分册三读依赖失效引擎。
+5. **Step 5（内存态刷新与只读事件发布）**：`COMMIT` 持久化返回后，更新内存活跃树缓存、刷新工作区头部只读视图并发布只读状态变更通知（知识失效状态已随 Step 4 同一事务原子落盘，禁止在 `COMMIT` 后再异步补写 `KnowledgeArtifact` 失效状态）。
 
 #### 逐段异常中断窗口分析（Crash Window Analysis）
 
@@ -260,8 +261,8 @@ CREATE TABLE IF NOT EXISTS conflict_records (
 | **Window W1** | Step 1 写入 `cas/staging/<tmp_uuid>.part` 中途掉电或进程被 `SIGKILL` | 仅在 `cas/staging/` 残留不完整 `.part` 文件；`cas/blobs/` 与 `meta.sqlite` 均未修改 | 启动恢复 Step R2 直接清扫删除全部 `cas/staging/*.part`；已提交历史零引用受影响 |
 | **Window W2** | Step 2 执行 `fdatasync` 期间或之后、Step 3 `rename` 之前崩溃 | 同 W1，完整性未发布至 `cas/blobs/`，SQLite 无记录 | 同 W1，安全删除 `.part` 文件，工作区与历史保持上一完整纪元状态 |
 | **Window W3** | Step 3 完成 `rename` 但 `fsync(dir_fd)` 前崩溃，或目录刷盘完成但 Step 4 SQLite `COMMIT` 前崩溃 | 若目录项丢失则回退等价于 W2（不触发 SQLite 引用）；若目录项已落盘，则 `cas/blobs/` 多出一个只读完整但尚未被任何 `epoch` 引用的 **孤立已发布 Blob** | **关键证明**：由于对象内容与哈希一致且尚未在 `meta.sqlite` 提交引用，**已提交历史记录绝不引用缺失对象**；该孤立 Blob 若后续重新写入相同内容将直接命中去重，或由 `[P1] epoch gc` 标记-清扫安全回收 |
-| **Window W4** | Step 4 SQLite WAL 写入事务帧中途但未落盘完整 `COMMIT` 帧前崩溃 | WAL 尾部存在不完整帧，未通过 SQLite 帧累积校验和 | 启动恢复 Step R1 由 SQLite 自动忽略尾部不完整帧，整个事务原子回滚，回退至上一已提交 `EpochID` |
-| **Window W5** | Step 4 `COMMIT` 已落盘返回，Step 5 内存缓存更新或下游失效通知前崩溃 | 磁盘态与 SQLite WAL 已完全持久一致，仅内存态丢失 | 启动恢复 Step R1 重放 WAL 并重建内存视图，随后扫描最近提交纪元补发依赖失效通知 |
+| **Window W4** | Step 4 SQLite WAL 写入事务帧中途（含同步执行的 `KnowledgeArtifact` 失效更新）但未落盘完整 `COMMIT` 帧前崩溃 | WAL 尾部存在不完整帧，未通过 SQLite 帧累积校验和 | 启动恢复 Step R1 由 SQLite 自动忽略尾部不完整帧，整个事务原子回滚至上一已提交 `EpochID`，关联 `KnowledgeArtifact` 状态原样保持不变（零脏变） |
+| **Window W5** | Step 4 `COMMIT` 已落盘返回，Step 5 内存缓存刷新前崩溃 | 磁盘态、SQLite WAL 及 `KnowledgeArtifact` 失效状态均已完全持久一致，仅内存缓存丢失 | 启动恢复 Step R1 重放 WAL 并直接从持久化表重建内存活跃树与头部只读视图（无需也绝不滞后补发知识失效写库） |
 
 > **不变量成立边界说明**：上述严密顺序保证在“底层 Linux `ext4`（WSL2 虚拟块设备开启写入屏障）遵守 POSIX `fdatasync`/`rename`/`fsync(dir_fd)` 语义，且未发生磁盘硬件静默比特翻转”的前提下，**从结构上杜绝已提交历史引用缺失 CAS 对象**；同时需注意，若宿主机强制禁用磁盘写缓存刷盘或发生物理存储损坏，仍需依赖定期 `epoch audit --verify` 或读取期 BLAKE3 重新核验暴露底层介质异常。
 
@@ -275,9 +276,9 @@ flowchart TD
         W2 --> W3{"对象是否已在 cas/blobs 存在"}
         W3 -->|"是 去重命中"| W4A["删除暂存 .part 并复用已有只读对象"]
         W3 -->|"否 新增对象"| W4B["步骤三 原子 rename 至 cas/blobs 并执行父目录 fsync"]
-        W4A --> W5["步骤四 SQLite WAL 事务提交 epochs 与 tree_entries"]
+        W4A --> W5["步骤四 SQLite WAL 同事务更新 epochs 与 KnowledgeArtifact 失效并 COMMIT"]
         W4B --> W5
-        W5 --> W6["步骤五 更新头部索引并通知 ReadSet 依赖失效"]
+        W5 --> W6["步骤五 刷新内存头部索引并发布只读事件"]
     end
 
     subgraph SG_CRASH["守护进程重启崩溃恢复状态机"]
@@ -658,12 +659,12 @@ pub fn recover_workspace_on_startup(store_dir: &Path, verify_full_hashes: bool) 
 
 ### 4.3 故障注入与数据完整性验证方案 `[R][H]`
 
-为在后续编码及 M4 评测阶段客观验证上述状态机与四级持久化契约，定义以下 5 组可重复故障注入测试矩阵（与分册四自动化验证脚本对接）：
+为在后续编码及 M4 评测阶段客观验证上述状态机与四级持久化契约，定义以下 5 组可重复故障注入测试矩阵（由 Cargo `feature = "fault-injection"` 严格隔离，并全仓统一通过环境变量 **`EPOCH_FAULT_POINT`** 触发确定性中断点，与分册四自动化验证脚本及交接契约 `H-04` 严格对齐）：
 
 | 用例编号 | 故障注入靶点与注入手法 | 前置操作条件 | 预期恢复行为与硬性不变量断言 |
 | :--- | :--- | :--- | :--- |
-| **`FI-01`** | **CAS 暂存写入期崩溃**：利用测试故障点钩子在 `cas/staging/<uuid>.part` 写入 50% 后向 `epoch` 守护进程发送 `SIGKILL` | 已有基线检查点 `C0`，正发起大文件修改触发写入归档 | 重启后 `cas/staging/` 内残留 `.part` 清理归零；`meta.sqlite` 全部已提交纪元引用的 `BlobHash` 全部物理存在于 `cas/blobs/` 且可读（零悬空引用） |
-| **`FI-02`** | **WAL 提交临界窗崩溃**：在 `Step 4` 写入 WAL 事务但尚未完成 `COMMIT` 帧刷盘前强制终止 `epoch` 守护进程 | 先后写入 20 个源文件并连续触发版本提交 | 重启 `Step R1` 后，所有在崩溃前已确认返回 `fsync`/`checkpoint` 的版本完整保留；崩溃瞬间未提交的事务原子回滚，不存在只写了一半 `tree_entries` 的残缺 `EpochID` |
+| **`FI-01`** | **CAS 暂存写入期崩溃**：利用环境变量 `EPOCH_FAULT_POINT` 控制的测试故障点钩子在 `cas/staging/<uuid>.part` 写入 50% 后向 `epoch` 守护进程发送 `SIGKILL` | 已有基线检查点 `C0`，正发起大文件修改触发写入归档 | 重启后 `cas/staging/` 内残留 `.part` 清理归零；`meta.sqlite` 全部已提交纪元引用的 `BlobHash` 全部物理存在于 `cas/blobs/` 且可读（零悬空引用） |
+| **`FI-02`** | **WAL 提交临界窗崩溃**：在 `Step 4` 写入 WAL 事务（含同步 `KnowledgeArtifact` 失效更新）但尚未完成 `COMMIT` 帧刷盘前，通过 `EPOCH_FAULT_POINT` 强制终止 `epoch` 守护进程 | 先后写入 20 个源文件并连续触发版本提交 | 重启 `Step R1` 后，所有在崩溃前已确认返回 `fsync`/`checkpoint` 的版本完整保留；崩溃瞬间未提交的事务原子回滚，不存在只写了一半 `tree_entries` 的残缺 `EpochID`，关联 `KnowledgeArtifact` 保持变更前状态（`VALID`） |
 | **`FI-03`** | **恢复物化半途中断（对应场景 `S2` 异常）**：运行 `epoch restore C0`，在 `Phase 4` 物化至第 50% 目标文件时对 `epoch` 注入 `SIGKILL` | 工作区存在 `V2`（文件 A/B/C/D 已修改），目标 `C0` 为 `V1` | ① `locks/restore_intent.json` 保留 `IN_PROGRESS`；② 重挂载后阻断普通写操作并拒绝静默混合态；③ 分别测试 `--abort-unfinished`（全部文件精确回归 `V2`）与 `--resume-unfinished`（全部文件精确达到 `V1` 且敏感文件保持未清空），意图文件随后清除 |
 | **`FI-04`** | **双进程崩溃与用户临时文件保护（对应场景 `S3`）**：工作进程正写入 `agent_draft.tmp`、`build_cache.part` 及源码 `lib.rs` 期间，先后向工作进程与 `epoch` 注入 `SIGKILL` | 工作区内存在用户及工具创建的 `.tmp` / `.part` 扩展名文件 | 守护进程重启恢复 **严格只清理旁路 `cas/staging/`**；工作区挂载点内 `agent_draft.tmp` 与 `build_cache.part` 及其崩溃前已写入字节 **完整保留零误删** |
 | **`FI-05`** | **崩溃恢复后检查点派生运行验证（对应场景 `S3` 闭环）**：在触发 `C1` 后紧接着对后续写流程注入 `SIGKILL`，重启恢复后从 `C1` 执行 `epoch fork --mountpoint ws-branch` 并运行 `cargo check` / `pytest` | 活动进程期间已建立 `C1` | 派生工作区 `ws-branch` 成功挂载且与主工作区隔离，工具链进程可在 `ws-branch` 中正常启动、读写、通过检查并正常返回退出码，无元数据损坏或内部锁残余挂起 |

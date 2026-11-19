@@ -1,0 +1,70 @@
+# EpochFS CODEOWNERS（三区路径归属映射）
+#
+# [治理说明 — 请务必阅读]
+# 1. @partner-b 为成员 B 的占位符账号：M1 开机前须由仓库管理员将 @partner-b 替换为
+#    成员 B 具备本仓库 Write 权限的真实 GitHub 账号（并同步更新 .github/zone_ownership.json）。
+# 2. GitHub 原生 CODEOWNERS 对列出的多 Owner 仅要求「任一人批准」即可满足系统分支保护；
+#    因此，涉及 contract_zone 或跨区的 PR 实行「异人互审（Peer Review）」制度（由提交人之外的
+#    另一名成员审查最新 Commit 并批准后方可 Squash Merge），该要求由团队规程（AGENTS.md / docs/05）、
+#    PR 检查清单（.github/PULL_REQUEST_TEMPLATE.md）及 ci_guard.py 共同约束。
+# 3. GitHub CODEOWNERS 采用「最后匹配规则优先（last match wins）」原则：
+#    以下先映射 zone_a 与 zone_b 独占区，最后映射更高优先级的 contract_zone 公共契约文件，
+#    确保如 crates/*/Cargo.toml 最终由双人共管，与 .github/zone_ownership.json 判定优先级一致。
+
+# ==============================================================================
+# Zone A — 成员 A（@TlTlsky，预计 65% 有效工时）
+# ==============================================================================
+/crates/epoch-core/src/cas.rs             @TlTlsky
+/crates/epoch-core/src/wal_store.rs       @TlTlsky
+/crates/epoch-core/src/epoch_dag.rs       @TlTlsky
+/crates/epoch-core/src/concurrency.rs     @TlTlsky
+/crates/epoch-core/src/recovery.rs        @TlTlsky
+/crates/epoch-core/src/restore_fork.rs    @TlTlsky
+/crates/epoch-core/src/fault_point.rs     @TlTlsky
+/crates/epoch-fuse/                       @TlTlsky
+/crates/epoch-cli/src/cmd_mount.rs        @TlTlsky
+/crates/epoch-cli/src/cmd_checkpoint.rs   @TlTlsky
+/crates/epoch-cli/src/cmd_restore.rs      @TlTlsky
+/crates/epoch-cli/src/cmd_fork.rs         @TlTlsky
+/crates/epoch-cli/src/cmd_gc.rs           @TlTlsky
+/docs/notes_a/                            @TlTlsky
+
+# ==============================================================================
+# Zone B — 成员 B（@partner-b，预计 35% 有效工时；M1 前替换为真实账号）
+# ==============================================================================
+/crates/epoch-core/src/readset.rs         @partner-b
+/crates/epoch-core/src/knowledge.rs       @partner-b
+/crates/epoch-core/src/security_filter.rs @partner-b
+/crates/epoch-ebpf/                       @partner-b
+/crates/epoch-cli/src/cmd_run.rs          @partner-b
+/crates/epoch-cli/src/cmd_history.rs      @partner-b
+/crates/epoch-cli/src/cmd_diff.rs         @partner-b
+/crates/epoch-cli/src/cmd_audit.rs        @partner-b
+/crates/epoch-cli/src/cmd_knowledge.rs    @partner-b
+/scripts/                                 @partner-b
+/benches/                                 @partner-b
+/viewer/                                  @partner-b
+/docs/notes_b/                            @partner-b
+
+# ==============================================================================
+# Contract Zone — 最高优先级共享契约区（须走短分支 PR + 异人审核 + Squash Merge）
+# ==============================================================================
+/Cargo.toml                               @TlTlsky @partner-b
+/crates/*/Cargo.toml                      @TlTlsky @partner-b
+/Cargo.lock                               @TlTlsky @partner-b
+/crates/epoch-core/src/lib.rs             @TlTlsky @partner-b
+/crates/epoch-core/src/schema.sql         @TlTlsky @partner-b
+/crates/epoch-core/src/types.rs           @TlTlsky @partner-b
+/crates/epoch-core/src/traits.rs          @TlTlsky @partner-b
+/crates/epoch-cli/src/main.rs             @TlTlsky @partner-b
+/crates/epoch-cli/src/cli_args.rs         @TlTlsky @partner-b
+/fixtures/                                @TlTlsky @partner-b
+/.github/                                 @TlTlsky @partner-b
+/AGENTS.md                                @TlTlsky @partner-b
+/README.md                                @TlTlsky @partner-b
+/docs/00_PROPOSAL_MASTER.md               @TlTlsky @partner-b
+/docs/01_VFS_AND_ATTRIBUTION.md           @TlTlsky @partner-b
+/docs/02_STORAGE_VERSIONING_CONCURRENCY.md @TlTlsky @partner-b
+/docs/03_READSET_KNOWLEDGE_SECURITY.md    @TlTlsky @partner-b
+/docs/04_BENCHMARK_AND_DELIVERY_PLAN.md   @TlTlsky @partner-b
+/docs/05_TEAM_AND_GITHUB_WORKFLOW.md      @TlTlsky @partner-b

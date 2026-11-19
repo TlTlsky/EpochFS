@@ -1,0 +1,68 @@
+name: "契约区变更与跨区接口调整（Contract Change）"
+description: "申请修改 contract_zone 文件（schema.sql、types.rs、traits.rs、Cargo.toml、H-01~H-04 契约或治理配置）"
+title: "[Contract] "
+labels: ["contract-change"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        所有 `contract_zone` 及 `unclassified` 路径变更严禁直推 `main`，须经本议题对齐后切出 `contract/<topic>` 短分支发起 PR，经**异人审核（Peer Review）**批准后以 **Squash Merge** 合入。
+  - type: dropdown
+    id: initiator
+    attributes:
+      label: "变更发起人"
+      options:
+        - "成员 A (@TlTlsky)"
+        - "成员 B (@partner-b)"
+    validations:
+      required: true
+  - type: dropdown
+    id: milestone
+    attributes:
+      label: "关联里程碑"
+      options:
+        - "M1 (2026-11-19 ~ 11-22)"
+        - "M2 (2026-11-23 ~ 12-01)"
+        - "M3 (2026-12-02 ~ 12-04, G3 核心冻结前)"
+        - "M4 (2026-12-05 ~ 12-08, 仅限文档/测试/bugfix 修订)"
+        - "M5 (2026-12-09 ~ 12-11, 仅限封板勘误)"
+    validations:
+      required: true
+  - type: checkboxes
+    id: impacted_contracts
+    attributes:
+      label: "受影响的契约区文件与运行期交接接口"
+      options:
+        - label: "crates/epoch-core/src/{lib.rs, types.rs, traits.rs} 或 crates/epoch-cli/src/{main.rs, cli_args.rs}"
+        - label: "crates/epoch-core/src/schema.sql（SQLite DDL 变更）"
+        - label: "Cargo.toml / crates/*/Cargo.toml / Cargo.lock（依赖或 Workspace 变更）"
+        - label: "H-01：FUSE read 实际返回定版本 / Option<u64> read_at_epoch / hash_verified"
+        - label: "H-02：同事务 COMMIT 前同步失效 KnowledgeArtifact"
+        - label: "H-03：敏感文件策略判定接口"
+        - label: "H-04：EPOCH_FAULT_POINT 命名或 CLI JSON/JSONL 导出字段"
+        - label: "fixtures/** / .github/zone_ownership.json / AGENTS.md / docs/00~05"
+    validations:
+      required: true
+  - type: textarea
+    id: rationale_and_diff
+    attributes:
+      label: "变更动机、接口签名差异与兼容性分析"
+      description: "明确列出修改前后的类型签名、DDL 字段、环境变量名或 JSON 字段，以及对成员 A / 成员 B 各自独占区的影响"
+      placeholder: |
+        - 目标短分支名：contract/<topic>
+        - 变更前签名 / 行为：...
+        - 变更后签名 / 行为：...
+        - 对 zone_a 与 zone_b 的下游适配清单：...
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance_and_merge_plan
+    attributes:
+      label: "验收断言、异人审核与回退预案"
+      description: "确认测试夹具同步更新、PR 异人审核人及 Squash Merge 线性合入要求"
+      placeholder: |
+        1. 夹具与门禁断言（如 fixtures/handover_trace_v1.jsonl 正反例、ci_guard.py --mode pr）：...
+        2. 指定异人审核者（不得与发起人相同）：@___
+        3. 若合入后 main CI 异常，按 hotfix/revert-<sha> 发起回退 PR 并 Squash Merge。
+    validations:
+      required: true
