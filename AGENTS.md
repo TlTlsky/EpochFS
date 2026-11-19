@@ -1,6 +1,6 @@
 # EpochFS 双端 AI 协同与路径治理宪章（`AGENTS.md`）
 
-> 本文件面向 **成员 A（`@TlTlsky`，使用 `Antigravity` / `Codex CLI` 等编码工具）** 与 **成员 B（`@partner-b`，使用各自 AI 编码工具）**，作为仓库级前置协同约束生效。
+> 本文件面向 **成员 A（`@TlTlsky`，使用 `Antigravity` / `Codex CLI` 等编码工具）** 与 **成员 B（`@lmz-666-lmz`，使用各自 AI 编码工具）**，作为仓库级前置协同约束生效。
 > **权威判定声明**：路径归属的唯一权威数据源位于 [`.github/zone_ownership.json`](.github/zone_ownership.json)；`AGENTS.md` 用于在编码前引导 AI 助手不越界、不错改契约，**最终本地拦截与云端合入合规性一律以 [`.github/scripts/ci_guard.py`](.github/scripts/ci_guard.py) 的确定性检查结果为准**。
 
 ---
@@ -10,8 +10,7 @@
 - **项目**：**EpochFS（纪元工作区）**（Remote: `https://github.com/TlTlsky/EpochFS.git`）
 - **全周期时间预算**：`2026-11-17` 至 `2026-12-11`（含首尾共 `25` 个自然日，其中 `M0` 为 `11-17 ~ 11-18`）。
 - **本轮协同研发与交付窗口**：`2026-11-19` 至 `2026-12-11`（含首尾共 `23` 个自然日）。
-- **有效工时比例假设 `[H]`**：**成员 A（`@TlTlsky`）`65%` : 成员 B（`@partner-b`）`35%`**。
-  - **开机前置动作**：`M1` 开机前须将全仓（`.github/CODEOWNERS`、`.github/zone_ownership.json` 及文档）中的 `@partner-b` 占位符替换为具备本仓库 Write 权限的真实 GitHub 账号。
+- **有效工时比例假设 `[H]`**：**成员 A（`@TlTlsky`）`65%` : 成员 B（`@lmz-666-lmz`）`35%`**（均具备本仓库 Write 权限）。
 - **核心功能冻结与显示层例外窗口**：
   - `2026-12-04 24:00`（`G3`）冻结全部 `crates/*` 核心实现与 CLI 接口签名；
   - 独立目录 `viewer/`（`[P1-Stretch]`）是唯一的显示层冻结例外项，开发窗口为 `2026-12-05 ~ 12-07`，仅在核心闭环通畅且不挤占 `M4`/`M5`（`12-09 ~ 12-11`）的前提下启用。
@@ -31,7 +30,7 @@
 | :--- | :--- | :--- | :--- |
 | **`contract_zone`** | **双人共管（需异人 PR 审核）** | `Cargo.toml`、`crates/*/Cargo.toml`、`Cargo.lock`、`crates/epoch-core/src/{lib.rs, schema.sql, types.rs, traits.rs}`、`crates/epoch-cli/src/{main.rs, cli_args.rs}`、`fixtures/**`、`.github/**`、`AGENTS.md`、`README.md`、`docs/00_PROPOSAL_MASTER.md`、`docs/01_VFS_AND_ATTRIBUTION.md`、`docs/02_STORAGE_VERSIONING_CONCURRENCY.md`、`docs/03_READSET_KNOWLEDGE_SECURITY.md`、`docs/04_BENCHMARK_AND_DELIVERY_PLAN.md`、`docs/05_TEAM_AND_GITHUB_WORKFLOW.md` | **禁止**（一律走 `contract/<topic>` 短分支 PR） |
 | **`zone_a`** | **成员 A (`@TlTlsky`)** | `crates/epoch-core/src/{cas.rs, wal_store.rs, epoch_dag.rs, concurrency.rs, recovery.rs, restore_fork.rs, fault_point.rs}`、`crates/epoch-fuse/**`、`crates/epoch-cli/src/cmd_{mount,checkpoint,restore,fork,gc}.rs`、`docs/notes_a/**` | **仅限 `@TlTlsky`**（单亲线性快进） |
-| **`zone_b`** | **成员 B (`@partner-b`)** | `crates/epoch-core/src/{readset.rs, knowledge.rs, security_filter.rs}`、`crates/epoch-ebpf/**`、`crates/epoch-cli/src/cmd_{run,history,diff,audit,knowledge}.rs`、`scripts/**`、`benches/**`、`viewer/**`、`docs/notes_b/**` | **仅限 `@partner-b`**（单亲线性快进） |
+| **`zone_b`** | **成员 B (`@lmz-666-lmz`)** | `crates/epoch-core/src/{readset.rs, knowledge.rs, security_filter.rs}`、`crates/epoch-ebpf/**`、`crates/epoch-cli/src/cmd_{run,history,diff,audit,knowledge}.rs`、`scripts/**`、`benches/**`、`viewer/**`、`docs/notes_b/**` | **仅限 `@lmz-666-lmz`**（单亲线性快进） |
 | **`unclassified`** | **默认视同契约区** | 未列入 `.github/zone_ownership.json` 的任何新目录或新文件 | **禁止**（必须走 PR 或先经 PR 纳入分区清单） |
 
 ### AI 越界停机与切分支铁律（Mandatory Stop-and-Branch Rule）
@@ -90,11 +89,11 @@ bash .github/scripts/install_hooks.sh
 
 ```bash
 # 1. 通用校验（分区配置互斥检查 + 文档 Markdown/Mermaid L1 门禁 + 条件 Cargo 检查）
-python3 .github/scripts/ci_guard.py --mode pr --base origin/main --head HEAD
+python3 .github/scripts/ci_guard.py --mode pr --check-docs --check-cargo
 
-# 2. 模拟本地 pre-push 门禁（成员 A 设 EPOCH_ACTOR=A，成员 B 设 EPOCH_ACTOR=B）
+# 2. 模拟本地 pre-push 门禁（成员 A 设 EPOCH_DEV_ACTOR=TlTlsky，成员 B 设 EPOCH_DEV_ACTOR=lmz-666-lmz）
 printf "refs/heads/main %s refs/heads/main %s\n" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)" \
-  | EPOCH_ACTOR=A python3 .github/scripts/ci_guard.py --mode pre-push
+  | EPOCH_DEV_ACTOR=TlTlsky python3 .github/scripts/ci_guard.py --mode pre-push
 
 # 3. Rust 代码区存在 Cargo.toml 后，推送前追加工具链自检
 cargo fmt --check

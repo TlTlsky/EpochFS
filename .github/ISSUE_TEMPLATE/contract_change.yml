@@ -13,7 +13,7 @@ body:
       label: "变更发起人"
       options:
         - "成员 A (@TlTlsky)"
-        - "成员 B (@partner-b)"
+        - "成员 B (@lmz-666-lmz)"
     validations:
       required: true
   - type: dropdown
