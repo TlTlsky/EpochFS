@@ -1,0 +1,1331 @@
+use std::ffi::{CString, OsStr};
+use std::fs::{File, Metadata};
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
+
+use epoch_core::traits::{BasicPathSensitiveFilter, ReadSetRecorder, SensitiveFilterEngine};
+use epoch_core::types::{now_ms, MountGen, ReadSetEntry};
+use fuser::{
+    FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
+};
+
+use crate::attribution::{ProcessAttributionCache, ResolvedAttribution, VfsAuditLogger};
+use crate::handle::{
+    hash_read_bytes, DirEntrySnapshot, DirHandleTable, OpenHandleEntry, OpenHandleSpec,
+    OpenHandleTable, ReadObservation, ReadTelemetryCallback,
+};
+use crate::inode::{
+    is_hidden_internal_name, is_hidden_rel_path, metadata_to_file_attr, path_to_cstring,
+    rel_path_to_string, InodeTable, INTERNAL_EPOCH_DIR,
+};
+
+/// Pure-Rust POSIX loopback FUSE filesystem for EpochFS (`zone_a`).
+pub struct EpochFuseFs {
+    inodes: Arc<InodeTable>,
+    handles: Arc<OpenHandleTable>,
+    dir_handles: Arc<DirHandleTable>,
+    attribution: Arc<ProcessAttributionCache>,
+    audit_logger: Arc<VfsAuditLogger>,
+    read_hook: Option<ReadTelemetryCallback>,
+    readset_recorder: Option<Arc<dyn ReadSetRecorder>>,
+    sensitive_filter: Arc<dyn SensitiveFilterEngine>,
+    mount_gen: MountGen,
+    attr_ttl: Duration,
+    init_signal: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl std::fmt::Debug for EpochFuseFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EpochFuseFs")
+            .field("backing_root", &self.inodes.backing_root())
+            .field("mount_gen", &self.mount_gen)
+            .field("attr_ttl", &self.attr_ttl)
+            .field("audit_enabled", &self.audit_logger.is_enabled())
+            .finish()
+    }
+}
+
+impl EpochFuseFs {
+    /// Creates a new loopback FUSE filesystem backed by `backing_root`.
+    pub fn new(backing_root: impl AsRef<Path>) -> std::io::Result<Self> {
+        let inodes = Arc::new(InodeTable::new(backing_root)?);
+        let audit_logger = Arc::new(VfsAuditLogger::open_if_epoch_dir_exists(
+            inodes.backing_root(),
+        ));
+        Ok(Self {
+            inodes,
+            handles: Arc::new(OpenHandleTable::new()),
+            dir_handles: Arc::new(DirHandleTable::new()),
+            attribution: Arc::new(ProcessAttributionCache::new()),
+            audit_logger,
+            read_hook: None,
+            readset_recorder: None,
+            sensitive_filter: Arc::new(BasicPathSensitiveFilter),
+            mount_gen: 1,
+            attr_ttl: Duration::ZERO,
+            init_signal: None,
+        })
+    }
+
+    /// Registers an optional telemetry callback invoked on `read()` with actual returned bytes (`H-01`).
+    pub fn with_read_hook(mut self, hook: ReadTelemetryCallback) -> Self {
+        self.read_hook = Some(hook);
+        self
+    }
+
+    /// Registers an optional `epoch_core::traits::ReadSetRecorder` for `H-01` read tracking.
+    pub fn with_readset_recorder(mut self, recorder: Arc<dyn ReadSetRecorder>) -> Self {
+        self.readset_recorder = Some(recorder);
+        self
+    }
+
+    /// Overrides the attribute/entry kernel cache TTL (defaults to `Duration::ZERO` for `H-01` safety).
+    pub fn with_attr_ttl(mut self, ttl: Duration) -> Self {
+        self.attr_ttl = ttl;
+        self
+    }
+
+    /// Sets the workspace mount generation counter.
+    pub fn with_mount_gen(mut self, mount_gen: MountGen) -> Self {
+        self.mount_gen = mount_gen;
+        self
+    }
+
+    /// Attaches a readiness signal fired when `Filesystem::init` completes.
+    pub fn with_init_signal(mut self, signal: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        self.init_signal = Some(signal);
+        self
+    }
+
+    pub fn inodes(&self) -> &Arc<InodeTable> {
+        &self.inodes
+    }
+
+    pub fn handles(&self) -> &Arc<OpenHandleTable> {
+        &self.handles
+    }
+
+    fn resolve_attr(&self, req: &Request<'_>) -> ResolvedAttribution {
+        self.attribution.resolve(req.pid(), req.uid(), req.gid())
+    }
+
+    fn current_rel_string(&self, ino: u64, fallback: &str) -> String {
+        self.inodes
+            .get_path_info(ino)
+            .map(|(p, _)| rel_path_to_string(&p))
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    fn collect_dir_entries(
+        &self,
+        dir_ino: u64,
+        host_path: &Path,
+    ) -> Result<Vec<DirEntrySnapshot>, libc::c_int> {
+        let dir_rel = self
+            .inodes
+            .get_path_info(dir_ino)
+            .map(|(p, _)| p)
+            .ok_or(libc::ENOENT)?;
+
+        let mut entries = vec![
+            DirEntrySnapshot {
+                ino: dir_ino,
+                kind: FileType::Directory,
+                name: std::ffi::OsString::from("."),
+            },
+            DirEntrySnapshot {
+                ino: self.inodes.parent_ino(dir_ino),
+                kind: FileType::Directory,
+                name: std::ffi::OsString::from(".."),
+            },
+        ];
+
+        let read_dir = std::fs::read_dir(host_path).map_err(|e| io_err_to_errno(&e))?;
+        for item in read_dir {
+            let entry = item.map_err(|e| io_err_to_errno(&e))?;
+            let name = entry.file_name();
+            if dir_ino == FUSE_ROOT_ID && name == OsStr::new(INTERNAL_EPOCH_DIR) {
+                continue;
+            }
+            let child_rel = if dir_rel.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                dir_rel.join(&name)
+            };
+
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let kind = file_type_from_meta(&meta);
+            let child_ino = self.inodes.peek_ino_for_readdir(&child_rel, &meta);
+            entries.push(DirEntrySnapshot {
+                ino: child_ino,
+                kind,
+                name,
+            });
+        }
+
+        Ok(entries)
+    }
+
+    fn stat_for_setattr(
+        &self,
+        ino: u64,
+        open_entry: Option<&OpenHandleEntry>,
+        host_path: Option<&Path>,
+    ) -> Result<Metadata, libc::c_int> {
+        if let Some(entry) = open_entry {
+            return entry.file.metadata().map_err(|e| io_err_to_errno(&e));
+        }
+        if let Some(path) = host_path {
+            return std::fs::symlink_metadata(path).map_err(|e| io_err_to_errno(&e));
+        }
+        if let Some(file) = self.handles.find_file_for_ino(ino) {
+            return file.metadata().map_err(|e| io_err_to_errno(&e));
+        }
+        Err(libc::ENOENT)
+    }
+}
+
+impl Filesystem for EpochFuseFs {
+    fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        if let Some(ref sig) = self.init_signal {
+            let (lock, cvar) = &**sig;
+            if let Ok(mut ready) = lock.lock() {
+                *ready = true;
+                cvar.notify_all();
+            }
+        }
+        tracing::debug!(
+            backing_root = %self.inodes.backing_root().display(),
+            "FUSE filesystem initialized"
+        );
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        tracing::debug!(
+            backing_root = %self.inodes.backing_root().display(),
+            "FUSE filesystem destroyed"
+        );
+    }
+
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        if is_hidden_internal_name(parent, name) {
+            reply.error(libc::ENOENT);
+            return;
+        }
+        let child_rel = match self.inodes.child_rel_path(parent, name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(if errno == libc::EACCES {
+                    libc::ENOENT
+                } else {
+                    errno
+                });
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        match std::fs::symlink_metadata(&host_path) {
+            Ok(meta) => {
+                let ino = self.inodes.register_lookup(&child_rel, &meta);
+                let attr = metadata_to_file_attr(ino, &meta);
+                reply.entry(&self.attr_ttl, &attr, 0);
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        self.inodes.forget(ino, nlookup);
+    }
+
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        if let Some(fh_val) = fh {
+            if let Some(entry) = self.handles.get(fh_val) {
+                match entry.file.metadata() {
+                    Ok(meta) => {
+                        let attr = metadata_to_file_attr(ino, &meta);
+                        reply.attr(&self.attr_ttl, &attr);
+                    }
+                    Err(err) => reply.error(io_err_to_errno(&err)),
+                }
+                return;
+            }
+        }
+
+        let Some((rel, unlinked)) = self.inodes.get_path_info(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+
+        if !unlinked {
+            if is_hidden_rel_path(&rel) {
+                reply.error(libc::ENOENT);
+                return;
+            }
+            let host_path = self.inodes.host_path(&rel);
+            match std::fs::symlink_metadata(&host_path) {
+                Ok(meta) => {
+                    let attr = metadata_to_file_attr(ino, &meta);
+                    reply.attr(&self.attr_ttl, &attr);
+                }
+                Err(err) => reply.error(io_err_to_errno(&err)),
+            }
+        } else if let Some(file) = self.handles.find_file_for_ino(ino) {
+            match file.metadata() {
+                Ok(meta) => {
+                    let attr = metadata_to_file_attr(ino, &meta);
+                    reply.attr(&self.attr_ttl, &attr);
+                }
+                Err(err) => reply.error(io_err_to_errno(&err)),
+            }
+        } else {
+            reply.error(libc::ENOENT);
+        }
+    }
+
+    fn setattr(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        let open_entry = fh.and_then(|id| self.handles.get(id));
+        let host_path = self.inodes.host_path_for_ino(ino);
+
+        let fallback_file = if open_entry.is_none() && host_path.is_none() {
+            self.handles.find_file_for_ino(ino)
+        } else {
+            None
+        };
+        let active_entry_ref = open_entry.as_deref();
+        let active_fd = active_entry_ref
+            .map(|e| e.file.as_raw_fd())
+            .or_else(|| fallback_file.as_ref().map(|f| f.as_raw_fd()));
+
+        let c_path = match host_path.as_ref() {
+            Some(p) => match path_to_cstring(p) {
+                Ok(c) => Some(c),
+                Err(errno) => {
+                    reply.error(errno);
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        if active_fd.is_none() && c_path.is_none() {
+            reply.error(libc::ENOENT);
+            return;
+        }
+
+        if let Some(new_mode) = mode {
+            let masked = (new_mode & 0o7777) as libc::mode_t;
+            let rc = if let Some(fd) = active_fd {
+                unsafe { libc::fchmod(fd, masked) }
+            } else if let Some(ref p) = c_path {
+                unsafe { libc::chmod(p.as_ptr(), masked) }
+            } else {
+                -1
+            };
+            if rc != 0 {
+                reply.error(last_errno());
+                return;
+            }
+        }
+
+        if uid.is_some() || gid.is_some() {
+            let new_uid = uid.unwrap_or(u32::MAX) as libc::uid_t;
+            let new_gid = gid.unwrap_or(u32::MAX) as libc::gid_t;
+            let rc = if let Some(fd) = active_fd {
+                unsafe { libc::fchown(fd, new_uid, new_gid) }
+            } else if let Some(ref p) = c_path {
+                unsafe { libc::lchown(p.as_ptr(), new_uid, new_gid) }
+            } else {
+                -1
+            };
+            if rc != 0 {
+                reply.error(last_errno());
+                return;
+            }
+        }
+
+        if let Some(new_size) = size {
+            let res = if let Some(entry) = active_entry_ref {
+                entry.dirty_since_open.store(true, Ordering::Release);
+                entry
+                    .file
+                    .set_len(new_size)
+                    .map_err(|e| io_err_to_errno(&e))
+            } else if let Some(ref file) = fallback_file {
+                file.set_len(new_size).map_err(|e| io_err_to_errno(&e))
+            } else if let Some(ref p) = c_path {
+                let off = match libc::off_t::try_from(new_size) {
+                    Ok(o) => o,
+                    Err(_) => {
+                        reply.error(libc::EFBIG);
+                        return;
+                    }
+                };
+                let rc = unsafe { libc::truncate(p.as_ptr(), off) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(last_errno())
+                }
+            } else {
+                Err(libc::ENOENT)
+            };
+            if let Err(errno) = res {
+                reply.error(errno);
+                return;
+            }
+        }
+
+        if atime.is_some() || mtime.is_some() {
+            let times = [
+                time_or_now_to_timespec(atime),
+                time_or_now_to_timespec(mtime),
+            ];
+            let rc = if let Some(fd) = active_fd {
+                unsafe { libc::futimens(fd, times.as_ptr()) }
+            } else if let Some(ref p) = c_path {
+                unsafe {
+                    libc::utimensat(
+                        libc::AT_FDCWD,
+                        p.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                }
+            } else {
+                -1
+            };
+            if rc != 0 {
+                reply.error(last_errno());
+                return;
+            }
+        }
+
+        let meta_res = if let Some(ref f) = fallback_file {
+            f.metadata().map_err(|e| io_err_to_errno(&e))
+        } else {
+            self.stat_for_setattr(ino, active_entry_ref, host_path.as_deref())
+        };
+        match meta_res {
+            Ok(meta) => {
+                let attr = metadata_to_file_attr(ino, &meta);
+                reply.attr(&self.attr_ttl, &attr);
+            }
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        let Some(host_path) = self.inodes.host_path_for_ino(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        match std::fs::read_link(&host_path) {
+            Ok(target) => reply.data(target.as_os_str().as_bytes()),
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn mknod(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let child_rel = match self.inodes.child_rel_path(parent, name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        let c_path = match path_to_cstring(&host_path) {
+            Ok(c) => c,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let eff_mode = ((mode & 0o7777) & !umask) as libc::mode_t;
+        let ftype = mode & libc::S_IFMT;
+        if ftype == 0 || ftype == libc::S_IFREG {
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                    eff_mode,
+                )
+            };
+            if fd < 0 {
+                reply.error(last_errno());
+                return;
+            }
+            unsafe { libc::close(fd) };
+        } else if ftype == libc::S_IFIFO {
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), eff_mode) };
+            if rc != 0 {
+                reply.error(last_errno());
+                return;
+            }
+        } else {
+            reply.error(libc::EPERM);
+            return;
+        }
+
+        match std::fs::symlink_metadata(&host_path) {
+            Ok(meta) => {
+                let ino = self.inodes.register_lookup(&child_rel, &meta);
+                let attr = metadata_to_file_attr(ino, &meta);
+                reply.entry(&self.attr_ttl, &attr, 0);
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn mkdir(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let child_rel = match self.inodes.child_rel_path(parent, name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        let c_path = match path_to_cstring(&host_path) {
+            Ok(c) => c,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let eff_mode = ((mode & 0o7777) & !umask) as libc::mode_t;
+        let rc = unsafe { libc::mkdir(c_path.as_ptr(), eff_mode) };
+        if rc != 0 {
+            reply.error(last_errno());
+            return;
+        }
+        match std::fs::symlink_metadata(&host_path) {
+            Ok(meta) => {
+                let ino = self.inodes.register_lookup(&child_rel, &meta);
+                let attr = metadata_to_file_attr(ino, &meta);
+                reply.entry(&self.attr_ttl, &attr, 0);
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let child_rel = match self.inodes.child_rel_path(parent, name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        let ino_before = std::fs::symlink_metadata(&host_path)
+            .ok()
+            .map(|m| self.inodes.peek_ino_for_readdir(&child_rel, &m))
+            .unwrap_or(0);
+
+        match std::fs::remove_file(&host_path) {
+            Ok(()) => {
+                self.inodes.mark_unlinked(&child_rel);
+                if self.audit_logger.is_enabled() {
+                    let attr = self.resolve_attr(req);
+                    self.audit_logger.log_event(
+                        "unlink",
+                        ino_before,
+                        None,
+                        &rel_path_to_string(&child_rel),
+                        None,
+                        &attr,
+                        None,
+                        None,
+                    );
+                }
+                reply.ok();
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let child_rel = match self.inodes.child_rel_path(parent, name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        match std::fs::remove_dir(&host_path) {
+            Ok(()) => {
+                self.inodes.mark_unlinked(&child_rel);
+                reply.ok();
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let child_rel = match self.inodes.child_rel_path(parent, link_name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        if let Err(err) = std::os::unix::fs::symlink(target, &host_path) {
+            reply.error(io_err_to_errno(&err));
+            return;
+        }
+        match std::fs::symlink_metadata(&host_path) {
+            Ok(meta) => {
+                let ino = self.inodes.register_lookup(&child_rel, &meta);
+                let attr = metadata_to_file_attr(ino, &meta);
+                reply.entry(&self.attr_ttl, &attr, 0);
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn rename(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        match self
+            .inodes
+            .rename_with_host(parent, name, newparent, newname, flags)
+        {
+            Ok((src_rel, dst_rel)) => {
+                if self.audit_logger.is_enabled() {
+                    let attr = self.resolve_attr(req);
+                    let dst_ino = std::fs::symlink_metadata(self.inodes.host_path(&dst_rel))
+                        .ok()
+                        .map(|m| self.inodes.peek_ino_for_readdir(&dst_rel, &m))
+                        .unwrap_or(0);
+                    self.audit_logger.log_event(
+                        "rename",
+                        dst_ino,
+                        None,
+                        &rel_path_to_string(&src_rel),
+                        Some(&rel_path_to_string(&dst_rel)),
+                        &attr,
+                        None,
+                        None,
+                    );
+                }
+                reply.ok();
+            }
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn link(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let dst_rel = match self.inodes.child_rel_path(newparent, newname) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let Some(src_host) = self.inodes.host_path_for_ino(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let dst_host = self.inodes.host_path(&dst_rel);
+        if let Err(err) = std::fs::hard_link(&src_host, &dst_host) {
+            reply.error(io_err_to_errno(&err));
+            return;
+        }
+        match std::fs::symlink_metadata(&dst_host) {
+            Ok(meta) => {
+                let linked_ino = self.inodes.register_link(ino, &dst_rel, &meta);
+                let attr = metadata_to_file_attr(linked_ino, &meta);
+                reply.entry(&self.attr_ttl, &attr, 0);
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        let Some((rel_path, unlinked)) = self.inodes.get_path_info(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        if unlinked || is_hidden_rel_path(&rel_path) {
+            reply.error(libc::ENOENT);
+            return;
+        }
+
+        let host_path = self.inodes.host_path(&rel_path);
+        let c_path = match path_to_cstring(&host_path) {
+            Ok(c) => c,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+
+        let accmode = flags & libc::O_ACCMODE;
+        let is_writable = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
+        let is_append = is_writable && (flags & libc::O_APPEND) != 0;
+
+        let mut os_flags = accmode | libc::O_CLOEXEC;
+        if is_append {
+            os_flags |= libc::O_APPEND;
+        }
+        if is_writable && (flags & libc::O_TRUNC) != 0 {
+            os_flags |= libc::O_TRUNC;
+        }
+
+        let fd = unsafe { libc::open(c_path.as_ptr(), os_flags) };
+        if fd < 0 {
+            reply.error(last_errno());
+            return;
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+
+        // H-01 REDLINE: NEVER read or compute blob_hash inside open().
+        let resolved = self.resolve_attr(req);
+        let rel_str = rel_path_to_string(&rel_path);
+        let is_sensitive = self
+            .sensitive_filter
+            .inspect(&rel_path, None)
+            .is_sensitive();
+        let initial_dirty = is_writable && (flags & libc::O_TRUNC) != 0;
+
+        let ctx = self.handles.insert(
+            file,
+            OpenHandleSpec {
+                ino,
+                rel_path: rel_str.clone(),
+                open_flags: flags,
+                mount_gen: self.mount_gen,
+                principal: resolved.principal.clone(),
+                gid: resolved.gid,
+                is_sensitive,
+                initial_dirty,
+                is_append,
+            },
+        );
+
+        if let Some(ref recorder) = self.readset_recorder {
+            let _ = recorder.register_open(&ctx);
+        }
+        if self.audit_logger.is_enabled() {
+            self.audit_logger.log_event(
+                "open",
+                ino,
+                Some(ctx.fh),
+                &rel_str,
+                None,
+                &resolved,
+                None,
+                None,
+            );
+        }
+
+        reply.opened(ctx.fh, 0);
+    }
+
+    fn read(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let Some(entry) = self.handles.get(fh) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+
+        let mut buf = vec![0u8; size as usize];
+        let mut total = 0usize;
+        let start_off = offset as u64;
+        while total < buf.len() {
+            match entry
+                .file
+                .read_at(&mut buf[total..], start_off + total as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    reply.error(io_err_to_errno(&err));
+                    return;
+                }
+            }
+        }
+        let actual = &buf[..total];
+
+        let need_telemetry = self.read_hook.is_some()
+            || self.readset_recorder.is_some()
+            || self.audit_logger.is_enabled();
+        if need_telemetry {
+            let rel_path_buf = self
+                .inodes
+                .get_path_info(ino)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| PathBuf::from(&entry.context.rel_path));
+            let rel_str = rel_path_to_string(&rel_path_buf);
+            let resolved = self.resolve_attr(req);
+
+            if self.read_hook.is_some() || self.readset_recorder.is_some() {
+                let blob_hash = hash_read_bytes(actual);
+                let ts = now_ms();
+                if let Some(ref hook) = self.read_hook {
+                    hook(&ReadObservation {
+                        fh,
+                        ino,
+                        rel_path: rel_path_buf,
+                        offset: start_off,
+                        bytes: actual.to_vec(),
+                        blob_hash: blob_hash.clone(),
+                        principal: resolved.principal.clone(),
+                        gid: resolved.gid,
+                        observed_at_ms: ts,
+                    });
+                }
+                if let Some(ref recorder) = self.readset_recorder {
+                    let read_entry = ReadSetEntry {
+                        entry_id: None,
+                        session_id: resolved.principal.session_id.clone(),
+                        principal_id: resolved.principal.principal_id.clone(),
+                        pid: resolved.principal.pid,
+                        rel_path: rel_str.clone(),
+                        read_at_epoch: None,
+                        blob_hash: Some(blob_hash),
+                        hash_verified: true,
+                        byte_offset: start_off,
+                        byte_len: total as u64,
+                        recorded_at_ms: ts,
+                    };
+                    let _ = recorder.record_read(&read_entry);
+                }
+            }
+
+            if self.audit_logger.is_enabled() {
+                self.audit_logger.log_event(
+                    "read",
+                    ino,
+                    Some(fh),
+                    &rel_str,
+                    None,
+                    &resolved,
+                    Some(start_off),
+                    Some(total as u64),
+                );
+            }
+        }
+
+        reply.data(actual);
+    }
+
+    fn write(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let Some(entry) = self.handles.get(fh) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+
+        let start_off = offset as u64;
+        let mut written = 0usize;
+        while written < data.len() {
+            let write_off = if entry.is_append {
+                0
+            } else {
+                start_off + written as u64
+            };
+            match entry.file.write_at(&data[written..], write_off) {
+                Ok(0) => {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                Ok(n) => written += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    reply.error(io_err_to_errno(&err));
+                    return;
+                }
+            }
+        }
+
+        entry.dirty_since_open.store(true, Ordering::Release);
+
+        if self.audit_logger.is_enabled() {
+            let rel_str = self.current_rel_string(ino, &entry.context.rel_path);
+            let resolved = self.resolve_attr(req);
+            self.audit_logger.log_event(
+                "write",
+                ino,
+                Some(fh),
+                &rel_str,
+                None,
+                &resolved,
+                Some(start_off),
+                Some(written as u64),
+            );
+        }
+
+        let written_u32 = u32::try_from(written).unwrap_or(u32::MAX);
+        reply.written(written_u32);
+    }
+
+    fn flush(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        if let Some(entry) = self.handles.get(fh) {
+            entry.dirty_since_open.store(false, Ordering::Release);
+            reply.ok();
+        } else {
+            reply.error(libc::EBADF);
+        }
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.handles.remove(fh);
+        if let Some(ref recorder) = self.readset_recorder {
+            let _ = recorder.close_handle(fh);
+        }
+        reply.ok();
+    }
+
+    fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        let Some(entry) = self.handles.get(fh) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+        let res = if datasync {
+            entry.file.sync_data()
+        } else {
+            entry.file.sync_all()
+        };
+        match res {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let Some(host_path) = self.inodes.host_path_for_ino(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        match std::fs::symlink_metadata(&host_path) {
+            Ok(meta) if meta.is_dir() => {
+                let fh = self.dir_handles.allocate();
+                reply.opened(fh, 0);
+            }
+            Ok(_) => reply.error(libc::ENOTDIR),
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let Some(host_path) = self.inodes.host_path_for_ino(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+
+        let entries = if let Some(handle_lock) = self.dir_handles.get(fh) {
+            let mut guard = handle_lock.lock().expect("dir handle snapshot lock");
+            if offset == 0 || guard.is_none() {
+                match self.collect_dir_entries(ino, &host_path) {
+                    Ok(fresh) => *guard = Some(fresh),
+                    Err(errno) => {
+                        reply.error(errno);
+                        return;
+                    }
+                }
+            }
+            guard.clone().unwrap_or_default()
+        } else {
+            match self.collect_dir_entries(ino, &host_path) {
+                Ok(fresh) => fresh,
+                Err(errno) => {
+                    reply.error(errno);
+                    return;
+                }
+            }
+        };
+
+        for (idx, item) in entries.iter().enumerate().skip(offset as usize) {
+            let next_offset = (idx + 1) as i64;
+            if reply.add(item.ino, next_offset, item.kind, &item.name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn releasedir(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
+        self.dir_handles.remove(fh);
+        reply.ok();
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Some(host_path) = self.inodes.host_path_for_ino(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        match File::open(&host_path) {
+            Ok(dir_file) => {
+                let res = if datasync {
+                    dir_file.sync_data()
+                } else {
+                    dir_file.sync_all()
+                };
+                match res {
+                    Ok(()) => reply.ok(),
+                    Err(err) => reply.error(io_err_to_errno(&err)),
+                }
+            }
+            Err(err) => reply.error(io_err_to_errno(&err)),
+        }
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyStatfs) {
+        let path = self
+            .inodes
+            .host_path_for_ino(ino)
+            .unwrap_or_else(|| self.inodes.backing_root().to_path_buf());
+        let c_path = match path_to_cstring(&path) {
+            Ok(c) => c,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            reply.error(last_errno());
+            return;
+        }
+        reply.statfs(
+            st.f_blocks,
+            st.f_bfree,
+            st.f_bavail,
+            st.f_files,
+            st.f_ffree,
+            st.f_bsize as u32,
+            st.f_namemax as u32,
+            st.f_frsize as u32,
+        );
+    }
+
+    fn access(&mut self, _req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
+        let Some(host_path) = self.inodes.host_path_for_ino(ino) else {
+            reply.error(libc::ENOENT);
+            return;
+        };
+        let c_path = match path_to_cstring(&host_path) {
+            Ok(c) => c,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let rc = unsafe { libc::access(c_path.as_ptr(), mask) };
+        if rc == 0 {
+            reply.ok();
+        } else {
+            reply.error(last_errno());
+        }
+    }
+
+    fn create(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let child_rel = match self.inodes.child_rel_path(parent, name) {
+            Ok(rel) => rel,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let host_path = self.inodes.host_path(&child_rel);
+        let c_path = match path_to_cstring(&host_path) {
+            Ok(c) => c,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+
+        let eff_mode = ((mode & 0o7777) & !umask) as libc::mode_t;
+        let accmode = flags & libc::O_ACCMODE;
+        let is_append = (flags & libc::O_APPEND) != 0;
+        let mut os_flags = accmode | libc::O_CREAT | libc::O_CLOEXEC;
+        if (flags & libc::O_EXCL) != 0 {
+            os_flags |= libc::O_EXCL;
+        }
+        if (flags & libc::O_TRUNC) != 0 {
+            os_flags |= libc::O_TRUNC;
+        }
+        if is_append {
+            os_flags |= libc::O_APPEND;
+        }
+
+        let fd = unsafe { libc::open(c_path.as_ptr(), os_flags, eff_mode) };
+        if fd < 0 {
+            reply.error(last_errno());
+            return;
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                reply.error(io_err_to_errno(&err));
+                return;
+            }
+        };
+
+        let ino = self.inodes.register_lookup(&child_rel, &meta);
+        let attr = metadata_to_file_attr(ino, &meta);
+
+        // H-01 REDLINE: NEVER read or compute blob_hash inside create().
+        let resolved = self.resolve_attr(req);
+        let rel_str = rel_path_to_string(&child_rel);
+        let is_sensitive = self
+            .sensitive_filter
+            .inspect(&child_rel, None)
+            .is_sensitive();
+
+        let ctx = self.handles.insert(
+            file,
+            OpenHandleSpec {
+                ino,
+                rel_path: rel_str.clone(),
+                open_flags: flags,
+                mount_gen: self.mount_gen,
+                principal: resolved.principal.clone(),
+                gid: resolved.gid,
+                is_sensitive,
+                initial_dirty: true,
+                is_append,
+            },
+        );
+
+        if let Some(ref recorder) = self.readset_recorder {
+            let _ = recorder.register_open(&ctx);
+        }
+        if self.audit_logger.is_enabled() {
+            self.audit_logger.log_event(
+                "create",
+                ino,
+                Some(ctx.fh),
+                &rel_str,
+                None,
+                &resolved,
+                None,
+                None,
+            );
+        }
+
+        reply.created(&self.attr_ttl, &attr, 0, ctx.fh, 0);
+    }
+}
+
+fn file_type_from_meta(meta: &Metadata) -> FileType {
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        FileType::Directory
+    } else if ft.is_symlink() {
+        FileType::Symlink
+    } else if ft.is_file() {
+        FileType::RegularFile
+    } else {
+        match meta.mode() & libc::S_IFMT {
+            libc::S_IFIFO => FileType::NamedPipe,
+            libc::S_IFCHR => FileType::CharDevice,
+            libc::S_IFBLK => FileType::BlockDevice,
+            libc::S_IFSOCK => FileType::Socket,
+            _ => FileType::RegularFile,
+        }
+    }
+}
+
+fn time_or_now_to_timespec(t: Option<TimeOrNow>) -> libc::timespec {
+    match t {
+        None => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        Some(TimeOrNow::Now) => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+        Some(TimeOrNow::SpecificTime(st)) => match st.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => libc::timespec {
+                tv_sec: d.as_secs() as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            },
+            Err(e) => {
+                let d = e.duration();
+                let secs = d.as_secs() as libc::time_t;
+                let nanos = d.subsec_nanos() as libc::c_long;
+                if nanos == 0 {
+                    libc::timespec {
+                        tv_sec: -secs,
+                        tv_nsec: 0,
+                    }
+                } else {
+                    libc::timespec {
+                        tv_sec: -secs - 1,
+                        tv_nsec: 1_000_000_000 - nanos,
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn io_err_to_errno(err: &std::io::Error) -> libc::c_int {
+    err.raw_os_error().unwrap_or(libc::EIO)
+}
+
+fn last_errno() -> libc::c_int {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+// Keep `CString` import used when tests inspect helpers.
+#[allow(dead_code)]
+fn _assert_cstring_available(_: &CString) {}
