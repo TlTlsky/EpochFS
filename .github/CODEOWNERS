@@ -1,8 +1,7 @@
 # EpochFS CODEOWNERS（三区路径归属映射）
 #
 # [治理说明 — 请务必阅读]
-# 1. @partner-b 为成员 B 的占位符账号：M1 开机前须由仓库管理员将 @partner-b 替换为
-#    成员 B 具备本仓库 Write 权限的真实 GitHub 账号（并同步更新 .github/zone_ownership.json）。
+# 1. 成员 A 为 @TlTlsky，成员 B 为 @lmz-666-lmz（具备本仓库 Write 权限，与 .github/zone_ownership.json 同步）。
 # 2. GitHub 原生 CODEOWNERS 对列出的多 Owner 仅要求「任一人批准」即可满足系统分支保护；
 #    因此，涉及 contract_zone 或跨区的 PR 实行「异人互审（Peer Review）」制度（由提交人之外的
 #    另一名成员审查最新 Commit 并批准后方可 Squash Merge），该要求由团队规程（AGENTS.md / docs/05）、
@@ -30,41 +29,41 @@
 /docs/notes_a/                            @TlTlsky
 
 # ==============================================================================
-# Zone B — 成员 B（@partner-b，预计 35% 有效工时；M1 前替换为真实账号）
+# Zone B — 成员 B（@lmz-666-lmz，预计 35% 有效工时）
 # ==============================================================================
-/crates/epoch-core/src/readset.rs         @partner-b
-/crates/epoch-core/src/knowledge.rs       @partner-b
-/crates/epoch-core/src/security_filter.rs @partner-b
-/crates/epoch-ebpf/                       @partner-b
-/crates/epoch-cli/src/cmd_run.rs          @partner-b
-/crates/epoch-cli/src/cmd_history.rs      @partner-b
-/crates/epoch-cli/src/cmd_diff.rs         @partner-b
-/crates/epoch-cli/src/cmd_audit.rs        @partner-b
-/crates/epoch-cli/src/cmd_knowledge.rs    @partner-b
-/scripts/                                 @partner-b
-/benches/                                 @partner-b
-/viewer/                                  @partner-b
-/docs/notes_b/                            @partner-b
+/crates/epoch-core/src/readset.rs         @lmz-666-lmz
+/crates/epoch-core/src/knowledge.rs       @lmz-666-lmz
+/crates/epoch-core/src/security_filter.rs @lmz-666-lmz
+/crates/epoch-ebpf/                       @lmz-666-lmz
+/crates/epoch-cli/src/cmd_run.rs          @lmz-666-lmz
+/crates/epoch-cli/src/cmd_history.rs      @lmz-666-lmz
+/crates/epoch-cli/src/cmd_diff.rs         @lmz-666-lmz
+/crates/epoch-cli/src/cmd_audit.rs        @lmz-666-lmz
+/crates/epoch-cli/src/cmd_knowledge.rs    @lmz-666-lmz
+/scripts/                                 @lmz-666-lmz
+/benches/                                 @lmz-666-lmz
+/viewer/                                  @lmz-666-lmz
+/docs/notes_b/                            @lmz-666-lmz
 
 # ==============================================================================
 # Contract Zone — 最高优先级共享契约区（须走短分支 PR + 异人审核 + Squash Merge）
 # ==============================================================================
-/Cargo.toml                               @TlTlsky @partner-b
-/crates/*/Cargo.toml                      @TlTlsky @partner-b
-/Cargo.lock                               @TlTlsky @partner-b
-/crates/epoch-core/src/lib.rs             @TlTlsky @partner-b
-/crates/epoch-core/src/schema.sql         @TlTlsky @partner-b
-/crates/epoch-core/src/types.rs           @TlTlsky @partner-b
-/crates/epoch-core/src/traits.rs          @TlTlsky @partner-b
-/crates/epoch-cli/src/main.rs             @TlTlsky @partner-b
-/crates/epoch-cli/src/cli_args.rs         @TlTlsky @partner-b
-/fixtures/                                @TlTlsky @partner-b
-/.github/                                 @TlTlsky @partner-b
-/AGENTS.md                                @TlTlsky @partner-b
-/README.md                                @TlTlsky @partner-b
-/docs/00_PROPOSAL_MASTER.md               @TlTlsky @partner-b
-/docs/01_VFS_AND_ATTRIBUTION.md           @TlTlsky @partner-b
-/docs/02_STORAGE_VERSIONING_CONCURRENCY.md @TlTlsky @partner-b
-/docs/03_READSET_KNOWLEDGE_SECURITY.md    @TlTlsky @partner-b
-/docs/04_BENCHMARK_AND_DELIVERY_PLAN.md   @TlTlsky @partner-b
-/docs/05_TEAM_AND_GITHUB_WORKFLOW.md      @TlTlsky @partner-b
+/Cargo.toml                               @TlTlsky @lmz-666-lmz
+/crates/*/Cargo.toml                      @TlTlsky @lmz-666-lmz
+/Cargo.lock                               @TlTlsky @lmz-666-lmz
+/crates/epoch-core/src/lib.rs             @TlTlsky @lmz-666-lmz
+/crates/epoch-core/src/schema.sql         @TlTlsky @lmz-666-lmz
+/crates/epoch-core/src/types.rs           @TlTlsky @lmz-666-lmz
+/crates/epoch-core/src/traits.rs          @TlTlsky @lmz-666-lmz
+/crates/epoch-cli/src/main.rs             @TlTlsky @lmz-666-lmz
+/crates/epoch-cli/src/cli_args.rs         @TlTlsky @lmz-666-lmz
+/fixtures/                                @TlTlsky @lmz-666-lmz
+/.github/                                 @TlTlsky @lmz-666-lmz
+/AGENTS.md                                @TlTlsky @lmz-666-lmz
+/README.md                                @TlTlsky @lmz-666-lmz
+/docs/00_PROPOSAL_MASTER.md               @TlTlsky @lmz-666-lmz
+/docs/01_VFS_AND_ATTRIBUTION.md           @TlTlsky @lmz-666-lmz
+/docs/02_STORAGE_VERSIONING_CONCURRENCY.md @TlTlsky @lmz-666-lmz
+/docs/03_READSET_KNOWLEDGE_SECURITY.md    @TlTlsky @lmz-666-lmz
+/docs/04_BENCHMARK_AND_DELIVERY_PLAN.md   @TlTlsky @lmz-666-lmz
+/docs/05_TEAM_AND_GITHUB_WORKFLOW.md      @TlTlsky @lmz-666-lmz

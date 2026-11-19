@@ -26,7 +26,7 @@ body:
       label: "主要负责人（65:35 分工基线）"
       options:
         - "成员 A (@TlTlsky) — 约 65% 工时"
-        - "成员 B (@partner-b) — 约 35% 工时"
+        - "成员 B (@lmz-666-lmz) — 约 35% 工时"
         - "双人联合联调（A + B）"
     validations:
       required: true

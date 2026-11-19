@@ -7,7 +7,7 @@
 | **GitHub 远端主仓** | `https://github.com/TlTlsky/EpochFS.git`（唯一受保护主干分支 `refs/heads/main`） |
 | **全周期时间预算** | **`2026-11-17` 至 `2026-12-11`（含首尾共 25 个自然日）**（其中 `M0` 为 `2026-11-17 ~ 2026-11-18`） |
 | **本轮研发交付窗口** | **`2026-11-19` 至 `2026-12-11`（含首尾共 23 个自然日）**（覆盖 `M1 ~ M5`） |
-| **团队编制与工时假设** | `[H]` 双人协作：**成员 A（队长 `@TlTlsky`）约 `65%` 有效工时 : 成员 B（队友 `@partner-b` 占位符）约 `35%` 有效工时**；`M1` 开机前须将 `@partner-b` 替换为具备仓库 Write 权限的真实 GitHub 账号 |
+| **团队编制与工时假设** | `[H]` 双人协作：**成员 A（队长 `@TlTlsky`）约 `65%` 有效工时 : 成员 B（队友 `@lmz-666-lmz`）约 `35%` 有效工时**（均具备本仓库 Write 权限） |
 | **功能冻结与例外窗口** | **`2026-12-04 24:00`（`G3`）冻结全部 `crates/*` 核心实现与 CLI 接口**；`[P1-Stretch]` 独立目录 `viewer/` 为唯一显示层冻结例外项（开发窗口 `12-05 ~ 12-07`，`12-07 24:00` 强制封口） |
 | **关联文件与分册** | [README.md](../README.md)、[总体方案规划书](./00_PROPOSAL_MASTER.md)、[分册一](./01_VFS_AND_ATTRIBUTION.md)、[分册二](./02_STORAGE_VERSIONING_CONCURRENCY.md)、[分册三](./03_READSET_KNOWLEDGE_SECURITY.md)、[分册四](./04_BENCHMARK_AND_DELIVERY_PLAN.md)、[AGENTS.md](../AGENTS.md) |
 
@@ -30,11 +30,11 @@
      - `crates/epoch-core` 存储、并发与恢复主干：整文件 `BLAKE3` CAS 两阶段写入与分级 `zstd`（`cas.rs`）、SQLite WAL `synchronous=FULL` 单协程事务协调（`wal_store.rs`）、纪元 DAG 与 Keyframe（`epoch_dag.rs`）、五大并发冲突场景 `C1~C5` 与三大策略（`concurrency.rs`）、仅清内部 `cas/staging/*.part` 崩溃恢复状态机（`recovery.rs`）、五阶段可中断 `restore` 与硬链 CoW `fork`（`restore_fork.rs`），**并随存储/恢复功能同步交付与分册四严格同名的确定性故障注入钩子 `EPOCH_FAULT_POINT` 与恢复断言日志（`fault_point.rs`）**；
      - `crates/epoch-cli` 写路径管理命令：`mount`、`checkpoint`、`restore`、`fork` 及 `[P1]` `gc`；
      - **`M1` 主牵头 `[HV-01]`**：验证 `Antigravity` 及 `git`/`cargo`/`pytest` 在最小 FUSE 挂载目录中的连通性。
-   - **成员 B（队友 `@partner-b`，预计投入总有效工时约 `35%`）**：主责相对独立的上层逻辑子模块、归因验证与定量评测基础设施，具体涵盖：
+   - **成员 B（队友 `@lmz-666-lmz`，预计投入总有效工时约 `35%`）**：主责相对独立的上层逻辑子模块、归因验证与定量评测基础设施，具体涵盖：
      - **`M1` 独立牵头 `[HV-02]` 与无系统依赖基线脚本**：**不等待成员 A 的 FUSE 挂载完工**，率先独立构建并实测 `epoch run` 会话信标、普通用户权限下 `/proc/<pid>/stat` 读取与 `cgroup v2` 委派探测及 `Mode-Minimal` 降级“用户 + 2 会话 + $\ge 2$ 工具”受控实验；同时完成无 EpochFS 依赖的 **裸 `ext4`（`bare_ext4`）基准测量脚本与交叉读写 Ground-Truth 发生器**；
      - **`M2` 逻辑子模块与渐进式评测接入**：主责 `crates/epoch-core` 中的 **`ReadSet` 去噪记录器（`readset.rs`）、`KnowledgeArtifact` 反向依赖失效引擎（`knowledge.rs`）与敏感文件分类器（`security_filter.rs`）**；主责 `crates/epoch-cli` 启动/只读查询子命令（`run`、`history`、`diff`、`audit`、`knowledge`）及可选增强 `crates/epoch-ebpf`；随成员 A 暴露 `EPOCH_FAULT_POINT` 同步接入 `scripts/fault_inject.sh`、`scripts/test_all.sh` 与六维基准复核脚本；
      - **受门禁管控的 `[P1-Stretch]` 显示层例外项 `viewer/`**：见 `1.3` 节三大准入前提与强制裁剪边界。
-3. **开机前硬性替换动作**：`M1` 开工前须由队长 `@TlTlsky` 授予成员 B 仓库 `Write` 权限，并通过一次初始化契约 PR 将 `.github/CODEOWNERS`、`.github/zone_ownership.json`、`.github/scripts/ci_guard.py` 参与者配置、`AGENTS.md` 及相关文档中的 `@partner-b` 占位符统一替换为真实 GitHub 账号。
+3. **权限与账号绑定说明**：队长 `@TlTlsky` 已在 GitHub 仓库为成员 B（`@lmz-666-lmz`）授予 `Write` 权限，全仓 `.github/CODEOWNERS`、`.github/zone_ownership.json`、`AGENTS.md` 及文档已统一绑定双方真实 GitHub 账号。
 
 ### 1.2 `M1 ~ M5` 分阶段独立交付矩阵与进度波动解耦预案
 
@@ -42,7 +42,7 @@
 
 | 阶段与窗口（天数） | 成员 A（`65%`）预计人时 & 独立闭环交付物 | 成员 B（`35%`）预计人时 & 独立闭环交付物 | 跨人前置依赖与解耦方式 | 一方进度波动时的解耦处置预案 & 阶段退出门禁 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`M1`**<br>`11-19 ~ 11-22`<br>（4 天） | **预计投入：`20 ~ 26 人时`**<br>1. 通过 `contract/*` PR 初始化四模块 Workspace 及公共 `types.rs`/`traits.rs`/`schema.sql`；<br>2. 搭建基础 `fuser` Loopback 挂载骨架；<br>3. **主牵头 `[HV-01]`**：在挂载点实测 `Antigravity` 与 `git`/`cargo`/`pytest` 调用链连通。 | **预计投入：`11 ~ 14 人时`**<br>1. **不等待 FUSE 完工，独立牵头 `[HV-02]`**：实测 `epoch run` 管道锚点、`/proc/<pid>/stat` 与 `cgroup v2` 权限并跑通 `Mode-Minimal` 受控原型；<br>2. 搭建无 EpochFS 依赖的 `scripts/check_env.sh`、**裸 `ext4` 基线脚本与交叉读写 Ground-Truth 生成器**；<br>3. 完成真人 GitHub 替换 `@partner-b` 后的三态直推与契约 PR 合入实测记录。 | B 的 `[HV-02]` 与裸 `ext4` 脚本**零阻塞依赖** A 的 FUSE 代码；双方仅在 `11-22` 前通过一次小型 PR 锁定 `traits.rs`/`schema.sql`。 | **若 A 的 `[HV-01]` 受 IDE 宿主代理阻断**：立即触发 **`CL1`（`11-22 24:00`）**，固定采用 `epoch run` 启动受控 CLI 智能体主路径推进。<br>**若 B 探测无 `CAP_BPF`/`cgroup` 委派**：立刻止损锁定 `Mode-Minimal`。<br>**门禁 `G1`**：双权限受控归因、挂载工具链连通及 GitHub 三态真实流水线均留证通过。 |
+| **`M1`**<br>`11-19 ~ 11-22`<br>（4 天） | **预计投入：`20 ~ 26 人时`**<br>1. 通过 `contract/*` PR 初始化四模块 Workspace 及公共 `types.rs`/`traits.rs`/`schema.sql`；<br>2. 搭建基础 `fuser` Loopback 挂载骨架；<br>3. **主牵头 `[HV-01]`**：在挂载点实测 `Antigravity` 与 `git`/`cargo`/`pytest` 调用链连通。 | **预计投入：`11 ~ 14 人时`**<br>1. **不等待 FUSE 完工，独立牵头 `[HV-02]`**：实测 `epoch run` 管道锚点、`/proc/<pid>/stat` 与 `cgroup v2` 权限并跑通 `Mode-Minimal` 受控原型；<br>2. 搭建无 EpochFS 依赖的 `scripts/check_env.sh`、**裸 `ext4` 基线脚本与交叉读写 Ground-Truth 生成器**；<br>3. 完成真人 GitHub（`@TlTlsky` 与 `@lmz-666-lmz`）三态直推与契约 PR 合入实测记录。 | B 的 `[HV-02]` 与裸 `ext4` 脚本**零阻塞依赖** A 的 FUSE 代码；双方仅在 `11-22` 前通过一次小型 PR 锁定 `traits.rs`/`schema.sql`。 | **若 A 的 `[HV-01]` 受 IDE 宿主代理阻断**：立即触发 **`CL1`（`11-22 24:00`）**，固定采用 `epoch run` 启动受控 CLI 智能体主路径推进。<br>**若 B 探测无 `CAP_BPF`/`cgroup` 委派**：立刻止损锁定 `Mode-Minimal`。<br>**门禁 `G1`**：双权限受控归因、挂载工具链连通及 GitHub 三态真实流水线均留证通过。 |
 | **`M2`**<br>`11-23 ~ 12-01`<br>（9 天） | **预计投入：`42 ~ 56 人时`**<br>1. `11-23~25`：`cas.rs` 两阶段原子发布、`wal_store.rs` WAL (`FULL`)、突发合并状态机；<br>2. `11-26~28`：`restore_fork.rs` 五阶段可中断恢复与 CoW 断链、`.git/*.lock` 感知、`cmd_{mount,checkpoint,restore,fork}.rs`；<br>3. `11-29~12-01`：`C1~C5` 并发与双栅栏、`recovery.rs` 仅清 `cas/staging/`、**同步交付 `fault_point.rs`（`EPOCH_FAULT_POINT`）与恢复断言日志**。 | **预计投入：`23 ~ 30 人时`**<br>1. `11-23~26`：基于 SQLite 独立交付 `security_filter.rs`（`H-03`）、`readset.rs`（`H-01` 含可空 `read_at_epoch` 与 `hash_verified`）与 `knowledge.rs`（`H-02` 同事务传播）；<br>2. `11-27~29`：交付 `cmd_{run,history,diff,audit,knowledge}.rs` 与可选 `epoch-ebpf`，先用模拟事件单测跑通共享夹具；<br>3. `11-29~12-01`：随 A 暴露 `EPOCH_FAULT_POINT` 接入 `scripts/fault_inject.sh`（`FI-01~07`）与六维评测脚本核验。 | 双方基于 `M1` 冻结的 `H-01 ~ H-04` Trait 各自在 `zone_a`/`zone_b` 独立单测；B 于 `11-28` 起渐进接入 A 的 FUSE 读钩子与 `EPOCH_FAULT_POINT`。 | **若 A 的并发 `C1~C5` 调试超期**：优先保证 `Shadow-Diverge`/`Strict-CAS` 与 `H-01~H-04` 契约稳定，立即延后或裁撤 `[P1] gc`。<br>**若 B 的 `epoch-ebpf` 编译遇阻**：立即冻结降级至 `Mode-Minimal`，全力保障 `readset.rs`/`knowledge.rs` 与 `fault_inject.sh`。<br>**门禁 `G2`（`12-01`）**：`cargo test --workspace` 全绿，`FI-01~05` 与共享夹具单测全通，同步执行 **`CL2` 预检**。 |
 | **`M3`**<br>`12-02 ~ 12-04`<br>（3 天） | **预计投入：`14 ~ 19 人时`**<br>1. 主导 `S2`/`S3` 端到端贯通与 `FI-04`/`[HV-04]` 实机排空压测；<br>2. 修复真实挂载下暴露的句柄/锁竞态；<br>3. 仅当 P0 已于 `12-02` 前稳妥收口时合入 `[P1]` `build-bypass` 与 `epoch gc`。 | **预计投入：`8 ~ 11 人时`**<br>1. 使用同一组 `fixtures/handover_trace_v1.jsonl` 在**真实 FUSE 挂载**上贯通 `S1`/`S4`（含反例 `N1`/`N2`）；<br>2. 跑通 `scripts/test_all.sh` 与 `scripts/demo_e2e.sh` 自动化全通演示；<br>3. 固化 `epoch history --json`、`epoch knowledge list`、`epoch audit --export` 导出格式。 | M3 为双人集中联调期，全部跨区接口微调均走快速异人 Review PR。 | **若 `12-03` 联调仍有 P0 Bug**：立即触发 **`CL2` 终断（`12-04 24:00`）**，砍掉全部 `[P1]`（`build-bypass`/`gc`）与 `[P2]` 扩展代码及 `viewer/` 申请资格，全员保 `P0` + `S1~S4`。<br>**门禁 `G3`（`12-04 24:00`）**：**冻结全部 `crates/*` 核心代码与 CLI 接口**。 |
 | **`M4`**<br>`12-05 ~ 12-08`<br>（4 天） | **预计投入：`18 ~ 24 人时`**<br>1. 仅针对评测暴露的稳定性/崩溃 Bug 修复（严禁新增内核功能）；<br>2. 协同排查 `FI-01~07` 故障注入与梯度压测瓶颈，关闭 `[HV-03]`/`[HV-04]`；<br>3. 核验核心数据一致性（`RPO=0`、零悬空对象）。 | **预计投入：`10 ~ 14 人时`**<br>1. 主导运行 `scripts/run_benchmarks.sh`（裸 `ext4` $\ge 3$ 推荐 5 次重复）、交叉读写 Ground Truth 与 `plot_benchmarks.py` 出图；<br>2. 产出全部原始数据与图表至 `artifacts/eval/<eval_run_id>/`；<br>3. **条件准入项 `[P1-Stretch]`**：仅满足三大前提时于 `12-05 ~ 12-07` 开发 `viewer/`，**`12-07 24:00` 强制封口**。 | A 冻结修复 Bug 与 B 跑评测脚本互不冲突；`viewer/` 严格只读消费冻结后的 CLI JSON/JSONL，零侵入核心。 | **若极大规模梯度（`50k` 文件/`10k` Epoch）超时**：于 `12-07 24:00` 触发 **`CL3`** 降档最高一档或减重复轮次并如实披露，保核心 `D1~D5` 100% 全量完成。<br>**若 `M4` 评测需要 B 全力支援或 `12-07 24:00` `viewer/` 未收口**：立即整目录裁剪 `viewer/`。<br>**门禁 `G4`（`12-08`）**：原始日志、汇总 CSV 与图表全部产出。 |
@@ -195,7 +195,7 @@ flowchart TD
 
 1. **GitHub 原生机制两大边界**：
    - **单分支路径粒度的服务端分化限制**：GitHub 原生 Branch Protection / Rulesets 对 `refs/heads/main` 只能统一设置“全部分支变更必须走 PR”或“允许拥有 Write 权限的成员直接推送”，**无法在服务端原生根据提交修改的文件路径，做到对“本人独占区直推”放行而仅对“契约区/对方区直推”拦截**。
-   - **`CODEOWNERS` 双 Owner 与审核边界**：当同一契约路径（如 `.github/CODEOWNERS` 中的 `contract_zone` 模式置于 `zone_a` / `zone_b` 之后——遵循 `CODEOWNERS` 的 last-match-wins 后匹配覆盖规则使 `crates/*/Cargo.toml` 命中双 Owner）同时列出 `@TlTlsky @partner-b` 时，GitHub 原生仅要求列表中的**任一** Code Owner 批准即可，并不自动强制“非作者异人批准”；且在不开启全量 PR Ruleset 时，直推可绕过 `CODEOWNERS`。
+   - **`CODEOWNERS` 双 Owner 与审核边界**：当同一契约路径（如 `.github/CODEOWNERS` 中的 `contract_zone` 模式置于 `zone_a` / `zone_b` 之后——遵循 `CODEOWNERS` 的 last-match-wins 后匹配覆盖规则使 `crates/*/Cargo.toml` 命中双 Owner）同时列出 `@TlTlsky @lmz-666-lmz` 时，GitHub 原生仅要求列表中的**任一** Code Owner 批准即可，并不自动强制“非作者异人批准”；且在不开启全量 PR Ruleset 时，直推可绕过 `CODEOWNERS`。
 2. **三态自洽工程解决方案**：
    - 我们保留日常开发高效性（独占区支持快速快进直推 `main`），同时通过 [`.github/scripts/ci_guard.py`](../.github/scripts/ci_guard.py) 在 **本地 `pre-push`、云端 `pull_request`、云端 `push (main)`** 三个运行状态构成闭环状态机，由脚本确定性核验线性和路径边界，由云端巡检针对契约/跨区提交核验关联 Squash Merge PR 证据。
 3. **随时一键开启全量 PR Ruleset 的升级路径**：
@@ -277,7 +277,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **`contract_zone`**<br>（最高优先级） | **双人共管**<br>**禁止直推 `main`**，一律走 `contract/<topic>` PR 经异人批准后 Squash Merge | - Workspace 与依赖锁定：根 `Cargo.toml`、`crates/*/Cargo.toml`、`Cargo.lock`<br>- 核心公共接口与建表： `crates/epoch-core/src/lib.rs`、`crates/epoch-core/src/schema.sql`、`crates/epoch-core/src/types.rs`、`crates/epoch-core/src/traits.rs`<br>- CLI 主入口与参数定义：`crates/epoch-cli/src/main.rs`、`crates/epoch-cli/src/cli_args.rs`<br>- 共享夹具与治理套件：`fixtures/**`、`.github/**`、`AGENTS.md`<br>- 整文件归属主文档：`README.md`、`docs/00_PROPOSAL_MASTER.md`、`docs/01_VFS_AND_ATTRIBUTION.md`、`docs/02_STORAGE_VERSIONING_CONCURRENCY.md`、`docs/03_READSET_KNOWLEDGE_SECURITY.md`、`docs/04_BENCHMARK_AND_DELIVERY_PLAN.md`、`docs/05_TEAM_AND_GITHUB_WORKFLOW.md` |
 | **`zone_a`** | **成员 A（`@TlTlsky`）独占区**<br>仅 `@TlTlsky` 可线性快进直推 `main` | - `crates/epoch-core/src/cas.rs`、`wal_store.rs`、`epoch_dag.rs`、`concurrency.rs`、`recovery.rs`、`restore_fork.rs`、`fault_point.rs`<br>- `crates/epoch-fuse/**`<br>- `crates/epoch-cli/src/cmd_mount.rs`、`cmd_checkpoint.rs`、`cmd_restore.rs`、`cmd_fork.rs`、`cmd_gc.rs`<br>- 成员 A 个人日常开发手记目录：`docs/notes_a/**` |
-| **`zone_b`** | **成员 B（`@partner-b`）独占区**<br>仅成员 B 可线性快进直推 `main` | - `crates/epoch-core/src/readset.rs`、`knowledge.rs`、`security_filter.rs`<br>- `crates/epoch-ebpf/**`<br>- `crates/epoch-cli/src/cmd_run.rs`、`cmd_history.rs`、`cmd_diff.rs`、`cmd_audit.rs`、`cmd_knowledge.rs`<br>- `scripts/**`、`benches/**`、`viewer/**`<br>- 成员 B 个人日常开发手记与评测手记目录：`docs/notes_b/**` |
+| **`zone_b`** | **成员 B（`@lmz-666-lmz`）独占区**<br>仅 `@lmz-666-lmz` 可线性快进直推 `main` | - `crates/epoch-core/src/readset.rs`、`knowledge.rs`、`security_filter.rs`<br>- `crates/epoch-ebpf/**`<br>- `crates/epoch-cli/src/cmd_run.rs`、`cmd_history.rs`、`cmd_diff.rs`、`cmd_audit.rs`、`cmd_knowledge.rs`<br>- `scripts/**`、`benches/**`、`viewer/**`<br>- 成员 B 个人日常开发手记与评测手记目录：`docs/notes_b/**` |
 | **`unclassified`** | **默认视同契约区**<br>**禁止直推 `main`** | 任何未匹配上述列表的新建文件、新增目录、测试夹具或临时脚本，须经 PR 评审或先经 PR 登记入 `.github/zone_ownership.json` 后生效 |
 
 3. **特殊变更边界裁决**：
@@ -309,11 +309,11 @@ flowchart TD
 2. **派工提示词显式锁区**：每次启动 AI 会话开发新模块前，在任务前缀显式注明操作人身份（`A` 或 `B`）、目标分支及仅限修改的精确文件集，杜绝 AI 顺手重构对侧文件。
 3. **AI 越界停机与切分支铁律**：一旦 AI 助手发现当前任务必须修改 `contract_zone`（如 `traits.rs`、`types.rs`、`schema.sql`、`Cargo.toml`、`Cargo.lock`、`docs/00~05`）、对方独占区或 `unclassified` 新路径，**必须立即停下编码**，向开发者提示所涉文件及分区，由人类从最新 `origin/main` 切出短分支 `contract/<topic>` 发起 PR 获批后再继续。
 4. **个人手记目录物理隔离**：AI 调试过程产出的实验日志、基准笔记严禁写入 `README.md` 或 `docs/00`~`docs/05` 主册，必须写入 `docs/notes_a/**`（A）或 `docs/notes_b/**`（B）。
-5. **推送前强制本地自检三连**：任何提交或推送前，在终端运行以下自检（其中 `EPOCH_ACTOR` 按身份填 `A` 或 `B`）：
+5. **推送前强制本地自检三连**：任何提交或推送前，在终端运行以下自检（其中 `EPOCH_DEV_ACTOR` 按身份填 `TlTlsky` 或 `lmz-666-lmz`）：
    ```bash
-   python3 .github/scripts/ci_guard.py --mode pr --base origin/main --head HEAD
+   python3 .github/scripts/ci_guard.py --mode pr --check-docs --check-cargo
    printf "refs/heads/main %s refs/heads/main %s\n" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)" \
-     | EPOCH_ACTOR=A python3 .github/scripts/ci_guard.py --mode pre-push
+     | EPOCH_DEV_ACTOR=TlTlsky python3 .github/scripts/ci_guard.py --mode pre-push
    # 存在 Cargo.toml 后追加运行：
    cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
    ```
@@ -344,21 +344,21 @@ flowchart TD
      rustup component add rustfmt clippy
      rustc --version && cargo --version
      ```
-4. **替换 `@partner-b` 真实账号与授权限**：
-   - 队长 `@TlTlsky` 在 GitHub 仓库 `Settings -> Collaborators` 为成员 B 授予 `Write` 权限；
-   - 通过初始化契约 PR（`contract/init-partner`）将 `.github/CODEOWNERS`、`.github/zone_ownership.json`、`.github/scripts/ci_guard.py`、`AGENTS.md` 及文档中的 `@partner-b` 占位符全部替换为成员 B 的真实 GitHub 账号，并由成员 B Review 批准 Squash Merge。
+4. **仓库协作者权限确认（`@TlTlsky` & `@lmz-666-lmz`）**：
+   - 确认队长 `@TlTlsky` 已在 GitHub 仓库 `Settings -> Collaborators` 为 `@lmz-666-lmz` 授予 `Write` 权限，且在 `Settings -> General -> Pull Requests` 中取消勾选 `Allow merge commits`、仅保留 `Allow squash merging`；
+   - `.github/CODEOWNERS`、`.github/zone_ownership.json`、`AGENTS.md` 及文档已统一绑定 `@lmz-666-lmz`，并由 `@lmz-666-lmz` Review 批准开机契约 PR 后 Squash Merge。
 5. **仓库克隆、`pull.rebase` 设定与 `install_hooks.sh` 钩子安装**：
-   - 拉取主仓后立即执行 rebase 默认设置、身份配置与本地 `pre-push` 钩子安装：
+   - 拉取主仓后立即执行 rebase 默认设置、Git 身份配置（`ci_guard.py` 读取 `EPOCH_DEV_ACTOR` 或 `git config user.name` 匹配 `zone_ownership.json` 中的 GitHub 登录名）与本地 `pre-push` 钩子安装：
      ```bash
-     git clone https://github.com/TlTlsky/EpochFS.git ~/workspace/EpochFS && cd ~/workspace/EpochFS
+     git clone git@github.com:TlTlsky/EpochFS.git ~/workspace/EpochFS && cd ~/workspace/EpochFS
      git config pull.rebase true
-     # 成员 A 设 A，成员 B 设 B
-     git config epoch.actor A
+     # 成员 A 设 TlTlsky，成员 B 设 lmz-666-lmz（须与 .github/zone_ownership.json 中一致）
+     git config user.name TlTlsky
      bash .github/scripts/install_hooks.sh
      ```
    - 验证 `.git/hooks/pre-push` 具备可执行权限（`chmod +x`），且内部通过 `stdin` 逐行透传 `<local_ref> <local_oid> <remote_ref> <remote_oid>` 至 `python3 .github/scripts/ci_guard.py --mode pre-push`。
 6. **Day-1 门禁冒烟检查**：
-   - 执行 `python3 .github/scripts/ci_guard.py --mode pr --base origin/main --head HEAD` 验证输出退出码 `0`。
+   - 执行 `python3 .github/scripts/ci_guard.py --mode pr --check-docs --check-cargo` 验证输出退出码 `0`。
 
 ### 4.3 分阶段验收演练剧本（严格区隔当前沙箱实测、`M1` 真人 GitHub 验收与 `M2` 挂载贯通）
 
@@ -375,7 +375,7 @@ flowchart TD
      6. `main-push` 离线注入 GitHub PR JSON：满足 `merged_at != null` & `base.ref == "main"` & `merge_commit_sha == sha` 时返回 **`0`**；无合法 PR 或含合并提交返回 **`1 POLICY_VIOLATION`**；模拟网络/HTTP 异常返回 **`2 VERIFICATION_API_ERROR`**；
      7. 纯文档仓库运行返回 `0`（Cargo 自动跳过），临时沙箱注入非法 Mermaid 或占位词准确报非零，且用测试 Cargo 桩验证命令链可执行。
 2. **阶段 B：`[M1 阶段真人 GitHub 记录验收]`（`2026-11-19 ~ 2026-11-22` 实机协同闭环）**
-   - **前置条件**：`@partner-b` 账号替换已完成且双方均运行 `bash .github/scripts/install_hooks.sh`。
+   - **前置条件**：成员 B 真实账号 `@lmz-666-lmz` 绑定与权限配置已完成且双方均运行 `bash .github/scripts/install_hooks.sh`。
    - **真人实操剧本**：
      1. **同基线并行直推**：成员 A 与成员 B 从同一 `main` Commit 分别修改 `docs/notes_a/m1_hv01.md` 与 `docs/notes_b/m1_hv02.md`；A 先直推 `main` 绿灯，B 执行 `git pull --rebase origin main` 后直推 `main` 绿灯（无 merge commit）；
      2. **越界拦截与契约 PR 闭环**：成员 A 本地故意修改 `README.md` 尝试直推 `main` 确认被 `.git/hooks/pre-push` 拦截；随后切出 `contract/m1-sync-check` 推送并发起 PR；成员 B 针对最新 Commit 点击 `Approve` 并执行 **Squash and merge** 合入 `main`；

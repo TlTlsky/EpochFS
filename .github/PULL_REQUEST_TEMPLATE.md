@@ -10,7 +10,7 @@
 
 - [ ] `contract_zone`（核心契约 / `Cargo.toml` / `Cargo.lock` / `schema.sql` / `types.rs` / `traits.rs` / `fixtures/` / `.github/` / `AGENTS.md` / `README.md` / `docs/00~05`）
 - [ ] `zone_a`（成员 A `@TlTlsky` 独占区）
-- [ ] `zone_b`（成员 B `@partner-b` 独占区）
+- [ ] `zone_b`（成员 B `@lmz-666-lmz` 独占区）
 - [ ] `unclassified`（新目录或未纳入分区表的新路径，需同步评估并更新 `.github/zone_ownership.json`）
 
 ---
@@ -40,7 +40,7 @@
 > [!IMPORTANT]
 > GitHub 原生 `CODEOWNERS` 双 Owner 仅要求任一人批准即可通过系统门禁，因此**必须由提交人之外的另一名团队成员完成异人审核（Peer Review）**并确认最新 Commit 后，采用 **Squash Merge** 合入 `main`（严禁 Merge Commit）。
 
-- [ ] 已执行本地检查 `python3 .github/scripts/ci_guard.py --mode pr --base origin/main --head HEAD` 通过（若含 Rust 工程已通过 `cargo fmt --check` / `cargo clippy` / `cargo test`）
+- [ ] 已执行本地检查 `python3 .github/scripts/ci_guard.py --mode pr --check-docs --check-cargo` 通过（若含 Rust 工程已通过 `cargo fmt --check` / `cargo clippy` / `cargo test`）
 - [ ] 确认本次合入方式为 **Squash Merge**（保持 `refs/heads/main` 纯线性单亲历史，无合并提交）
 - [ ] **异人审核签字（PR 提交人与审核人不得为同一人）**：
   - **PR 提交人（Author）**：`@___`
