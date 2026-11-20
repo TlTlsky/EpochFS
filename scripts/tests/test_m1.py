@@ -302,9 +302,11 @@ class M1Tests(unittest.TestCase):
                 self.assertEqual(data["status"], "invalid_audit_principals")
                 self.assertNotIn("precision_named", data)
 
-    def test_score_matches_python_versioned_tool_names_without_matching_prefixes(self):
+    def test_score_matches_python_entry_points_without_matching_unrelated_names(self):
         truth = [{**self.truth_row(0, "user:u"), "expected_tool": "python3"}]
-        for observed, expected in (("python3.10", 1.0), ("python3.14t", 1.0), ("python3-helper", 0.0)):
+        cases = (("python", 1.0), ("python3", 1.0), ("python3.10", 1.0), ("python3.14t", 1.0),
+                 ("python2", 0.0), ("python3-helper", 0.0))
+        for observed, expected in cases:
             with self.subTest(observed=observed):
                 data = json.loads(self.output(self.score(truth, [self.audit_row(0, "user:u", observed)])))
                 self.assertEqual(data["joint_accuracy"], expected)

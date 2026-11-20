@@ -10,7 +10,7 @@ import sys
 def tool_matches(expected, observed):
     return expected == observed or (
         expected == "python3" and isinstance(observed, str)
-        and re.fullmatch(r"python3\.\d+t?", observed) is not None
+        and re.fullmatch(r"python|python3\.\d+t?", observed) is not None
     )
 
 
@@ -30,14 +30,15 @@ def pytest_environment():
 
 
 def find_pytest(env):
+    probe_env = {**env, "PYTHONDONTWRITEBYTECODE": "1"}
     command = [sys.executable, "-m", "pytest"]
-    version = probe_version([*command, "--version"], env=env)
+    version = probe_version([*command, "--version"], env=probe_env)
     if version != "unavailable":
         return command, version
     executable = shutil.which("pytest", path=env.get("PATH"))
     if executable is not None:
         command = [os.path.abspath(executable)]
-        version = probe_version([*command, "--version"], env=env)
+        version = probe_version([*command, "--version"], env=probe_env)
         if version != "unavailable":
             return command, version
     return None, "unavailable"

@@ -35,8 +35,9 @@ class EnvironmentTests(unittest.TestCase):
     def live_mount_fixture(self, free_bytes, options="rw"):
         mountpoint = self.work / "mountpoint"
         mountpoint.mkdir(exist_ok=True)
+        hook_dir = Path(tempfile.mkdtemp(prefix="mount-probe-", dir=self.work))
         # Model the host's FUSE responses while still exercising the Bash CLI.
-        (self.work / "sitecustomize.py").write_text(f"""
+        (hook_dir / "sitecustomize.py").write_text(f"""
 import json
 import shutil
 import subprocess
@@ -60,7 +61,7 @@ def measure_space(path):
 subprocess.run = find_mount
 shutil.disk_usage = measure_space
 """, encoding="utf-8")
-        paths = [str(self.work), os.environ.get("PYTHONPATH", "")]
+        paths = [str(hook_dir), os.environ.get("PYTHONPATH", "")]
         return mountpoint, dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, paths)))
 
     def test_reports_ext4_magic_and_mount_options(self):
@@ -98,6 +99,7 @@ shutil.disk_usage = measure_space
         at_limit = self.invoke("--mode", "full", "--mountpoint", mountpoint, env=env)
         self.assertIn(f"mountpoint_free_bytes = {minimum}", at_limit.stdout)
         self.assertNotIn("mountpoint needs at least 20 GiB free", at_limit.stderr)
+        self.assertEqual(list(self.work.glob("**/__pycache__/sitecustomize.*.pyc")), [])
 
     @unittest.skipUnless(tomllib, "TOML round-trip checking requires Python 3.11+")
     def test_manifest_round_trips_mount_options_through_tomllib(self):
