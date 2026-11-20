@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io::ErrorKind;
@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -30,11 +30,43 @@ use crate::inode::{
     rel_path_to_string, InodeTable, INTERNAL_EPOCH_DIR,
 };
 
-/// Asynchronous `(ino, offset, len)` cache-invalidation message dispatched to `epoch-fuse-inval`.
-pub type InvalRangeMsg = (u64, i64, i64);
+/// Asynchronous `(ino, offset, len)` cache-invalidation command dispatched to `epoch-fuse-inval`.
+#[derive(Debug)]
+pub struct InvalCommand {
+    pub ino: u64,
+    pub offset: i64,
+    pub len: i64,
+    pub wait_for_reply: Option<Arc<AtomicBool>>,
+    pub armed_ack: Option<SyncSender<()>>,
+    pub done_ack: Option<SyncSender<()>>,
+}
+
+struct ArmedInvalGuard {
+    reply_sent: Arc<AtomicBool>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+}
+
+impl ArmedInvalGuard {
+    fn complete_after_reply(self) {
+        self.reply_sent.store(true, Ordering::Release);
+        let _ = self.done_rx.recv_timeout(Duration::from_millis(2));
+    }
+}
 
 /// Shared channel slot wired by `spawn_loopback_mount` and closed on `Filesystem::destroy`.
-pub type InvalSenderSlot = Arc<Mutex<Option<Sender<InvalRangeMsg>>>>;
+pub type InvalSenderSlot = Arc<Mutex<Option<Sender<InvalCommand>>>>;
+
+#[derive(Debug, Clone)]
+struct ResolvedRelPath {
+    rel_path: String,
+    rel_path_buf: PathBuf,
+    ambiguous: bool,
+    candidate_paths: Vec<String>,
+}
+
+fn format_ambiguous_rel_path(ino: u64, candidates: &[String]) -> String {
+    format!("ambiguous:ino={ino}[{}]", candidates.join("|"))
+}
 
 /// Pure-Rust POSIX loopback FUSE filesystem for EpochFS (`zone_a`).
 pub struct EpochFuseFs {
@@ -51,6 +83,7 @@ pub struct EpochFuseFs {
     sensitive_filter: Arc<dyn SensitiveFilterEngine>,
     mount_gen: MountGen,
     attr_ttl: Duration,
+    mountpoint: Option<PathBuf>,
     init_signal: Option<Arc<(Mutex<bool>, Condvar)>>,
     inval_tx_slot: InvalSenderSlot,
 }
@@ -100,6 +133,7 @@ impl EpochFuseFs {
             sensitive_filter: Arc::new(BasicPathSensitiveFilter),
             mount_gen: 1,
             attr_ttl: Duration::ZERO,
+            mountpoint: None,
             init_signal: None,
             inval_tx_slot: Arc::new(Mutex::new(None)),
         }
@@ -143,6 +177,13 @@ impl EpochFuseFs {
         self
     }
 
+    /// Attaches the canonicalized FUSE mountpoint path (used to disambiguate hard-link access
+    /// paths via `/proc/<pid>/fd` when `nlink > 1`).
+    pub fn with_mountpoint(mut self, mountpoint: PathBuf) -> Self {
+        self.mountpoint = Some(mountpoint);
+        self
+    }
+
     /// Attaches a readiness signal fired when `Filesystem::init` completes.
     pub fn with_init_signal(mut self, signal: Arc<(Mutex<bool>, Condvar)>) -> Self {
         self.init_signal = Some(signal);
@@ -150,17 +191,72 @@ impl EpochFuseFs {
     }
 
     /// Returns the shared channel slot used by `spawn_loopback_mount` to attach the dedicated
-    /// asynchronous `epoch-fuse-inval` worker (`FUSE_NOTIFY_INVAL_INODE`) without ever blocking
+    /// asynchronous `epoch-fuse-inval` worker pool (`FUSE_NOTIFY_INVAL_INODE`) without blocking
     /// the single-threaded FUSE request loop.
     pub fn inval_tx_slot(&self) -> &InvalSenderSlot {
         &self.inval_tx_slot
     }
 
-    fn invalidate_inode_cache(&self, ino: u64, offset: i64, len: i64) {
-        if let Ok(guard) = self.inval_tx_slot.lock() {
-            if let Some(ref tx) = *guard {
-                let _ = tx.send((ino, offset, len));
-            }
+    /// Queues an `epoch-fuse-inval` worker onto kernel `fuse_reverse_inval_inode` just ahead of
+    /// `reply.written` (without blocking `Session::run()` after `reply.written`), so kernel
+    /// `up_write(&inode->i_rwsem)` at the end of `pwrite` hands the lock directly to `inval_inode`
+    /// before userspace can issue a subsequent `pread`.
+    fn queue_write_inval_headstart(&self, ino: u64, offset: i64, len: i64) {
+        let Some(sender) = self
+            .inval_tx_slot
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        else {
+            return;
+        };
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(InvalCommand {
+                ino,
+                offset,
+                len,
+                wait_for_reply: None,
+                armed_ack: Some(armed_tx),
+                done_ack: None,
+            })
+            .is_ok()
+        {
+            let _ = armed_rx.recv_timeout(Duration::from_micros(500));
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    /// Pre-arms a hot `epoch-fuse-inval` worker thread before sending a FUSE flush/fsync reply,
+    /// then fires `inval_inode` strictly AFTER `reply.ok` completes so kernel `inode_lock` never
+    /// inverts during `fsync`.
+    fn arm_post_reply_inval(&self, ino: u64, offset: i64, len: i64) -> Option<ArmedInvalGuard> {
+        let sender = self
+            .inval_tx_slot
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        let reply_sent = Arc::new(AtomicBool::new(false));
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(InvalCommand {
+                ino,
+                offset,
+                len,
+                wait_for_reply: Some(Arc::clone(&reply_sent)),
+                armed_ack: Some(armed_tx),
+                done_ack: Some(done_tx),
+            })
+            .is_ok()
+        {
+            let _ = armed_rx.recv_timeout(Duration::from_micros(500));
+            Some(ArmedInvalGuard {
+                reply_sent,
+                done_rx,
+            })
+        } else {
+            None
         }
     }
 
@@ -212,11 +308,138 @@ impl EpochFuseFs {
         resolved
     }
 
-    fn current_rel_string(&self, ino: u64, fallback: &str) -> String {
-        self.inodes
-            .get_path_info(ino)
-            .map(|(p, _)| rel_path_to_string(&p))
-            .unwrap_or_else(|| fallback.to_owned())
+    fn resolve_effective_rel_path(
+        &self,
+        ino: u64,
+        pid: u32,
+        handle: Option<&OpenHandleEntry>,
+        fallback_rel: &str,
+        allow_proc_fd_probe: bool,
+    ) -> ResolvedRelPath {
+        let Some((aliases, dev_ino, _unlinked)) = self.inodes.get_aliases_and_dev_ino(ino) else {
+            return ResolvedRelPath {
+                rel_path: fallback_rel.to_owned(),
+                rel_path_buf: PathBuf::from(fallback_rel),
+                ambiguous: false,
+                candidate_paths: Vec::new(),
+            };
+        };
+
+        let nlink = handle
+            .and_then(|h| h.file.metadata().ok())
+            .or_else(|| {
+                aliases
+                    .first()
+                    .and_then(|rel| std::fs::symlink_metadata(self.inodes.host_path(rel)).ok())
+            })
+            .map(|m| m.nlink())
+            .unwrap_or(1);
+
+        if aliases.len() <= 1 && nlink <= 1 {
+            let single = aliases
+                .first()
+                .map(|p| rel_path_to_string(p))
+                .unwrap_or_else(|| fallback_rel.to_owned());
+            return ResolvedRelPath {
+                rel_path_buf: PathBuf::from(&single),
+                rel_path: single,
+                ambiguous: false,
+                candidate_paths: Vec::new(),
+            };
+        }
+
+        let mut proc_matches = BTreeSet::new();
+        if allow_proc_fd_probe && pid != 0 {
+            if let Some(ref mnt_root) = self.mountpoint {
+                if let Ok(fd_dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+                    for fd_entry in fd_dir.flatten() {
+                        let Ok(target) = std::fs::read_link(fd_entry.path()) else {
+                            continue;
+                        };
+                        let Ok(sub_rel) = target.strip_prefix(mnt_root) else {
+                            continue;
+                        };
+                        if sub_rel.as_os_str().is_empty() || is_hidden_rel_path(sub_rel) {
+                            continue;
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(self.inodes.host_path(sub_rel))
+                        {
+                            if (meta.dev(), meta.ino()) == dev_ino {
+                                self.inodes.record_discovered_alias(ino, sub_rel, dev_ino);
+                                proc_matches.insert(rel_path_to_string(sub_rel));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let refreshed_aliases = self
+            .inodes
+            .get_aliases_and_dev_ino(ino)
+            .map(|(a, _, _)| a)
+            .unwrap_or(aliases);
+        let mut candidate_paths: Vec<String> = refreshed_aliases
+            .iter()
+            .map(|p| rel_path_to_string(p))
+            .collect();
+        if (nlink as usize) > candidate_paths.len() {
+            candidate_paths.push(format!(
+                "+{} unindexed hardlink(s)",
+                (nlink as usize) - candidate_paths.len()
+            ));
+        }
+
+        if proc_matches.len() == 1 {
+            let exact = proc_matches.into_iter().next().unwrap();
+            if let Some(h) = handle {
+                if let Ok(mut guard) = h.confirmed_rel_path.lock() {
+                    *guard = Some(exact.clone());
+                }
+            }
+            return ResolvedRelPath {
+                rel_path_buf: PathBuf::from(&exact),
+                rel_path: exact,
+                ambiguous: false,
+                candidate_paths,
+            };
+        }
+
+        if proc_matches.len() > 1 {
+            if let Some(h) = handle {
+                if let Ok(mut guard) = h.confirmed_rel_path.lock() {
+                    *guard = None;
+                }
+            }
+            let ambig = format_ambiguous_rel_path(ino, &candidate_paths);
+            return ResolvedRelPath {
+                rel_path_buf: PathBuf::from(&ambig),
+                rel_path: ambig,
+                ambiguous: true,
+                candidate_paths,
+            };
+        }
+
+        if let Some(h) = handle {
+            if let Ok(guard) = h.confirmed_rel_path.lock() {
+                if let Some(ref cached) = *guard {
+                    return ResolvedRelPath {
+                        rel_path_buf: PathBuf::from(cached),
+                        rel_path: cached.clone(),
+                        ambiguous: false,
+                        candidate_paths,
+                    };
+                }
+            }
+        }
+
+        let ambig = format_ambiguous_rel_path(ino, &candidate_paths);
+        ResolvedRelPath {
+            rel_path_buf: PathBuf::from(&ambig),
+            rel_path: ambig,
+            ambiguous: true,
+            candidate_paths,
+        }
     }
 
     fn collect_dir_entries(
@@ -835,12 +1058,13 @@ impl Filesystem for EpochFuseFs {
 
         let accmode = flags & libc::O_ACCMODE;
         let is_writable = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
-        let is_append = is_writable && (flags & libc::O_APPEND) != 0;
 
+        // Never pass `libc::O_APPEND` to the host backing FD: on Linux, `pwrite64` (`write_at`)
+        // ignores its offset argument whenever the underlying FD has `O_APPEND` set, which would
+        // misdirect both `MAP_SHARED` dirty-page writebacks (`msync`) and `pwrite` calls after
+        // `fcntl(F_SETFL)` clears `O_APPEND` on the FUSE handle. The Linux FUSE kernel driver
+        // already resolves `O_APPEND` write offsets under `inode_lock`.
         let mut os_flags = accmode | libc::O_CLOEXEC;
-        if is_append {
-            os_flags |= libc::O_APPEND;
-        }
         if is_writable && (flags & libc::O_TRUNC) != 0 {
             os_flags |= libc::O_TRUNC;
         }
@@ -865,7 +1089,7 @@ impl Filesystem for EpochFuseFs {
 
         // H-01 REDLINE: NEVER read or compute blob_hash inside open().
         let resolved = self.resolve_attr(req);
-        let rel_str = rel_path_to_string(&rel_path);
+        let fallback_rel = rel_path_to_string(&rel_path);
         let is_sensitive = self
             .sensitive_filter
             .inspect(&rel_path, None)
@@ -875,14 +1099,13 @@ impl Filesystem for EpochFuseFs {
             file,
             OpenHandleSpec {
                 ino,
-                rel_path: rel_str.clone(),
+                rel_path: fallback_rel.clone(),
                 open_flags: flags,
                 mount_gen: self.mount_gen,
                 principal: resolved.principal.clone(),
                 gid: resolved.gid,
                 is_sensitive,
                 initial_dirty,
-                is_append,
             },
         );
 
@@ -890,24 +1113,35 @@ impl Filesystem for EpochFuseFs {
             let _ = recorder.register_open(&ctx);
         }
         if self.audit_logger.is_enabled() {
-            self.audit_logger.log_event(
+            let entry_ref = self.handles.get(ctx.fh);
+            let rel_info = self.resolve_effective_rel_path(
+                ino,
+                req.pid(),
+                entry_ref.as_deref(),
+                &fallback_rel,
+                false,
+            );
+            self.audit_logger.log_event_with_aliases(
                 "open",
                 ino,
                 Some(ctx.fh),
-                &rel_str,
+                &rel_info.rel_path,
                 None,
+                rel_info.ambiguous,
+                rel_info.candidate_paths,
                 &resolved,
                 None,
                 None,
             );
         }
 
-        // Keep `O_RDONLY` and `O_RDWR` on kernel page-cache mode (`open_out_flags = 0`) so
-        // `MAP_PRIVATE` AND `MAP_SHARED` (`PROT_READ` / `PROT_READ | PROT_WRITE`) memory mappings
-        // work natively (`docs/01` §2.3), while `O_WRONLY` uses `FOPEN_DIRECT_IO` and `O_RDWR`
-        // writes/flushes/fsyncs explicitly evict cached kernel pages via `Notifier::inval_inode`
-        // so subsequent reads always re-enter `EpochFuseFs::read()` (`H-01`).
-        let open_out_flags = if accmode == libc::O_WRONLY {
+        // Enable `FOPEN_DIRECT_IO` on pure `O_RDONLY` and `O_WRONLY` handles (`MAP_PRIVATE` /
+        // `PROT_EXEC` read-only mappings remain supported via `generic_file_readonly_mmap`, while
+        // every `O_RDONLY` `read`/`pread` bypasses the shared kernel page cache and records its own
+        // per-handle `H-01` audit & `ReadSet` entry). Keep `O_RDWR` on `open_out_flags = 0` so
+        // `MAP_SHARED` (`PROT_READ` / `PROT_READ | PROT_WRITE`) mappings succeed (`docs/01` §2.3),
+        // paired with post-reply `inval_inode` synchronization on `O_RDWR` writes/flushes/fsyncs.
+        let open_out_flags = if accmode == libc::O_RDONLY || accmode == libc::O_WRONLY {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             0
@@ -980,20 +1214,21 @@ impl Filesystem for EpochFuseFs {
 
         let need_telemetry = need_version_snapshot || self.audit_logger.is_enabled();
         if need_telemetry {
-            let rel_path_buf = self
-                .inodes
-                .get_path_info(ino)
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| PathBuf::from(&entry.context.rel_path));
-            let rel_str = rel_path_to_string(&rel_path_buf);
+            let rel_info = self.resolve_effective_rel_path(
+                ino,
+                req.pid(),
+                Some(&entry),
+                &entry.context.rel_path,
+                true,
+            );
             let resolved = self.resolve_attr_for_handle(req, &entry);
 
             if need_version_snapshot {
                 let slice_hash = hash_read_bytes(actual);
                 let hash_verified = snapshot_version.is_some();
-                let read_at_epoch = match (&snapshot_version, &self.wal_store) {
-                    (Some(whole_hash), Some(wal)) => wal
-                        .resolve_committed_epoch_for_blob(&rel_str, whole_hash)
+                let read_at_epoch = match (&snapshot_version, &self.wal_store, rel_info.ambiguous) {
+                    (Some(whole_hash), Some(wal), false) => wal
+                        .resolve_committed_epoch_for_blob(&rel_info.rel_path, whole_hash)
                         .ok()
                         .flatten(),
                     _ => None,
@@ -1004,7 +1239,9 @@ impl Filesystem for EpochFuseFs {
                     hook(&ReadObservation {
                         fh,
                         ino,
-                        rel_path: rel_path_buf,
+                        rel_path: rel_info.rel_path_buf.clone(),
+                        path_ambiguous: rel_info.ambiguous,
+                        candidate_paths: rel_info.candidate_paths.clone(),
                         offset: start_off,
                         bytes: actual.to_vec(),
                         slice_hash,
@@ -1022,7 +1259,7 @@ impl Filesystem for EpochFuseFs {
                         session_id: resolved.principal.session_id.clone(),
                         principal_id: resolved.principal.principal_id.clone(),
                         pid: resolved.principal.pid,
-                        rel_path: rel_str.clone(),
+                        rel_path: rel_info.rel_path.clone(),
                         read_at_epoch,
                         blob_hash: snapshot_version,
                         hash_verified,
@@ -1035,12 +1272,14 @@ impl Filesystem for EpochFuseFs {
             }
 
             if self.audit_logger.is_enabled() {
-                self.audit_logger.log_event(
+                self.audit_logger.log_event_with_aliases(
                     "read",
                     ino,
                     Some(fh),
-                    &rel_str,
+                    &rel_info.rel_path,
                     None,
+                    rel_info.ambiguous,
+                    rel_info.candidate_paths,
                     &resolved,
                     Some(start_off),
                     Some(total as u64),
@@ -1078,11 +1317,7 @@ impl Filesystem for EpochFuseFs {
         let start_off = offset as u64;
         let mut written = 0usize;
         while written < data.len() {
-            let write_off = if entry.is_append {
-                0
-            } else {
-                start_off + written as u64
-            };
+            let write_off = start_off + written as u64;
             match entry.file.write_at(&data[written..], write_off) {
                 Ok(0) => {
                     *wguard = wguard.wrapping_add(1);
@@ -1106,14 +1341,22 @@ impl Filesystem for EpochFuseFs {
         drop(wguard);
 
         if self.audit_logger.is_enabled() {
-            let rel_str = self.current_rel_string(ino, &entry.context.rel_path);
+            let rel_info = self.resolve_effective_rel_path(
+                ino,
+                req.pid(),
+                Some(&entry),
+                &entry.context.rel_path,
+                true,
+            );
             let resolved = self.resolve_attr_for_handle(req, &entry);
-            self.audit_logger.log_event(
+            self.audit_logger.log_event_with_aliases(
                 "write",
                 ino,
                 Some(fh),
-                &rel_str,
+                &rel_info.rel_path,
                 None,
+                rel_info.ambiguous,
+                rel_info.candidate_paths,
                 &resolved,
                 Some(start_off),
                 Some(written as u64),
@@ -1121,22 +1364,14 @@ impl Filesystem for EpochFuseFs {
         }
 
         let is_rdwr = (entry.context.open_flags & libc::O_ACCMODE) == libc::O_RDWR;
-        let is_append = entry.is_append;
+        if is_rdwr && written > 0 {
+            let inv_off = i64::try_from(start_off).unwrap_or(0);
+            let inv_len = i64::try_from(written).unwrap_or(0);
+            self.queue_write_inval_headstart(ino, inv_off, inv_len);
+        }
+
         let written_u32 = u32::try_from(written).unwrap_or(u32::MAX);
         reply.written(written_u32);
-
-        // After replying to `FUSE_WRITE` (allowing kernel `fuse_perform_write` to unlock the folio),
-        // invalidate cached pages for `O_RDWR` writes so subsequent `read`/`pread` on either the
-        // same `O_RDWR` handle or an already-open `O_RDONLY` handle re-enters `EpochFuseFs::read()`.
-        if is_rdwr && written > 0 {
-            if is_append {
-                self.invalidate_inode_cache(ino, 0, 0);
-            } else {
-                let inv_off = i64::try_from(start_off).unwrap_or(0);
-                let inv_len = i64::try_from(written).unwrap_or(0);
-                self.invalidate_inode_cache(ino, inv_off, inv_len);
-            }
-        }
     }
 
     fn flush(
@@ -1149,10 +1384,16 @@ impl Filesystem for EpochFuseFs {
     ) {
         if let Some(entry) = self.handles.get(fh) {
             let was_dirty = entry.dirty_since_open.swap(false, Ordering::AcqRel);
-            if was_dirty && (entry.context.open_flags & libc::O_ACCMODE) == libc::O_RDWR {
-                self.invalidate_inode_cache(ino, 0, 0);
-            }
+            let armed_inval =
+                if was_dirty && (entry.context.open_flags & libc::O_ACCMODE) == libc::O_RDWR {
+                    self.arm_post_reply_inval(ino, 0, 0)
+                } else {
+                    None
+                };
             reply.ok();
+            if let Some(guard) = armed_inval {
+                guard.complete_after_reply();
+            }
         } else {
             reply.error(libc::EBADF);
         }
@@ -1187,10 +1428,16 @@ impl Filesystem for EpochFuseFs {
         };
         match res {
             Ok(()) => {
-                if (entry.context.open_flags & libc::O_ACCMODE) != libc::O_RDONLY {
-                    self.invalidate_inode_cache(ino, 0, 0);
-                }
+                let armed_inval = if (entry.context.open_flags & libc::O_ACCMODE) != libc::O_RDONLY
+                {
+                    self.arm_post_reply_inval(ino, 0, 0)
+                } else {
+                    None
+                };
                 reply.ok();
+                if let Some(guard) = armed_inval {
+                    guard.complete_after_reply();
+                }
             }
             Err(err) => reply.error(io_err_to_errno(&err)),
         }
@@ -1378,16 +1625,12 @@ impl Filesystem for EpochFuseFs {
 
         let eff_mode = ((mode & 0o7777) & !umask) as libc::mode_t;
         let accmode = flags & libc::O_ACCMODE;
-        let is_append = (flags & libc::O_APPEND) != 0;
         let mut os_flags = accmode | libc::O_CREAT | libc::O_CLOEXEC;
         if (flags & libc::O_EXCL) != 0 {
             os_flags |= libc::O_EXCL;
         }
         if (flags & libc::O_TRUNC) != 0 {
             os_flags |= libc::O_TRUNC;
-        }
-        if is_append {
-            os_flags |= libc::O_APPEND;
         }
 
         let fd = unsafe { libc::open(c_path.as_ptr(), os_flags, eff_mode) };
@@ -1427,7 +1670,6 @@ impl Filesystem for EpochFuseFs {
                 gid: resolved.gid,
                 is_sensitive,
                 initial_dirty: true,
-                is_append,
             },
         );
 
@@ -1447,7 +1689,7 @@ impl Filesystem for EpochFuseFs {
             );
         }
 
-        let open_out_flags = if accmode == libc::O_WRONLY {
+        let open_out_flags = if accmode == libc::O_RDONLY || accmode == libc::O_WRONLY {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             0

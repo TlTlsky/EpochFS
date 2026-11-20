@@ -174,6 +174,25 @@ impl InodeTable {
             .map(|meta| (meta.rel_path.clone(), meta.unlinked))
     }
 
+    /// Returns all known workspace-relative hard-link aliases (sorted) and `dev_ino` for `ino`.
+    pub fn get_aliases_and_dev_ino(&self, ino: u64) -> Option<(Vec<PathBuf>, (u64, u64), bool)> {
+        let guard = self.inner.read().expect("inode table read lock poisoned");
+        let meta = guard.inodes.get(&ino)?;
+        let aliases: Vec<PathBuf> = meta.aliases.iter().cloned().collect();
+        Some((aliases, meta.dev_ino, meta.unlinked))
+    }
+
+    /// Records `rel_path` as an alias of `ino` if `(dev, ino)` matches (discovered via `/proc/<pid>/fd`).
+    pub fn record_discovered_alias(&self, ino: u64, rel_path: &Path, dev_ino: (u64, u64)) {
+        let mut guard = self.inner.write().expect("inode table write lock poisoned");
+        if let Some(entry) = guard.inodes.get_mut(&ino) {
+            if entry.dev_ino == dev_ino && !entry.unlinked {
+                entry.aliases.insert(rel_path.to_path_buf());
+                guard.path_to_ino.insert(rel_path.to_path_buf(), ino);
+            }
+        }
+    }
+
     /// Returns the absolute host path for `ino` if it exists and is not unlinked.
     pub fn host_path_for_ino(&self, ino: u64) -> Option<PathBuf> {
         let (rel, unlinked) = self.get_path_info(ino)?;

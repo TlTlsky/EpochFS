@@ -168,6 +168,37 @@ pub fn resolve_effective_path_no_touch(raw_path: &Path) -> EpochResult<ResolvedP
     resolve_effective_path_inner(raw_path, true)
 }
 
+fn check_visited_symlinks_disjoint(
+    visited: &[PathBuf],
+    canon_workspace: &Path,
+    default_hidden_epoch: &Path,
+    canon_mountpoint: Option<&Path>,
+    context_label: &str,
+) -> EpochResult<()> {
+    for sym in visited {
+        if sym == canon_workspace
+            || (sym.starts_with(canon_workspace) && !sym.starts_with(default_hidden_epoch))
+            || canon_workspace.starts_with(sym)
+        {
+            return Err(EpochError::InvalidArgument(format!(
+                "{context_label} traverses workspace symlink '{}' overlapping backing root '{}'",
+                sym.display(),
+                canon_workspace.display()
+            )));
+        }
+        if let Some(mnt) = canon_mountpoint {
+            if sym == mnt || sym.starts_with(mnt) || mnt.starts_with(sym) {
+                return Err(EpochError::InvalidArgument(format!(
+                    "{context_label} traverses symlink '{}' overlapping mountpoint '{}' and must be disjoint",
+                    sym.display(),
+                    mnt.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates the effective `--store` directory (or default `<workspace>/.epoch`) against
 /// `canon_workspace` (`backing`) and optional `canon_mountpoint` WITHOUT creating directories,
 /// databases, or running staging cleanup.
@@ -224,11 +255,19 @@ pub fn validate_store_against_workspace_and_mount(
     }
 
     // Check concrete internal store subpaths (`cas`, `locks`, `run`, `meta.sqlite*`, `m1_vfs_audit.jsonl`)
-    // so parent `--store <ws_root>` with `backing = <ws_root>/backing/main/` succeeds cleanly while
-    // genuine collisions (e.g. `backing = <ws_root>/cas` or symlinked `cas` inside `backing`) fail pre-flight.
+    // INCLUDING intermediate symlinks (`visited_symlinks`) so neither final targets nor symlink hops
+    // cross `canon_workspace` or `canon_mountpoint`, while allowing clean parent `--store <ws_root>`
+    // with `backing = <ws_root>/backing/main/`.
     if effective_store != default_hidden_epoch {
         for rel_sub in INTERNAL_STORE_SUBDIRS {
             let sub_resolved = resolve_effective_path_inner(&effective_store.join(rel_sub), true)?;
+            check_visited_symlinks_disjoint(
+                &sub_resolved.visited_symlinks,
+                canon_workspace,
+                &default_hidden_epoch,
+                canon_mountpoint,
+                &format!("--store internal directory '{rel_sub}'"),
+            )?;
             let sub_eff = sub_resolved.effective_path;
             if canon_workspace == sub_eff || canon_workspace.starts_with(&sub_eff) {
                 return Err(EpochError::InvalidArgument(format!(
@@ -258,6 +297,13 @@ pub fn validate_store_against_workspace_and_mount(
         for rel_file in INTERNAL_STORE_FILES {
             let file_resolved =
                 resolve_effective_path_inner(&effective_store.join(rel_file), false)?;
+            check_visited_symlinks_disjoint(
+                &file_resolved.visited_symlinks,
+                canon_workspace,
+                &default_hidden_epoch,
+                canon_mountpoint,
+                &format!("--store internal artifact '{rel_file}'"),
+            )?;
             let file_eff = file_resolved.effective_path;
             if file_eff == canon_workspace
                 || (file_eff.starts_with(canon_workspace)

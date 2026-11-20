@@ -22,6 +22,10 @@ pub struct ReadObservation {
     pub fh: u64,
     pub ino: u64,
     pub rel_path: PathBuf,
+    /// True when the inode has multiple hard-link paths and the exact opened path could not be disambiguated.
+    pub path_ambiguous: bool,
+    /// Sorted candidate workspace-relative paths when the inode has multiple hard links.
+    pub candidate_paths: Vec<String>,
     pub offset: u64,
     pub bytes: Vec<u8>,
     /// BLAKE3 digest of the returned byte slice `bytes` (telemetry-only, NOT whole-file CAS version).
@@ -150,7 +154,7 @@ pub struct OpenHandleEntry {
     pub gid: u32,
     pub file: Arc<File>,
     pub dirty_since_open: AtomicBool,
-    pub is_append: bool,
+    pub confirmed_rel_path: Mutex<Option<String>>,
 }
 
 /// Input context for registering a newly opened or created file handle.
@@ -164,7 +168,6 @@ pub struct OpenHandleSpec {
     pub gid: u32,
     pub is_sensitive: bool,
     pub initial_dirty: bool,
-    pub is_append: bool,
 }
 
 /// Thread-safe table of active FUSE open file handles (`fh: u64`).
@@ -206,7 +209,7 @@ impl OpenHandleTable {
             gid: spec.gid,
             file: Arc::new(file),
             dirty_since_open: AtomicBool::new(spec.initial_dirty),
-            is_append: spec.is_append,
+            confirmed_rel_path: Mutex::new(None),
         });
         let mut guard = self.handles.write().expect("open handle write lock");
         guard.insert(fh, entry);
@@ -343,7 +346,6 @@ mod tests {
                 gid: 1000,
                 is_sensitive: false,
                 initial_dirty: false,
-                is_append: false,
             },
         );
         let ctx2 = table.insert(
@@ -357,7 +359,6 @@ mod tests {
                 gid: 1000,
                 is_sensitive: false,
                 initial_dirty: false,
-                is_append: false,
             },
         );
 

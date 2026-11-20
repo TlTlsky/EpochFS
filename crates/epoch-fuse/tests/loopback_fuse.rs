@@ -1034,3 +1034,459 @@ fn o_rdwr_shared_mmap_read_and_write_coexist_with_h01_readset_tracking() {
     drop(session);
     assert!(!is_mountpoint_in_proc_mounts(&mnt));
 }
+
+#[test]
+fn o_append_shared_mmap_writeback_and_fcntl_f_setfl_pwrite_match_ext4() {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backing = tmp.path().join("backing");
+    let mnt = tmp.path().join("mnt");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mnt).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    // Seed 8192-byte file for O_RDWR | O_APPEND + MAP_SHARED test.
+    let init_8k: Vec<u8> = (0..8192).map(|i| b'a' + (i % 26) as u8).collect();
+    std::fs::write(backing.join("append_mmap.bin"), &init_8k).unwrap();
+
+    let fs = EpochFuseFs::new_with_store_dir(&backing, &store_dir).expect("init EpochFuseFs");
+    let cfg = LoopbackMountConfig {
+        workspace: backing.clone(),
+        mountpoint: mnt.clone(),
+        allow_non_empty: false,
+        ready_file: None,
+    };
+    let session = spawn_loopback_mount(&cfg, fs).expect("spawn mount");
+
+    // 1. Open 8192-byte file with `O_RDWR | O_APPEND`, mutate offset 0 via `MAP_SHARED`, msync + fsync:
+    //    offset 0 must update in place and length MUST remain 8192 (never growing to 12288!).
+    let append_rw = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(mnt.join("append_mmap.bin"))
+        .expect("open O_RDWR | O_APPEND");
+    let mmap_patch = b"OFFSET_ZERO_INPLACE_PATCH!";
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            append_rw.as_raw_fd(),
+            0,
+        );
+        assert_ne!(
+            ptr,
+            libc::MAP_FAILED,
+            "MAP_SHARED on O_RDWR|O_APPEND failed"
+        );
+        let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, 4096);
+        slice[..mmap_patch.len()].copy_from_slice(mmap_patch);
+        assert_eq!(libc::msync(ptr, 4096, libc::MS_SYNC), 0);
+        assert_eq!(libc::munmap(ptr, 4096), 0);
+    }
+    append_rw.sync_all().unwrap();
+    drop(append_rw);
+
+    let on_disk_8k = std::fs::read(backing.join("append_mmap.bin")).unwrap();
+    assert_eq!(
+        on_disk_8k.len(),
+        8192,
+        "MAP_SHARED writeback on O_RDWR|O_APPEND must preserve 8192-byte length"
+    );
+    assert_eq!(&on_disk_8k[..mmap_patch.len()], mmap_patch);
+    assert_eq!(
+        &on_disk_8k[mmap_patch.len()..],
+        &init_8k[mmap_patch.len()..]
+    );
+
+    // 2. Open "abcdef" with O_APPEND (`O_WRONLY` and `O_RDWR` x 10 rounds), clear O_APPEND via
+    //    `fcntl(F_SETFL)`, verify via `F_GETFL`, then `pwrite(fd, "XY", 0)` + `fsync` -> "XYcdef" (len 6)!
+    for (mode_name, read_flag) in [("O_WRONLY", false), ("O_RDWR", true)] {
+        for round in 0..10 {
+            let fname = format!("fsetfl_{mode_name}_{round}.txt");
+            std::fs::write(mnt.join(&fname), b"abcdef").unwrap();
+
+            let f = OpenOptions::new()
+                .read(read_flag)
+                .write(true)
+                .custom_flags(libc::O_APPEND)
+                .open(mnt.join(&fname))
+                .expect("open with O_APPEND");
+            let fd = f.as_raw_fd();
+            let cur_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(cur_flags >= 0 && (cur_flags & libc::O_APPEND) != 0);
+
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, cur_flags & !libc::O_APPEND) };
+            assert_eq!(rc, 0, "F_SETFL clearing O_APPEND must succeed");
+            let after_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_eq!(
+                after_flags & libc::O_APPEND,
+                0,
+                "F_GETFL must confirm O_APPEND cleared"
+            );
+
+            assert_eq!(f.write_at(b"XY", 0).unwrap(), 2);
+            f.sync_all().unwrap();
+            drop(f);
+
+            let got_mnt = std::fs::read(mnt.join(&fname)).unwrap();
+            let got_backing = std::fs::read(backing.join(&fname)).unwrap();
+            assert_eq!(
+                got_mnt, b"XYcdef",
+                "{mode_name} round {round}: expected XYcdef (len 6) on mount"
+            );
+            assert_eq!(got_backing, b"XYcdef");
+        }
+    }
+
+    drop(session);
+    assert!(!is_mountpoint_in_proc_mounts(&mnt));
+}
+
+#[test]
+fn sequential_two_open_handles_reread_and_new_rdwr_immediate_pwrite_pread_40_rounds() {
+    use std::os::unix::fs::FileExt;
+
+    use epoch_core::traits::ReadSetRecorder;
+    use epoch_core::wal_store::WalStore;
+    use epoch_fuse::handle::hash_read_bytes;
+    use epoch_fuse::VfsAuditRecord;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backing = tmp.path().join("backing");
+    let mnt = tmp.path().join("mnt");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mnt).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    let init_data = vec![b'A'; 8192];
+    std::fs::write(backing.join("seq_two_handles.bin"), &init_data).unwrap();
+
+    let wal = Arc::new(WalStore::open(store_dir.join("meta.sqlite")).expect("open WalStore"));
+    let recorder: Arc<dyn ReadSetRecorder> = Arc::clone(&wal) as Arc<dyn ReadSetRecorder>;
+    let fs = EpochFuseFs::new_with_store_dir(&backing, &store_dir)
+        .expect("init EpochFuseFs")
+        .with_wal_store(Arc::clone(&wal))
+        .with_readset_recorder(recorder);
+
+    let cfg = LoopbackMountConfig {
+        workspace: backing,
+        mountpoint: mnt.clone(),
+        allow_non_empty: false,
+        ready_file: None,
+    };
+    let session = spawn_loopback_mount(&cfg, fs).expect("spawn mount");
+
+    let parse_audit = || -> Vec<VfsAuditRecord> {
+        let raw = std::fs::read_to_string(store_dir.join("m1_vfs_audit.jsonl")).unwrap_or_default();
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<VfsAuditRecord>(l).unwrap())
+            .collect()
+    };
+
+    // Variant 1 (40 rounds): Both `fh_rdwr` and `fh_ro` open before overwrite ->
+    // `pwrite -> fsync -> O_RDWR pread -> O_RDONLY pread`, asserting PER-HANDLE audit & ReadSet increments!
+    let fh_rdwr_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mnt.join("seq_two_handles.bin"))
+        .unwrap();
+    let fh_ro_file = File::open(mnt.join("seq_two_handles.bin")).unwrap();
+
+    let initial_opens: Vec<u64> = parse_audit()
+        .into_iter()
+        .filter(|r| r.op == "open" && r.rel_path == "seq_two_handles.bin")
+        .filter_map(|r| r.fh)
+        .collect();
+    assert_eq!(initial_opens.len(), 2);
+    let fh_rdwr_id = initial_opens[0];
+    let fh_ro_id = initial_opens[1];
+
+    // Prime initial reads on both handles.
+    let mut buf = [0u8; 4096];
+    assert_eq!(fh_rdwr_file.read_at(&mut buf, 4096).unwrap(), 4096);
+    assert_eq!(fh_ro_file.read_at(&mut buf, 4096).unwrap(), 4096);
+
+    let sample_session = parse_audit().first().unwrap().session_id.clone();
+
+    for round in 0..40u8 {
+        let before_audit = parse_audit();
+        let rdwr_reads_before = before_audit
+            .iter()
+            .filter(|r| r.op == "read" && r.fh == Some(fh_rdwr_id))
+            .count();
+        let ro_reads_before = before_audit
+            .iter()
+            .filter(|r| r.op == "read" && r.fh == Some(fh_ro_id))
+            .count();
+        let readset_before = wal
+            .list_read_set_entries_for_session(&sample_session)
+            .unwrap()
+            .len();
+
+        let fill_byte = b'B'.wrapping_add(round);
+        let patch = vec![fill_byte; 4096];
+        let mut expected_whole = vec![b'A'; 8192];
+        expected_whole[4096..8192].copy_from_slice(&patch);
+        let expected_hash = hash_read_bytes(&expected_whole);
+
+        assert_eq!(fh_rdwr_file.write_at(&patch, 4096).unwrap(), 4096);
+        fh_rdwr_file.sync_all().unwrap();
+
+        let mut got_rdwr = [0u8; 4096];
+        let mut got_ro = [0u8; 4096];
+        assert_eq!(fh_rdwr_file.read_at(&mut got_rdwr, 4096).unwrap(), 4096);
+        assert_eq!(fh_ro_file.read_at(&mut got_ro, 4096).unwrap(), 4096);
+        assert!(got_rdwr.iter().all(|&b| b == fill_byte));
+        assert!(got_ro.iter().all(|&b| b == fill_byte));
+
+        let after_audit = parse_audit();
+        let rdwr_reads_after = after_audit
+            .iter()
+            .filter(|r| r.op == "read" && r.fh == Some(fh_rdwr_id))
+            .count();
+        let ro_reads_after = after_audit
+            .iter()
+            .filter(|r| r.op == "read" && r.fh == Some(fh_ro_id))
+            .count();
+        assert!(
+            rdwr_reads_after > rdwr_reads_before,
+            "round {round}: O_RDWR handle fh={fh_rdwr_id} missed FUSE read audit ({rdwr_reads_before} -> {rdwr_reads_after})"
+        );
+        assert!(
+            ro_reads_after > ro_reads_before,
+            "round {round}: second open O_RDONLY handle fh={fh_ro_id} missed FUSE read audit ({ro_reads_before} -> {ro_reads_after})"
+        );
+
+        let rs_after = wal
+            .list_read_set_entries_for_session(&sample_session)
+            .unwrap();
+        assert!(
+            rs_after.len() >= readset_before + 2,
+            "round {round}: expected >=2 new ReadSet entries (one per handle), got {} -> {}",
+            readset_before,
+            rs_after.len()
+        );
+        let tail = &rs_after[rs_after.len() - 2..];
+        for entry in tail {
+            assert_eq!(entry.blob_hash.as_ref(), Some(&expected_hash));
+            assert!(entry.hash_verified);
+            assert_eq!(entry.read_at_epoch, None);
+        }
+    }
+    drop(fh_ro_file);
+    drop(fh_rdwr_file);
+
+    // Variant 2 (40 rounds): Newly created O_RDWR file -> immediate `pwrite -> pread` (no fsync!).
+    for round in 0..40u8 {
+        let rel_name = format!("new_immediate_{round}.bin");
+        let f = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(mnt.join(&rel_name))
+            .unwrap();
+
+        let payload = vec![0x90u8.wrapping_add(round); 4096];
+        let expected_hash = hash_read_bytes(&payload);
+
+        assert_eq!(f.write_at(&payload, 0).unwrap(), 4096);
+        let mut out = [0u8; 4096];
+        assert_eq!(f.read_at(&mut out, 0).unwrap(), 4096);
+        assert_eq!(&out[..], &payload[..]);
+        drop(f);
+
+        let audit_for_file: Vec<_> = parse_audit()
+            .into_iter()
+            .filter(|r| r.op == "read" && r.rel_path == rel_name)
+            .collect();
+        assert!(
+            !audit_for_file.is_empty(),
+            "round {round}: immediate pwrite -> pread on new O_RDWR file '{rel_name}' missed FUSE read audit"
+        );
+
+        let rs_entries = wal
+            .list_read_set_entries_for_session(&sample_session)
+            .unwrap();
+        let matched_rs: Vec<_> = rs_entries
+            .iter()
+            .filter(|e| e.rel_path == rel_name)
+            .collect();
+        assert!(
+            !matched_rs.is_empty(),
+            "round {round}: immediate pwrite -> pread on new O_RDWR file '{rel_name}' missed ReadSet"
+        );
+        assert_eq!(
+            matched_rs.last().unwrap().blob_hash.as_ref(),
+            Some(&expected_hash)
+        );
+        assert!(matched_rs.last().unwrap().hash_verified);
+    }
+
+    drop(session);
+    assert!(!is_mountpoint_in_proc_mounts(&mnt));
+}
+
+#[test]
+fn same_pid_execve_updates_tool_comm_while_preserving_session_and_hardlinks_track_aliases() {
+    use std::process::Command;
+
+    use epoch_core::traits::ReadSetRecorder;
+    use epoch_core::wal_store::WalStore;
+    use epoch_fuse::VfsAuditRecord;
+
+    let tmp = tempdir().expect("create tempdir");
+    let backing = tmp.path().join("backing");
+    let mnt = tmp.path().join("mnt");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mnt).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    std::fs::write(backing.join("before_exec.txt"), b"read-by-python3\n").unwrap();
+    std::fs::write(backing.join("after_exec.txt"), b"read-by-cat\n").unwrap();
+    std::fs::write(backing.join("original.txt"), b"hardlink-shared-payload\n").unwrap();
+
+    let wal = Arc::new(WalStore::open(store_dir.join("meta.sqlite")).expect("open WalStore"));
+    let recorder: Arc<dyn ReadSetRecorder> = Arc::clone(&wal) as Arc<dyn ReadSetRecorder>;
+    let fs = EpochFuseFs::new_with_store_dir(&backing, &store_dir)
+        .expect("init EpochFuseFs")
+        .with_wal_store(Arc::clone(&wal))
+        .with_readset_recorder(recorder);
+
+    let cfg = LoopbackMountConfig {
+        workspace: backing,
+        mountpoint: mnt.clone(),
+        allow_non_empty: false,
+        ready_file: None,
+    };
+    let session = spawn_loopback_mount(&cfg, fs).expect("spawn mount");
+
+    // 1. Same-PID `python3` -> `os.execv("/bin/cat", ...)` across 10 rounds:
+    for round in 0..10 {
+        let sess_id = format!("sess-execve-{round}");
+        let princ_id = format!("agent:test:{sess_id}");
+        let py_code = "import os\nwith open('before_exec.txt', 'rb') as f:\n    assert f.read() == b'read-by-python3\\n'\nos.execv('/bin/cat', ['cat', 'after_exec.txt'])\n";
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py_code)
+            .current_dir(&mnt)
+            .env("EPOCH_SESSION_ID", &sess_id)
+            .env("EPOCH_PRINCIPAL_ID", &princ_id)
+            .output()
+            .expect("spawn python3 -> execv(cat)");
+        assert!(out.status.success(), "execve child failed: {out:?}");
+        assert_eq!(out.stdout, b"read-by-cat\n");
+    }
+
+    let raw = std::fs::read_to_string(store_dir.join("m1_vfs_audit.jsonl")).unwrap();
+    let records: Vec<VfsAuditRecord> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    for round in 0..10 {
+        let sess_id = format!("sess-execve-{round}");
+        let princ_id = format!("agent:test:{sess_id}");
+
+        let before_read = records
+            .iter()
+            .find(|r| r.session_id == sess_id && r.op == "read" && r.rel_path == "before_exec.txt")
+            .unwrap_or_else(|| panic!("round {round}: missing before_exec.txt read audit"));
+        let after_read = records
+            .iter()
+            .find(|r| r.session_id == sess_id && r.op == "read" && r.rel_path == "after_exec.txt")
+            .unwrap_or_else(|| panic!("round {round}: missing after_exec.txt read audit"));
+
+        assert_eq!(
+            before_read.pid, after_read.pid,
+            "execve must keep identical PID"
+        );
+        assert_eq!(before_read.principal_id, princ_id);
+        assert_eq!(after_read.principal_id, princ_id);
+        assert!(
+            before_read.comm.starts_with("python"),
+            "before execve expected python*, got '{}'",
+            before_read.comm
+        );
+        assert_eq!(
+            after_read.comm, "cat",
+            "after execve on same PID expected comm='cat', got '{}'",
+            after_read.comm
+        );
+    }
+
+    // 2. Hard-link path attribution & explicit ambiguity semantics:
+    std::fs::hard_link(mnt.join("original.txt"), mnt.join("alias.txt"))
+        .expect("create hard link alias.txt");
+
+    // 2a. Reading solely via `alias.txt` must record `rel_path == "alias.txt"` (NOT "original.txt")!
+    let alias_data = std::fs::read(mnt.join("alias.txt")).expect("read via alias.txt");
+    assert_eq!(alias_data, b"hardlink-shared-payload\n");
+
+    let post_alias_records: Vec<VfsAuditRecord> =
+        std::fs::read_to_string(store_dir.join("m1_vfs_audit.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    let alias_read = post_alias_records
+        .iter()
+        .rfind(|r| r.op == "read" && r.rel_path == "alias.txt")
+        .expect("reading alias.txt must record rel_path = 'alias.txt', not 'original.txt'");
+    assert!(!alias_read.path_ambiguous);
+    assert_eq!(
+        alias_read.candidate_paths,
+        vec!["alias.txt".to_string(), "original.txt".to_string()]
+    );
+
+    let alias_rs = wal
+        .list_read_set_entries_for_session(&alias_read.session_id)
+        .unwrap();
+    assert!(
+        alias_rs.iter().any(|e| e.rel_path == "alias.txt"),
+        "ReadSet must also record confirmed hard-link path 'alias.txt'"
+    );
+
+    // 2b. When BOTH `original.txt` and `alias.txt` are held open simultaneously in the same PID,
+    //     FUSE `read` cannot confirm which FD triggered the read and MUST preserve explicit ambiguity!
+    let f_orig = File::open(mnt.join("original.txt")).unwrap();
+    let f_alias = File::open(mnt.join("alias.txt")).unwrap();
+    let mut ambig_buf = [0u8; 8];
+    use std::os::unix::fs::FileExt;
+    assert_eq!(f_alias.read_at(&mut ambig_buf, 0).unwrap(), 8);
+    drop(f_alias);
+    drop(f_orig);
+
+    let final_records: Vec<VfsAuditRecord> =
+        std::fs::read_to_string(store_dir.join("m1_vfs_audit.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    let ambig_read = final_records
+        .iter()
+        .rfind(|r| r.op == "read")
+        .expect("expected ambiguous hard-link read record");
+    assert!(
+        ambig_read.path_ambiguous,
+        "simultaneous multi-alias open in same PID must set path_ambiguous = true, got: {ambig_read:?}"
+    );
+    assert!(ambig_read.rel_path.starts_with("ambiguous:ino="));
+    assert_eq!(
+        ambig_read.candidate_paths,
+        vec!["alias.txt".to_string(), "original.txt".to_string()]
+    );
+
+    drop(session);
+    assert!(!is_mountpoint_in_proc_mounts(&mnt));
+}

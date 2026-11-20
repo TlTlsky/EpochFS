@@ -14,9 +14,11 @@ use epoch_core::types::{EpochError, EpochResult};
 pub use fuser::{BackgroundSession, MountOption, Notifier};
 
 pub use attribution::{ProcessAttributionCache, VfsAuditLogger, VfsAuditRecord};
-pub use fs::EpochFuseFs;
+pub use fs::{EpochFuseFs, InvalCommand};
 pub use handle::{OpenHandleTable, ReadObservation, ReadTelemetryCallback};
 pub use inode::InodeTable;
+
+const INVAL_WORKER_THREADS: usize = 8;
 
 /// Configuration for mounting an EpochFS workspace over `/dev/fuse`.
 #[derive(Debug, Clone)]
@@ -103,9 +105,9 @@ pub fn validate_mount_config(cfg: &LoopbackMountConfig) -> EpochResult<()> {
     Ok(())
 }
 
-/// Mounts `fs` onto `cfg.mountpoint` using `fuser::Session` (spawning a dedicated background
-/// `epoch-fuse-inval` notification worker so `inval_inode` never blocks the FUSE main loop)
-/// and writes `cfg.ready_file` if set.
+/// Mounts `fs` onto `cfg.mountpoint` using `fuser::Session` (spawning a 4-thread background
+/// `epoch-fuse-inval` notification pool so `inval_inode` orders cleanly ahead of replies without
+/// ever blocking the single-threaded FUSE loop) and writes `cfg.ready_file` if set.
 pub fn spawn_loopback_mount(
     cfg: &LoopbackMountConfig,
     fs: EpochFuseFs,
@@ -113,9 +115,18 @@ pub fn spawn_loopback_mount(
     ensure_fuse_available()?;
     validate_mount_config(cfg)?;
 
+    let canon_mnt = cfg.mountpoint.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize mountpoint '{}'",
+            cfg.mountpoint.display()
+        )
+    })?;
+
     let init_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let inval_tx_slot = Arc::clone(fs.inval_tx_slot());
-    let fs = fs.with_init_signal(Arc::clone(&init_signal));
+    let fs = fs
+        .with_mountpoint(canon_mnt)
+        .with_init_signal(Arc::clone(&init_signal));
 
     let options = default_mount_options();
     let session_obj = fuser::Session::new(fs, &cfg.mountpoint, &options).with_context(|| {
@@ -126,18 +137,45 @@ pub fn spawn_loopback_mount(
     })?;
 
     let notifier = session_obj.notifier();
-    let (inval_tx, inval_rx) = std::sync::mpsc::channel::<(u64, i64, i64)>();
+    let (inval_tx, inval_rx) = std::sync::mpsc::channel::<InvalCommand>();
     if let Ok(mut guard) = inval_tx_slot.lock() {
         *guard = Some(inval_tx);
     }
-    std::thread::Builder::new()
-        .name("epoch-fuse-inval".to_string())
-        .spawn(move || {
-            while let Ok((ino, offset, len)) = inval_rx.recv() {
-                let _ = notifier.inval_inode(ino, offset, len);
-            }
-        })
-        .context("failed to spawn epoch-fuse-inval background worker")?;
+    let shared_rx = Arc::new(Mutex::new(inval_rx));
+    for idx in 0..INVAL_WORKER_THREADS {
+        let rx_clone = Arc::clone(&shared_rx);
+        let notifier_clone = notifier.clone();
+        std::thread::Builder::new()
+            .name(format!("epoch-fuse-inval-{idx}"))
+            .spawn(move || loop {
+                let cmd = {
+                    let Ok(guard) = rx_clone.lock() else {
+                        break;
+                    };
+                    match guard.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
+                if let Some(armed_ack) = cmd.armed_ack {
+                    let _ = armed_ack.send(());
+                }
+                if let Some(ref gate) = cmd.wait_for_reply {
+                    let start = std::time::Instant::now();
+                    while !gate.load(std::sync::atomic::Ordering::Acquire) {
+                        if start.elapsed() > Duration::from_millis(10) {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+                let _ = notifier_clone.inval_inode(cmd.ino, cmd.offset, cmd.len);
+                if let Some(done_ack) = cmd.done_ack {
+                    let _ = done_ack.send(());
+                }
+            })
+            .context("failed to spawn epoch-fuse-inval background worker")?;
+    }
 
     let session = session_obj.spawn().with_context(|| {
         format!(

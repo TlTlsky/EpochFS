@@ -106,11 +106,16 @@ pub struct ResolvedAttribution {
 #[derive(Debug, Clone)]
 struct CachedProcessEntry {
     starttime_ticks: u64,
+    exe_target: Option<std::path::PathBuf>,
     principal: PrincipalContext,
     ancestry: Vec<String>,
 }
 
-/// Thread-safe best-effort process attribution resolver with `(pid, starttime_ticks)` caching.
+fn read_proc_exe(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// Thread-safe best-effort process attribution resolver with `(pid, starttime_ticks, comm, exe)` caching.
 #[derive(Debug, Default)]
 pub struct ProcessAttributionCache {
     cache: RwLock<HashMap<u32, CachedProcessEntry>>,
@@ -121,7 +126,8 @@ impl ProcessAttributionCache {
         Self::default()
     }
 
-    /// Resolves attribution context for `(pid, uid, gid)` using cached `/proc` state.
+    /// Resolves attribution context for `(pid, uid, gid)` using cached `/proc` state,
+    /// invalidating on `execve` when `comm`, `ppid`, or `/proc/<pid>/exe` changes on the same PID.
     pub fn resolve(&self, pid: u32, uid: u32, gid: u32) -> ResolvedAttribution {
         if pid == 0 {
             return ResolvedAttribution {
@@ -133,10 +139,15 @@ impl ProcessAttributionCache {
         }
 
         let stat = read_proc_stat(pid);
+        let exe_target = read_proc_exe(pid);
         if let Some(ref info) = stat {
             if let Ok(guard) = self.cache.read() {
                 if let Some(cached) = guard.get(&pid) {
-                    if cached.starttime_ticks == info.starttime_ticks && cached.principal.uid == uid
+                    if cached.starttime_ticks == info.starttime_ticks
+                        && cached.principal.uid == uid
+                        && cached.principal.ppid == info.ppid
+                        && cached.principal.tool_exec == info.comm
+                        && cached.exe_target == exe_target
                     {
                         return ResolvedAttribution {
                             principal: cached.principal.clone(),
@@ -207,6 +218,7 @@ impl ProcessAttributionCache {
                     pid,
                     CachedProcessEntry {
                         starttime_ticks,
+                        exe_target,
                         principal: principal.clone(),
                         ancestry: ancestry.clone(),
                     },
@@ -232,6 +244,10 @@ pub struct VfsAuditRecord {
     pub fh: Option<u64>,
     pub rel_path: String,
     pub dst_rel_path: Option<String>,
+    #[serde(default)]
+    pub path_ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_paths: Vec<String>,
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
@@ -298,6 +314,34 @@ impl VfsAuditLogger {
         byte_offset: Option<u64>,
         byte_len: Option<u64>,
     ) {
+        self.log_event_with_aliases(
+            op,
+            ino,
+            fh,
+            rel_path,
+            dst_rel_path,
+            false,
+            Vec::new(),
+            attr,
+            byte_offset,
+            byte_len,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_event_with_aliases(
+        &self,
+        op: &str,
+        ino: u64,
+        fh: Option<u64>,
+        rel_path: &str,
+        dst_rel_path: Option<&str>,
+        path_ambiguous: bool,
+        candidate_paths: Vec<String>,
+        attr: &ResolvedAttribution,
+        byte_offset: Option<u64>,
+        byte_len: Option<u64>,
+    ) {
         let Some(ref mutex) = self.file else {
             return;
         };
@@ -308,6 +352,8 @@ impl VfsAuditLogger {
             fh,
             rel_path: rel_path.to_owned(),
             dst_rel_path: dst_rel_path.map(str::to_owned),
+            path_ambiguous,
+            candidate_paths,
             pid: attr.principal.pid,
             ppid: attr.principal.ppid,
             uid: attr.principal.uid,

@@ -520,4 +520,88 @@ mod tests {
         assert!(canon_store.join("meta.sqlite").is_file());
         assert!(canon_store.join("m1_vfs_audit.jsonl").is_file());
     }
+
+    #[test]
+    fn internal_store_subpaths_traversing_workspace_or_mountpoint_symlinks_are_rejected_before_cleanup(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let ws_root = dir.path().join("ws_parent_store");
+        let backing_main = ws_root.join("backing/main");
+        let mnt = dir.path().join("mnt");
+        let ext_victim = dir.path().join("external_victim_dir");
+        std::fs::create_dir_all(&backing_main).unwrap();
+        std::fs::create_dir_all(&mnt).unwrap();
+        std::fs::create_dir_all(&ext_victim).unwrap();
+        std::fs::create_dir_all(ws_root.join("cas")).unwrap();
+
+        let victim_file = ext_victim.join("ordinary_file.txt");
+        std::fs::write(&victim_file, b"must-not-be-deleted-by-reconcile").unwrap();
+
+        // Case 1: `<ws_root>/cas/staging` -> `<backing_main>/hop` -> `<ext_victim>`.
+        let ws_hop = backing_main.join("hop_to_ext");
+        symlink(&ext_victim, &ws_hop).unwrap();
+        symlink(&ws_hop, ws_root.join("cas/staging")).unwrap();
+
+        let args_ws_hop = MountArgs {
+            workspace: backing_main.clone(),
+            mountpoint: mnt.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: false,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+        assert!(
+            start_mounted_session(&args_ws_hop, Some(&ws_root)).is_err(),
+            "internal cas/staging symlink traversing workspace must fail pre-flight"
+        );
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"must-not-be-deleted-by-reconcile"
+        );
+        assert!(!ws_root.join("meta.sqlite").exists());
+
+        std::fs::remove_file(ws_root.join("cas/staging")).unwrap();
+        std::fs::remove_file(&ws_hop).unwrap();
+
+        // Case 2: `<ws_root>/cas/staging` -> `<mnt>/hop` -> `<ext_victim>` (with allow_non_empty).
+        let mnt_hop = mnt.join("hop_to_ext");
+        symlink(&ext_victim, &mnt_hop).unwrap();
+        symlink(&mnt_hop, ws_root.join("cas/staging")).unwrap();
+
+        let args_mnt_hop = MountArgs {
+            workspace: backing_main.clone(),
+            mountpoint: mnt.clone(),
+            foreground: true,
+            ready_file: None,
+            allow_non_empty: true,
+            conflict_policy: ConflictPolicyArg::AuditedLww,
+            filter_profile: FilterProfileArg::Full,
+        };
+        assert!(
+            start_mounted_session(&args_mnt_hop, Some(&ws_root)).is_err(),
+            "internal cas/staging symlink traversing mountpoint must fail pre-flight"
+        );
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"must-not-be-deleted-by-reconcile"
+        );
+        assert!(!ws_root.join("meta.sqlite").exists());
+
+        std::fs::remove_file(ws_root.join("cas/staging")).unwrap();
+        std::fs::remove_file(&mnt_hop).unwrap();
+
+        // Case 3: Clean parent store layout still mounts cleanly once bad symlink hops are absent.
+        let (_ws, _mnt, layout, _wal, _rec, session) =
+            start_mounted_session(&args_ws_hop, Some(&ws_root))
+                .expect("clean parent store layout must still mount");
+        assert!(layout.meta_db_path.is_file());
+        drop(session);
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"must-not-be-deleted-by-reconcile"
+        );
+    }
 }
