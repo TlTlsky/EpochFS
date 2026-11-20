@@ -9,6 +9,11 @@ import sys
 import tempfile
 import unittest
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/check_env.sh"
 
@@ -27,6 +32,37 @@ class EnvironmentTests(unittest.TestCase):
             env=env, text=True, capture_output=True, timeout=60,
         )
 
+    def live_mount_fixture(self, free_bytes, options="rw"):
+        mountpoint = self.work / "mountpoint"
+        mountpoint.mkdir(exist_ok=True)
+        # Model the host's FUSE responses while still exercising the Bash CLI.
+        (self.work / "sitecustomize.py").write_text(f"""
+import json
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+mountpoint = {str(mountpoint)!r}
+run = subprocess.run
+disk_usage = shutil.disk_usage
+
+def find_mount(command, *args, **kwargs):
+    if command[0] == "findmnt" and mountpoint in command:
+        mount = {{"target": mountpoint, "fstype": "fuse.epochfs", "options": {options!r}}}
+        return subprocess.CompletedProcess(command, 0, json.dumps({{"filesystems": [mount]}}), "")
+    return run(command, *args, **kwargs)
+
+def measure_space(path):
+    if str(path) == mountpoint:
+        return SimpleNamespace(free={free_bytes})
+    return disk_usage(path)
+
+subprocess.run = find_mount
+shutil.disk_usage = measure_space
+""", encoding="utf-8")
+        paths = [str(self.work), os.environ.get("PYTHONPATH", "")]
+        return mountpoint, dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, paths)))
+
     def test_reports_ext4_magic_and_mount_options(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -44,6 +80,36 @@ class EnvironmentTests(unittest.TestCase):
         result = self.invoke("--mountpoint", self.work)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("live FUSE mount", result.stderr)
+
+    def test_live_mount_space_is_reported_and_enforced_only_in_full_mode(self):
+        minimum = 20 * 1024**3
+        mountpoint, env = self.live_mount_fixture(minimum - 1)
+        baseline = self.invoke("--mountpoint", mountpoint, env=env)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        self.assertIn(f"mountpoint_free_bytes = {minimum - 1}", baseline.stdout)
+        self.assertNotIn("mountpoint_fs_magic", baseline.stdout)
+
+        full = self.invoke("--mode", "full", "--mountpoint", mountpoint, env=env)
+        self.assertNotEqual(full.returncode, 0)
+        self.assertIn("mountpoint needs at least 20 GiB free", full.stderr)
+        self.assertIn(f"mountpoint_free_bytes = {minimum - 1}", full.stdout)
+
+        mountpoint, env = self.live_mount_fixture(minimum)
+        at_limit = self.invoke("--mode", "full", "--mountpoint", mountpoint, env=env)
+        self.assertIn(f"mountpoint_free_bytes = {minimum}", at_limit.stdout)
+        self.assertNotIn("mountpoint needs at least 20 GiB free", at_limit.stderr)
+
+    @unittest.skipUnless(tomllib, "TOML round-trip checking requires Python 3.11+")
+    def test_manifest_round_trips_mount_options_through_tomllib(self):
+        options = 'rw,label="路径\\file\t\x7f"'
+        mountpoint, env = self.live_mount_fixture(0, options)
+        result = self.invoke("--mountpoint", mountpoint, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = tomllib.loads(result.stdout)
+        self.assertEqual(manifest["mountpoint_mount_options"], options)
+        self.assertEqual(manifest["mountpoint_fs"], "fuse.epochfs")
+        self.assertEqual(manifest["uid"], os.getuid())
+        self.assertIsInstance(manifest["fuse_device_access"], bool)
 
     @unittest.skipUnless(Path("/mnt/d").is_dir(), "second Windows drive unavailable")
     def test_symlink_to_non_c_windows_drive_is_rejected(self):

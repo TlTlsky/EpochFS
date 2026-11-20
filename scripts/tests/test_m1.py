@@ -16,6 +16,7 @@ from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "M1 probes require Linux")
@@ -26,11 +27,12 @@ class M1Tests(unittest.TestCase):
         self.addCleanup(self.tempdir.cleanup)
         self.work = Path(self.tempdir.name)
 
-    def invoke(self, program, *args):
+    def invoke(self, program, *args, env=None):
         script = REPO / program
         interpreter = "bash" if script.suffix == ".sh" else sys.executable
         return subprocess.run(
             [interpreter, script, *map(str, args)], text=True, capture_output=True, timeout=40,
+            env=env,
         )
 
     def output(self, result):
@@ -86,6 +88,8 @@ class M1Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
 
     def test_launcher_beacon_matches_registered_session_and_can_be_disabled(self):
+        keys = ("EPOCH_SESSION_ID", "EPOCH_PRINCIPAL_ID", "EPOCH_SESSION_TOKEN")
+        env = {**os.environ, **dict.fromkeys(keys, "inherited-stale-value")}
         for options in ([], ["--no-env-beacon"]):
             with self.subTest(options=options):
                 registry = self.work / str(len(options))
@@ -93,11 +97,14 @@ class M1Tests(unittest.TestCase):
                 result = self.invoke(
                     "scripts/probe_attribution.py", "run", *options, "--registry", registry,
                     "--principal", "user:test", "--", sys.executable,
-                    "-c", "import os; print(os.environ.get('EPOCH_SESSION_TOKEN', ''))",
+                    "-c", "import json, os, sys; print(json.dumps([os.environ.get(k) for k in sys.argv[1:]]))",
+                    *keys, env=env,
                 )
-                observed = self.output(result).strip()
+                observed = json.loads(self.output(result))
                 manifest, = registry.glob("*.json")
-                expected = "" if options else json.loads(manifest.read_text())["session_id"]
+                registration = json.loads(manifest.read_text())
+                session = registration["session_id"]
+                expected = [None] * len(keys) if options else [session, registration["principal_id"], session]
                 self.assertEqual(observed, expected)
 
     def test_nested_launcher_resolves_inner_without_affecting_unrelated_pids(self):
@@ -131,6 +138,14 @@ class M1Tests(unittest.TestCase):
         }))
         result = self.invoke("scripts/probe_attribution.py", "resolve", "--registry", self.work, "--pid", os.getpid())
         self.assertEqual(json.loads(self.output(result))["principal_id"], "UNKNOWN_SESSION")
+
+    def test_unparseable_proc_stat_is_unknown(self):
+        resolve = runpy.run_path(str(REPO / "scripts/probe_attribution.py"))["resolve"]
+        for error in (ValueError, IndexError):
+            with self.subTest(error=error), mock.patch.dict(resolve.__globals__, {
+                "read_stat": mock.Mock(side_effect=error),
+            }):
+                self.assertEqual(resolve(self.work, os.getpid())["principal_id"], "UNKNOWN_SESSION")
 
     def test_cgroup_probe_timeout_kills_the_worker_group_and_reports_cleanup_failure(self):
         probe = runpy.run_path(str(REPO / "scripts/probe_attribution.py"))["cgroup_probe"]
@@ -179,6 +194,22 @@ class M1Tests(unittest.TestCase):
         self.assertTrue(all(row["exit_code"] == 0 for row in first))
         self.assertTrue(all(row["result_ok"] for row in first))
         self.assertTrue(all(row["mono_start_ns"] < row["mono_end_ns"] for row in first))
+
+    def test_generate_truth_can_share_an_existing_registry(self):
+        workdir = self.work / "measured"
+        workdir.mkdir()
+        registry = self.work / "registry"
+        registry.mkdir()
+        marker = registry / "existing.txt"
+        marker.write_text("keep")
+        result = self.invoke("benches/attribution_ground_truth.py", "generate", "--workdir", workdir,
+                             "--rounds", 1, "--registry", registry)
+        events = [json.loads(line) for line in self.output(result).splitlines()]
+        records = [json.loads(path.read_text()) for path in registry.glob("*.json")]
+        self.assertEqual(len(records), 4)
+        self.assertCountEqual([row["principal_id"] for row in records], [row["expected_principal"] for row in events])
+        self.assertEqual(marker.read_text(), "keep")
+        self.assertEqual(list(workdir.iterdir()), [])
 
     def test_ground_truth_timeout_reaps_wrapper_and_stops_child(self):
         run_tool = runpy.run_path(str(REPO / "benches/attribution_ground_truth.py")).get("run_tool")
@@ -251,6 +282,32 @@ class M1Tests(unittest.TestCase):
         self.assertEqual(fixed["precision_named"], 0.0)
         self.assertEqual(fixed["fdr_named"], 1.0)
         self.assertEqual(fixed["spurious_rate"], 0.5)
+
+    def test_score_rejects_invalid_truth_principals_without_emitting_metrics(self):
+        for principal in ("UNKNOWN_SESSION", "", " ", None, 1):
+            with self.subTest(principal=principal):
+                result = self.score([self.truth_row(0, "user:u"), self.truth_row(1, principal)],
+                                    [self.audit_row(0, "user:u"), self.audit_row(1, "UNKNOWN_SESSION")])
+                self.assertNotEqual(result.returncode, 0)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["status"], "invalid_principals")
+                self.assertNotIn("precision_named", data)
+
+    def test_score_rejects_invalid_audit_principals_without_emitting_metrics(self):
+        for principal in ("", " ", None, 1):
+            with self.subTest(principal=principal):
+                result = self.score([self.truth_row(0, "user:u")], [self.audit_row(0, principal)])
+                self.assertNotEqual(result.returncode, 0)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["status"], "invalid_audit_principals")
+                self.assertNotIn("precision_named", data)
+
+    def test_score_matches_python_versioned_tool_names_without_matching_prefixes(self):
+        truth = [{**self.truth_row(0, "user:u"), "expected_tool": "python3"}]
+        for observed, expected in (("python3.10", 1.0), ("python3.14t", 1.0), ("python3-helper", 0.0)):
+            with self.subTest(observed=observed):
+                data = json.loads(self.output(self.score(truth, [self.audit_row(0, "user:u", observed)])))
+                self.assertEqual(data["joint_accuracy"], expected)
 
     def test_pairing_reports_both_directions_in_an_overlapping_conflict(self):
         first = self.truth_row(0, "user:u")

@@ -19,6 +19,18 @@ from m1_tools import find_pytest, probe_version, pytest_environment
 
 
 MIN_FREE_BYTES = 20 * 1024**3
+TOML_STRING_ESCAPES = {code: f"\\u{code:04X}" for code in (*range(0x20), 0x7F)}
+TOML_STRING_ESCAPES.update({ord('"'): '\\"', ord("\\"): "\\\\"})
+
+
+def format_toml_value(value):
+    if isinstance(value, str):
+        return '"' + value.translate(TOML_STRING_ESCAPES) + '"'
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    raise ValueError(f"unsupported TOML value type: {type(value).__name__}")
 
 
 def find_mount(path):
@@ -26,7 +38,13 @@ def find_mount(path):
         ["findmnt", "--json", "--first-only", "--target", str(path), "--output", "TARGET,FSTYPE,OPTIONS"],
         check=True, capture_output=True, text=True, timeout=10,
     )
-    return json.loads(result.stdout)["filesystems"][0]
+    try:
+        mount = json.loads(result.stdout)["filesystems"][0]
+        if not all(isinstance(mount[key], str) for key in ("target", "fstype", "options")):
+            raise ValueError("expected string target, fstype and options")
+    except (ValueError, TypeError, KeyError, IndexError) as error:
+        raise ValueError(f"invalid findmnt report for {path}: {error}") from error
+    return mount
 
 
 def check_directory(label, candidate, report, errors, *, live=False, formal=False):
@@ -44,15 +62,15 @@ def check_directory(label, candidate, report, errors, *, live=False, formal=Fals
     if live:
         if Path(mount["target"]) != path or not (filesystem == "fuse" or filesystem.startswith("fuse.")):
             errors.append(f"mountpoint must be a live FUSE mount: {path}")
-        return
-
-    magic = subprocess.run(
-        ["stat", "-f", "-c", "%t", "--", str(path)],
-        check=True, capture_output=True, text=True, timeout=10,
-    ).stdout.strip()
-    report[f"{label}_fs_magic"] = magic
-    if filesystem != "ext4" or magic != "ef53":
-        errors.append(f"{label} must use native ext4, found {filesystem} (0x{magic}): {path}")
+            return
+    else:
+        magic = subprocess.run(
+            ["stat", "-f", "-c", "%t", "--", str(path)],
+            check=True, capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        report[f"{label}_fs_magic"] = magic
+        if filesystem != "ext4" or magic != "ef53":
+            errors.append(f"{label} must use native ext4, found {filesystem} (0x{magic}): {path}")
 
     free_bytes = shutil.disk_usage(path).free
     report[f"{label}_free_bytes"] = free_bytes
@@ -86,7 +104,7 @@ def main():
         check_directory("mountpoint", args.pre_mountpoint, report, errors, formal=formal)
     elif args.mountpoint is not None:
         report["mountpoint_state"] = "live"
-        check_directory("mountpoint", args.mountpoint, report, errors, live=True)
+        check_directory("mountpoint", args.mountpoint, report, errors, live=True, formal=formal)
 
     if formal:
         load1 = float(Path("/proc/loadavg").read_text().split()[0])
@@ -122,8 +140,7 @@ def main():
             errors.append(f"missing {tool} for {args.mode} mode")
     if formal and not report["fuse_device_access"]:
         errors.append("/dev/fuse is missing or inaccessible")
-    for key, value in report.items():
-        print(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+    print("\n".join(f"{key} = {format_toml_value(value)}" for key, value in report.items()))
     for error in errors:
         print(f"check_env: {error}", file=sys.stderr)
     return 1 if errors else 0

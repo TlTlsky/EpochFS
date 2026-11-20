@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from m1_tools import tool_matches
 
 
 def run_tool(command, workdir, timeout):
@@ -32,11 +37,18 @@ def run_tool(command, workdir, timeout):
             raise
 
 
-def generate(workdir, seed, rounds):
+def generate(workdir, seed, rounds, registry=None):
     rng = random.Random(seed)
-    launcher = Path(__file__).resolve().parents[1] / "scripts/probe_attribution.py"
+    launcher = SCRIPTS / "probe_attribution.py"
+    if registry is not None:
+        registry = registry.resolve(strict=True)
+        if not registry.is_dir():
+            raise ValueError(f"registry must be an existing directory: {registry}")
+        registry_context = nullcontext(registry)
+    else:
+        registry_context = tempfile.TemporaryDirectory(prefix="epochfs-gt-registry-")
     failed = False
-    with tempfile.TemporaryDirectory(prefix="epochfs-gt-registry-") as registry:
+    with registry_context as registry:
         with tempfile.TemporaryDirectory(prefix="epochfs-gt-", dir=workdir) as folder:
             root = Path(folder)
             for trial in range(rounds):
@@ -88,7 +100,16 @@ def ratio(numerator, denominator):
     return numerator / denominator if denominator else None
 
 
+def valid_principal(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
 def score(truth, audit, tolerance_ns, declared_principals=()):
+    expected_principals = [*declared_principals, *(row.get("expected_principal") for row in truth)]
+    if any(not valid_principal(principal) or principal == "UNKNOWN_SESSION" for principal in expected_principals):
+        return {"status": "invalid_principals", "truth": len(truth), "audit": len(audit)}
+    if any(not valid_principal(row.get("principal_id")) for row in audit):
+        return {"status": "invalid_audit_principals", "truth": len(truth), "audit": len(audit)}
     op_ids = [row["op_id"] for row in truth]
     if not op_ids or len(set(op_ids)) != len(op_ids):
         return {"status": "invalid_truth_ids", "truth": len(truth), "audit": len(audit)}
@@ -120,6 +141,7 @@ def score(truth, audit, tolerance_ns, declared_principals=()):
 
     # Labels enter only here, after every event pair has been fixed.
     classified = []
+    correct_counts = Counter()
     counts = dict(truth=len(truth), audit=len(audit), matched=len(pairs), correct=0, wrong=0,
                   unknown=0, missing=0, extra=len(audit) - len(pairs), joint_correct=0)
     for item in truth:
@@ -133,15 +155,15 @@ def score(truth, audit, tolerance_ns, declared_principals=()):
             counts["unknown"] += 1
         elif actual == expected:
             counts["correct"] += 1
-            counts["joint_correct"] += audit[index]["tool"] == item["expected_tool"]
+            correct_counts[expected] += 1
+            counts["joint_correct"] += tool_matches(item["expected_tool"], audit[index]["tool"])
         else:
             counts["wrong"] += 1
     classified.extend((None, event["principal_id"]) for i, event in enumerate(audit) if i not in reverse)
 
     expected_counts = Counter(row["expected_principal"] for row in truth)
     actual_counts = Counter(actual for _, actual in classified if actual and actual != "UNKNOWN_SESSION")
-    correct_counts = Counter(expected for expected, actual in classified if expected == actual and expected is not None)
-    roster = set(declared_principals) | expected_counts.keys()
+    roster = set(expected_principals)
     observed = actual_counts.keys()
     per_principal = {}
     for principal in sorted(roster | observed):
@@ -174,6 +196,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     workload = sub.add_parser("generate", help="run a repeatable workload and emit independent truth records")
     workload.add_argument("--workdir", required=True, type=Path)
+    workload.add_argument("--registry", type=Path, help="reuse an existing session registry directory")
     workload.add_argument("--seed", type=int, default=19)
     workload.add_argument("--rounds", type=int, default=3)
     compare = sub.add_parser("score", help="compare normalized audit events (op_kind, rel_path, mono_ts_ns, principal_id, tool)")
@@ -186,10 +209,10 @@ def main():
     if args.action == "generate":
         if args.rounds < 1:
             parser.error("--rounds must be positive")
-        return generate(args.workdir.resolve(strict=True), args.seed, args.rounds)
+        return generate(args.workdir.resolve(strict=True), args.seed, args.rounds, registry=args.registry)
     if args.tolerance_ns < 0:
         parser.error("--tolerance-ns must be non-negative")
-    if any(not principal or principal == "UNKNOWN_SESSION" for principal in args.principal):
+    if any(not valid_principal(principal) or principal == "UNKNOWN_SESSION" for principal in args.principal):
         parser.error("--principal requires a named participant")
     result = score(read_jsonl(args.truth), read_jsonl(args.audit), args.tolerance_ns, args.principal)
     print(json.dumps(result, indent=2))

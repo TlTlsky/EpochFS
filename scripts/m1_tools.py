@@ -1,9 +1,17 @@
-"""Tool discovery shared by the M1 environment check and bare benchmark."""
+"""Shared tool discovery and matching for the M1 scripts."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
+
+
+def tool_matches(expected, observed):
+    return expected == observed or (
+        expected == "python3" and isinstance(observed, str)
+        and re.fullmatch(r"python3\.\d+t?", observed) is not None
+    )
 
 
 def probe_version(command, *, env=None):

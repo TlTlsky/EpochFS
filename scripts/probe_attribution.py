@@ -7,13 +7,17 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+
+from m1_tools import tool_matches
+
+
+BEACON_KEYS = ("EPOCH_SESSION_ID", "EPOCH_PRINCIPAL_ID", "EPOCH_SESSION_TOKEN")
 
 
 @dataclass(frozen=True)
@@ -56,8 +60,11 @@ def command_wrapper(registry, principal, command, *, env_beacon=True):
             if ack != b"1":
                 os._exit(125)
             env = os.environ.copy()
-            env.pop("EPOCH_SESSION_TOKEN", None)
+            for key in BEACON_KEYS:
+                env.pop(key, None)
             if env_beacon:
+                env["EPOCH_SESSION_ID"] = session
+                env["EPOCH_PRINCIPAL_ID"] = principal
                 env["EPOCH_SESSION_TOKEN"] = session
             os.execvpe(command[0], command, env)
         except OSError as error:
@@ -110,7 +117,7 @@ def resolve(registry, pid):
         seen.add(pid)
         try:
             process = read_stat(pid)
-        except OSError:
+        except (OSError, ValueError, IndexError):
             break
         if chain and process.starttime_ticks > chain[-1].starttime_ticks:
             break
@@ -205,12 +212,9 @@ def observe(registry, workload):
         tool, pid = item["tool"], item["pid"]
         resolved = resolve(registry, pid)
         observed_tool = resolved["chain"][0]["comm"] if resolved["chain"] else None
-        tool_matches = observed_tool == tool or (
-            tool == "python3" and observed_tool is not None
-            and re.fullmatch(r"python3\.\d+t?", observed_tool) is not None
-        )
+        matched = resolved["principal_id"] == item["expected_principal"] and tool_matches(tool, observed_tool)
         cases.append({**item, **resolved, "observed_tool": observed_tool, "process_session": os.getsid(pid),
-                      "matched": resolved["principal_id"] == item["expected_principal"] and tool_matches})
+                      "matched": matched})
 
     proc_access = {}
     sibling = workload["probe_pid"]
@@ -235,8 +239,7 @@ def verify(workdir):
         raise ValueError("run the Mode-Minimal probe as an ordinary user")
     script = Path(__file__).resolve()
     principals = ("user:dev", "agent:a", "agent:b")
-    env = {key: value for key, value in os.environ.items()
-           if key not in {"EPOCH_SESSION_ID", "EPOCH_PRINCIPAL_ID", "EPOCH_SESSION_TOKEN"}}
+    env = {key: value for key, value in os.environ.items() if key not in BEACON_KEYS}
     with tempfile.TemporaryDirectory(prefix="epochfs-attribution-", dir=workdir) as temp:
         root = Path(temp)
         registry = root / "registry"
