@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 CHECK_ONLY=0
 BUILD_MODE="release"
 MANIFEST_PATH="${REPO_ROOT}/target/env_manifest.json"
+MANIFEST_EXPLICIT=0
 DEFAULT_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/epochfs"
 EXTRA_PATHS=()
 
@@ -60,10 +61,12 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             MANIFEST_PATH="$2"
+            MANIFEST_EXPLICIT=1
             shift 2
             ;;
         --manifest=*)
             MANIFEST_PATH="${1#--manifest=}"
+            MANIFEST_EXPLICIT=1
             shift
             ;;
         -h|--help)
@@ -209,18 +212,45 @@ for ep in "${EXTRA_PATHS[@]}"; do
     check_ext4_path "path:extra_${extra_idx}" "$ep" || true
 done
 
-# 4. State dir creatable with mode 0700
+# 4. State dir creatable with mode 0700 (read-only in --check-only)
 if [[ "$STATE_DIR_PATH_OK" -eq 1 ]]; then
-    state_parent="$(dirname "$DEFAULT_STATE_DIR")"
-    if mkdir -p "$state_parent" && { [[ -d "$DEFAULT_STATE_DIR" ]] || mkdir -m 700 "$DEFAULT_STATE_DIR"; } && chmod 700 "$DEFAULT_STATE_DIR"; then
-        state_mode="$(stat -c %a "$DEFAULT_STATE_DIR" 2>/dev/null || echo "unknown")"
-        if [[ "$state_mode" == "700" && -w "$DEFAULT_STATE_DIR" ]]; then
-            record_check "PASS" "state_dir_0700" "mode=${state_mode}" "$DEFAULT_STATE_DIR"
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+        if [[ -d "$DEFAULT_STATE_DIR" ]]; then
+            state_mode="$(stat -c %a "$DEFAULT_STATE_DIR" 2>/dev/null || echo "unknown")"
+            if [[ "$state_mode" == "700" && -w "$DEFAULT_STATE_DIR" ]]; then
+                record_check "PASS" "state_dir_0700" "mode=${state_mode}" "$DEFAULT_STATE_DIR"
+            elif [[ "$state_mode" != "700" ]]; then
+                record_check "WARN" "state_dir_0700" "mode=${state_mode}" "will be set to 0700 by build mode"
+            else
+                record_check "FAIL" "state_dir_0700" "mode=${state_mode}" "not writable: $DEFAULT_STATE_DIR"
+            fi
+        elif [[ -e "$DEFAULT_STATE_DIR" ]]; then
+            record_check "FAIL" "state_dir_0700" "not_a_directory" "$DEFAULT_STATE_DIR exists and is not a directory"
         else
-            record_check "FAIL" "state_dir_0700" "mode=${state_mode}" "expected mode 700 and writable: $DEFAULT_STATE_DIR"
+            resolved_state="$(realpath -m -- "$DEFAULT_STATE_DIR")"
+            ancestor="$resolved_state"
+            while [[ ! -e "$ancestor" && "$ancestor" != "/" ]]; do
+                ancestor="$(dirname "$ancestor")"
+            done
+            ancestor_fs="$(stat -f -c %T -- "$ancestor" 2>/dev/null || echo "unknown")"
+            if [[ -d "$ancestor" && -w "$ancestor" && "$ancestor_fs" == "ext2/ext3" ]]; then
+                record_check "PASS" "state_dir_0700" "absent (ancestor=${ancestor})" "creatable; not created in --check-only"
+            else
+                record_check "FAIL" "state_dir_0700" "uncreatable (ancestor=${ancestor})" "nearest existing ancestor must be a writable directory on ext4"
+            fi
         fi
     else
-        record_check "FAIL" "state_dir_0700" "create_failed" "cannot create $DEFAULT_STATE_DIR with mode 0700"
+        state_parent="$(dirname "$DEFAULT_STATE_DIR")"
+        if mkdir -p "$state_parent" && { [[ -d "$DEFAULT_STATE_DIR" ]] || mkdir -m 700 "$DEFAULT_STATE_DIR"; } && chmod 700 "$DEFAULT_STATE_DIR"; then
+            state_mode="$(stat -c %a "$DEFAULT_STATE_DIR" 2>/dev/null || echo "unknown")"
+            if [[ "$state_mode" == "700" && -w "$DEFAULT_STATE_DIR" ]]; then
+                record_check "PASS" "state_dir_0700" "mode=${state_mode}" "$DEFAULT_STATE_DIR"
+            else
+                record_check "FAIL" "state_dir_0700" "mode=${state_mode}" "expected mode 700 and writable: $DEFAULT_STATE_DIR"
+            fi
+        else
+            record_check "FAIL" "state_dir_0700" "create_failed" "cannot create $DEFAULT_STATE_DIR with mode 0700"
+        fi
     fi
 else
     record_check "FAIL" "state_dir_0700" "skipped" "state_dir failed native ext4 path check"
@@ -352,8 +382,10 @@ fi
 printf -- "-------+------------------------------+------------------------------------+----------------------------------------\n"
 printf "Summary: PASS=%d WARN=%d FAIL=%d INFO=%d\n" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" "$INFO_COUNT"
 
-# Emit JSON manifest via python3 stdlib if available
-if [[ -n "$PYTHON3_BIN" ]]; then
+# Emit JSON manifest via python3 stdlib if available (in --check-only, only when --manifest was explicitly passed)
+if [[ "$CHECK_ONLY" -eq 1 && "$MANIFEST_EXPLICIT" -eq 0 ]]; then
+    echo "manifest not written (--check-only; pass --manifest to write)"
+elif [[ -n "$PYTHON3_BIN" ]]; then
     mkdir -p "$(dirname "$MANIFEST_PATH")"
     CHECKS_TSV="$(printf "%s\n" "${CHECK_RECORDS[@]}")"
     PATHS_TSV="$(printf "%s\n" "${PATH_RECORDS[@]}")"
