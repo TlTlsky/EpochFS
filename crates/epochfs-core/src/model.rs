@@ -252,6 +252,7 @@ pub enum ConflictStatus {
 
 /// Extended context metadata attached to a [`WorkspaceEvent`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EventMeta {
     pub coalesced_count: u32,
     pub conflict_status: ConflictStatus,
@@ -278,10 +279,11 @@ pub struct WorkspaceEvent {
     pub inode_id: InodeId,
     pub before_state: FileState,
     pub after_state: FileState,
+    #[serde(default)]
     pub meta: EventMeta,
 }
 
-/// Normalized `/`-separated workspace-relative path (rejects empty, `/`-prefixed, `..`, NUL).
+/// Normalized `/`-separated workspace-relative path (or [`RelPath::root`] `""` for whole-workspace events).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelPath(String);
 
@@ -294,6 +296,9 @@ impl RelPath {
         };
         if raw.contains('\0') {
             return Err(err("contains NUL byte"));
+        }
+        if raw.contains('\\') {
+            return Err(err("backslash is not allowed; use '/'"));
         }
         if raw.starts_with('/') {
             return Err(err("must be relative, not absolute"));
@@ -312,6 +317,18 @@ impl RelPath {
         Ok(Self(parts.join("/")))
     }
 
+    /// Returns the root sentinel representing the entire workspace (used by whole-workspace events).
+    #[must_use]
+    pub const fn root() -> Self {
+        Self(String::new())
+    }
+
+    /// Returns `true` if this path represents the workspace root sentinel.
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -320,7 +337,11 @@ impl RelPath {
 
 impl fmt::Display for RelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        if self.is_root() {
+            f.write_str(".")
+        } else {
+            f.write_str(&self.0)
+        }
     }
 }
 
@@ -339,13 +360,18 @@ impl FromStr for RelPath {
 
 impl Serialize for RelPath {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.0)
+        s.serialize_str(self.as_str())
     }
 }
 
 impl<'de> Deserialize<'de> for RelPath {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        Self::new(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        let raw = String::deserialize(d)?;
+        if raw.is_empty() {
+            Ok(Self::root())
+        } else {
+            Self::new(&raw).map_err(serde::de::Error::custom)
+        }
     }
 }
 
@@ -369,16 +395,84 @@ mod tests {
             RelPath::new("src//./lib.rs/").unwrap().as_str(),
             "src/lib.rs"
         );
+        assert!(!RelPath::new("src/lib.rs").unwrap().is_root());
         for bad in [
             "",
+            ".",
             "./.",
             "/etc/passwd",
             "../secret",
             "src/../lib.rs",
             "src/\0lib.rs",
+            r"src\lib.rs",
         ] {
             assert!(RelPath::new(bad).is_err(), "expected error for {bad:?}");
         }
+        let err = RelPath::new(r"src\lib.rs").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EpochError::InvalidPath {
+                    reason: "backslash is not allowed; use '/'",
+                    ..
+                }
+            ),
+            "unexpected error for backslash: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rel_path_root_display_and_serde_roundtrip() {
+        let root = RelPath::root();
+        assert!(root.is_root());
+        assert_eq!(root.as_str(), "");
+        assert_eq!(root.to_string(), ".");
+
+        let json = serde_json::to_string(&root).unwrap();
+        assert_eq!(json, "\"\"");
+        let decoded: RelPath = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, root);
+        assert!(decoded.is_root());
+
+        assert!(RelPath::new("").is_err());
+        assert!(serde_json::from_str::<RelPath>("\".\"").is_err());
+    }
+
+    #[test]
+    fn event_meta_and_workspace_event_serde_defaults() {
+        let meta: EventMeta = serde_json::from_str("{}").unwrap();
+        assert_eq!(meta, EventMeta::default());
+
+        let ev = WorkspaceEvent {
+            seq: 1,
+            tx_id: 1,
+            timestamp_ns: 1_700_000_000_000_000_000,
+            actor_id: ActorId::new("user:local"),
+            session_id: SessionId::new("human-main"),
+            tool: ToolContext {
+                tool_name: "epochfs".into(),
+                pid: 42,
+                ppid: 1,
+                exe_basename: "epochfs".into(),
+            },
+            trust_level: TrustLevel::L3,
+            evidence: EvidenceSource::MountView,
+            op: OpKind::Checkpoint,
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::root(),
+            dst_path: None,
+            inode_id: InodeId(0),
+            before_state: FileState::default(),
+            after_state: FileState::default(),
+            meta: EventMeta::default(),
+        };
+
+        let mut value = serde_json::to_value(&ev).unwrap();
+        value.as_object_mut().unwrap().remove("meta");
+        let decoded: WorkspaceEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, ev);
+        assert_eq!(decoded.meta, EventMeta::default());
+        assert!(decoded.rel_path.is_root());
     }
 
     #[test]

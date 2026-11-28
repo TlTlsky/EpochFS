@@ -57,8 +57,23 @@ pub trait BackingIo: Send + Sync {
     /// Atomically renames `from` to `to`.
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
 
+    /// Atomically promotes a fully-synced `staged` file into `target` in `lower_dir` and fsyncs its parent directory.
+    fn promote_staged(&self, staged: &Path, target: &Path) -> Result<()>;
+
     /// Removes a regular file or symlink at `path`.
     fn remove_file(&self, path: &Path) -> Result<()>;
+
+    /// Recursively creates directories up to `path` with POSIX `mode`.
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<()>;
+
+    /// Creates a symbolic link at `link` pointing to `target`.
+    fn symlink(&self, target: &Path, link: &Path) -> Result<()>;
+
+    /// Reads the target of the symbolic link at `path`.
+    fn read_link(&self, path: &Path) -> Result<PathBuf>;
+
+    /// Sets the POSIX permission bits of `path` to `mode`.
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()>;
 
     /// Queries existence, kind, size, and mode metadata for `path`.
     fn metadata(&self, path: &Path) -> Result<FileState>;

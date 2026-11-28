@@ -13,7 +13,7 @@
 | **操作系统与架构** | `Linux x86_64`（Ubuntu 22.04.5 LTS） | 必须为 Linux `x86_64` |
 | **WSL2 内核** | `6.18.33.2-microsoft-standard-WSL2`（`wsl2=true`） | 信息采集项（`INFO`） |
 | **仓库路径文件系统** | `stat -f -c %T` = `ext2/ext3`（Linux 原生 `ext4`） | 严禁位于 `/mnt/<letter>/`、`9p`、`v9fs`、`drvfs` |
-| **外置状态目录** | `${XDG_STATE_HOME:-$HOME/.local/state}/epochfs`（`/home/titi/.local/state/epochfs`） | 原生 `ext4`，自动创建并校验权限 `0700` |
+| **外置状态目录** | `${XDG_STATE_HOME:-$HOME/.local/state}/epochfs`（`/home/titi/.local/state/epochfs`） | 原生 `ext4`；构建模式自动创建并设置权限 `0700`，`--check-only` 仅只读检查、不创建/修改目录 |
 | **`kernel.yama.ptrace_scope`** | `1` | 信息采集项（`INFO`） |
 
 ---
@@ -58,6 +58,11 @@
 | **`tempfile`** | `3.27.0` | `MIT OR Apache-2.0` | §8.3.1 未单列（仅 `dev-dependencies` 测试） | **增补记录**：`epochfs-core` 单元测试临时目录隔离 |
 
 > 全部工作区 Rust 依赖均为宽松开源许可证（`MIT`、`Apache-2.0`、`CC0-1.0`、`Apache-2.0 WITH LLVM-exception`）与 Public Domain（内置 SQLite），无 GPL 传染冲突；外部工具 `fusermount3`（`GPL-2.0`）仅作为独立系统子进程调用，未进行静态或动态链接。
+>
+> **Day 1 依赖清理说明**：`crates/epochfs-mcp/Cargo.toml` 暂移除未使用的 `epochfs-core` 依赖（将于 Day 9 实现 MCP 集成时重新接入）；在启用 `unused_dependencies` lint 时，工作区目前预期保留 4 条告警，待 Day 2 接线后消除：
+> - `epochfs-core`：`rusqlite`（Day 2 SQLite 索引层接入）
+> - `epochfs-cli`：`anyhow`、`epochfs-linux`（Day 2 CLI 挂载/子命令接入）
+> - `epochfs-linux`：`epochfs-core`（Day 2 VFS 适配器接入）
 
 ---
 
@@ -98,8 +103,11 @@ bash scripts/build.sh
 ### 6.2 常用子模式与负向验证
 
 ```bash
-# 仅执行环境预检（不触发 cargo 编译）
+# 仅执行只读环境预检（不触发 cargo 编译、不创建/修改状态目录、默认不写 manifest）
 bash scripts/build.sh --check-only
+
+# 仅预检并显式输出 JSON manifest
+bash scripts/build.sh --check-only --manifest target/env_manifest.json
 
 # Debug 模式构建
 bash scripts/build.sh --debug
@@ -107,3 +115,7 @@ bash scripts/build.sh --debug
 # 校验额外目录（示例：验证 /mnt/c 被准确拒绝，退出码为 1）
 bash scripts/build.sh --check-only --path /mnt/c
 ```
+
+`--check-only` 语义说明：
+- **状态目录无副作用**：不会创建或 `chmod` `${XDG_STATE_HOME:-$HOME/.local/state}/epochfs`。若目录已存在且权限为 `0700` 则为 `PASS`，权限非 `0700` 则为 `WARN`（提示构建模式会自动设为 `0700`）；若目录不存在，则检查最近已存在祖先目录是否为 `ext4` 上的可写目录，满足即 `PASS`（`creatable; not created in --check-only`），否则 `FAIL`。
+- **Manifest 按需写入**：仅在显式传入 `--manifest <file>` 时写入 JSON manifest；未传时仅打印 `manifest not written (--check-only; pass --manifest to write)`。非 `--check-only` 的完整构建模式保持自动创建 `0700` 状态目录并写入 `target/env_manifest.json`。
