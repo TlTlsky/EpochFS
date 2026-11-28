@@ -11,6 +11,22 @@ A user-space, zero-intrusion, Git-coexisting versioned workspace and verifiable 
   ```
 - **Preflight & Build**: Run `bash scripts/build.sh --check-only` to verify `ext4`, `/dev/fuse`, `fusermount3`, and toolchain prerequisites, or `bash scripts/build.sh` for a full release build (`libfuse3-dev` / `pkg-config` are not required because `fuser` uses its pure-Rust protocol stack).
 
+## Quick Usage (Day 2 Pass-Through Mount)
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+epochfs init --lower ~/ws_lower
+epochfs mount --lower ~/ws_lower --mountpoint ~/ws &
+epochfs status --lower ~/ws_lower --json
+epochfs unmount --mountpoint ~/ws
+```
+
+Run the end-to-end mount + Git smoke test:
+
+```bash
+bash scripts/smoke_mount.sh
+```
+
 ## Crate Layout
 
 - `crates/epochfs-core`: Platform-independent domain model, platform traits, CAS, WAL/SQLite metadata, write coalescing, versioning, concurrency policies, ReadSet/claims, GC/privacy, and Git bridge.
