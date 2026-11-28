@@ -323,6 +323,15 @@ impl RelPath {
         Self(String::new())
     }
 
+    /// Parses `s` as a workspace-relative path, returning [`RelPath::root`] when `s` is empty.
+    pub fn parse_or_root(s: &str) -> Result<Self> {
+        if s.is_empty() {
+            Ok(Self::root())
+        } else {
+            Self::new(s)
+        }
+    }
+
     /// Returns `true` if this path represents the workspace root sentinel.
     #[must_use]
     pub fn is_root(&self) -> bool {
@@ -436,6 +445,20 @@ mod tests {
 
         assert!(RelPath::new("").is_err());
         assert!(serde_json::from_str::<RelPath>("\".\"").is_err());
+    }
+
+    #[test]
+    fn rel_path_parse_or_root() {
+        let root = RelPath::parse_or_root("").unwrap();
+        assert_eq!(root, RelPath::root());
+        assert!(root.is_root());
+
+        let normal = RelPath::parse_or_root("./src//lib.rs").unwrap();
+        assert_eq!(normal.as_str(), "src/lib.rs");
+
+        for bad in [".", "/abs", "../up", r"a\b"] {
+            assert!(RelPath::parse_or_root(bad).is_err());
+        }
     }
 
     #[test]

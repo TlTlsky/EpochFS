@@ -24,6 +24,7 @@ pub const DEFAULT_LARGE_FILE_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const TMP_FILE_MODE: u32 = 0o600;
 const OBJECT_FILE_MODE: u32 = 0o400;
 
@@ -300,7 +301,7 @@ impl CasStore {
         let shard_dir = obj_path
             .parent()
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
-        fsutil::ensure_private_dir(shard_dir, DIR_MODE)?;
+        fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
         if fsutil::is_regular_file(&obj_path)? {
             guard.remove_now()?;
             return Ok(true);
