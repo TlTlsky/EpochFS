@@ -235,11 +235,24 @@ impl EngineState {
     }
 
     fn submit_write(&self, draft: DraftEvent) -> Result<(), libc::c_int> {
+        self.submit_write_with_create_flag(draft, false)
+    }
+
+    fn submit_write_with_create_flag(
+        &self,
+        draft: DraftEvent,
+        absorb_create_unit: bool,
+    ) -> Result<(), libc::c_int> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.last_error.is_some() {
             return Err(libc::EIO);
         }
-        let immediate = guard.coalescer.submit_write(draft, Instant::now());
+        let now = Instant::now();
+        let immediate = if absorb_create_unit {
+            guard.coalescer.submit_write_after_create(draft, now)
+        } else {
+            guard.coalescer.submit_write(draft, now)
+        };
         guard.commit_checked(immediate)?;
         self.cv.notify_one();
         Ok(())
@@ -586,6 +599,7 @@ impl EpochFuseFs {
                     &h.kind,
                     HandleKind::TrackedWritable {
                         staged: Some(_),
+                        dirty: true,
                         ..
                     }
                 )
@@ -657,6 +671,7 @@ impl EpochFuseFs {
             HandleKind::TrackedWritable {
                 lower_file,
                 staged,
+                dirty,
                 pending_mode,
                 ..
             } => {
@@ -666,7 +681,7 @@ impl EpochFuseFs {
                     (None, None) => return Err(libc::EBADF),
                 };
                 let mut attr = metadata_to_attr(ino, &base_meta);
-                if let Some(st) = staged {
+                if *dirty && let Some(st) = staged {
                     attr.size = st.len();
                     attr.blocks = st.len().div_ceil(512);
                     attr.perm = st.mode() as u16;
@@ -772,6 +787,7 @@ impl EpochFuseFs {
             TrackedSeal {
                 draft: Box<DraftEvent>,
                 rel_path: RelPath,
+                absorb_create_unit: bool,
             },
         }
 
@@ -912,13 +928,8 @@ impl EpochFuseFs {
                             } else {
                                 OpKind::Write
                             };
-                            // `create()` already submitted `Create(coalesced_count = 1)` and `WriteCoalescer::submit_write`
-                            // clamps each batch to `.max(1)`, so subtracting 1 for multi-write creates keeps `Create(1) + Write(N-1) == N`.
-                            let coalesced_count = if *create_count_pending && *write_ops > 1 {
-                                *write_ops - 1
-                            } else {
-                                (*write_ops).max(1)
-                            };
+                            let coalesced_count = (*write_ops).max(1);
+                            let absorb_create_unit = *create_count_pending;
                             let prev_before = std::mem::replace(before_state, after_state.clone());
 
                             *dirty = false;
@@ -951,6 +962,7 @@ impl EpochFuseFs {
                             SealAction::TrackedSeal {
                                 draft: Box::new(draft),
                                 rel_path,
+                                absorb_create_unit,
                             }
                         }
                         PathRoute::Bypassed {
@@ -1026,15 +1038,21 @@ impl EpochFuseFs {
                 req,
                 &matched_rule,
             ),
-            SealAction::TrackedSeal { draft, rel_path } => {
-                rt.engine.submit_write(*draft)?;
+            SealAction::TrackedSeal {
+                draft,
+                rel_path,
+                absorb_create_unit,
+            } => {
+                rt.engine
+                    .submit_write_with_create_flag(*draft, absorb_create_unit)?;
                 if fsync_requested {
                     rt.engine.flush_path_or_prefix(&rt.branch_id, &rel_path)?;
                 }
                 if rel_path.as_str() == ".epochfsignore"
                     && let Some(rt_mut) = self.intercept.as_mut()
+                    && let Err(err) = rt_mut.router.reload(&self.lower_dir)
                 {
-                    let _ = rt_mut.router.reload(&self.lower_dir);
+                    eprintln!("epochfs: failed to reload .epochfsignore: {err}");
                 }
                 Ok(())
             }
@@ -1157,8 +1175,9 @@ impl EpochFuseFs {
                 if !is_dir
                     && rel_path.as_str() == ".epochfsignore"
                     && let Some(rt_mut) = self.intercept.as_mut()
+                    && let Err(err) = rt_mut.router.reload(&self.lower_dir)
                 {
-                    let _ = rt_mut.router.reload(&self.lower_dir);
+                    eprintln!("epochfs: failed to reload .epochfsignore: {err}");
                 }
                 reply.ok();
             }
@@ -1922,6 +1941,7 @@ impl Filesystem for EpochFuseFs {
                                 or_io!(st.set_len(new_size), reply);
                                 *dirty = true;
                                 *write_ops = write_ops.saturating_add(1);
+                                *pending_mtime = None;
                             }
                         }
                         if atime.is_some() || mtime.is_some() {
@@ -2148,8 +2168,9 @@ impl Filesystem for EpochFuseFs {
                             if rel_path.as_str() == ".epochfsignore"
                                 && size.is_some()
                                 && let Some(rt_mut) = self.intercept.as_mut()
+                                && let Err(err) = rt_mut.router.reload(&self.lower_dir)
                             {
-                                let _ = rt_mut.router.reload(&self.lower_dir);
+                                eprintln!("epochfs: failed to reload .epochfsignore: {err}");
                             }
                         } else if (atime.is_some() || mtime.is_some())
                             && let Err(e) = utimensat(
@@ -2712,8 +2733,9 @@ impl Filesystem for EpochFuseFs {
 
         if (old_rel_path.as_str() == ".epochfsignore" || new_rel_path.as_str() == ".epochfsignore")
             && let Some(rt_mut) = self.intercept.as_mut()
+            && let Err(err) = rt_mut.router.reload(&self.lower_dir)
         {
-            let _ = rt_mut.router.reload(&self.lower_dir);
+            eprintln!("epochfs: failed to reload .epochfsignore: {err}");
         }
 
         reply.ok();
@@ -3041,6 +3063,21 @@ impl Filesystem for EpochFuseFs {
                         };
                         let (actor_id, session_id, tool, trust_level, evidence) =
                             probe_caller(req.pid(), req.uid());
+                        let (fh, reply_flags) = match self.open_tracked_writable(
+                            ino,
+                            &abs,
+                            create_flags,
+                            false,
+                            created_state.clone(),
+                            req.pid(),
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let _ = fs::remove_file(&abs);
+                                self.undo_lookup(ino);
+                                return reply.error(err);
+                            }
+                        };
                         {
                             let rt = self.intercept.as_ref().expect("intercept checked");
                             let create_draft = DraftEvent {
@@ -3056,32 +3093,25 @@ impl Filesystem for EpochFuseFs {
                                 dst_path: None,
                                 inode_id: InodeId(ino),
                                 before_state: FileState::default(),
-                                after_state: created_state.clone(),
+                                after_state: created_state,
                                 meta: EventMeta {
                                     coalesced_count: 1,
                                     ..EventMeta::default()
                                 },
                             };
                             if let Err(err) = rt.engine.submit_write(create_draft) {
+                                if let Some(h) = self.handles.remove(&fh)
+                                    && let HandleKind::TrackedWritable {
+                                        staged: Some(st), ..
+                                    } = h.kind
+                                {
+                                    let _ = fs::remove_file(st.path());
+                                }
                                 let _ = fs::remove_file(&abs);
                                 self.undo_lookup(ino);
                                 return reply.error(err);
                             }
                         }
-                        let (fh, reply_flags) = match self.open_tracked_writable(
-                            ino,
-                            &abs,
-                            create_flags,
-                            false,
-                            created_state,
-                            req.pid(),
-                        ) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                self.undo_lookup(ino);
-                                return reply.error(err);
-                            }
-                        };
                         if let Some(handle) = self.handles.get_mut(&fh)
                             && let HandleKind::TrackedWritable {
                                 create_count_pending,
@@ -3300,6 +3330,9 @@ impl Filesystem for EpochFuseFs {
                 record_writer_pid(writer_pids, req.pid());
                 *dirty = true;
                 *write_ops = write_ops.saturating_add(1);
+                if written > 0 {
+                    *pending_mtime = None;
+                }
                 reply.written(written as u32);
             }
         }
@@ -3634,6 +3667,7 @@ mod tests {
             if let HandleKind::TrackedWritable {
                 lower_file,
                 staged,
+                dirty,
                 pending_mtime,
                 ..
             } = &mut h.kind
@@ -3643,6 +3677,7 @@ mod tests {
                     .materialize_from_file(fh, lower_file.as_ref().unwrap(), false)
                     .unwrap();
                 st.write_at(0, b"v2").unwrap();
+                *dirty = true;
                 *pending_mtime = Some(ts);
                 apply_pending_times(st.file(), None, *pending_mtime).unwrap();
                 *staged = Some(st);

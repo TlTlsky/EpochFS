@@ -535,7 +535,7 @@ fn test6_symlink_chmod_eopnotsupp_and_futimens_preserved_across_close() {
         1_700_000_555
     );
 
-    // Case 2: futimens before write on a newly created file.
+    // Case 2: futimens before write on a newly created file (POSIX: write advances mtime).
     let f2_path = mnt.join("timed_before.txt");
     let mut f2 = raw_open(
         &f2_path,
@@ -557,15 +557,16 @@ fn test6_symlink_chmod_eopnotsupp_and_futimens_preserved_across_close() {
     assert_eq!(unsafe { libc::futimens(f2.as_raw_fd(), t2.as_ptr()) }, 0);
     f2.write_all(b"timed-2").unwrap();
     drop(f2);
-    assert_eq!(
-        fs::symlink_metadata(&f2_path).unwrap().mtime(),
-        1_700_000_777
+    assert!(
+        fs::symlink_metadata(&f2_path).unwrap().mtime() > 1_700_000_777,
+        "write after futimens must advance mnt mtime"
     );
-    assert_eq!(
+    assert!(
         fs::symlink_metadata(lower.join("timed_before.txt"))
             .unwrap()
-            .mtime(),
-        1_700_000_777
+            .mtime()
+            > 1_700_000_777,
+        "write after futimens must advance lower mtime"
     );
 
     session.join();
@@ -904,4 +905,137 @@ fn test11_create_existing_o_trunc_returns_zero_size_and_rdonly_fchmod() {
     assert_eq!(chmod_events[0].op, OpKind::Chmod);
     assert_eq!(chmod_events[0].before_state.mode, before_mode);
     assert_eq!(chmod_events[0].after_state.mode, 0o750);
+}
+
+#[test]
+fn test12_fsync_and_tight_close_stat_consistency_plus_create_write_count() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test12_fsync_and_tight_close_stat_consistency_plus_create_write_count: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) =
+        setup_intercepted_mount(root.path(), "t12", Duration::from_millis(300), &[]);
+
+    // 1. write -> futimens(t1) -> fsync (keeping fd open): both stat(mnt) and fstat(fd) see t1.
+    let fsync_path = mnt.join("fsync_timed.txt");
+    let mut f = raw_open(
+        &fsync_path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+    )
+    .unwrap();
+    f.write_all(b"fsync-payload").unwrap();
+    let t1 = [
+        libc::timespec {
+            tv_sec: 1_700_000_111,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_333,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: f is a valid open fd and t1 has 2 valid timespecs.
+    assert_eq!(unsafe { libc::futimens(f.as_raw_fd(), t1.as_ptr()) }, 0);
+    f.sync_all().unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&fsync_path).unwrap().mtime(),
+        1_700_000_333
+    );
+    assert_eq!(f.metadata().unwrap().mtime(), 1_700_000_333);
+    assert_eq!(
+        fs::symlink_metadata(lower.join("fsync_timed.txt"))
+            .unwrap()
+            .mtime(),
+        1_700_000_333
+    );
+    drop(f);
+
+    // 2. Tight loop (no sleep): write -> futimens(t_i) -> close -> symlink_metadata must always see t_i.
+    let tight_path = mnt.join("tight_loop.txt");
+    for i in 0..20_i64 {
+        let mut fh = raw_open(
+            &tight_path,
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+            0o644,
+        )
+        .unwrap();
+        write!(fh, "iter-{i}").unwrap();
+        let ts_sec = 1_700_001_000 + i;
+        let ts = [
+            libc::timespec {
+                tv_sec: ts_sec,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: ts_sec,
+                tv_nsec: 0,
+            },
+        ];
+        // SAFETY: fh is a valid open fd and ts has 2 valid timespecs.
+        assert_eq!(unsafe { libc::futimens(fh.as_raw_fd(), ts.as_ptr()) }, 0);
+        drop(fh);
+        assert_eq!(
+            fs::symlink_metadata(&tight_path).unwrap().mtime(),
+            ts_sec,
+            "tight loop iteration {i} saw stale mtime"
+        );
+    }
+
+    // 3a. create + single write + close => Create event with coalesced_count == 1.
+    let create_one = mnt.join("create_one.txt");
+    {
+        let mut f1 = raw_open(
+            &create_one,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )
+        .unwrap();
+        f1.write_all(b"one").unwrap();
+    }
+    thread::sleep(Duration::from_millis(450));
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let one_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("create_one.txt").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(one_events.len(), 1);
+    assert_eq!(one_events[0].op, OpKind::Create);
+    assert_eq!(one_events[0].meta.coalesced_count, 1);
+
+    // 3b. create + 1 write + close, then another write in the same window => coalesced_count == 2.
+    let create_two = mnt.join("create_two.txt");
+    {
+        let mut f2 = raw_open(
+            &create_two,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )
+        .unwrap();
+        f2.write_all(b"first").unwrap();
+    }
+    {
+        let mut f2_append = OpenOptions::new().append(true).open(&create_two).unwrap();
+        f2_append.write_all(b"-second").unwrap();
+    }
+
+    session.join();
+
+    let db_after = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let two_events = db_after
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("create_two.txt").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(two_events.len(), 1);
+    assert_eq!(two_events[0].op, OpKind::Create);
+    assert_eq!(two_events[0].meta.coalesced_count, 2);
 }
