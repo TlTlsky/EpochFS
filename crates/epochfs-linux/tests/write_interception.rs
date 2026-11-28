@@ -1,6 +1,9 @@
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -378,4 +381,373 @@ fn test4_git_protection_and_epochfsignore_bypass() {
     let mut buf = [0u8; 3];
     assert_eq!(f.read_at(&mut buf, 0).unwrap(), 3);
     assert_eq!(&buf, b"pub");
+}
+
+fn raw_open(path: &Path, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: cpath is a valid NUL-terminated path and mode is passed for O_CREAT.
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a freshly opened owned file descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[test]
+fn test5_cross_route_dir_rename_and_open_handle_rerouting() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test5_cross_route_dir_rename_and_open_handle_rerouting: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) =
+        setup_intercepted_mount(root.path(), "t5", Duration::from_millis(50), &[]);
+
+    fs::create_dir_all(mnt.join("target/gen/nested")).unwrap();
+    fs::write(mnt.join("target/gen/a.txt"), b"gen-a").unwrap();
+    fs::write(mnt.join("target/gen/nested/b.txt"), b"gen-b").unwrap();
+    fs::write(mnt.join("target/gen/ignored.o"), b"obj-bytes").unwrap();
+    std::os::unix::fs::symlink("a.txt", mnt.join("target/gen/link")).unwrap();
+
+    fs::create_dir_all(mnt.join("src")).unwrap();
+    fs::rename(mnt.join("target/gen"), mnt.join("src/gen")).unwrap();
+
+    // Also open a TrackedWritable file, write to it, rename into target/ while open, then close.
+    let mut moving = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(mnt.join("src/moving.txt"))
+        .unwrap();
+    moving.write_all(b"moved-secret-payload").unwrap();
+    fs::rename(mnt.join("src/moving.txt"), mnt.join("target/moving.txt")).unwrap();
+    drop(moving);
+
+    assert_eq!(
+        fs::read(lower.join("target/moving.txt")).unwrap(),
+        b"moved-secret-payload"
+    );
+
+    thread::sleep(Duration::from_millis(120));
+    session.join();
+
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    assert!(cas.contains(&ContentHash::of(b"gen-a")));
+    assert!(cas.contains(&ContentHash::of(b"gen-b")));
+    assert!(!cas.contains(&ContentHash::of(b"obj-bytes")));
+    assert!(!cas.contains(&ContentHash::of(b"moved-secret-payload")));
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let tree = db.list_tree_entries(&BranchId::new("main")).unwrap();
+    let paths: Vec<&str> = tree.iter().map(|e| e.rel_path.as_str()).collect();
+    assert!(paths.contains(&"src/gen"), "missing src/gen: {paths:?}");
+    assert!(paths.contains(&"src/gen/a.txt"), "missing a.txt: {paths:?}");
+    assert!(
+        paths.contains(&"src/gen/nested"),
+        "missing nested: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"src/gen/nested/b.txt"),
+        "missing b.txt: {paths:?}"
+    );
+    assert!(paths.contains(&"src/gen/link"), "missing link: {paths:?}");
+    assert!(
+        !paths.contains(&"src/gen/ignored.o"),
+        "ignored.o should stay bypassed: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"src/moving.txt") && !paths.contains(&"target/moving.txt"),
+        "moving.txt should not remain in tree_entries: {paths:?}"
+    );
+}
+
+#[test]
+fn test6_symlink_chmod_eopnotsupp_and_futimens_preserved_across_close() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test6_symlink_chmod_eopnotsupp_and_futimens_preserved_across_close: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let external_target = root.path().join("external_target.txt");
+    fs::write(&external_target, b"outside").unwrap();
+    fs::set_permissions(&external_target, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (lower, mnt, _state_dir, session) =
+        setup_intercepted_mount(root.path(), "t6", Duration::from_millis(50), &[]);
+
+    let sym = mnt.join("sym_ext");
+    std::os::unix::fs::symlink(&external_target, &sym).unwrap();
+    let csym = CString::new(sym.as_os_str().as_bytes()).unwrap();
+    // SAFETY: csym is a valid NUL-terminated path.
+    let rc = unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            csym.as_ptr(),
+            0o777,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(rc, -1);
+    let errno = io::Error::last_os_error().raw_os_error();
+    assert_eq!(errno, Some(libc::EOPNOTSUPP));
+    assert_eq!(
+        fs::symlink_metadata(&external_target).unwrap().mode() & 0o777,
+        0o600
+    );
+
+    // Case 1: futimens after write on a newly created file.
+    let f1_path = mnt.join("timed_after.txt");
+    let mut f1 = raw_open(
+        &f1_path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+    )
+    .unwrap();
+    f1.write_all(b"timed-1").unwrap();
+    let t1 = [
+        libc::timespec {
+            tv_sec: 1_700_000_100,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_555,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: f1 is an open fd and t1 has 2 valid timespecs.
+    assert_eq!(unsafe { libc::futimens(f1.as_raw_fd(), t1.as_ptr()) }, 0);
+    drop(f1);
+    assert_eq!(
+        fs::symlink_metadata(&f1_path).unwrap().mtime(),
+        1_700_000_555
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower.join("timed_after.txt"))
+            .unwrap()
+            .mtime(),
+        1_700_000_555
+    );
+
+    // Case 2: futimens before write on a newly created file.
+    let f2_path = mnt.join("timed_before.txt");
+    let mut f2 = raw_open(
+        &f2_path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+    )
+    .unwrap();
+    let t2 = [
+        libc::timespec {
+            tv_sec: 1_700_000_200,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_777,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: f2 is an open fd and t2 has 2 valid timespecs.
+    assert_eq!(unsafe { libc::futimens(f2.as_raw_fd(), t2.as_ptr()) }, 0);
+    f2.write_all(b"timed-2").unwrap();
+    drop(f2);
+    assert_eq!(
+        fs::symlink_metadata(&f2_path).unwrap().mtime(),
+        1_700_000_777
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower.join("timed_before.txt"))
+            .unwrap()
+            .mtime(),
+        1_700_000_777
+    );
+
+    session.join();
+}
+
+#[test]
+fn test7_create_unlink_before_close_emits_create_then_unlink() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test7_create_unlink_before_close_emits_create_then_unlink: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (_lower, mnt, state_dir, session) =
+        setup_intercepted_mount(root.path(), "t7", Duration::from_millis(200), &[]);
+
+    // 0-byte create + unlink before close
+    let p_empty = mnt.join("empty_ephemeral.txt");
+    {
+        let _f = raw_open(&p_empty, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o644).unwrap();
+        fs::remove_file(&p_empty).unwrap();
+    }
+
+    // create + write + unlink + ftruncate before close
+    let p_written = mnt.join("written_ephemeral.txt");
+    {
+        let mut f = raw_open(
+            &p_written,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )
+        .unwrap();
+        f.write_all(b"ephemeral-payload").unwrap();
+        fs::remove_file(&p_written).unwrap();
+        f.set_len(5).unwrap();
+        let mut buf = [0u8; 5];
+        assert_eq!(f.read_at(&mut buf, 0).unwrap(), 5);
+        assert_eq!(&buf, b"ephem");
+    }
+
+    thread::sleep(Duration::from_millis(280));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    for name in ["empty_ephemeral.txt", "written_ephemeral.txt"] {
+        let mut events = db
+            .query_history(&HistoryFilter {
+                path: Some(RelPath::new(name).unwrap()),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        events.sort_by_key(|e| e.seq);
+        assert_eq!(
+            events.len(),
+            2,
+            "expected [Create, Unlink] for {name}, got {events:?}"
+        );
+        assert_eq!(events[0].op, OpKind::Create);
+        assert_eq!(events[1].op, OpKind::Unlink);
+    }
+
+    let tree = db.list_tree_entries(&BranchId::new("main")).unwrap();
+    assert!(
+        !tree
+            .iter()
+            .any(|e| e.rel_path.as_str() == "empty_ephemeral.txt"
+                || e.rel_path.as_str() == "written_ephemeral.txt")
+    );
+}
+
+#[test]
+fn test8_ordwr_mmap_shared_and_dup_fd_after_flush_keep_distinct_cas_objects() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test8_ordwr_mmap_shared_and_dup_fd_after_flush_keep_distinct_cas_objects: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) = setup_intercepted_mount(
+        root.path(),
+        "t8",
+        Duration::from_millis(50),
+        &[("shared.bin", b"AAAAAAAAAAAAAAAA")],
+    );
+
+    let p = mnt.join("shared.bin");
+    let f1 = raw_open(&p, libc::O_RDWR, 0).unwrap();
+    // SAFETY: dup on a valid open fd.
+    let fd2 = unsafe { libc::dup(f1.as_raw_fd()) };
+    assert!(fd2 >= 0);
+    // SAFETY: fd2 is a freshly duplicated owned fd.
+    let f2 = unsafe { File::from_raw_fd(fd2) };
+
+    let len = 16usize;
+    // SAFETY: mapping 16 bytes of open O_RDWR fd f1.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            f1.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(ptr, libc::MAP_FAILED, "mmap MAP_SHARED failed");
+    // SAFETY: ptr points to len writable mapped bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(b"BBBBBBBBBBBBBBBB".as_ptr(), ptr.cast::<u8>(), len);
+        assert_eq!(libc::msync(ptr, len, libc::MS_SYNC), 0);
+        assert_eq!(libc::munmap(ptr, len), 0);
+    }
+
+    // Close f1 -> triggers FUSE flush and seals BBBB... into CAS + promotes lower.
+    drop(f1);
+    assert_eq!(
+        fs::read(lower.join("shared.bin")).unwrap(),
+        b"BBBBBBBBBBBBBBBB"
+    );
+
+    thread::sleep(Duration::from_millis(120));
+
+    // Write second payload via dup'd fd2, then close.
+    assert_eq!(f2.write_at(b"CCCCCCCCCCCCCCCC", 0).unwrap(), 16);
+    drop(f2);
+    assert_eq!(
+        fs::read(lower.join("shared.bin")).unwrap(),
+        b"CCCCCCCCCCCCCCCC"
+    );
+
+    thread::sleep(Duration::from_millis(120));
+    session.join();
+
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    assert_eq!(
+        cas.get(&ContentHash::of(b"BBBBBBBBBBBBBBBB")).unwrap(),
+        b"BBBBBBBBBBBBBBBB"
+    );
+    assert_eq!(
+        cas.get(&ContentHash::of(b"CCCCCCCCCCCCCCCC")).unwrap(),
+        b"CCCCCCCCCCCCCCCC"
+    );
+}
+
+#[test]
+fn test9_internal_promote_name_rejected_with_eacces() {
+    if !fuse_available() {
+        eprintln!("skipping test9_internal_promote_name_rejected_with_eacces: FUSE unavailable");
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, _state_dir, session) = setup_intercepted_mount(
+        root.path(),
+        "t9",
+        Duration::from_millis(50),
+        &[("normal.txt", b"ok")],
+    );
+
+    let err_create = File::create(mnt.join(".epochfs-promote.user")).unwrap_err();
+    assert_eq!(err_create.raw_os_error(), Some(libc::EACCES));
+
+    let err_mkdir = fs::create_dir(mnt.join(".epochfs-promote.dir")).unwrap_err();
+    assert_eq!(err_mkdir.raw_os_error(), Some(libc::EACCES));
+
+    let err_sym =
+        std::os::unix::fs::symlink("normal.txt", mnt.join(".epochfs-promote.sym")).unwrap_err();
+    assert_eq!(err_sym.raw_os_error(), Some(libc::EACCES));
+
+    let err_ren = fs::rename(mnt.join("normal.txt"), mnt.join(".epochfs-promote.ren")).unwrap_err();
+    assert_eq!(err_ren.raw_os_error(), Some(libc::EACCES));
+
+    assert!(!lower.join(".epochfs-promote.user").exists());
+    assert!(!lower.join(".epochfs-promote.dir").exists());
+    assert!(!lower.join(".epochfs-promote.sym").exists());
+    assert!(!lower.join(".epochfs-promote.ren").exists());
+    assert!(lower.join("normal.txt").exists());
+
+    session.join();
 }

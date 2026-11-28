@@ -7,12 +7,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epochfs_core::cas::{CasStore, PutOutcome};
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{EpochError, Result};
+use nix::sys::stat::futimens;
+use nix::sys::time::TimeSpec;
 
 const STAGE_COPY_BUF: usize = 64 * 1024;
 const PROMOTE_PREFIX: &str = ".epochfs-promote.";
@@ -329,6 +332,8 @@ impl StagedFile {
         lower_path: &Path,
         eff_mode: Option<u32>,
         fsync: bool,
+        atime: Option<TimeSpec>,
+        mtime: Option<TimeSpec>,
     ) -> io::Result<()> {
         let lower_parent = lower_path.parent().ok_or_else(|| {
             io::Error::new(
@@ -368,6 +373,13 @@ impl StagedFile {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
+        }
+
+        if atime.is_some() || mtime.is_some() {
+            let at = atime.unwrap_or(TimeSpec::UTIME_OMIT);
+            let mt = mtime.unwrap_or(TimeSpec::UTIME_OMIT);
+            futimens(tmp_file.as_raw_fd(), &at, &mt)
+                .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
         }
 
         if fsync {
@@ -511,14 +523,21 @@ mod tests {
         let cas_out = staged.store_in_cas(&cas).unwrap();
         assert_eq!(cas_out.hash, ContentHash::of(b"v1\nline2\nline3\n"));
         staged
-            .promote_to_lower(&mgr, &lower_path, Some(0o640), true)
+            .promote_to_lower(
+                &mgr,
+                &lower_path,
+                Some(0o640),
+                true,
+                Some(TimeSpec::new(1_700_000_111, 0)),
+                Some(TimeSpec::new(1_700_000_222, 0)),
+            )
             .unwrap();
 
+        let lower_meta = fs::metadata(&lower_path).unwrap();
+        assert_eq!(lower_meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(lower_meta.atime(), 1_700_000_111);
+        assert_eq!(lower_meta.mtime(), 1_700_000_222);
         assert_eq!(fs::read(&lower_path).unwrap(), b"v1\nline2\nline3\n");
-        assert_eq!(
-            fs::metadata(&lower_path).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
 
         let stage_ino = fs::metadata(staged.path()).unwrap().ino();
         let lower_ino = fs::metadata(&lower_path).unwrap().ino();
