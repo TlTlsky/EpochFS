@@ -143,12 +143,22 @@ impl StagingManager {
                 "target_path must have a parent directory",
             )
         })?;
-        let src = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(target_path)?;
-        let src_len = src.metadata()?.len();
+        let src_meta = fs::symlink_metadata(target_path)?;
+        if src_meta.file_type().is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        let src_len = src_meta.len();
         let copy_len = src_len.min(new_len);
+        let src = if copy_len > 0 {
+            Some(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(target_path)?,
+            )
+        } else {
+            None
+        };
         let target_mode = mode & 0o7777;
         let seq = self.next_promote_seq();
         let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
@@ -166,18 +176,20 @@ impl StagingManager {
             tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
         }
 
-        let mut buf = [0u8; STAGE_COPY_BUF];
         let mut offset = 0u64;
-        while offset < copy_len {
-            let want = ((copy_len - offset) as usize).min(STAGE_COPY_BUF);
-            match src.read_at(&mut buf[..want], offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    tmp_file.write_all(&buf[..n])?;
-                    offset += n as u64;
+        if let Some(ref src_file) = src {
+            let mut buf = [0u8; STAGE_COPY_BUF];
+            while offset < copy_len {
+                let want = ((copy_len - offset) as usize).min(STAGE_COPY_BUF);
+                match src_file.read_at(&mut buf[..want], offset) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tmp_file.write_all(&buf[..n])?;
+                        offset += n as u64;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
             }
         }
         if new_len > offset {

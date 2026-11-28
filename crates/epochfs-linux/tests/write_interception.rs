@@ -1039,3 +1039,211 @@ fn test12_fsync_and_tight_close_stat_consistency_plus_create_write_count() {
     assert_eq!(two_events[0].op, OpKind::Create);
     assert_eq!(two_events[0].meta.coalesced_count, 2);
 }
+
+#[test]
+fn test13_path_truncate_with_open_dirty_handle_and_write_only_modes() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test13_path_truncate_with_open_dirty_handle_and_write_only_modes: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) =
+        setup_intercepted_mount(root.path(), "t13", Duration::from_millis(50), &[]);
+
+    // Scenario A1: open O_RDWR dirty -> path truncate(4) -> write("!") at offset 4 -> close.
+    let mnt_rw = mnt.join("trunc_dirty_write.txt");
+    {
+        let mut f = raw_open(&mnt_rw, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o644).unwrap();
+        f.write_all(b"0123456789").unwrap();
+        nix::unistd::truncate(&mnt_rw, 4).unwrap();
+        assert_eq!(f.write_at(b"!", 4).unwrap(), 1);
+    }
+    assert_eq!(fs::read(&mnt_rw).unwrap(), b"0123!");
+    assert_eq!(
+        fs::read(lower.join("trunc_dirty_write.txt")).unwrap(),
+        b"0123!"
+    );
+
+    // Scenario A2: open O_RDWR dirty -> write("0123456789") -> path truncate(4) -> close.
+    let mnt_close = mnt.join("trunc_dirty_close.txt");
+    {
+        let mut f = raw_open(
+            &mnt_close,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )
+        .unwrap();
+        f.write_all(b"0123456789").unwrap();
+        nix::unistd::truncate(&mnt_close, 4).unwrap();
+    }
+    assert_eq!(fs::read(&mnt_close).unwrap(), b"0123");
+    assert_eq!(
+        fs::read(lower.join("trunc_dirty_close.txt")).unwrap(),
+        b"0123"
+    );
+
+    // Scenario B1: O_WRONLY | O_CREAT 0o200 -> write -> close -> O_APPEND -> O_TRUNC -> chmod 0o644.
+    let p200 = mnt.join("mode200.txt");
+    {
+        let mut f = raw_open(&p200, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o200).unwrap();
+        f.write_all(b"secret").unwrap();
+    }
+    {
+        let mut f = raw_open(&p200, libc::O_WRONLY | libc::O_APPEND, 0).unwrap();
+        f.write_all(b"-more").unwrap();
+    }
+    {
+        let mut f = raw_open(&p200, libc::O_WRONLY | libc::O_TRUNC, 0).unwrap();
+        f.write_all(b"reset").unwrap();
+    }
+    fs::set_permissions(&p200, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(&p200).unwrap(), b"reset");
+    assert_eq!(fs::read(lower.join("mode200.txt")).unwrap(), b"reset");
+
+    // Scenario B1b: path truncate(0) on a 0o200 file.
+    let p200_trunc = mnt.join("mode200_trunc0.txt");
+    {
+        let mut f = raw_open(
+            &p200_trunc,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o200,
+        )
+        .unwrap();
+        f.write_all(b"nonempty").unwrap();
+    }
+    nix::unistd::truncate(&p200_trunc, 0).unwrap();
+    fs::set_permissions(&p200_trunc, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(&p200_trunc).unwrap(), b"");
+    assert_eq!(fs::read(lower.join("mode200_trunc0.txt")).unwrap(), b"");
+
+    // Scenario B2: O_RDWR | O_CREAT 0o000 -> write -> same-handle read_at -> close -> chmod 0o600.
+    let p000 = mnt.join("mode000.txt");
+    {
+        let mut f = raw_open(&p000, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o000).unwrap();
+        f.write_all(b"zero-mode").unwrap();
+        let mut buf = [0u8; 9];
+        assert_eq!(f.read_at(&mut buf, 0).unwrap(), 9);
+        assert_eq!(&buf, b"zero-mode");
+    }
+    fs::set_permissions(&p000, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&p000).unwrap(), b"zero-mode");
+    assert_eq!(fs::read(lower.join("mode000.txt")).unwrap(), b"zero-mode");
+
+    thread::sleep(Duration::from_millis(120));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+
+    // Verify Scenario A2 history: [Create("0123456789"), Truncate(10 -> 4)]
+    let mut close_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("trunc_dirty_close.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    close_events.sort_by_key(|e| e.seq);
+    assert_eq!(
+        close_events.len(),
+        2,
+        "expected [Create, Truncate], got {close_events:?}"
+    );
+    assert_eq!(close_events[0].op, OpKind::Create);
+    assert_eq!(close_events[0].after_state.size, 10);
+    assert_eq!(
+        close_events[0].after_state.content_hash,
+        Some(ContentHash::of(b"0123456789"))
+    );
+    assert_eq!(close_events[1].op, OpKind::Truncate);
+    assert_eq!(close_events[1].before_state, close_events[0].after_state);
+    assert_eq!(close_events[1].after_state.size, 4);
+    assert_eq!(
+        close_events[1].after_state.content_hash,
+        Some(ContentHash::of(b"0123"))
+    );
+
+    // Verify Scenario A1 history: [Create("0123456789"), Truncate(10 -> 4), Write(4 -> 5, "0123!")]
+    let mut write_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("trunc_dirty_write.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    write_events.sort_by_key(|e| e.seq);
+    assert_eq!(
+        write_events.len(),
+        3,
+        "expected [Create, Truncate, Write], got {write_events:?}"
+    );
+    assert_eq!(write_events[0].op, OpKind::Create);
+    assert_eq!(write_events[1].op, OpKind::Truncate);
+    assert_eq!(write_events[1].before_state, write_events[0].after_state);
+    assert_eq!(write_events[2].op, OpKind::Write);
+    assert_eq!(write_events[2].before_state, write_events[1].after_state);
+    assert_eq!(
+        write_events[2].after_state.content_hash,
+        Some(ContentHash::of(b"0123!"))
+    );
+
+    // Verify Scenario B events & CAS hashes.
+    let mut p200_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("mode200.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    p200_events.sort_by_key(|e| e.seq);
+    assert_eq!(
+        p200_events.len(),
+        4,
+        "expected [Create, Write(append), Write(trunc), Chmod], got {p200_events:?}"
+    );
+    assert_eq!(p200_events[0].op, OpKind::Create);
+    assert_eq!(
+        p200_events[0].after_state.content_hash,
+        Some(ContentHash::of(b"secret"))
+    );
+    assert_eq!(p200_events[1].op, OpKind::Write);
+    assert_eq!(p200_events[1].before_state, p200_events[0].after_state);
+    assert_eq!(
+        p200_events[1].after_state.content_hash,
+        Some(ContentHash::of(b"secret-more"))
+    );
+    assert_eq!(p200_events[2].op, OpKind::Write);
+    assert_eq!(p200_events[2].before_state, p200_events[1].after_state);
+    assert_eq!(
+        p200_events[2].after_state.content_hash,
+        Some(ContentHash::of(b"reset"))
+    );
+    assert_eq!(p200_events[3].op, OpKind::Chmod);
+    assert_eq!(p200_events[3].before_state, p200_events[2].after_state);
+    assert_eq!(p200_events[3].after_state.mode, 0o644);
+    assert_eq!(cas.get(&ContentHash::of(b"reset")).unwrap(), b"reset");
+
+    let mut p000_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("mode000.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    p000_events.sort_by_key(|e| e.seq);
+    assert_eq!(p000_events.len(), 2);
+    assert_eq!(p000_events[0].op, OpKind::Create);
+    assert_eq!(
+        p000_events[0].after_state.content_hash,
+        Some(ContentHash::of(b"zero-mode"))
+    );
+    assert_eq!(p000_events[1].op, OpKind::Chmod);
+    assert_eq!(p000_events[1].after_state.mode, 0o600);
+    assert_eq!(
+        cas.get(&ContentHash::of(b"zero-mode")).unwrap(),
+        b"zero-mode"
+    );
+}
