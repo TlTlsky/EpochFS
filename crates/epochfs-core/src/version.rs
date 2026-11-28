@@ -53,6 +53,7 @@ pub struct WorkspaceStats {
     pub tree_root: ContentHash,
     pub cas_objects: u64,
     pub cas_logical_bytes: u64,
+    /// Total bytes on disk across `cas/` objects; before Day 9 GC, intermediate objects superseded within a coalescing window remain in `cas/`.
     pub cas_physical_bytes: u64,
     pub cas_dedup_ratio: f64,
 }
@@ -196,7 +197,7 @@ pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result
     let mut bypass_raw_ops = 0u64;
     let mut cas_logical_bytes = 0u64;
 
-    let mut tracked_paths: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
 
     {
         let mut stmt = db
@@ -231,38 +232,41 @@ pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result
                 OpKind::Create | OpKind::Write | OpKind::Truncate => {
                     write_events += 1;
                     raw_write_ops += count;
-                    if after_state.content_hash.is_some()
-                        && after_state.kind != Some(FileKind::Symlink)
+                    if after_state.kind == Some(FileKind::File)
+                        && after_state.content_hash.is_some()
                     {
                         cas_logical_bytes = cas_logical_bytes.saturating_add(after_state.size);
                     }
-                    if tracked_paths.insert(rel_path)
+                    if seen_paths.insert(rel_path)
                         && matches!(op, OpKind::Write | OpKind::Truncate)
+                        && before_state.kind == Some(FileKind::File)
                         && before_state.content_hash.is_some()
-                        && before_state.kind != Some(FileKind::Symlink)
                     {
                         cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
                     }
                 }
-                OpKind::Unlink => {
-                    if tracked_paths.insert(rel_path)
+                OpKind::Unlink | OpKind::Chmod => {
+                    if seen_paths.insert(rel_path)
+                        && before_state.kind == Some(FileKind::File)
                         && before_state.content_hash.is_some()
-                        && before_state.kind != Some(FileKind::Symlink)
                     {
                         cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
                     }
+                }
+                OpKind::Mkdir | OpKind::Symlink => {
+                    seen_paths.insert(rel_path);
                 }
                 OpKind::Rename => {
                     if let Some(dst) = dst_path
-                        && tracked_paths.insert(dst)
+                        && seen_paths.insert(dst)
+                        && before_state.kind == Some(FileKind::File)
                         && before_state.content_hash.is_some()
-                        && before_state.kind != Some(FileKind::Symlink)
                     {
                         cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
                     }
-                    if tracked_paths.insert(rel_path)
+                    if seen_paths.insert(rel_path)
+                        && after_state.kind == Some(FileKind::File)
                         && after_state.content_hash.is_some()
-                        && after_state.kind != Some(FileKind::Symlink)
                     {
                         cas_logical_bytes = cas_logical_bytes.saturating_add(after_state.size);
                     }
