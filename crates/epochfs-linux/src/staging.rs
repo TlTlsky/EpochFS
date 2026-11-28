@@ -125,6 +125,79 @@ impl StagingManager {
             mode,
         })
     }
+
+    /// Atomically truncates or extends `target_path` to `new_len` via `.epochfs-promote.<pid>.<seq>`.
+    pub fn atomic_truncate_file(
+        &self,
+        target_path: &Path,
+        new_len: u64,
+        mode: u32,
+        fsync: bool,
+    ) -> io::Result<()> {
+        let parent = target_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target_path must have a parent directory",
+            )
+        })?;
+        let src = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(target_path)?;
+        let src_len = src.metadata()?.len();
+        let copy_len = src_len.min(new_len);
+        let target_mode = mode & 0o7777;
+        let seq = self.next_promote_seq();
+        let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+        let mut tmp_guard = PromoteTmpGuard {
+            path: Some(tmp_path.clone()),
+        };
+
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(target_mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)?;
+        if (tmp_file.metadata()?.mode() & 0o7777) != target_mode {
+            tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+
+        let mut buf = [0u8; STAGE_COPY_BUF];
+        let mut offset = 0u64;
+        while offset < copy_len {
+            let want = ((copy_len - offset) as usize).min(STAGE_COPY_BUF);
+            match src.read_at(&mut buf[..want], offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tmp_file.write_all(&buf[..n])?;
+                    offset += n as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if new_len > offset {
+            tmp_file.set_len(new_len)?;
+        }
+        if fsync {
+            tmp_file.sync_all()?;
+        }
+        drop(tmp_file);
+        drop(src);
+
+        fs::rename(&tmp_path, target_path)?;
+        tmp_guard.path = None;
+
+        if fsync {
+            let dir_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(parent)?;
+            dir_file.sync_all()?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-handle isolated staging file backed by `<state_dir>/staging/<fh>.stage`.

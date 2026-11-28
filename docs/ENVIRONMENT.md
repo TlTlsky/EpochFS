@@ -93,9 +93,10 @@ bash scripts/build.sh
 
 说明：
 - `scripts/build.sh` 本身会在脚本内部将 `$HOME/.cargo/bin` 前置到 `PATH`；显式 `export` 方便后续直接运行 `cargo` 与 `target/release/epochfs`。
-- 默认执行全量环境预检、生成 `target/env_manifest.json`，随后执行 `cargo build --workspace --release --locked`，产出：
+- 默认执行全量环境预检、生成 `target/env_manifest.json`，随后执行 `cargo build --workspace --release --locked` 并编译静态测试工具 `target/bin/static_patcher`（来自 `fixtures/static_patcher.c`），产出：
   - `target/release/epochfs`
   - `target/release/epochfs-mcp`
+  - `target/bin/static_patcher`
 
 ### 6.2 常用子模式与负向验证
 
@@ -117,12 +118,15 @@ bash scripts/build.sh --check-only --path /mnt/c
 - **状态目录无副作用**：不会创建或 `chmod` `${XDG_STATE_HOME:-$HOME/.local/state}/epochfs`。若目录已存在且权限为 `0700` 则为 `PASS`，权限非 `0700` 则为 `WARN`（提示构建模式会自动设为 `0700`）；若目录不存在，则检查最近已存在祖先目录是否为 `ext4` 上的可写目录，满足即 `PASS`（`creatable; not created in --check-only`），否则 `FAIL`。
 - **Manifest 按需写入**：仅在显式传入 `--manifest <file>` 时写入 JSON manifest；未传时仅打印 `manifest not written (--check-only; pass --manifest to write)`。非 `--check-only` 的完整构建模式保持自动创建 `0700` 状态目录并写入 `target/env_manifest.json`。
 
-### 6.3 Day 2 mount usage（无特权初始化、挂载、状态查询与卸载）
+### 6.3 Day 3 mount / history / stats usage（无特权初始化、拦截挂载、实时查询与卸载）
 
 ```bash
 mkdir -p ~/ws_lower ~/ws
 epochfs init --lower ~/ws_lower
-epochfs mount --lower ~/ws_lower --mountpoint ~/ws --ready-file /tmp/epochfs.ready &
+epochfs mount --lower ~/ws_lower --mountpoint ~/ws --coalesce-ms 200 --ready-file /tmp/epochfs.ready &
+./target/bin/static_patcher ~/ws/patched.txt "payload" --chunks 4 --fsync
+epochfs history --lower ~/ws_lower --limit 20
+epochfs stats --lower ~/ws_lower --json
 epochfs status --lower ~/ws_lower --json
 epochfs unmount --mountpoint ~/ws
 ```

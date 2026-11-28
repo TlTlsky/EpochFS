@@ -1,6 +1,8 @@
 //! `epochfs` CLI entrypoint.
 
+mod cmd_history;
 mod cmd_mount;
+mod cmd_stats;
 mod cmd_workspace;
 mod launcher;
 mod output;
@@ -32,7 +34,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Mount a controlled workspace view via /dev/fuse (Day 2)
+    /// Mount a controlled workspace view via /dev/fuse (Day 2-3)
     Mount {
         #[arg(long)]
         lower: PathBuf,
@@ -42,6 +44,10 @@ enum Command {
         state_dir: Option<PathBuf>,
         #[arg(long)]
         ready_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 200)]
+        coalesce_ms: u64,
+        #[arg(long, default_value = "main")]
+        branch: String,
     },
     /// Unmount a controlled workspace view (Day 2)
     Unmount {
@@ -66,9 +72,43 @@ enum Command {
         json: bool,
     },
     /// Query workspace event history (Day 3)
-    History,
+    History {
+        #[arg(
+            long,
+            conflicts_with = "state_dir",
+            required_unless_present = "state_dir"
+        )]
+        lower: Option<PathBuf>,
+        #[arg(long, conflicts_with = "lower", required_unless_present = "lower")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show workspace attribution and storage statistics (Day 3)
-    Stats,
+    Stats {
+        #[arg(
+            long,
+            conflicts_with = "state_dir",
+            required_unless_present = "state_dir"
+        )]
+        lower: Option<PathBuf>,
+        #[arg(long, conflicts_with = "lower", required_unless_present = "lower")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show content diffs between versions or checkpoints (Day 5)
     Diff,
     /// Create or list workspace checkpoints (Day 5)
@@ -101,7 +141,7 @@ impl Command {
             Self::Init { .. } | Self::Mount { .. } | Self::Unmount { .. } | Self::Status { .. } => {
                 2
             }
-            Self::History | Self::Stats => 3,
+            Self::History { .. } | Self::Stats { .. } => 3,
             Self::View | Self::Run => 4,
             Self::Diff | Self::Checkpoint | Self::Restore | Self::Rollback | Self::Fork => 5,
             Self::Conflicts => 6,
@@ -125,13 +165,38 @@ fn main() -> ExitCode {
             mountpoint,
             state_dir,
             ready_file,
-        } => cmd_mount::run_mount(lower, mountpoint, state_dir, ready_file),
+            coalesce_ms,
+            branch,
+        } => cmd_mount::run_mount(
+            lower,
+            mountpoint,
+            state_dir,
+            ready_file,
+            coalesce_ms,
+            branch,
+        ),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
         Command::Status {
             lower,
             state_dir,
             json,
         } => cmd_workspace::run_status(lower, state_dir, json),
+        Command::History {
+            lower,
+            state_dir,
+            branch,
+            path,
+            actor,
+            session,
+            limit,
+            json,
+        } => cmd_history::run_history(lower, state_dir, branch, path, actor, session, limit, json),
+        Command::Stats {
+            lower,
+            state_dir,
+            branch,
+            json,
+        } => cmd_stats::run_stats(lower, state_dir, branch, json),
         other => {
             eprintln!("not implemented yet (Day {})", other.planned_day());
             return ExitCode::from(2);

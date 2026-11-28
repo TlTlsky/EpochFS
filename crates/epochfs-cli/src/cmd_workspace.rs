@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use epochfs_core::cas::{CasConfig, CasStore};
+use epochfs_core::coalesce::PathRouter;
 use epochfs_core::ensure_private_dir;
-use epochfs_core::model::ContentHash;
+use epochfs_core::model::{BranchId, ContentHash};
 use epochfs_core::wal_meta::{Journal, JournalStatus};
 use epochfs_linux::mount::{validate_lower_dir, validate_state_dir_placement};
 use serde_json::{Value, json};
@@ -174,10 +175,14 @@ pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>
         None
     };
 
-    let (_journal, report) = Journal::open(&state_dir)?;
-    let _cas = CasStore::open(&state_dir, CasConfig::default())?;
+    let (mut journal, report) = Journal::open(&state_dir)?;
+    let cas = CasStore::open(&state_dir, CasConfig::default())?;
+    ensure_private_dir(&state_dir.join("staging"), 0o700)?;
     ensure_private_dir(&state_dir.join("forks"), 0o700)?;
     ensure_private_dir(&state_dir.join("lost+found"), 0o700)?;
+    let router = PathRouter::load(&canon_lower)?;
+    let seeded =
+        journal.ensure_baseline_seeded(&canon_lower, &cas, &router, &BranchId::new("main"))?;
 
     let final_ws_id = match existing {
         Some(id) => id,
@@ -192,8 +197,28 @@ pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>
             report.replayed_txs, report.torn_tail_repaired
         );
     }
-    println!("ws_id: {final_ws_id}\nstate_dir: {}", state_dir.display());
+    println!(
+        "ws_id: {final_ws_id}\nstate_dir: {}\nseeded_entries: {seeded}",
+        state_dir.display()
+    );
     Ok(())
+}
+
+pub fn resolve_workspace(
+    lower: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+) -> Result<(PathBuf, Value)> {
+    let state_dir = match (lower, state_dir) {
+        (Some(l), None) => {
+            let canon = fs::canonicalize(&l)
+                .with_context(|| format!("invalid lower dir '{}'", l.display()))?;
+            discover_state_dir(&canon)?
+        }
+        (None, Some(s)) => s,
+        _ => bail!("specify exactly one of --lower or --state-dir"),
+    };
+    let meta = load_workspace_json(&state_dir)?;
+    Ok((state_dir, meta))
 }
 
 fn find_mounts_for_ws(ws_id: &str) -> Result<Vec<String>> {
@@ -219,16 +244,7 @@ pub fn run_status(
     state_dir: Option<PathBuf>,
     json_out: bool,
 ) -> Result<()> {
-    let state_dir = match (lower, state_dir) {
-        (Some(l), None) => {
-            let canon = fs::canonicalize(&l)
-                .with_context(|| format!("invalid lower dir '{}'", l.display()))?;
-            discover_state_dir(&canon)?
-        }
-        (None, Some(s)) => s,
-        _ => bail!("specify exactly one of --lower or --state-dir"),
-    };
-    let meta = load_workspace_json(&state_dir)?;
+    let (state_dir, meta) = resolve_workspace(lower, state_dir)?;
     let ws_id = meta
         .get("ws_id")
         .and_then(Value::as_str)

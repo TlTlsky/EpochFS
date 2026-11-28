@@ -7,12 +7,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use epochfs_core::cas::CasStore;
 use epochfs_core::model::{EpochError, Result};
+use epochfs_core::wal_meta::Journal;
 use fuser::Session;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 
-use crate::fuse_fs::{EpochFuseFs, mount_options};
+use crate::fuse_fs::{EpochFuseFs, InterceptConfig, mount_options};
 
 /// Validates that `lower` is an existing directory on native Linux `ext4` (not under `/mnt/<letter>/`).
 pub fn validate_lower_dir(lower: &Path) -> Result<PathBuf> {
@@ -170,8 +172,38 @@ pub fn validate_state_dir_placement(
     Ok(canon_state)
 }
 
-/// Mounts `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
+/// Mounts pass-through `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
 pub fn run_mount(lower: &Path, mnt: &Path, ws_id: &str, ready_file: Option<&Path>) -> Result<()> {
+    run_session(
+        || Ok(EpochFuseFs::new(lower.to_path_buf())),
+        mnt,
+        ws_id,
+        ready_file,
+    )
+}
+
+/// Mounts write-intercepted `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
+pub fn run_mount_intercepted(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
+    cfg: InterceptConfig,
+) -> Result<()> {
+    run_session(
+        || EpochFuseFs::with_interception(lower.to_path_buf(), journal, cas, cfg),
+        mnt,
+        ws_id,
+        ready_file,
+    )
+}
+
+fn run_session<F>(build_fs: F, mnt: &Path, ws_id: &str, ready_file: Option<&Path>) -> Result<()>
+where
+    F: FnOnce() -> Result<EpochFuseFs>,
+{
     let mut sigset = SigSet::empty();
     sigset.add(Signal::SIGINT);
     sigset.add(Signal::SIGTERM);
@@ -179,12 +211,24 @@ pub fn run_mount(lower: &Path, mnt: &Path, ws_id: &str, ready_file: Option<&Path
     pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&sigset), Some(&mut old_mask))
         .map_err(|e| EpochError::Platform(format!("failed to block signals: {e}")))?;
 
-    let mut session = Session::new(
-        EpochFuseFs::new(lower.to_path_buf()),
-        mnt,
-        &mount_options(ws_id),
-    )
-    .map_err(|e| EpochError::Platform(format!("failed to mount '{}': {e}", mnt.display())))?;
+    let fs_impl = match build_fs() {
+        Ok(fs) => fs,
+        Err(err) => {
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(err);
+        }
+    };
+
+    let mut session = match Session::new(fs_impl, mnt, &mount_options(ws_id)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(EpochError::Platform(format!(
+                "failed to mount '{}': {e}",
+                mnt.display()
+            )));
+        }
+    };
 
     let mut unmounter = session.unmount_callable();
     std::thread::spawn(move || {
