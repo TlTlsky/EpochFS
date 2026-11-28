@@ -254,6 +254,9 @@ impl StagingManager {
         };
         if (tmp_file.metadata()?.mode() & 0o7777) != target_mode {
             tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+            if cas.is_some() && fsync {
+                tmp_file.sync_all()?;
+            }
         }
         drop(tmp_file);
         drop(src);
@@ -499,7 +502,7 @@ impl Drop for PromoteTmpGuard {
     }
 }
 
-fn epoch_error_to_io(err: EpochError) -> io::Error {
+pub(crate) fn epoch_error_to_io(err: EpochError) -> io::Error {
     match err {
         EpochError::Io(e) => e,
         other => io::Error::other(other.to_string()),

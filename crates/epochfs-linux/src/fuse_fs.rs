@@ -1525,13 +1525,6 @@ fn now_timestamp_ns() -> i64 {
         .as_nanos() as i64
 }
 
-fn epoch_error_to_io(err: EpochError) -> io::Error {
-    match err {
-        EpochError::Io(e) => e,
-        other => io::Error::other(other.to_string()),
-    }
-}
-
 fn capture_tracked_state(
     abs: &Path,
     rel_path: &RelPath,
@@ -1581,7 +1574,9 @@ fn capture_state_inner(
     } else if ft.is_file() {
         let (size, content_hash) = if let Some(cas) = cas {
             if meta.len() == 0 {
-                let outcome = cas.put_bytes(b"").map_err(epoch_error_to_io)?;
+                let outcome = cas
+                    .put_bytes(b"")
+                    .map_err(crate::staging::epoch_error_to_io)?;
                 (outcome.size, Some(outcome.hash))
             } else {
                 match cas.put_file(abs) {
@@ -1592,7 +1587,7 @@ fn capture_state_inner(
                         });
                         (meta.len(), hash)
                     }
-                    Err(err) => return Err(epoch_error_to_io(err)),
+                    Err(err) => return Err(crate::staging::epoch_error_to_io(err)),
                 }
             }
         } else {
@@ -2709,6 +2704,20 @@ impl Filesystem for EpochFuseFs {
 
         let (old_rel_path, old_route) = or_err!(self.route_for(&old_rel), reply);
         let (new_rel_path, new_route) = or_err!(self.route_for(&new_rel), reply);
+        let rename_flags = if flags == 0 {
+            None
+        } else {
+            let Some(rf) = RenameFlags::from_bits(flags) else {
+                return reply.error(libc::EINVAL);
+            };
+            if rf.contains(RenameFlags::RENAME_EXCHANGE)
+                && matches!(old_route, PathRoute::Tracked)
+                    != matches!(new_route, PathRoute::Tracked)
+            {
+                return reply.error(libc::EXDEV);
+            }
+            Some(rf)
+        };
         let old_ino = self.inodes.rel_to_ino.get(&old_rel).copied().unwrap_or(0);
 
         let (old_before, new_before) = {
@@ -2738,17 +2747,14 @@ impl Filesystem for EpochFuseFs {
             (ob, nb)
         };
 
-        let exchange = if flags == 0 {
-            or_io!(fs::rename(&old_abs, &new_abs), reply);
-            false
-        } else {
-            let Some(rf) = RenameFlags::from_bits(flags) else {
-                return reply.error(libc::EINVAL);
-            };
+        let exchange = if let Some(rf) = rename_flags {
             if let Err(e) = renameat2(None, &old_abs, None, &new_abs, rf) {
                 return reply.error(e as libc::c_int);
             }
             rf.contains(RenameFlags::RENAME_EXCHANGE)
+        } else {
+            or_io!(fs::rename(&old_abs, &new_abs), reply);
+            false
         };
 
         let overwritten = self.inodes.rename(&old_rel, &new_rel, exchange);
