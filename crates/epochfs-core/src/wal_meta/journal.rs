@@ -7,8 +7,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::cas::CasStore;
+use crate::coalesce::PathRouter;
 use crate::fsutil;
-use crate::model::{EpochError, Result, Seq, TxId, WorkspaceEvent};
+use crate::model::{BranchId, EpochError, Result, Seq, TxId, WorkspaceEvent};
+use crate::version::seed_workspace_baseline;
 use crate::wal_meta::frame::{FrameKind, TailState, WalWriter, decode_event, encode_event, scan};
 use crate::wal_meta::sqlite::MetaDb;
 
@@ -279,6 +282,21 @@ impl Journal {
             schema_version,
             locked,
         })
+    }
+
+    /// Seeds baseline `tree_entries` from `lower_dir` if the journal has no events and no tree entries on `branch_id`.
+    pub fn ensure_baseline_seeded(
+        &mut self,
+        lower_dir: &Path,
+        cas: &CasStore,
+        router: &PathRouter,
+        branch_id: &BranchId,
+    ) -> Result<usize> {
+        if self.db.event_count()? == 0 && self.db.list_tree_entries(branch_id)?.is_empty() {
+            let entries = seed_workspace_baseline(lower_dir, cas, router, branch_id)?;
+            return self.db.replace_baseline_entries(branch_id, &entries);
+        }
+        Ok(0)
     }
 
     /// Returns a reference to the materialized [`MetaDb`].

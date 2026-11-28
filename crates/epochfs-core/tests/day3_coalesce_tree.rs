@@ -1,0 +1,841 @@
+use std::fs;
+use std::time::{Duration, Instant};
+
+use epochfs_core::cas::{CasConfig, CasStore};
+use epochfs_core::coalesce::{DraftEvent, PathRoute, PathRouter, WriteCoalescer};
+use epochfs_core::model::{
+    ActorId, BranchId, ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId,
+    OpKind, RelPath, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+};
+use epochfs_core::version::{HistoryFilter, collect_workspace_stats, seed_workspace_baseline};
+use epochfs_core::wal_meta::{Journal, MetaDb, WalWriter, encode_event};
+use rusqlite::Connection;
+use tempfile::tempdir;
+
+fn test_tool() -> ToolContext {
+    ToolContext {
+        tool_name: "edit_file".into(),
+        pid: 4242,
+        ppid: 1000,
+        exe_basename: "agent".into(),
+    }
+}
+
+fn file_state(data: &[u8], mode: u32) -> FileState {
+    FileState {
+        exists: true,
+        kind: Some(FileKind::File),
+        size: data.len() as u64,
+        mode,
+        content_hash: Some(ContentHash::of(data)),
+    }
+}
+
+fn dir_state(mode: u32) -> FileState {
+    FileState {
+        exists: true,
+        kind: Some(FileKind::Dir),
+        size: 0,
+        mode,
+        content_hash: None,
+    }
+}
+
+fn make_draft(
+    op: OpKind,
+    rel_path: &str,
+    actor: &str,
+    session: &str,
+    before_state: FileState,
+    after_state: FileState,
+    timestamp_ns: i64,
+) -> DraftEvent {
+    DraftEvent {
+        timestamp_ns,
+        actor_id: ActorId::new(actor),
+        session_id: SessionId::new(session),
+        tool: test_tool(),
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op,
+        branch_id: BranchId::new("main"),
+        rel_path: RelPath::new(rel_path).unwrap(),
+        dst_path: None,
+        inode_id: InodeId(100),
+        before_state,
+        after_state,
+        meta: EventMeta::default(),
+    }
+}
+
+fn make_event(
+    op: OpKind,
+    branch: &str,
+    rel_path: &str,
+    dst_path: Option<&str>,
+    before_state: FileState,
+    after_state: FileState,
+) -> WorkspaceEvent {
+    WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s1"),
+        tool: test_tool(),
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op,
+        branch_id: BranchId::new(branch),
+        rel_path: RelPath::new(rel_path).unwrap(),
+        dst_path: dst_path.map(|p| RelPath::new(p).unwrap()),
+        inode_id: InodeId(101),
+        before_state,
+        after_state,
+        meta: EventMeta::default(),
+    }
+}
+
+#[test]
+fn path_router_git_defaults_and_epochfsignore() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".epochfsignore"),
+        "\n# build artifacts\n  dist/ \n*.log\nsecret.env\ngen/**/*.rs\n.epochfsignore\n",
+    )
+    .unwrap();
+
+    let router = PathRouter::load(dir.path()).unwrap();
+    assert!(router.rules().iter().any(|r| r == "target/**"));
+    assert!(router.rules().iter().any(|r| r == "dist/"));
+
+    assert_eq!(router.route(&RelPath::root()), PathRoute::Tracked);
+    assert_eq!(
+        router.route(&RelPath::new(".git").unwrap()),
+        PathRoute::GitProtected
+    );
+    assert_eq!(
+        router.route(&RelPath::new(".git/index.lock").unwrap()),
+        PathRoute::GitProtected
+    );
+    assert_eq!(
+        router.route(&RelPath::new(".git/objects/ab/cdef").unwrap()),
+        PathRoute::GitProtected
+    );
+
+    // .gitignore and .epochfsignore itself must remain Tracked.
+    assert_eq!(
+        router.route(&RelPath::new(".gitignore").unwrap()),
+        PathRoute::Tracked
+    );
+    assert_eq!(
+        router.route(&RelPath::new(".epochfsignore").unwrap()),
+        PathRoute::Tracked
+    );
+
+    // Default bypass rules and group_prefix.
+    assert_eq!(
+        router.route(&RelPath::new("target/debug/deps/foo.d").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "target/**".into(),
+            group_prefix: RelPath::new("target").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("target").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "target/**".into(),
+            group_prefix: RelPath::new("target").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("target_other/lib.rs").unwrap()),
+        PathRoute::Tracked
+    );
+    assert_eq!(
+        router.route(&RelPath::new("src/main.o").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.o".into(),
+            group_prefix: RelPath::new("src").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("top.d").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.d".into(),
+            group_prefix: RelPath::new("top.d").unwrap(),
+        }
+    );
+
+    // Custom .epochfsignore rules.
+    assert_eq!(
+        router.route(&RelPath::new("dist").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "dist/".into(),
+            group_prefix: RelPath::new("dist").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("dist/bundle.js").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "dist/".into(),
+            group_prefix: RelPath::new("dist").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("logs/run.log").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.log".into(),
+            group_prefix: RelPath::new("logs").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("secret.env").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "secret.env".into(),
+            group_prefix: RelPath::new("secret.env").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("sub/secret.env").unwrap()),
+        PathRoute::Tracked
+    );
+    assert_eq!(
+        router.route(&RelPath::new("gen/a/b/out.rs").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "gen/**/*.rs".into(),
+            group_prefix: RelPath::new("gen").unwrap(),
+        }
+    );
+
+    // Reload picks up rule edits.
+    fs::write(dir.path().join(".epochfsignore"), "*.tmp\n").unwrap();
+    let mut router = router;
+    router.reload(dir.path()).unwrap();
+    assert_eq!(
+        router.route(&RelPath::new("dist/bundle.js").unwrap()),
+        PathRoute::Tracked
+    );
+    assert_eq!(
+        router.route(&RelPath::new("scratch.tmp").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.tmp".into(),
+            group_prefix: RelPath::new("scratch.tmp").unwrap(),
+        }
+    );
+}
+
+#[test]
+fn write_coalescer_folding_max_age_cross_actor_prefix_and_bypass() {
+    // Zero-window emits immediately without buffering.
+    let mut immediate = WriteCoalescer::new(Duration::ZERO);
+    let t0 = Instant::now();
+    let ev = immediate.submit_write(
+        make_draft(
+            OpKind::Write,
+            "a.rs",
+            "agent:a",
+            "s1",
+            file_state(b"v1", 0o644),
+            file_state(b"v2", 0o644),
+            1,
+        ),
+        t0,
+    );
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].meta.coalesced_count, 1);
+    assert_eq!(immediate.pending_count(), 0);
+    let bypass_imm = immediate.record_bypass_write(
+        BranchId::new("main"),
+        RelPath::new("target").unwrap(),
+        ActorId::new("agent:a"),
+        SessionId::new("s1"),
+        test_tool(),
+        TrustLevel::L3,
+        EvidenceSource::MountView,
+        2,
+        "target/**",
+        t0,
+    );
+    assert_eq!(bypass_imm.len(), 1);
+    assert_eq!(bypass_imm[0].op, OpKind::BypassWrite);
+    assert_eq!(
+        bypass_imm[0].meta.audit_reason.as_deref(),
+        Some("bypass:target/**")
+    );
+
+    // Burst folding preserves Create + earliest before_state, respects 5*window cap.
+    let win = Duration::from_millis(200);
+    let mut coal = WriteCoalescer::new(win);
+    assert_eq!(coal.window(), win);
+
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Create,
+                "src/lib.rs",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"1", 0o644),
+                10,
+            ),
+            t0,
+        )
+        .is_empty()
+    );
+    assert_eq!(coal.pending_count(), 1);
+    assert_eq!(coal.next_deadline(), Some(t0 + win));
+
+    // Fold Write every 150ms: deadlines slide until capped at t0 + 1000ms (5 * 200ms).
+    for step in 1..=6 {
+        let now = t0 + Duration::from_millis(150 * step);
+        let body = format!("step-{step}");
+        let flushed = coal.submit_write(
+            make_draft(
+                OpKind::Write,
+                "src/lib.rs",
+                "agent:a",
+                "s1",
+                file_state(b"prev", 0o644),
+                file_state(body.as_bytes(), 0o644),
+                10 + step as i64,
+            ),
+            now,
+        );
+        assert!(
+            flushed.is_empty(),
+            "step {step} at {:?} should still fold",
+            now - t0
+        );
+    }
+    // Capped deadline is t0 + 1000ms; at t0 + 1000ms a new write must flush the folded Create!
+    assert_eq!(coal.next_deadline(), Some(t0 + win * 5));
+    let flushed = coal.submit_write(
+        make_draft(
+            OpKind::Write,
+            "src/lib.rs",
+            "agent:a",
+            "s1",
+            file_state(b"step-6", 0o644),
+            file_state(b"step-7", 0o644),
+            17,
+        ),
+        t0 + win * 5,
+    );
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].op, OpKind::Create);
+    assert!(!flushed[0].before_state.exists);
+    assert_eq!(
+        flushed[0].after_state.content_hash,
+        Some(ContentHash::of(b"step-6"))
+    );
+    assert_eq!(flushed[0].meta.coalesced_count, 7);
+
+    // Same actor/session external access check does NOT flush; different actor/session DOES.
+    assert!(
+        coal.on_external_access(
+            &BranchId::new("main"),
+            &RelPath::new("src/lib.rs").unwrap(),
+            &ActorId::new("agent:a"),
+            &SessionId::new("s1"),
+        )
+        .is_empty()
+    );
+    let ext = coal.on_external_access(
+        &BranchId::new("main"),
+        &RelPath::new("src/lib.rs").unwrap(),
+        &ActorId::new("agent:b"),
+        &SessionId::new("s2"),
+    );
+    assert_eq!(ext.len(), 1);
+    assert_eq!(ext[0].op, OpKind::Write);
+    assert_eq!(coal.pending_count(), 0);
+
+    // Cross-actor submit_write flushes previous buffered write and buffers new one.
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Write,
+                "dir/a.txt",
+                "agent:a",
+                "s1",
+                file_state(b"0", 0o644),
+                file_state(b"1", 0o644),
+                20,
+            ),
+            t1,
+        )
+        .is_empty()
+    );
+    let cross = coal.submit_write(
+        make_draft(
+            OpKind::Write,
+            "dir/a.txt",
+            "agent:a",
+            "s2",
+            file_state(b"1", 0o644),
+            file_state(b"2", 0o644),
+            21,
+        ),
+        t1 + Duration::from_millis(20),
+    );
+    assert_eq!(cross.len(), 1);
+    assert_eq!(cross[0].session_id.as_str(), "s1");
+
+    // Prefix flush preserves FIFO arrival order and leaves unrelated prefixes buffered.
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Write,
+                "dir_other/z.txt",
+                "agent:a",
+                "s1",
+                file_state(b"x", 0o644),
+                file_state(b"y", 0o644),
+                22,
+            ),
+            t1 + Duration::from_millis(30),
+        )
+        .is_empty()
+    );
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Write,
+                "dir/b.txt",
+                "agent:a",
+                "s1",
+                file_state(b"m", 0o644),
+                file_state(b"n", 0o644),
+                23,
+            ),
+            t1 + Duration::from_millis(40),
+        )
+        .is_empty()
+    );
+
+    let pref = coal.flush_path_or_prefix(&BranchId::new("main"), &RelPath::new("dir").unwrap());
+    assert_eq!(
+        pref.iter().map(|e| e.rel_path.as_str()).collect::<Vec<_>>(),
+        vec!["dir/a.txt", "dir/b.txt"]
+    );
+    assert_eq!(coal.pending_count(), 1);
+
+    // BypassWrite aggregation & drain_expired.
+    for i in 0..3 {
+        assert!(
+            coal.record_bypass_write(
+                BranchId::new("main"),
+                RelPath::new("target").unwrap(),
+                ActorId::new("agent:a"),
+                SessionId::new("s1"),
+                test_tool(),
+                TrustLevel::L3,
+                EvidenceSource::MountView,
+                30 + i,
+                "target/**",
+                t1 + Duration::from_millis(50 + i as u64 * 10),
+            )
+            .is_empty()
+        );
+    }
+    assert_eq!(coal.pending_count(), 2);
+    let expired = coal.drain_expired(t1 + Duration::from_millis(230));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].rel_path.as_str(), "dir_other/z.txt");
+
+    let rest = coal.drain_all();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].op, OpKind::BypassWrite);
+    assert_eq!(rest[0].meta.coalesced_count, 3);
+    assert_eq!(rest[0].inode_id, InodeId(0));
+    assert_eq!(rest[0].before_state, FileState::default());
+    assert_eq!(rest[0].after_state, FileState::default());
+    assert_eq!(coal.pending_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_seeding_tree_updates_special_chars_exchange_and_crash_replay() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("src")).unwrap();
+    fs::create_dir_all(lower.join(".git/objects")).unwrap();
+    fs::create_dir_all(lower.join("target/debug")).unwrap();
+
+    fs::write(lower.join("src/lib.rs"), b"pub fn hi() {}\n").unwrap();
+    fs::write(lower.join(".epochfsignore"), b"*.tmp\n").unwrap();
+    fs::write(lower.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(lower.join("target/debug/out.o"), b"obj").unwrap();
+    fs::write(lower.join(".epochfs-promote.123"), b"tmp").unwrap();
+    symlink("src/lib.rs", lower.join("lib_link")).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let branch = BranchId::new("main");
+
+    let baseline = seed_workspace_baseline(&lower, &cas, &router, &branch).unwrap();
+    let paths: Vec<&str> = baseline.iter().map(|e| e.rel_path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![".epochfsignore", "lib_link", "src", "src/lib.rs"]
+    );
+    assert_eq!(baseline[0].updated_seq, 0);
+    assert_eq!(baseline[1].kind, FileKind::Symlink);
+    assert_eq!(
+        baseline[1].content_hash,
+        Some(ContentHash::of(b"src/lib.rs"))
+    );
+    assert_eq!(baseline[2].kind, FileKind::Dir);
+    assert_eq!(baseline[2].content_hash, None);
+    assert!(cas.contains(&baseline[3].content_hash.unwrap()));
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    assert_eq!(
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch)
+            .unwrap(),
+        4
+    );
+    // Second call is a no-op because baseline already exists.
+    assert_eq!(
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch)
+            .unwrap(),
+        0
+    );
+
+    let root_0 = journal.db().compute_tree_root(&branch).unwrap();
+    assert_ne!(root_0, ContentHash::of(b""));
+
+    // Create directories with SQL LIKE/GLOB special characters (% and _) + sibling aXb_1.
+    let mut exchange_ev = make_event(
+        OpKind::Rename,
+        "main",
+        "dir_1",
+        Some("dir_2"),
+        dir_state(0o755),
+        dir_state(0o755),
+    );
+    exchange_ev.meta.audit_reason = Some("rename_exchange".into());
+
+    let events = vec![
+        make_event(
+            OpKind::Mkdir,
+            "main",
+            "a%b_1",
+            None,
+            FileState::default(),
+            dir_state(0o755),
+        ),
+        make_event(
+            OpKind::Create,
+            "main",
+            "a%b_1/inner%1.txt",
+            None,
+            FileState::default(),
+            file_state(b"inner", 0o644),
+        ),
+        make_event(
+            OpKind::Mkdir,
+            "main",
+            "aXb_1",
+            None,
+            FileState::default(),
+            dir_state(0o755),
+        ),
+        make_event(
+            OpKind::Create,
+            "main",
+            "aXb_1/sibling.txt",
+            None,
+            FileState::default(),
+            file_state(b"sib", 0o644),
+        ),
+        make_event(
+            OpKind::Rename,
+            "main",
+            "a%b_1",
+            Some("renamed_dir"),
+            FileState::default(),
+            dir_state(0o755),
+        ),
+        make_event(
+            OpKind::Rmdir,
+            "main",
+            "renamed_dir",
+            None,
+            dir_state(0o755),
+            FileState::default(),
+        ),
+        make_event(
+            OpKind::Mkdir,
+            "main",
+            "dir_1",
+            None,
+            FileState::default(),
+            dir_state(0o755),
+        ),
+        make_event(
+            OpKind::Create,
+            "main",
+            "dir_1/one.txt",
+            None,
+            FileState::default(),
+            file_state(b"one", 0o644),
+        ),
+        make_event(
+            OpKind::Mkdir,
+            "main",
+            "dir_2",
+            None,
+            FileState::default(),
+            dir_state(0o755),
+        ),
+        make_event(
+            OpKind::Create,
+            "main",
+            "dir_2/two.txt",
+            None,
+            FileState::default(),
+            file_state(b"two", 0o644),
+        ),
+        exchange_ev,
+    ];
+
+    journal.commit(events.clone()).unwrap();
+
+    // Verify aXb_1 survived Rmdir of renamed_dir and dir_1 <-> dir_2 swapped cleanly!
+    assert!(
+        journal
+            .db()
+            .get_tree_entry(&branch, &RelPath::new("aXb_1/sibling.txt").unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        journal
+            .db()
+            .get_tree_entry(&branch, &RelPath::new("renamed_dir").unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        journal
+            .db()
+            .get_tree_entry(&branch, &RelPath::new("dir_1/two.txt").unwrap())
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        Some(ContentHash::of(b"two"))
+    );
+    assert_eq!(
+        journal
+            .db()
+            .get_tree_entry(&branch, &RelPath::new("dir_2/one.txt").unwrap())
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        Some(ContentHash::of(b"one"))
+    );
+    assert!(
+        journal
+            .db()
+            .get_tree_entry(&branch, &RelPath::new("dir_1/one.txt").unwrap())
+            .unwrap()
+            .is_none()
+    );
+
+    let expected_root = journal.db().compute_tree_root(&branch).unwrap();
+    let expected_entries = journal.db().list_tree_entries(&branch).unwrap();
+    drop(journal);
+
+    // Crash replay parity: build a fresh state dir where WAL events are committed to WAL only,
+    // then Journal::open replays them onto the same baseline and produces identical tree + root.
+    let crash_state = tmp.path().join("crash_state");
+    let crash_cas = CasStore::open(&crash_state, CasConfig::default()).unwrap();
+    let (mut crash_j, _) = Journal::open(&crash_state).unwrap();
+    crash_j
+        .ensure_baseline_seeded(&lower, &crash_cas, &router, &branch)
+        .unwrap();
+    drop(crash_j);
+
+    let (mut raw_wal, _) = WalWriter::open(crash_state.join("wal/wal.log")).unwrap();
+    let mut payloads = Vec::with_capacity(events.len());
+    for (seq, mut ev) in (1u64..).zip(events) {
+        ev.seq = seq;
+        ev.tx_id = 1;
+        payloads.push(encode_event(&ev).unwrap());
+    }
+    raw_wal.append_tx(&payloads).unwrap();
+    drop(raw_wal);
+
+    let (replayed_j, report) = Journal::open(&crash_state).unwrap();
+    assert_eq!(report.replayed_txs, 1);
+    assert_eq!(
+        replayed_j.db().compute_tree_root(&branch).unwrap(),
+        expected_root
+    );
+    assert_eq!(
+        replayed_j.db().list_tree_entries(&branch).unwrap(),
+        expected_entries
+    );
+}
+
+#[test]
+fn live_read_only_history_and_stats_while_journal_holds_lock() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    // Missing meta.db returns zeroed stats with empty tree root.
+    let empty_stats = collect_workspace_stats(&state, &BranchId::new("main")).unwrap();
+    assert_eq!(empty_stats.total_events, 0);
+    assert_eq!(empty_stats.coalescing_ratio, 1.0);
+    assert_eq!(empty_stats.tree_root, ContentHash::of(b""));
+
+    // Seed one baseline file ("base.txt", 10 bytes) with content reused by a later Create ("dup.txt", 10 bytes).
+    let shared_bytes = b"0123456789";
+    fs::write(lower.join("base.txt"), shared_bytes).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let branch = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    assert_eq!(
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch)
+            .unwrap(),
+        1
+    );
+
+    // Put shared_bytes + unique_bytes into CAS.
+    let out_dup = cas.put_bytes(shared_bytes).unwrap();
+    assert!(out_dup.deduped);
+    let unique_bytes = b"hello-world!";
+    let out_uniq = cas.put_bytes(unique_bytes).unwrap();
+    assert!(!out_uniq.deduped);
+
+    let mut ev1 = make_event(
+        OpKind::Create,
+        "main",
+        "dup.txt",
+        None,
+        FileState::default(),
+        file_state(shared_bytes, 0o644),
+    );
+    ev1.actor_id = ActorId::new("agent:a");
+    ev1.session_id = SessionId::new("s1");
+    ev1.meta.coalesced_count = 1;
+
+    let mut ev2 = make_event(
+        OpKind::Write,
+        "main",
+        "dup.txt",
+        None,
+        file_state(shared_bytes, 0o644),
+        file_state(unique_bytes, 0o644),
+    );
+    ev2.actor_id = ActorId::new("agent:b");
+    ev2.session_id = SessionId::new("s2");
+    ev2.meta.coalesced_count = 4;
+
+    let mut ev3 = make_event(
+        OpKind::Rename,
+        "main",
+        "dup.txt",
+        Some("final.txt"),
+        file_state(unique_bytes, 0o644),
+        file_state(unique_bytes, 0o644),
+    );
+    ev3.actor_id = ActorId::new("agent:b");
+    ev3.session_id = SessionId::new("s2");
+
+    let mut ev4 = make_event(
+        OpKind::BypassWrite,
+        "main",
+        "target",
+        None,
+        FileState::default(),
+        FileState::default(),
+    );
+    ev4.actor_id = ActorId::new("agent:a");
+    ev4.session_id = SessionId::new("s1");
+    ev4.meta.coalesced_count = 7;
+
+    journal.commit(vec![ev1, ev2, ev3, ev4]).unwrap();
+
+    // Hold Journal (and its flock) open while querying read-only!
+    // Also verify a pending SQLite lock wouldn't crash open_read_only; here Journal has released its tx.
+    let ro = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+
+    let all_hist = ro.query_history(&HistoryFilter::default()).unwrap();
+    assert_eq!(
+        all_hist.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![4, 3, 2, 1]
+    );
+
+    let limited = ro
+        .query_history(&HistoryFilter {
+            limit: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        limited.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![4, 3]
+    );
+
+    // Path filter matches both rel_path and dst_path.
+    let final_hist = ro
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("final.txt").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(final_hist.len(), 1);
+    assert_eq!(final_hist[0].seq, 3);
+
+    let dup_hist = ro
+        .query_history(&HistoryFilter {
+            actor: Some("agent:b".into()),
+            session: Some("s2".into()),
+            path: Some(RelPath::new("dup.txt").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        dup_hist.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![3, 2]
+    );
+
+    let stats = collect_workspace_stats(&state, &branch).unwrap();
+    assert_eq!(stats.branch_id, "main");
+    assert_eq!(stats.total_events, 4);
+    assert_eq!(stats.write_events, 2);
+    assert_eq!(stats.raw_write_ops, 5);
+    assert!((stats.coalescing_ratio - 2.5).abs() < 1e-9);
+    assert_eq!(stats.bypass_events, 1);
+    assert_eq!(stats.bypass_raw_ops, 7);
+    assert_eq!(stats.tree_entries, 2); // base.txt (10B) + final.txt (12B)
+    assert_eq!(stats.tree_logical_bytes, 22);
+    assert_eq!(stats.tree_root, ro.compute_tree_root(&branch).unwrap());
+    assert_eq!(stats.cas_objects, 2); // shared_bytes + unique_bytes
+    assert_eq!(stats.cas_physical_bytes, 22);
+    // cas_logical_bytes = base.txt (10, updated_seq=0) + ev1 (10) + ev2 (12) = 32
+    assert_eq!(stats.cas_logical_bytes, 32);
+    assert!((stats.cas_dedup_ratio - (1.0 - 22.0 / 32.0)).abs() < 1e-9);
+
+    // Confirm a second writer connection is still blocked by Journal's flock, while open_read_only succeeded.
+    assert!(Journal::open(&state).is_err());
+    // Also ensure Connection::open_with_flags read-only didn't touch meta.db lock semantics.
+    drop(ro);
+    let _check_conn = Connection::open(state.join("meta.db")).unwrap();
+}
