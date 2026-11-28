@@ -586,3 +586,72 @@ fn symlinked_wal_rejected_and_existing_perms_converge() {
     assert_eq!(dir_mode, 0o700);
     assert_eq!(file_mode, 0o600);
 }
+
+#[test]
+fn wal_writer_rollback_truncates_uncommitted_frames_and_restores_state() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal.log");
+    let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+
+    let tx1 = writer.append_tx(&[b"committed-1".to_vec()]).unwrap();
+    let pos_after_tx1 = writer.position();
+    let len_after_tx1 = fs::metadata(&wal_path).unwrap().len();
+
+    let tx2 = writer.next_tx_id().unwrap();
+    writer.append(FrameKind::Prepare, tx2, &[]).unwrap();
+    writer
+        .append(FrameKind::Payload, tx2, b"rolled-back-payload")
+        .unwrap();
+    assert!(fs::metadata(&wal_path).unwrap().len() > len_after_tx1);
+
+    writer.rollback(pos_after_tx1).unwrap();
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_tx1);
+    assert_eq!(writer.position(), pos_after_tx1);
+
+    let after_rb = scan(&wal_path).unwrap();
+    assert_eq!(after_rb.tail, TailState::Clean);
+    assert!(after_rb.incomplete_txs.is_empty());
+    assert_eq!(after_rb.committed_txs, vec![tx1]);
+
+    // Subsequent append_tx works with monotonic seqs and clean WAL.
+    let tx3 = writer.append_tx(&[b"committed-2".to_vec()]).unwrap();
+    assert!(tx3 > tx2);
+
+    let final_report = scan(&wal_path).unwrap();
+    assert_eq!(final_report.tail, TailState::Clean);
+    assert!(final_report.incomplete_txs.is_empty());
+    assert_eq!(final_report.committed_txs, vec![tx1, tx3]);
+    for pair in final_report.frames.windows(2) {
+        assert!(pair[1].seq > pair[0].seq);
+    }
+}
+
+#[test]
+fn wal_writer_rollback_retains_earlier_open_tx_and_drops_later_open_tx() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal.log");
+    let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+
+    let tx1 = writer.next_tx_id().unwrap();
+    writer.append(FrameKind::Prepare, tx1, &[]).unwrap();
+    let pos_mid = writer.position();
+
+    let tx2 = writer.next_tx_id().unwrap();
+    writer.append(FrameKind::Prepare, tx2, &[]).unwrap();
+    writer.append(FrameKind::Payload, tx2, b"tx2-data").unwrap();
+
+    writer.rollback(pos_mid).unwrap();
+    // tx2 was dropped from open_txs; tx1 remains open and can still commit.
+    assert!(matches!(
+        writer.append(FrameKind::Commit, tx2, &[]),
+        Err(EpochError::InvalidArgument(_))
+    ));
+    writer.append(FrameKind::Payload, tx1, b"tx1-data").unwrap();
+    writer.append(FrameKind::Commit, tx1, &[]).unwrap();
+    writer.sync().unwrap();
+
+    let report = scan(&wal_path).unwrap();
+    assert_eq!(report.tail, TailState::Clean);
+    assert_eq!(report.committed_txs, vec![tx1]);
+    assert!(report.incomplete_txs.is_empty());
+}

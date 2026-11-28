@@ -6,12 +6,13 @@ use std::path::Path;
 
 use crate::model::{EpochError, Result};
 
-/// Ensures `path` exists as a non-symlink directory with permissions converged to `mode`.
+/// Ensures `path` exists as a non-symlink directory with permissions converged to `mode`,
+/// returning `true` if the target directory was newly created.
 ///
 /// Pre-existing ancestor symlinks (e.g. a symlinked `$HOME` or `/var/run`) are permitted; only the
 /// final target and directories created by this call must be non-symlink directories. An existing
 /// target directory is `chmod`ed only when `mode & 0o7777` differs.
-pub(crate) fn ensure_private_dir(path: &Path, mode: u32) -> Result<bool> {
+pub fn ensure_private_dir(path: &Path, mode: u32) -> Result<bool> {
     if path.as_os_str().is_empty() {
         return Ok(false);
     }

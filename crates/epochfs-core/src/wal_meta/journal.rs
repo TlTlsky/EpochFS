@@ -1,15 +1,21 @@
 //! Day 2 (§5.3.1, §5.6.1): Durable WAL -> SQLite journal pipeline with crash replay on open.
 
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Serialize;
 
 use crate::fsutil;
 use crate::model::{EpochError, Result, Seq, TxId, WorkspaceEvent};
-use crate::wal_meta::frame::{FrameKind, TailState, WalWriter, decode_event, encode_event};
+use crate::wal_meta::frame::{FrameKind, TailState, WalWriter, decode_event, encode_event, scan};
 use crate::wal_meta::sqlite::MetaDb;
 
 const DIR_MODE: u32 = 0o700;
+const LOCK_FILE_MODE: u32 = 0o600;
+const LOCK_CONFLICT_MSG: &str =
+    "workspace state dir is locked by another epochfs process (already mounted?)";
 
 /// Summary produced when opening a [`Journal`] and replaying any un-materialized committed WAL txs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -22,18 +28,48 @@ pub struct JournalOpenReport {
     pub invalid_txs: Vec<TxId>,
 }
 
+/// Receipt returned by [`Journal::commit`] after the transaction is durable in the WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitReceipt {
+    pub tx_id: TxId,
+    pub seqs: Vec<Seq>,
+    pub materialized: bool,
+}
+
+/// Read-only diagnostic snapshot of a workspace's WAL, `meta.db`, and lock state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JournalStatus {
+    pub wal_frames: usize,
+    pub wal_valid_len: u64,
+    pub wal_file_len: u64,
+    pub tail: String,
+    pub committed_txs: usize,
+    pub incomplete_txs: Vec<TxId>,
+    pub invalid_txs: Vec<TxId>,
+    pub unmaterialized_txs: usize,
+    pub event_count: u64,
+    pub max_seq: Option<Seq>,
+    pub schema_version: Option<String>,
+    pub locked: bool,
+}
+
 /// Coordinates durable `Prepare -> Payload* -> Commit -> fsync` WAL writes with SQLite indexing.
 pub struct Journal {
     wal: WalWriter,
     db: MetaDb,
     next_seq: Seq,
+    pending: VecDeque<(TxId, Vec<WorkspaceEvent>)>,
+    #[cfg(unix)]
+    _lock_file: File,
 }
 
 impl Journal {
-    /// Opens `<state_dir>/wal/wal.log` and `<state_dir>/meta.db`, replaying committed WAL txs.
+    /// Acquires the exclusive state-dir lock, opens WAL and `meta.db`, and replays committed WAL txs.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
         let state_dir = state_dir.as_ref();
         fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
+        #[cfg(unix)]
+        let lock_file = acquire_state_lock(&state_dir.join("lock"), state_dir)?;
 
         let (wal, scan_report) = WalWriter::open(state_dir.join("wal").join("wal.log"))?;
         let mut db = MetaDb::open(state_dir.join("meta.db"))?;
@@ -63,14 +99,32 @@ impl Journal {
             invalid_txs: scan_report.invalid_txs,
         };
 
-        Ok((Self { wal, db, next_seq }, report))
+        Ok((
+            Self {
+                wal,
+                db,
+                next_seq,
+                pending: VecDeque::new(),
+                #[cfg(unix)]
+                _lock_file: lock_file,
+            },
+            report,
+        ))
     }
 
     /// Assigns `tx_id` and consecutive `seq`s, persists to WAL + `fsync`, then materializes to SQLite.
-    pub fn commit(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<(TxId, Vec<Seq>)> {
+    ///
+    /// Once WAL `fsync` succeeds the commit is durable and `next_seq` advances immediately; any
+    /// SQLite error queues the transaction in memory and returns `Ok` with `materialized: false`.
+    pub fn commit(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<CommitReceipt> {
         if events.is_empty() {
             return Err(EpochError::InvalidArgument(
                 "cannot commit empty event batch".into(),
+            ));
+        }
+        if self.wal.is_poisoned() {
+            return Err(EpochError::Storage(
+                "WAL writer poisoned; reopen the journal".into(),
             ));
         }
         let new_next_seq = self
@@ -89,16 +143,142 @@ impl Journal {
             payloads.push(encode_event(ev)?);
         }
 
+        let pos = self.wal.position();
+        if let Err(err) = self.write_wal_frames(tx_id, &payloads) {
+            self.wal.rollback(pos)?;
+            return Err(err);
+        }
+        self.wal.sync()?;
+        self.next_seq = new_next_seq;
+
+        if !self.pending.is_empty() && self.materialize_pending().is_err() {
+            self.pending.push_back((tx_id, events));
+            return Ok(CommitReceipt {
+                tx_id,
+                seqs,
+                materialized: false,
+            });
+        }
+        match self.db.insert_tx(tx_id, &events) {
+            Ok(()) => Ok(CommitReceipt {
+                tx_id,
+                seqs,
+                materialized: true,
+            }),
+            Err(_) => {
+                self.pending.push_back((tx_id, events));
+                Ok(CommitReceipt {
+                    tx_id,
+                    seqs,
+                    materialized: false,
+                })
+            }
+        }
+    }
+
+    fn write_wal_frames(&mut self, tx_id: TxId, payloads: &[Vec<u8>]) -> Result<()> {
         self.wal.append(FrameKind::Prepare, tx_id, &[])?;
-        for payload in &payloads {
+        for payload in payloads {
             self.wal.append(FrameKind::Payload, tx_id, payload)?;
         }
         self.wal.append(FrameKind::Commit, tx_id, &[])?;
-        self.wal.sync()?;
+        Ok(())
+    }
 
-        self.db.insert_tx(tx_id, &events)?;
-        self.next_seq = new_next_seq;
-        Ok((tx_id, seqs))
+    /// Drains pending durable WAL transactions into `meta.db` in FIFO order.
+    pub fn materialize_pending(&mut self) -> Result<usize> {
+        let mut applied = 0usize;
+        while let Some((tx_id, events)) = self.pending.front() {
+            self.db.insert_tx(*tx_id, events)?;
+            self.pending.pop_front();
+            applied += 1;
+        }
+        Ok(applied)
+    }
+
+    /// Returns the number of durable WAL transactions waiting to be materialized into SQLite.
+    #[must_use]
+    pub fn pending_txs(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Inspects WAL, `meta.db`, and lock status read-only without taking the lock or mutating files.
+    pub fn inspect(state_dir: &Path) -> Result<JournalStatus> {
+        let locked = probe_state_lock(&state_dir.join("lock"))?;
+
+        let wal_path = state_dir.join("wal").join("wal.log");
+        let (
+            wal_frames,
+            wal_valid_len,
+            wal_file_len,
+            tail,
+            committed_tx_ids,
+            incomplete_txs,
+            invalid_txs,
+        ) = match fs::symlink_metadata(&wal_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "WAL path must be a regular non-symlink file: {}",
+                        wal_path.display()
+                    )));
+                }
+                let report = scan(&wal_path)?;
+                let tail = format_tail(report.tail);
+                (
+                    report.frames.len(),
+                    report.valid_len,
+                    report.file_len,
+                    tail,
+                    report.committed_txs,
+                    report.incomplete_txs,
+                    report.invalid_txs,
+                )
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (
+                0,
+                0,
+                0,
+                "clean".to_string(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+
+        let db_path = state_dir.join("meta.db");
+        let (schema_version, event_count, max_seq, unmaterialized_txs) =
+            match fs::symlink_metadata(&db_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(EpochError::Storage(format!(
+                            "meta.db path must be a regular non-symlink file: {}",
+                            db_path.display()
+                        )));
+                    }
+                    MetaDb::inspect_read_only(&db_path, &committed_tx_ids)?
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    (None, 0, None, committed_tx_ids.len())
+                }
+                Err(e) => return Err(EpochError::Io(e)),
+            };
+
+        Ok(JournalStatus {
+            wal_frames,
+            wal_valid_len,
+            wal_file_len,
+            tail,
+            committed_txs: committed_tx_ids.len(),
+            incomplete_txs,
+            invalid_txs,
+            unmaterialized_txs,
+            event_count,
+            max_seq,
+            schema_version,
+            locked,
+        })
     }
 
     /// Returns a reference to the materialized [`MetaDb`].
@@ -111,5 +291,121 @@ impl Journal {
     #[must_use]
     pub const fn next_seq(&self) -> Seq {
         self.next_seq
+    }
+}
+
+fn format_tail(tail: TailState) -> String {
+    match tail {
+        TailState::Clean => "clean".to_string(),
+        TailState::Torn { offset, reason } => format!("torn@{offset}:{reason:?}"),
+        TailState::Corrupt { offset, reason } => format!("corrupt@{offset}:{reason:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn acquire_state_lock(lock_path: &Path, state_dir: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let existed = match fs::symlink_metadata(lock_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "lock path must be a regular non-symlink file: {}",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .mode(LOCK_FILE_MODE);
+    fsutil::open_nofollow(&mut opts);
+    let file = opts.open(lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(EpochError::Storage(format!(
+            "lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+
+    flock_nonblocking(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(|err| match err {
+        EpochError::Conflict(_) => EpochError::Conflict(LOCK_CONFLICT_MSG.into()),
+        other => other,
+    })?;
+
+    fsutil::set_file_mode(&file, LOCK_FILE_MODE)?;
+    if !existed {
+        fsutil::fsync_dir(state_dir)?;
+    }
+    Ok(file)
+}
+
+fn probe_state_lock(lock_path: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(lock_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "lock path must be a regular non-symlink file: {}",
+                    lock_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        fsutil::open_nofollow(&mut opts);
+        let file = match opts.open(lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(EpochError::Storage(format!(
+                "lock path is not a regular file: {}",
+                lock_path.display()
+            )));
+        }
+
+        match flock_nonblocking(&file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => {
+                use std::os::fd::AsRawFd;
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                Ok(false)
+            }
+            Err(EpochError::Conflict(_)) => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn flock_nonblocking(file: &File, operation: libc::c_int) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.kind() == ErrorKind::WouldBlock {
+            return Err(EpochError::Conflict(LOCK_CONFLICT_MSG.into()));
+        }
+        return Err(EpochError::Io(err));
     }
 }
