@@ -1444,3 +1444,87 @@ fn test13_path_truncate_with_open_dirty_handle_and_write_only_modes() {
         b"fchmod-200"
     );
 }
+
+#[test]
+fn test14_cross_route_rename_exchange_returns_exdev() {
+    if !fuse_available() {
+        eprintln!("skipping test14_cross_route_rename_exchange_returns_exdev: FUSE unavailable");
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) = setup_intercepted_mount(
+        root.path(),
+        "t14",
+        Duration::from_millis(50),
+        &[("src/tracked.txt", b"tracked-payload")],
+    );
+
+    fs::create_dir_all(mnt.join("target")).unwrap();
+    let tracked = mnt.join("src/tracked.txt");
+    let bypassed = mnt.join("target/bypassed.txt");
+    fs::write(&bypassed, b"bypassed-payload").unwrap();
+
+    let err_fwd = nix::fcntl::renameat2(
+        None,
+        &tracked,
+        None,
+        &bypassed,
+        nix::fcntl::RenameFlags::RENAME_EXCHANGE,
+    )
+    .unwrap_err();
+    assert_eq!(err_fwd, nix::errno::Errno::EXDEV);
+
+    let err_rev = nix::fcntl::renameat2(
+        None,
+        &bypassed,
+        None,
+        &tracked,
+        nix::fcntl::RenameFlags::RENAME_EXCHANGE,
+    )
+    .unwrap_err();
+    assert_eq!(err_rev, nix::errno::Errno::EXDEV);
+
+    assert_eq!(fs::read(&tracked).unwrap(), b"tracked-payload");
+    assert_eq!(fs::read(&bypassed).unwrap(), b"bypassed-payload");
+    assert_eq!(
+        fs::read(lower.join("src/tracked.txt")).unwrap(),
+        b"tracked-payload"
+    );
+    assert_eq!(
+        fs::read(lower.join("target/bypassed.txt")).unwrap(),
+        b"bypassed-payload"
+    );
+
+    thread::sleep(Duration::from_millis(120));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let tree = db.list_tree_entries(&BranchId::new("main")).unwrap();
+    let tracked_entry = tree
+        .iter()
+        .find(|e| e.rel_path.as_str() == "src/tracked.txt")
+        .expect("src/tracked.txt must remain in tree_entries");
+    assert_eq!(
+        tracked_entry.content_hash,
+        Some(ContentHash::of(b"tracked-payload"))
+    );
+    assert!(
+        !tree
+            .iter()
+            .any(|e| e.rel_path.as_str() == "target/bypassed.txt"),
+        "target/bypassed.txt must not enter tree_entries: {tree:?}"
+    );
+
+    let tracked_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("src/tracked.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        tracked_events.is_empty(),
+        "failed cross-route RENAME_EXCHANGE must not emit history events: {tracked_events:?}"
+    );
+}
