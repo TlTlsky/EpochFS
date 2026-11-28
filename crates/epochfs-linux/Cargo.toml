@@ -9,3 +9,6 @@ epochfs-core.workspace = true
 fuser.workspace = true
 nix.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

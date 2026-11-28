@@ -58,7 +58,7 @@ enum Command {
     Fsck,
     /// Garbage-collect unreferenced CAS objects (Day 9)
     Gc,
-    /// Purge old branches or expired retention history (Day 9)
+    /// Physically purge a sensitive path from all history (Day 9)
     Purge,
 }
 
