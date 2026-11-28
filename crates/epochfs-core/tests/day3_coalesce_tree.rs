@@ -1124,3 +1124,220 @@ fn cas_logical_bytes_includes_chmodded_baseline_files() {
     assert_eq!(stats.cas_logical_bytes, 57);
     assert!(stats.cas_logical_bytes >= stats.cas_physical_bytes);
 }
+
+#[test]
+fn submit_write_after_create_absorbs_create_unit_only_when_folding_into_buffered_create() {
+    let win = Duration::from_millis(200);
+    let t0 = Instant::now();
+
+    // 1. Same-window Create(1) + submit_write_after_create(Write, ops=1) -> coalesced_count == 1;
+    //    then submit_write(Write, ops=1) -> coalesced_count == 2.
+    let mut coal = WriteCoalescer::new(win);
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Create,
+                "new.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"", 0o644),
+                1,
+            ),
+            t0,
+        )
+        .is_empty()
+    );
+
+    assert!(
+        coal.submit_write_after_create(
+            make_draft(
+                OpKind::Write,
+                "new.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"hi\n", 0o644),
+                2,
+            ),
+            t0 + Duration::from_millis(20),
+        )
+        .is_empty()
+    );
+    let mut snapshot = coal.drain_all();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].op, OpKind::Create);
+    assert_eq!(snapshot[0].meta.coalesced_count, 1);
+    assert_eq!(
+        snapshot[0].after_state.content_hash,
+        Some(ContentHash::of(b"hi\n"))
+    );
+
+    // Re-run full sequence without draining between writes: Create(1) -> after_create(1) -> write(1) == 2.
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Create,
+                "new.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"", 0o644),
+                10,
+            ),
+            t0,
+        )
+        .is_empty()
+    );
+    assert!(
+        coal.submit_write_after_create(
+            make_draft(
+                OpKind::Write,
+                "new.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"hi\n", 0o644),
+                11,
+            ),
+            t0 + Duration::from_millis(20),
+        )
+        .is_empty()
+    );
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Write,
+                "new.txt",
+                "agent:a",
+                "s1",
+                file_state(b"hi\n", 0o644),
+                file_state(b"hi\nmore\n", 0o644),
+                12,
+            ),
+            t0 + Duration::from_millis(40),
+        )
+        .is_empty()
+    );
+    snapshot = coal.drain_all();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].op, OpKind::Create);
+    assert_eq!(snapshot[0].meta.coalesced_count, 2);
+    assert_eq!(
+        snapshot[0].after_state.content_hash,
+        Some(ContentHash::of(b"hi\nmore\n"))
+    );
+
+    // 2. Same-window Create(1) + submit_write_after_create(Write, ops=4) -> coalesced_count == 4.
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Create,
+                "burst.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"", 0o644),
+                20,
+            ),
+            t0,
+        )
+        .is_empty()
+    );
+    let mut burst_write = make_draft(
+        OpKind::Write,
+        "burst.txt",
+        "agent:a",
+        "s1",
+        FileState::default(),
+        file_state(b"1234", 0o644),
+        21,
+    );
+    burst_write.meta.coalesced_count = 4;
+    assert!(
+        coal.submit_write_after_create(burst_write, t0 + Duration::from_millis(30))
+            .is_empty()
+    );
+    let burst = coal.drain_all();
+    assert_eq!(burst.len(), 1);
+    assert_eq!(burst[0].op, OpKind::Create);
+    assert_eq!(burst[0].meta.coalesced_count, 4);
+
+    // 3. Cross-window: Create expires and flushes first, then submit_write_after_create(Write, ops=1)
+    //    emits two separate events (Create(1) and Write(1)) without losing write count.
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Create,
+                "delayed.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"", 0o644),
+                30,
+            ),
+            t0,
+        )
+        .is_empty()
+    );
+    let flushed_create = coal.drain_expired(t0 + win);
+    assert_eq!(flushed_create.len(), 1);
+    assert_eq!(flushed_create[0].op, OpKind::Create);
+    assert_eq!(flushed_create[0].meta.coalesced_count, 1);
+
+    assert!(
+        coal.submit_write_after_create(
+            make_draft(
+                OpKind::Write,
+                "delayed.txt",
+                "agent:a",
+                "s1",
+                file_state(b"", 0o644),
+                file_state(b"late", 0o644),
+                31,
+            ),
+            t0 + win + Duration::from_millis(10),
+        )
+        .is_empty()
+    );
+    let flushed_write = coal.drain_all();
+    assert_eq!(flushed_write.len(), 1);
+    assert_eq!(flushed_write[0].op, OpKind::Write);
+    assert_eq!(flushed_write[0].meta.coalesced_count, 1);
+
+    // Also verify expired Create still in buffer when submit_write_after_create arrives flushes Create(1) and buffers Write(1).
+    assert!(
+        coal.submit_write(
+            make_draft(
+                OpKind::Create,
+                "expired_in_buf.txt",
+                "agent:a",
+                "s1",
+                FileState::default(),
+                file_state(b"", 0o644),
+                40,
+            ),
+            t0,
+        )
+        .is_empty()
+    );
+    let displaced = coal.submit_write_after_create(
+        make_draft(
+            OpKind::Write,
+            "expired_in_buf.txt",
+            "agent:a",
+            "s1",
+            file_state(b"", 0o644),
+            file_state(b"after", 0o644),
+            41,
+        ),
+        t0 + win,
+    );
+    assert_eq!(displaced.len(), 1);
+    assert_eq!(displaced[0].op, OpKind::Create);
+    assert_eq!(displaced[0].meta.coalesced_count, 1);
+    let remaining = coal.drain_all();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].op, OpKind::Write);
+    assert_eq!(remaining[0].meta.coalesced_count, 1);
+}

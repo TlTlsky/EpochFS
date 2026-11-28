@@ -328,7 +328,27 @@ impl WriteCoalescer {
     /// Submits a tracked write event, folding in-place when same `(actor, session)` is within window.
     ///
     /// Returns any displaced or immediate events that should be committed before buffering `draft`.
-    pub fn submit_write(&mut self, mut draft: DraftEvent, now: Instant) -> Vec<WorkspaceEvent> {
+    pub fn submit_write(&mut self, draft: DraftEvent, now: Instant) -> Vec<WorkspaceEvent> {
+        self.submit_write_inner(draft, now, false)
+    }
+
+    /// Submits the first handle-seal write after `Create`, absorbing the initial unit when folding into buffered `Create`.
+    ///
+    /// Returns any displaced or immediate events that should be committed before buffering `draft`.
+    pub fn submit_write_after_create(
+        &mut self,
+        draft: DraftEvent,
+        now: Instant,
+    ) -> Vec<WorkspaceEvent> {
+        self.submit_write_inner(draft, now, true)
+    }
+
+    fn submit_write_inner(
+        &mut self,
+        mut draft: DraftEvent,
+        now: Instant,
+        absorb_create_unit: bool,
+    ) -> Vec<WorkspaceEvent> {
         draft.meta.coalesced_count = draft.meta.coalesced_count.max(1);
         if self.window.is_zero() {
             return vec![draft.into_workspace_event()];
@@ -347,6 +367,11 @@ impl WriteCoalescer {
             };
             if can_fold {
                 let entry = &mut self.entries[idx];
+                let added_count = if absorb_create_unit && entry.event.op == OpKind::Create {
+                    draft.meta.coalesced_count.saturating_sub(1)
+                } else {
+                    draft.meta.coalesced_count
+                };
                 if entry.event.op != OpKind::Create {
                     entry.event.op = draft.op;
                 }
@@ -357,11 +382,8 @@ impl WriteCoalescer {
                 entry.event.evidence = draft.evidence;
                 entry.event.inode_id = draft.inode_id;
                 entry.event.dst_path = draft.dst_path;
-                entry.event.meta.coalesced_count = entry
-                    .event
-                    .meta
-                    .coalesced_count
-                    .saturating_add(draft.meta.coalesced_count);
+                entry.event.meta.coalesced_count =
+                    entry.event.meta.coalesced_count.saturating_add(added_count);
                 if draft.meta.conflict_status != ConflictStatus::None {
                     entry.event.meta.conflict_status = draft.meta.conflict_status;
                 }
