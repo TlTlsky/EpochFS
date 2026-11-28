@@ -751,3 +751,157 @@ fn test9_internal_promote_name_rejected_with_eacces() {
 
     session.join();
 }
+
+#[test]
+fn test10_fork_exec_child_cloexec_flush_does_not_seal_staging() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test10_fork_exec_child_cloexec_flush_does_not_seal_staging: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) = setup_intercepted_mount(
+        root.path(),
+        "t10",
+        Duration::from_millis(50),
+        &[("doc.txt", b"v1\n"), ("doc_wo.txt", b"v1\n")],
+    );
+
+    let target = mnt.join("doc.txt");
+    let mut writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&target)
+        .unwrap();
+    writer.write_all(b"half-written").unwrap();
+
+    let target_wo = mnt.join("doc_wo.txt");
+    let mut writer_wo = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&target_wo)
+        .unwrap();
+    writer_wo.write_all(b"half-written-wo").unwrap();
+
+    // Spawning a child triggers fork()+execve() closing inherited O_CLOEXEC fds,
+    // which emits FUSE_FLUSH from the child PID. Staging must NOT be sealed.
+    let status = Command::new("/bin/true").status().expect("run /bin/true");
+    assert!(status.success());
+
+    assert_eq!(fs::read(&target).unwrap(), b"v1\n");
+    assert_eq!(fs::read(lower.join("doc.txt")).unwrap(), b"v1\n");
+    assert_eq!(fs::read(&target_wo).unwrap(), b"v1\n");
+    assert_eq!(fs::read(lower.join("doc_wo.txt")).unwrap(), b"v1\n");
+
+    drop(writer);
+    drop(writer_wo);
+    assert_eq!(fs::read(&target).unwrap(), b"half-written");
+    assert_eq!(fs::read(lower.join("doc.txt")).unwrap(), b"half-written");
+    assert_eq!(fs::read(&target_wo).unwrap(), b"half-written-wo");
+    assert_eq!(
+        fs::read(lower.join("doc_wo.txt")).unwrap(),
+        b"half-written-wo"
+    );
+
+    thread::sleep(Duration::from_millis(120));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("doc.txt").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].before_state.content_hash,
+        Some(ContentHash::of(b"v1\n"))
+    );
+    assert_eq!(
+        events[0].after_state.content_hash,
+        Some(ContentHash::of(b"half-written"))
+    );
+}
+
+#[test]
+fn test11_create_existing_o_trunc_returns_zero_size_and_rdonly_fchmod() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping test11_create_existing_o_trunc_returns_zero_size_and_rdonly_fchmod: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) = setup_intercepted_mount(
+        root.path(),
+        "t11",
+        Duration::from_millis(50),
+        &[
+            ("trunc_only.txt", b"existing-non-empty-data"),
+            ("trunc_write.txt", b"existing-non-empty-data"),
+            ("ro_chmod.txt", b"readonly-content"),
+        ],
+    );
+
+    // O_WRONLY | O_CREAT | O_TRUNC on existing non-empty file must report size == 0 immediately.
+    let p_only = mnt.join("trunc_only.txt");
+    let f_only = raw_open(
+        &p_only,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+    )
+    .unwrap();
+    assert_eq!(f_only.metadata().unwrap().len(), 0);
+    drop(f_only);
+    assert_eq!(fs::read(&p_only).unwrap(), b"");
+    assert_eq!(fs::read(lower.join("trunc_only.txt")).unwrap(), b"");
+
+    let p_write = mnt.join("trunc_write.txt");
+    let mut f_write = raw_open(
+        &p_write,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+    )
+    .unwrap();
+    assert_eq!(f_write.metadata().unwrap().len(), 0);
+    f_write.write_all(b"short").unwrap();
+    drop(f_write);
+    assert_eq!(fs::read(&p_write).unwrap(), b"short");
+    assert_eq!(fs::read(lower.join("trunc_write.txt")).unwrap(), b"short");
+
+    // fchmod on an O_RDONLY fd succeeds and records OpKind::Chmod.
+    let p_ro = mnt.join("ro_chmod.txt");
+    let ro = raw_open(&p_ro, libc::O_RDONLY, 0).unwrap();
+    let before_mode = ro.metadata().unwrap().mode() & 0o7777;
+    // SAFETY: ro is a valid open file descriptor.
+    assert_eq!(unsafe { libc::fchmod(ro.as_raw_fd(), 0o750) }, 0);
+    assert_eq!(ro.metadata().unwrap().mode() & 0o7777, 0o750);
+    drop(ro);
+    assert_eq!(
+        fs::symlink_metadata(lower.join("ro_chmod.txt"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o750
+    );
+
+    thread::sleep(Duration::from_millis(120));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let chmod_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("ro_chmod.txt").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(chmod_events.len(), 1);
+    assert_eq!(chmod_events[0].op, OpKind::Chmod);
+    assert_eq!(chmod_events[0].before_state.mode, before_mode);
+    assert_eq!(chmod_events[0].after_state.mode, 0o750);
+}
