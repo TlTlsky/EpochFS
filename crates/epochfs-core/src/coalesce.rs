@@ -20,7 +20,7 @@ pub enum PathRoute {
     Tracked,
     /// Protected `.git` metadata passthrough domain (§5.8.2).
     GitProtected,
-    /// Rule-based bypass path (e.g. `target/**`, `*.o`) aggregated into `BypassWrite` events.
+    /// Rule-based bypass path (e.g. `**/target/**`, `*.o`) aggregated into `BypassWrite` events.
     Bypassed {
         matched_rule: String,
         group_prefix: RelPath,
@@ -36,10 +36,10 @@ pub struct PathRouter {
 impl PathRouter {
     /// Built-in bypass rules applied before workspace `.epochfsignore` overrides.
     pub const DEFAULT_BYPASS_RULES: &'static [&'static str] = &[
-        "target/**",
-        "node_modules/**",
-        "__pycache__/**",
-        ".pytest_cache/**",
+        "**/target/**",
+        "**/node_modules/**",
+        "**/__pycache__/**",
+        "**/.pytest_cache/**",
         "*.o",
         "*.d",
     ];
@@ -104,8 +104,7 @@ impl PathRouter {
         }
         for rule in &self.rules {
             if rule_matches(rule, s) {
-                let first_seg = s.split('/').next().unwrap_or(s);
-                let group_prefix = RelPath::new(first_seg).unwrap_or_else(|_| RelPath::root());
+                let group_prefix = bypass_group_prefix(rule, s);
                 return PathRoute::Bypassed {
                     matched_rule: rule.clone(),
                     group_prefix,
@@ -129,11 +128,36 @@ fn default_rules() -> Vec<String> {
         .collect()
 }
 
-fn rule_matches(rule: &str, rel_path: &str) -> bool {
-    let pat = rule
-        .strip_prefix("./")
+fn normalize_rule(rule: &str) -> &str {
+    rule.strip_prefix("./")
         .unwrap_or(rule)
-        .trim_start_matches('/');
+        .trim_start_matches('/')
+}
+
+fn bypass_group_prefix(rule: &str, rel_path: &str) -> RelPath {
+    let pat = normalize_rule(rule);
+    if let Some(inner) = pat.strip_prefix("**/").and_then(|s| s.strip_suffix("/**")) {
+        let inner_segs: Vec<&str> = inner.split('/').filter(|s| !s.is_empty()).collect();
+        if !inner_segs.is_empty() {
+            let path_segs: Vec<&str> = rel_path.split('/').collect();
+            for start in 0..path_segs.len() {
+                for end in (start + 1)..=path_segs.len() {
+                    if match_segments(&inner_segs, &path_segs[start..end]) {
+                        let prefix = path_segs[..end].join("/");
+                        if let Ok(rel) = RelPath::new(&prefix) {
+                            return rel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let first_seg = rel_path.split('/').next().unwrap_or(rel_path);
+    RelPath::new(first_seg).unwrap_or_else(|_| RelPath::root())
+}
+
+fn rule_matches(rule: &str, rel_path: &str) -> bool {
+    let pat = normalize_rule(rule);
     if pat.is_empty() {
         return false;
     }

@@ -1,5 +1,6 @@
 //! Day 3 & Day 5 (§7.1): Logical tree snapshots, baseline seeding, history queries, and workspace stats.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -195,10 +196,14 @@ pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result
     let mut bypass_raw_ops = 0u64;
     let mut cas_logical_bytes = 0u64;
 
+    let mut tracked_paths: HashSet<String> = HashSet::new();
+
     {
         let mut stmt = db
             .conn()
-            .prepare("SELECT op, after_state, meta FROM events WHERE branch_id = ?1")
+            .prepare(
+                "SELECT op, rel_path, dst_path, before_state, after_state, meta FROM events WHERE branch_id = ?1 ORDER BY seq ASC",
+            )
             .map_err(|e| EpochError::Storage(e.to_string()))?;
         let mut rows = stmt
             .query([branch_id.as_str()])
@@ -208,10 +213,15 @@ pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result
             .map_err(|e| EpochError::Storage(e.to_string()))?
         {
             let op_str: String = row.get(0).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let after_raw: String = row.get(1).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let meta_raw: String = row.get(2).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let rel_path: String = row.get(1).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let dst_path: Option<String> =
+                row.get(2).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let before_raw: String = row.get(3).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let after_raw: String = row.get(4).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let meta_raw: String = row.get(5).map_err(|e| EpochError::Storage(e.to_string()))?;
 
             let op: OpKind = serde_json::from_value(serde_json::Value::String(op_str))?;
+            let before_state: FileState = serde_json::from_str(&before_raw)?;
             let after_state: FileState = serde_json::from_str(&after_raw)?;
             let meta: EventMeta = serde_json::from_str(&meta_raw)?;
             let count = u64::from(meta.coalesced_count.max(1));
@@ -221,7 +231,39 @@ pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result
                 OpKind::Create | OpKind::Write | OpKind::Truncate => {
                     write_events += 1;
                     raw_write_ops += count;
-                    if after_state.content_hash.is_some() {
+                    if after_state.content_hash.is_some()
+                        && after_state.kind != Some(FileKind::Symlink)
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(after_state.size);
+                    }
+                    if tracked_paths.insert(rel_path)
+                        && matches!(op, OpKind::Write | OpKind::Truncate)
+                        && before_state.content_hash.is_some()
+                        && before_state.kind != Some(FileKind::Symlink)
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
+                    }
+                }
+                OpKind::Unlink => {
+                    if tracked_paths.insert(rel_path)
+                        && before_state.content_hash.is_some()
+                        && before_state.kind != Some(FileKind::Symlink)
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
+                    }
+                }
+                OpKind::Rename => {
+                    if let Some(dst) = dst_path
+                        && tracked_paths.insert(dst)
+                        && before_state.content_hash.is_some()
+                        && before_state.kind != Some(FileKind::Symlink)
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
+                    }
+                    if tracked_paths.insert(rel_path)
+                        && after_state.content_hash.is_some()
+                        && after_state.kind != Some(FileKind::Symlink)
+                    {
                         cas_logical_bytes = cas_logical_bytes.saturating_add(after_state.size);
                     }
                 }
