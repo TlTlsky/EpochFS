@@ -1,0 +1,482 @@
+//! Day 3 (§7.1, §5.3.2): Per-handle staging manager under `<state_dir>/staging/`.
+//!
+//! Ensures staged writes stay isolated in `<fh>.stage` until `flush`/`fsync`/`release`,
+//! then promotes bytes atomically to `lower_dir` via `<lower_parent>/.epochfs-promote.<pid>.<seq>`
+//! so `<fh>.stage`, `lower_path`, and CAS remain three distinct inodes.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use epochfs_core::cas::{CasStore, PutOutcome};
+use epochfs_core::ensure_private_dir;
+use epochfs_core::model::{EpochError, Result};
+
+const STAGE_COPY_BUF: usize = 64 * 1024;
+const PROMOTE_PREFIX: &str = ".epochfs-promote.";
+
+/// Returns `true` if `name` is an internal EpochFS promotion temporary file name.
+#[must_use]
+pub fn is_internal_promote_name(name: &str) -> bool {
+    name.starts_with(PROMOTE_PREFIX)
+}
+
+/// Manages `<state_dir>/staging/` and generates unique promotion sequence numbers.
+#[derive(Debug)]
+pub struct StagingManager {
+    staging_dir: PathBuf,
+    promote_seq: AtomicU64,
+}
+
+impl StagingManager {
+    /// Opens or creates `<state_dir>/staging` (`0700`) and removes leftover `*.stage` files.
+    pub fn open(state_dir: &Path) -> Result<Self> {
+        let staging_dir = state_dir.join("staging");
+        ensure_private_dir(&staging_dir, 0o700)?;
+        clean_leftover_stage_files(&staging_dir)?;
+        Ok(Self {
+            staging_dir,
+            promote_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Returns the `<state_dir>/staging` directory path.
+    #[must_use]
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    fn stage_path(&self, fh: u64) -> PathBuf {
+        self.staging_dir.join(format!("{fh}.stage"))
+    }
+
+    fn next_promote_seq(&self) -> u64 {
+        self.promote_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Creates an empty `<fh>.stage` file (`0600`, `O_NOFOLLOW | O_CLOEXEC`).
+    pub fn create_empty(&self, fh: u64, append_mode: bool, mode: u32) -> io::Result<StagedFile> {
+        let path = self.stage_path(fh);
+        let _ = remove_if_exists(&path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+        Ok(StagedFile {
+            path,
+            file,
+            staged_len: 0,
+            append_mode,
+            mode: mode & 0o7777,
+        })
+    }
+
+    /// Lazily materializes `<fh>.stage` as a copy-on-write snapshot of `lower_file`.
+    pub fn materialize_from_file(
+        &self,
+        fh: u64,
+        lower_file: &File,
+        append_mode: bool,
+    ) -> io::Result<StagedFile> {
+        let meta = lower_file.metadata()?;
+        let mode = meta.mode() & 0o7777;
+        let path = self.stage_path(fh);
+        let _ = remove_if_exists(&path);
+        let mut stage_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+
+        let mut buf = [0u8; STAGE_COPY_BUF];
+        let mut offset = 0u64;
+        loop {
+            match lower_file.read_at(&mut buf, offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(err) = stage_file.write_all(&buf[..n]) {
+                        drop(stage_file);
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    offset += n as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    drop(stage_file);
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(StagedFile {
+            path,
+            file: stage_file,
+            staged_len: offset,
+            append_mode,
+            mode,
+        })
+    }
+}
+
+/// Per-handle isolated staging file backed by `<state_dir>/staging/<fh>.stage`.
+#[derive(Debug)]
+pub struct StagedFile {
+    path: PathBuf,
+    file: File,
+    staged_len: u64,
+    append_mode: bool,
+    mode: u32,
+}
+
+impl StagedFile {
+    /// Returns the underlying stage file descriptor.
+    #[must_use]
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Returns the `<fh>.stage` file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the tracked byte length of the staged file.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.staged_len
+    }
+
+    /// Returns `true` when the staged file is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.staged_len == 0
+    }
+
+    /// Returns the POSIX permission mode bits (`0o7777` masked).
+    #[must_use]
+    pub const fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    /// Updates the tracked POSIX permission mode bits for promotion.
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode = mode & 0o7777;
+    }
+
+    /// Returns `true` if `O_APPEND` semantics are active for this handle.
+    #[must_use]
+    pub const fn append_mode(&self) -> bool {
+        self.append_mode
+    }
+
+    /// Reads up to `size` bytes starting at `offset` from `<fh>.stage`.
+    pub fn read_at(&self, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; size as usize];
+        let mut total = 0usize;
+        while total < buf.len() {
+            match self.file.read_at(&mut buf[total..], offset + total as u64) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        buf.truncate(total);
+        Ok(buf)
+    }
+
+    /// Writes `data` at `offset` (or at `staged_len` when `append_mode` is `true`).
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        let write_offset = if self.append_mode {
+            self.staged_len
+        } else {
+            offset
+        };
+        let mut written = 0usize;
+        while written < data.len() {
+            match self
+                .file
+                .write_at(&data[written..], write_offset + written as u64)
+            {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to staging file",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let end = write_offset + written as u64;
+        if end > self.staged_len {
+            self.staged_len = end;
+        }
+        Ok(written)
+    }
+
+    /// Truncates or extends `<fh>.stage` to `new_len` bytes.
+    pub fn set_len(&mut self, new_len: u64) -> io::Result<()> {
+        self.file.set_len(new_len)?;
+        self.staged_len = new_len;
+        Ok(())
+    }
+
+    /// Flushes `<fh>.stage` file data/metadata to disk.
+    pub fn sync(&self, datasync: bool) -> io::Result<()> {
+        if datasync {
+            self.file.sync_data()
+        } else {
+            self.file.sync_all()
+        }
+    }
+
+    /// Stores the staged payload into `cas` via `put_file`, returning the [`PutOutcome`].
+    pub fn store_in_cas(&self, cas: &CasStore) -> Result<PutOutcome> {
+        cas.put_file(&self.path)
+    }
+
+    /// Atomically promotes `<fh>.stage` over `lower_path` via
+    /// `<lower_parent>/.epochfs-promote.<pid>.<seq>`, keeping `<fh>.stage` intact as a
+    /// distinct inode so post-flush writes on shared fds never mutate `lower_path`.
+    pub fn promote_to_lower(
+        &self,
+        mgr: &StagingManager,
+        lower_path: &Path,
+        eff_mode: Option<u32>,
+        fsync: bool,
+    ) -> io::Result<()> {
+        let lower_parent = lower_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lower_path must have a parent directory",
+            )
+        })?;
+        let target_mode = eff_mode.unwrap_or(self.mode) & 0o7777;
+        let seq = mgr.next_promote_seq();
+        let tmp_path = lower_parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+
+        let mut tmp_guard = PromoteTmpGuard {
+            path: Some(tmp_path.clone()),
+        };
+
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(target_mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)?;
+
+        let actual_mode = tmp_file.metadata()?.mode() & 0o7777;
+        if actual_mode != target_mode {
+            tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+
+        let mut buf = [0u8; STAGE_COPY_BUF];
+        let mut offset = 0u64;
+        loop {
+            match self.file.read_at(&mut buf, offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tmp_file.write_all(&buf[..n])?;
+                    offset += n as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        if fsync {
+            tmp_file.sync_all()?;
+        }
+        drop(tmp_file);
+
+        fs::rename(&tmp_path, lower_path)?;
+        tmp_guard.path = None;
+
+        if fsync {
+            let dir_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(lower_parent)?;
+            dir_file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Removes `<fh>.stage` from disk.
+    pub fn discard(mut self) -> io::Result<()> {
+        let path = std::mem::take(&mut self.path);
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        remove_if_exists(&path)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct PromoteTmpGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for PromoteTmpGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn clean_leftover_stage_files(staging_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(staging_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("stage")
+            && entry.file_type()?.is_file()
+        {
+            remove_if_exists(&path).map_err(EpochError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epochfs_core::cas::CasConfig;
+    use epochfs_core::model::ContentHash;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_cleans_leftover_stage_files_and_enforces_0700() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage_dir = dir.path().join("staging");
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("11.stage"), b"stale").unwrap();
+        fs::write(stage_dir.join("keep.txt"), b"unrelated").unwrap();
+
+        let mgr = StagingManager::open(dir.path()).unwrap();
+        assert_eq!(
+            fs::metadata(mgr.staging_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(!stage_dir.join("11.stage").exists());
+        assert!(stage_dir.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn open_rejects_symlinked_staging_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("real_target");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, dir.path().join("staging")).unwrap();
+
+        assert!(StagingManager::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn append_mode_ignores_stale_kernel_offset_and_promotes_separate_inodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+
+        let lower_path = lower_dir.join("notes.txt");
+        fs::write(&lower_path, b"v1\n").unwrap();
+
+        let mgr = StagingManager::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+
+        let lower_file = File::open(&lower_path).unwrap();
+        let mut staged = mgr.materialize_from_file(7, &lower_file, true).unwrap();
+        assert_eq!(staged.len(), 3);
+        assert_eq!(
+            fs::metadata(staged.path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Even with offset=0 (typical under FOPEN_DIRECT_IO + O_APPEND), append_mode appends at staged_len.
+        staged.write_at(0, b"line2\n").unwrap();
+        staged.write_at(1, b"line3\n").unwrap();
+        assert_eq!(staged.len(), 15);
+        assert_eq!(staged.read_at(0, 64).unwrap(), b"v1\nline2\nline3\n");
+
+        // Lower file remains untouched before promotion.
+        assert_eq!(fs::read(&lower_path).unwrap(), b"v1\n");
+
+        // Promote to lower and store in CAS: verify 3 distinct inodes!
+        let cas_out = staged.store_in_cas(&cas).unwrap();
+        assert_eq!(cas_out.hash, ContentHash::of(b"v1\nline2\nline3\n"));
+        staged
+            .promote_to_lower(&mgr, &lower_path, Some(0o640), true)
+            .unwrap();
+
+        assert_eq!(fs::read(&lower_path).unwrap(), b"v1\nline2\nline3\n");
+        assert_eq!(
+            fs::metadata(&lower_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let stage_ino = fs::metadata(staged.path()).unwrap().ino();
+        let lower_ino = fs::metadata(&lower_path).unwrap().ino();
+        let cas_ino = fs::metadata(cas.object_path(&cas_out.hash)).unwrap().ino();
+        assert_ne!(stage_ino, lower_ino);
+        assert_ne!(stage_ino, cas_ino);
+        assert_ne!(lower_ino, cas_ino);
+
+        // Post-flush write on the same staged handle must NOT mutate the already promoted lower_path or CAS!
+        staged.write_at(0, b"post-flush\n").unwrap();
+        assert_eq!(fs::read(&lower_path).unwrap(), b"v1\nline2\nline3\n");
+        assert_eq!(cas.get(&cas_out.hash).unwrap(), b"v1\nline2\nline3\n");
+
+        let stage_path = staged.path().to_path_buf();
+        staged.discard().unwrap();
+        assert!(!stage_path.exists());
+    }
+
+    #[test]
+    fn create_empty_and_set_len_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = StagingManager::open(dir.path()).unwrap();
+
+        let mut staged = mgr.create_empty(99, false, 0o644).unwrap();
+        staged.write_at(0, b"abcdef").unwrap();
+        assert_eq!(staged.len(), 6);
+        staged.set_len(3).unwrap();
+        assert_eq!(staged.len(), 3);
+        assert_eq!(staged.read_at(0, 16).unwrap(), b"abc");
+        staged.set_len(5).unwrap();
+        assert_eq!(staged.len(), 5);
+        assert_eq!(staged.read_at(0, 16).unwrap(), b"abc\0\0");
+    }
+}

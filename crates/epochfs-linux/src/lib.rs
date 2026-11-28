@@ -3,3 +3,4 @@
 pub mod fuse_fs;
 pub mod mount;
 pub mod proc_probe;
+pub mod staging;
