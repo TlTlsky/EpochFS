@@ -8,7 +8,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 cd "$REPO_ROOT"
 
 cargo build --workspace --locked
+mkdir -p "$REPO_ROOT/target/bin"
+gcc -std=c11 -static -O2 -Wall -Wextra -o "$REPO_ROOT/target/bin/static_patcher" "$REPO_ROOT/fixtures/static_patcher.c"
+
 BIN="$REPO_ROOT/target/debug/epochfs"
+PATCHER="$REPO_ROOT/target/bin/static_patcher"
 
 WORKDIR="$REPO_ROOT/target/smoke-$$"
 LOWER="$WORKDIR/lower"
@@ -65,8 +69,8 @@ printf "sub a\n" > "$LOWER/sub/a.txt"
 echo "=== 1. epochfs init ==="
 "$BIN" init --lower "$LOWER"
 
-echo "=== 2. epochfs mount (round 1: external unmount) ==="
-"$BIN" mount --lower "$LOWER" --mountpoint "$MNT" --ready-file "$READY_FILE" &
+echo "=== 2. epochfs mount (round 1: external unmount + write interception) ==="
+"$BIN" mount --lower "$LOWER" --mountpoint "$MNT" --ready-file "$READY_FILE" --coalesce-ms 150 &
 MOUNT_PID=$!
 wait_for_ready "$READY_FILE" "$MOUNT_PID"
 
@@ -82,11 +86,41 @@ rmdir "$MNT/sub"
 [[ ! -e "$LOWER/sub" ]]
 [[ "$(cat "$LOWER/d/new.txt")" == $'hi\nmore' ]]
 
+echo "=== 2b. live static_patcher + target/ bypass + live history/stats ==="
+"$PATCHER" "$MNT/patched.txt" "smoke-static-payload" --chunks 4 --fsync
+[[ "$(cat "$MNT/patched.txt")" == "smoke-static-payload" ]]
+mkdir -p "$MNT/target/debug"
+printf "obj" > "$MNT/target/debug/a.o"
+sleep 0.25
+
+echo "--- live epochfs history ---"
+"$BIN" history --lower "$LOWER" --limit 20
+HISTORY_JSON="$("$BIN" history --lower "$LOWER" --path patched.txt --json)"
+STATS_JSON="$("$BIN" stats --lower "$LOWER" --json)"
+printf "%s\n" "$STATS_JSON"
+
+python3 - "$HISTORY_JSON" "$STATS_JSON" <<'PYEOF'
+import json, sys
+events = json.loads(sys.argv[1])
+assert len(events) >= 1, f"expected patched.txt event, got {events}"
+ev = events[0]
+assert ev["tool"]["tool_name"] == "static_patcher", ev
+assert ev["meta"]["coalesced_count"] == 4, ev
+
+stats = json.loads(sys.argv[2])
+assert stats["branch_id"] == "main", stats
+assert stats["total_events"] >= 1, stats
+assert stats["write_events"] >= 1, stats
+assert stats["raw_write_ops"] >= 4, stats
+assert stats["bypass_events"] >= 1, stats
+assert "target/**" in stats["bypass_rules"], stats
+PYEOF
+
 echo "=== 3. git smoke inside mount ==="
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     git -C "$MNT" init -q
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    git -C "$MNT" -c user.name=smoke -c user.email=smoke@local add -A
+    git -C "$MNT" -c user.name=smoke -c user.email=smoke@local add d/new.txt patched.txt hello.txt
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     git -C "$MNT" -c user.name=smoke -c user.email=smoke@local commit -qm smoke
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \

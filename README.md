@@ -11,23 +11,32 @@ A user-space, zero-intrusion, Git-coexisting versioned workspace and verifiable 
   ```
 - **Preflight & Build**: Run `bash scripts/build.sh --check-only` to verify `ext4`, `/dev/fuse`, `fusermount3`, and toolchain prerequisites, or `bash scripts/build.sh` for a full release build (`libfuse3-dev` / `pkg-config` are not required because `fuser` uses its pure-Rust protocol stack).
 
-## Quick Usage (Day 2 Pass-Through Mount)
+## Quick Usage (Day 3 Write Interception, History & Stats)
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 epochfs init --lower ~/ws_lower
-epochfs mount --lower ~/ws_lower --mountpoint ~/ws &
+epochfs mount --lower ~/ws_lower --mountpoint ~/ws --coalesce-ms 200 --branch main &
 epochfs status --lower ~/ws_lower --json
+epochfs history --lower ~/ws_lower --limit 20
+epochfs stats --lower ~/ws_lower --json
 epochfs unmount --mountpoint ~/ws
 ```
 
-Run the end-to-end mount + Git smoke test:
+`bash scripts/build.sh` also compiles the static C11 test fixture `target/bin/static_patcher` (`fixtures/static_patcher.c`) to verify FUSE interception of statically linked binaries:
+
+```bash
+./target/bin/static_patcher ~/ws/patched.txt "payload" --chunks 4 --fsync
+epochfs history --lower ~/ws_lower --path patched.txt
+```
+
+Run the end-to-end mount + write-interception + Git smoke test:
 
 ```bash
 bash scripts/smoke_mount.sh
 ```
 
-## Day 2 Limits
+## Current FUSE Limits
 
 The Day 2 FUSE pass-through adapter has the following intentional limits:
 - Hard links (`link`) return `EPERM` to callers (the kernel FUSE layer translates the adapter's `ENOSYS` for `link` into `EPERM`).

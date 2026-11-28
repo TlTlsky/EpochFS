@@ -475,3 +475,7 @@ else
     echo "Running: cargo build --workspace --release --locked"
     cargo build --workspace --release --locked
 fi
+
+mkdir -p "$REPO_ROOT/target/bin"
+echo "Running: gcc -std=c11 -static -O2 -Wall -Wextra -o target/bin/static_patcher fixtures/static_patcher.c"
+gcc -std=c11 -static -O2 -Wall -Wextra -o "$REPO_ROOT/target/bin/static_patcher" "$REPO_ROOT/fixtures/static_patcher.c"
