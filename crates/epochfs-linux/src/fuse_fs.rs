@@ -384,6 +384,8 @@ enum HandleKind {
         matched_rule: String,
         group_prefix: RelPath,
         dirty: bool,
+        owner_pid: u32,
+        writer_pids: Vec<u32>,
     },
     TrackedReadOnly {
         file: File,
@@ -402,7 +404,33 @@ enum HandleKind {
         pending_atime: Option<TimeSpec>,
         pending_mtime: Option<TimeSpec>,
         unlinked: bool,
+        owner_pid: u32,
+        writer_pids: Vec<u32>,
     },
+}
+
+impl HandleKind {
+    fn should_flush(&self, pid: u32) -> bool {
+        match self {
+            HandleKind::TrackedWritable {
+                owner_pid,
+                writer_pids,
+                ..
+            }
+            | HandleKind::Bypassed {
+                owner_pid,
+                writer_pids,
+                ..
+            } => pid == *owner_pid || writer_pids.contains(&pid),
+            HandleKind::Passthrough { .. } | HandleKind::TrackedReadOnly { .. } => true,
+        }
+    }
+}
+
+fn record_writer_pid(writer_pids: &mut Vec<u32>, pid: u32) {
+    if !writer_pids.contains(&pid) {
+        writer_pids.push(pid);
+    }
 }
 
 #[derive(Debug)]
@@ -549,6 +577,20 @@ impl EpochFuseFs {
             }
         }
         fallback
+    }
+
+    fn find_open_staged_handle_for_pid(&self, ino: u64, pid: u32) -> Option<&OpenHandle> {
+        self.handles.values().find(|h| {
+            h.ino == ino
+                && matches!(
+                    &h.kind,
+                    HandleKind::TrackedWritable {
+                        staged: Some(_),
+                        ..
+                    }
+                )
+                && h.kind.should_flush(pid)
+        })
     }
 
     fn maybe_evict_inode(&mut self, ino: u64) {
@@ -754,6 +796,7 @@ impl EpochFuseFs {
                 matched_rule,
                 group_prefix,
                 dirty,
+                ..
             } => {
                 if fsync_requested {
                     file.sync_all().map_err(|e| io_errno(&e))?;
@@ -782,6 +825,7 @@ impl EpochFuseFs {
                 pending_atime,
                 pending_mtime,
                 unlinked,
+                ..
             } => {
                 if !*dirty && !*is_new_file {
                     if fsync_requested
@@ -868,6 +912,8 @@ impl EpochFuseFs {
                             } else {
                                 OpKind::Write
                             };
+                            // `create()` already submitted `Create(coalesced_count = 1)` and `WriteCoalescer::submit_write`
+                            // clamps each batch to `.max(1)`, so subtracting 1 for multi-write creates keeps `Create(1) + Write(N-1) == N`.
                             let coalesced_count = if *create_count_pending && *write_ops > 1 {
                                 *write_ops - 1
                             } else {
@@ -1154,6 +1200,44 @@ impl EpochFuseFs {
         Ok(entries)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn commit_metadata_event(
+        &self,
+        req: &Request<'_>,
+        ino: u64,
+        op: OpKind,
+        branch_id: BranchId,
+        rel_path: RelPath,
+        before_state: FileState,
+        after_state: FileState,
+    ) -> Result<(), libc::c_int> {
+        let Some(rt) = self.intercept.as_ref() else {
+            return Ok(());
+        };
+        let (actor_id, session_id, tool, trust_level, evidence) =
+            probe_caller(req.pid(), req.uid());
+        let draft = DraftEvent {
+            timestamp_ns: now_timestamp_ns(),
+            actor_id,
+            session_id,
+            tool,
+            trust_level,
+            evidence,
+            op,
+            branch_id,
+            rel_path,
+            dst_path: None,
+            inode_id: InodeId(ino),
+            before_state,
+            after_state,
+            meta: EventMeta {
+                coalesced_count: 1,
+                ..EventMeta::default()
+            },
+        };
+        rt.engine.commit_events(vec![draft.into_workspace_event()])
+    }
+
     fn open_tracked_writable(
         &mut self,
         ino: u64,
@@ -1161,6 +1245,7 @@ impl EpochFuseFs {
         flags: i32,
         is_new_file: bool,
         before_state: FileState,
+        owner_pid: u32,
     ) -> Result<(u64, u32), libc::c_int> {
         let fh = self.alloc_fh();
         let rt = self.intercept.as_ref().expect("intercept checked");
@@ -1208,6 +1293,8 @@ impl EpochFuseFs {
                     pending_atime: None,
                     pending_mtime: None,
                     unlinked: false,
+                    owner_pid,
+                    writer_pids: Vec::new(),
                 },
             },
         );
@@ -1558,8 +1645,14 @@ impl Filesystem for EpochFuseFs {
         self.maybe_evict_inode(ino);
     }
 
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        let attr = or_err!(self.stat_ino_or_fh(ino, fh), reply);
+    fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let attr = if fh.is_none()
+            && let Some(handle) = self.find_open_staged_handle_for_pid(ino, req.pid())
+        {
+            or_err!(self.stat_handle(ino, handle), reply)
+        } else {
+            or_err!(self.stat_ino_or_fh(ino, fh), reply)
+        };
         reply.attr(&TTL, &attr);
     }
 
@@ -1665,7 +1758,13 @@ impl Filesystem for EpochFuseFs {
             if uid.is_some_and(|u| u != cur_attr.uid) || gid.is_some_and(|g| g != cur_attr.gid) {
                 return reply.error(libc::EPERM);
             }
+            let rel_route_abs = self.inodes.get_rel(ino).cloned().and_then(|rel| {
+                self.route_for(&rel)
+                    .ok()
+                    .map(|(rel_path, route)| (rel_path, route, self.lower_dir.join(&rel)))
+            });
             let mut bypass_record: Option<(String, RelPath)> = None;
+            let mut tracked_chmod: Option<(RelPath, FileState, FileState, BranchId)> = None;
             {
                 let rt = self.intercept.as_ref().expect("intercept checked");
                 let Some(handle) = self.handles.get_mut(&id) else {
@@ -1693,6 +1792,7 @@ impl Filesystem for EpochFuseFs {
                         file,
                         matched_rule,
                         group_prefix,
+                        writer_pids,
                         ..
                     } => {
                         if let Some(m) = mode {
@@ -1710,15 +1810,66 @@ impl Filesystem for EpochFuseFs {
                         {
                             return reply.error(e as libc::c_int);
                         }
+                        if mode.is_some() || size.is_some() || atime.is_some() || mtime.is_some() {
+                            record_writer_pid(writer_pids, req.pid());
+                        }
                         if mode.is_some() || size.is_some() {
                             bypass_record = Some((matched_rule.clone(), group_prefix.clone()));
                         }
                     }
                     HandleKind::TrackedReadOnly { file } => {
-                        if mode.is_some() || size.is_some() {
+                        if size.is_some() {
                             return reply.error(libc::EBADF);
                         }
-                        if (atime.is_some() || mtime.is_some())
+                        if let Some(m) = mode {
+                            let tracked_before =
+                                if let Some((rel_path, PathRoute::Tracked, abs)) = &rel_route_abs {
+                                    or_err!(
+                                        rt.engine.flush_path_or_prefix(&rt.branch_id, rel_path),
+                                        reply
+                                    );
+                                    let before =
+                                        or_io!(capture_state_from_path(abs, Some(&rt.cas)), reply);
+                                    Some((rel_path.clone(), abs.clone(), before))
+                                } else {
+                                    None
+                                };
+                            or_io!(
+                                file.set_permissions(fs::Permissions::from_mode(m & 0o7777)),
+                                reply
+                            );
+                            if (atime.is_some() || mtime.is_some())
+                                && let Err(e) = futimens(
+                                    file.as_raw_fd(),
+                                    &to_timespec(atime),
+                                    &to_timespec(mtime),
+                                )
+                            {
+                                return reply.error(e as libc::c_int);
+                            }
+                            if let Some((rel_path, abs, before_state)) = tracked_before {
+                                if before_state.exists {
+                                    let after_state =
+                                        or_io!(capture_state_from_path(&abs, Some(&rt.cas)), reply);
+                                    tracked_chmod = Some((
+                                        rel_path,
+                                        before_state,
+                                        after_state,
+                                        rt.branch_id.clone(),
+                                    ));
+                                }
+                            } else if let Some((
+                                _,
+                                PathRoute::Bypassed {
+                                    matched_rule,
+                                    group_prefix,
+                                },
+                                _,
+                            )) = &rel_route_abs
+                            {
+                                bypass_record = Some((matched_rule.clone(), group_prefix.clone()));
+                            }
+                        } else if (atime.is_some() || mtime.is_some())
                             && let Err(e) =
                                 futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
                         {
@@ -1734,6 +1885,7 @@ impl Filesystem for EpochFuseFs {
                         pending_mode,
                         pending_atime,
                         pending_mtime,
+                        writer_pids,
                         ..
                     } => {
                         if mode.is_some() || size.is_some() {
@@ -1797,8 +1949,25 @@ impl Filesystem for EpochFuseFs {
                                 return reply.error(e as libc::c_int);
                             }
                         }
+                        if mode.is_some() || size.is_some() || atime.is_some() || mtime.is_some() {
+                            record_writer_pid(writer_pids, req.pid());
+                        }
                     }
                 }
+            }
+            if let Some((rel_path, before_state, after_state, branch_id)) = tracked_chmod {
+                or_err!(
+                    self.commit_metadata_event(
+                        req,
+                        ino,
+                        OpKind::Chmod,
+                        branch_id,
+                        rel_path,
+                        before_state,
+                        after_state,
+                    ),
+                    reply
+                );
             }
             if let Some((matched_rule, group_prefix)) = bypass_record
                 && let Some(rt) = self.intercept.as_ref()
@@ -1959,38 +2128,23 @@ impl Filesystem for EpochFuseFs {
                                     or_io!(capture_state_from_path(&abs, Some(&rt.cas)), reply);
                                 (before_state, after_state, rt.branch_id.clone())
                             };
-                            let (actor_id, session_id, tool, trust_level, evidence) =
-                                probe_caller(req.pid(), req.uid());
                             let op = if size.is_some() {
                                 OpKind::Truncate
                             } else {
                                 OpKind::Chmod
                             };
-                            let draft = DraftEvent {
-                                timestamp_ns: now_timestamp_ns(),
-                                actor_id,
-                                session_id,
-                                tool,
-                                trust_level,
-                                evidence,
-                                op,
-                                branch_id,
-                                rel_path: rel_path.clone(),
-                                dst_path: None,
-                                inode_id: InodeId(ino),
-                                before_state,
-                                after_state,
-                                meta: EventMeta {
-                                    coalesced_count: 1,
-                                    ..EventMeta::default()
-                                },
-                            };
-                            if let Some(rt) = self.intercept.as_ref() {
-                                or_err!(
-                                    rt.engine.commit_events(vec![draft.into_workspace_event()]),
-                                    reply
-                                );
-                            }
+                            or_err!(
+                                self.commit_metadata_event(
+                                    req,
+                                    ino,
+                                    op,
+                                    branch_id,
+                                    rel_path.clone(),
+                                    before_state,
+                                    after_state,
+                                ),
+                                reply
+                            );
                             if rel_path.as_str() == ".epochfsignore"
                                 && size.is_some()
                                 && let Some(rt_mut) = self.intercept.as_mut()
@@ -2615,6 +2769,8 @@ impl Filesystem for EpochFuseFs {
                             matched_rule,
                             group_prefix,
                             dirty,
+                            owner_pid: req.pid(),
+                            writer_pids: Vec::new(),
                         },
                     },
                 );
@@ -2648,7 +2804,14 @@ impl Filesystem for EpochFuseFs {
                         or_io!(capture_state_from_path(&abs, Some(&rt.cas)), reply)
                     };
                     let (fh, reply_flags) = or_err!(
-                        self.open_tracked_writable(ino, &abs, flags, false, before_state),
+                        self.open_tracked_writable(
+                            ino,
+                            &abs,
+                            flags,
+                            false,
+                            before_state,
+                            req.pid()
+                        ),
                         reply
                     );
                     reply.opened(fh, reply_flags);
@@ -2814,6 +2977,8 @@ impl Filesystem for EpochFuseFs {
                             matched_rule,
                             group_prefix,
                             dirty: false,
+                            owner_pid: req.pid(),
+                            writer_pids: Vec::new(),
                         },
                     },
                 );
@@ -2909,6 +3074,7 @@ impl Filesystem for EpochFuseFs {
                             create_flags,
                             false,
                             created_state,
+                            req.pid(),
                         ) {
                             Ok(v) => v,
                             Err(err) => {
@@ -2965,12 +3131,26 @@ impl Filesystem for EpochFuseFs {
                                 let rt = self.intercept.as_ref().expect("intercept checked");
                                 or_io!(capture_state_from_path(&abs, Some(&rt.cas)), reply)
                             };
-                            let meta = or_io!(fs::symlink_metadata(&abs), reply);
                             let (fh, reply_flags) = or_err!(
-                                self.open_tracked_writable(ino, &abs, flags, false, before_state),
+                                self.open_tracked_writable(
+                                    ino,
+                                    &abs,
+                                    flags,
+                                    false,
+                                    before_state,
+                                    req.pid(),
+                                ),
                                 reply
                             );
-                            reply.created(&TTL, &metadata_to_attr(ino, &meta), 0, fh, reply_flags);
+                            let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
+                                Ok(attr) => attr,
+                                Err(err) => {
+                                    self.handles.remove(&fh);
+                                    self.undo_lookup(ino);
+                                    return reply.error(err);
+                                }
+                            };
+                            reply.created(&TTL, &attr, 0, fh, reply_flags);
                         }
                     }
                     Err(e) => reply.error(io_errno(&e)),
@@ -3032,7 +3212,7 @@ impl Filesystem for EpochFuseFs {
 
     fn write(
         &mut self,
-        _: &Request<'_>,
+        req: &Request<'_>,
         _: u64,
         fh: u64,
         offset: i64,
@@ -3061,7 +3241,12 @@ impl Filesystem for EpochFuseFs {
                 }
                 reply.written(written as u32);
             }
-            HandleKind::Bypassed { file, dirty, .. } => {
+            HandleKind::Bypassed {
+                file,
+                dirty,
+                writer_pids,
+                ..
+            } => {
                 let mut written = 0usize;
                 while written < data.len() {
                     match file.write_at(&data[written..], offset as u64 + written as u64) {
@@ -3071,6 +3256,7 @@ impl Filesystem for EpochFuseFs {
                         Err(e) => return reply.error(io_errno(&e)),
                     }
                 }
+                record_writer_pid(writer_pids, req.pid());
                 *dirty = true;
                 reply.written(written as u32);
             }
@@ -3084,6 +3270,7 @@ impl Filesystem for EpochFuseFs {
                 pending_mode,
                 pending_atime,
                 pending_mtime,
+                writer_pids,
                 ..
             } => {
                 let Some(rt) = self.intercept.as_ref() else {
@@ -3110,6 +3297,7 @@ impl Filesystem for EpochFuseFs {
                 }
                 let st = staged.as_mut().expect("staged initialized above");
                 let written = or_io!(st.write_at(offset as u64, data), reply);
+                record_writer_pid(writer_pids, req.pid());
                 *dirty = true;
                 *write_ops = write_ops.saturating_add(1);
                 reply.written(written as u32);
@@ -3118,7 +3306,12 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
-        or_err!(self.seal_handle(req, fh, false), reply);
+        let Some(handle) = self.handles.get(&fh) else {
+            return reply.error(libc::EBADF);
+        };
+        if handle.kind.should_flush(req.pid()) {
+            or_err!(self.seal_handle(req, fh, false), reply);
+        }
         reply.ok();
     }
 
@@ -3365,7 +3558,14 @@ mod tests {
 
         let before = capture_state_from_path(&file_path, None).unwrap();
         let (wr_fh, _) = fs_impl
-            .open_tracked_writable(ino, &file_path, libc::O_RDWR, false, before)
+            .open_tracked_writable(
+                ino,
+                &file_path,
+                libc::O_RDWR,
+                false,
+                before,
+                std::process::id(),
+            )
             .unwrap();
 
         fs::remove_file(&file_path).unwrap();
@@ -3417,7 +3617,14 @@ mod tests {
         let ino = fs_impl.inodes.get_or_alloc(PathBuf::from("timed.txt"));
         let before = capture_state_from_path(&file_path, None).unwrap();
         let (fh, _) = fs_impl
-            .open_tracked_writable(ino, &file_path, libc::O_RDWR, false, before)
+            .open_tracked_writable(
+                ino,
+                &file_path,
+                libc::O_RDWR,
+                false,
+                before,
+                std::process::id(),
+            )
             .unwrap();
 
         let ts = TimeSpec::new(1_700_000_999, 0);
