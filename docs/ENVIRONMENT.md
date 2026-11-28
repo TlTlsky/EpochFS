@@ -1,0 +1,109 @@
+# EpochFS 环境与依赖确认报告
+
+> **确认日期**：2026-11-28（UTC）/ 2026-11-29（UTC+9）  
+> **基准分支**：`feat/v2-restart`  
+> **对应基线**：`Cargo.lock`（共锁定 84 个 package，含 4 个工作区 crate 与 80 个外部依赖）及 [方案规划书.md](file:///home/titi/competition_operatingsystem/docs/方案规划书.md) §3.2、§6.1.2、§8.2、§8.3.1、§9.2
+
+---
+
+## 1. 宿主平台与底层存储边界
+
+| 检查项 | 实测结果 | 约束与说明 |
+| :--- | :--- | :--- |
+| **操作系统与架构** | `Linux x86_64`（Ubuntu 22.04.5 LTS） | 必须为 Linux `x86_64` |
+| **WSL2 内核** | `6.18.33.2-microsoft-standard-WSL2`（`wsl2=true`） | 信息采集项（`INFO`） |
+| **仓库路径文件系统** | `stat -f -c %T` = `ext2/ext3`（Linux 原生 `ext4`） | 严禁位于 `/mnt/<letter>/`、`9p`、`v9fs`、`drvfs` |
+| **外置状态目录** | `${XDG_STATE_HOME:-$HOME/.local/state}/epochfs`（`/home/titi/.local/state/epochfs`） | 原生 `ext4`，自动创建并校验权限 `0700` |
+| **`kernel.yama.ptrace_scope`** | `1` | 信息采集项（`INFO`） |
+
+---
+
+## 2. 系统依赖确认表
+
+以下结果由 [scripts/build.sh](file:///home/titi/competition_operatingsystem/scripts/build.sh) 自动探测并输出至 `target/env_manifest.json`：
+
+| 组件 | 是否必需 | 实测版本 / 状态 | 状态 | 用途与说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`/dev/fuse`** | **必需** | `crw-rw-rw- root:root`（当前用户可读写） | `PASS` | 用户态 FUSE 内核设备节点 |
+| **`fusermount3`** | **必需** | `fusermount3 version: 3.10.5`（`/usr/bin/fusermount3`） | `PASS` | 非特权挂载/卸载外部工具（`GPL-2.0`，仅子进程调用，不链接代码） |
+| **`rustc` / `cargo`** | **必需**（`rustc >= 1.85`） | `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)` | `PASS` | 支持 Rust `edition = "2024"` 与 Cargo `resolver = "3"`（位于 `~/.cargo/bin`） |
+| **`cc` / `gcc`** | **必需** | `cc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0` | `PASS` | 编译 `rusqlite`（`bundled` / `libsqlite3-sys`）内置 SQLite3 C 源码必需 |
+| **`git`** | **必需**（`>= 2.30`） | `git version 2.34.1` | `PASS` | 版本管理与 `git_bridge` / 共存测试 |
+| **`python3`** | **必需**（`>= 3.10`） | `Python 3.10.12`（`/usr/bin/python3`） | `PASS` | 生成 `env_manifest.json` 及运行评测/统计脚本 |
+| **`pytest`** | 可选（缺失仅 `WARN`） | `pytest 9.2.0`（位于 `~/.local/bin/pytest` 等） | `PASS` | 仅用于后续 Python 评测辅助测试 |
+| **`systemd-run --user`** | 可选（缺失仅 `WARN`） | `usable`（`systemd-run --user --scope true` 成功） | `PASS` | 可选 L3 cgroup v2 scope 启动路径；不可用时退回独立视图 + `subreaper` |
+| **`pkg-config` / `libfuse3-dev`** | **不需要** | `absent` / `absent` | `INFO` | 无需安装（见第 5 节说明） |
+
+---
+
+## 3. Rust Crate 依赖确认表（`Cargo.lock` 对照 §8.3.1）
+
+下表依据 [Cargo.toml](file:///home/titi/competition_operatingsystem/Cargo.toml)、[Cargo.lock](file:///home/titi/competition_operatingsystem/Cargo.lock) 及 `cargo metadata --locked --offline` 实测提取，并与 [方案规划书.md](file:///home/titi/competition_operatingsystem/docs/方案规划书.md) §8.3.1 逐项交叉核对：
+
+| Crate 名称 | `Cargo.lock` 锁定版本 | SPDX 许可证 | §8.3.1 规划口径 | 漂移与核对说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`fuser`** | `0.15.1` | `MIT` | `0.15.x`（`MIT`，禁用 `libfuse`） | **一致**；`default-features = false, features = ["abi-7-31"]` |
+| **`rusqlite`** | `0.43.0` | `MIT` | `0.43.x`（`MIT`，`bundled`） | **一致**；已从镜像源解析 `0.43.0`（非旧缓存 `0.32.1`），启用 `bundled` 特性 |
+| **`libsqlite3-sys`** | `0.40.0` | `MIT` | （随 `rusqlite` 内置 SQLite Public Domain） | `rusqlite 0.43.0` 传递依赖，内置 SQLite C 源码由 `cc` 编译 |
+| **`blake3`** | `1.8.8` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | `1.5.x` / `1.8.x`（`CC0-1.0 OR Apache-2.0`） | **版本一致，许可证字段补充**：`1.8.8` 元数据附带 `OR Apache-2.0 WITH LLVM-exception` 宽松选项 |
+| **`crc32c`** | `0.6.9` | `MIT OR Apache-2.0` | §8.3.1 表格未单列（§5.6/§9.1 指定用于 `wal.log` 校验） | **增补记录**：用于 `wal_meta.rs` CRC32C 帧校验 |
+| **`clap`** | `4.6.10` | `MIT OR Apache-2.0` | `4.6.x`（`MIT OR Apache-2.0`） | **一致**（`features = ["derive"]`） |
+| **`tokio`** | `1.54.1` | `MIT` | `1.4x.x`（`MIT`） | **小版本前移（1.4x -> 1.54.1）**：向后兼容，许可证保持 `MIT`，仅启用 `rt/macros/io-std/io-util/sync/time` |
+| **`serde`** | `1.0.229` | `MIT OR Apache-2.0` | `1.0.x`（`MIT OR Apache-2.0`） | **一致**（`features = ["derive"]`） |
+| **`serde_json`** | `1.0.154` | `MIT OR Apache-2.0` | `1.0.x`（`MIT OR Apache-2.0`） | **一致** |
+| **`nix`** | `0.29.0` | `MIT` | `0.29.x+`（`MIT`） | **一致**（`features = ["process", "fs", "signal", "mount"]`） |
+| **`libc`** | `0.2.191` | `MIT OR Apache-2.0` | `0.2.x`（`MIT OR Apache-2.0`） | **一致** |
+| **`thiserror`** | `2.0.21` | `MIT OR Apache-2.0` | §8.3.1 未单列（核心错误类型基础库） | **增补记录**：`epochfs-core` 错误枚举定义 |
+| **`anyhow`** | `1.0.105` | `MIT OR Apache-2.0` | §8.3.1 未单列（CLI 错误传播基础库） | **增补记录**：`epochfs-cli` 入口错误处理 |
+| **`tempfile`** | `3.27.0` | `MIT OR Apache-2.0` | §8.3.1 未单列（仅 `dev-dependencies` 测试） | **增补记录**：`epochfs-core` 单元测试临时目录隔离 |
+
+> 全部工作区 Rust 依赖均为宽松开源许可证（`MIT`、`Apache-2.0`、`CC0-1.0`、`Apache-2.0 WITH LLVM-exception`）与 Public Domain（内置 SQLite），无 GPL 传染冲突；外部工具 `fusermount3`（`GPL-2.0`）仅作为独立系统子进程调用，未进行静态或动态链接。
+
+---
+
+## 4. Python 运行时依赖说明
+
+- **核心约束**：评测与统计脚本（如 `scripts/calc_stats.py`、`scripts/bench_*.py`）**仅使用 Python 3 标准库**（`Python 3.10.12`，如 `json`、`csv`、`math`、`statistics`、`subprocess`、`pathlib` 等），**不需要 `pip` 或任何第三方 Python 包**（本机亦未安装 `python3 -m pip`）。
+- **`pytest`**：仅用于评测套件相关的测试脚本执行（当前环境已就绪 `pytest 9.2.0`）；若在无 `pytest` 的机器上运行 `scripts/build.sh`，仅输出 `WARN`，不阻塞构建。
+
+---
+
+## 5. 明确不需要的组件与系统能力
+
+| 排除项 | 当前环境状态 | 不需要的原因 |
+| :--- | :--- | :--- |
+| **`pkg-config`** | 未安装（`absent`） | `Cargo.toml` 中 `fuser` 配置为 `default-features = false`，不触发 `libfuse3` C 库 pkg-config 探测 |
+| **`libfuse3-dev`** | 未安装（`absent`） | 纯 Rust `fuser`（`abi-7-31`）直接编解码 `/dev/fuse` 二进制帧并调用系统 `/usr/bin/fusermount3`，零 C 头文件或动态库依赖 |
+| **`user_allow_other`**（`/etc/fuse.conf`） | 未修改系统配置 | 所有受控工作区及多智能体视图均在同一普通用户 UID 下挂载和访问，无需 `allow_other` 与 `sudo` |
+| **`CAP_BPF` / eBPF** | 内核 `unprivileged_bpf_disabled=2`，无特权返回 `EPERM` | EpochFS 采用非特权 FUSE 同步拦截 + 独立挂载视图 / cgroup scope / `/proc` 归因，不依赖内核 eBPF |
+| **内核 `FUSE_PASSTHROUGH`** | 无 `CAP_SYS_ADMIN` 调用 `FUSE_DEV_IOC_BACKING_OPEN` 返回 `EPERM` | 一方面非特权下不可用，另一方面透传会绕过用户态对受控文件的同步读写捕获与 ReadSet 绑定 |
+
+---
+
+## 6. 复现与构建命令
+
+### 6.1 完整预检与 Release 构建（推荐标准入口）
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+bash scripts/build.sh
+```
+
+说明：
+- `scripts/build.sh` 本身会在脚本内部将 `$HOME/.cargo/bin` 前置到 `PATH`；显式 `export` 方便后续直接运行 `cargo` 与 `target/release/epochfs`。
+- 默认执行全量环境预检、生成 `target/env_manifest.json`，随后执行 `cargo build --workspace --release --locked`，产出：
+  - `target/release/epochfs`
+  - `target/release/epochfs-mcp`
+
+### 6.2 常用子模式与负向验证
+
+```bash
+# 仅执行环境预检（不触发 cargo 编译）
+bash scripts/build.sh --check-only
+
+# Debug 模式构建
+bash scripts/build.sh --debug
+
+# 校验额外目录（示例：验证 /mnt/c 被准确拒绝，退出码为 1）
+bash scripts/build.sh --check-only --path /mnt/c
+```
