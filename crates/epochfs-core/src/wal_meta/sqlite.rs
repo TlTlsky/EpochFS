@@ -4,16 +4,22 @@ use std::{
     fs::{self, OpenOptions},
     io::ErrorKind,
     path::Path,
+    str::FromStr,
+    time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    params_from_iter, types::Value,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::fsutil;
 use crate::model::{
-    ActorId, BranchId, EpochError, InodeId, RelPath, Result, Seq, SessionId, ToolContext, TxId,
-    WorkspaceEvent,
+    ActorId, BranchId, ContentHash, EpochError, FileKind, FileState, InodeId, OpKind, RelPath,
+    Result, Seq, SessionId, ToolContext, TxId, WorkspaceEvent,
 };
+use crate::version::{HistoryFilter, TreeEntry};
 use crate::wal_meta::frame::{ScanReport, decode_event};
 
 const SCHEMA_VERSION: &str = "1";
@@ -80,6 +86,32 @@ impl MetaDb {
             )));
         }
         Ok(db)
+    }
+
+    /// Opens an existing `meta.db` read-only with a 5s busy timeout so readers never block or mutate WAL/schema.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "meta.db path must be a regular non-symlink file: {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(EpochError::NotFound(format!(
+                    "meta.db not found: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(storage_err)?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(storage_err)?;
+        Ok(Self { conn })
     }
 
     /// Returns a reference to the underlying `rusqlite` connection.
@@ -156,6 +188,9 @@ impl MetaDb {
                 .map_err(storage_err)?;
             }
         }
+        for ev in events {
+            apply_tree_event(&tx, ev)?;
+        }
         let prev: Option<String> = tx
             .query_row(
                 "SELECT value FROM meta_kv WHERE key = 'last_applied_tx'",
@@ -209,9 +244,7 @@ impl MetaDb {
         path: &Path,
         committed_txs: &[TxId],
     ) -> Result<(Option<String>, u64, Option<Seq>, usize)> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(storage_err)?;
-        let db = Self { conn };
+        let db = Self::open_read_only(path)?;
         let schema_version = db.get_kv("schema_version")?;
         let event_count = db.event_count()?;
         let max_seq = db.max_seq()?;
@@ -232,6 +265,155 @@ impl MetaDb {
             .query_map(params![to_i64(after_seq, "after_seq")?, limit_i64], |r| {
                 Ok(decode_row(r))
             })
+            .map_err(storage_err)?;
+        rows.map(|r| r.map_err(storage_err)?).collect()
+    }
+
+    /// Replaces all `tree_entries` for `branch_id` with `entries` inside a single `BEGIN IMMEDIATE` tx.
+    pub fn replace_baseline_entries(
+        &mut self,
+        branch_id: &BranchId,
+        entries: &[TreeEntry],
+    ) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM tree_entries WHERE branch_id = ?1",
+            params![branch_id.as_str()],
+        )
+        .map_err(storage_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(storage_err)?;
+            for entry in entries {
+                if &entry.branch_id != branch_id {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "baseline entry branch '{}' does not match target '{}'",
+                        entry.branch_id, branch_id
+                    )));
+                }
+                let hash_hex = entry.content_hash.as_ref().map(ContentHash::to_hex);
+                stmt.execute(params![
+                    branch_id.as_str(),
+                    entry.rel_path.as_str(),
+                    enum_to_str(&entry.kind)?,
+                    i64::from(entry.mode),
+                    to_i64(entry.size, "size")?,
+                    hash_hex.as_deref(),
+                    to_i64(entry.updated_seq, "updated_seq")?,
+                ])
+                .map_err(storage_err)?;
+            }
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(entries.len())
+    }
+
+    /// Fetches a single materialized tree entry for `(branch_id, rel_path)`.
+    pub fn get_tree_entry(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+    ) -> Result<Option<TreeEntry>> {
+        self.conn
+            .query_row(
+                "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+                params![branch_id.as_str(), rel_path.as_str()],
+                |r| Ok(decode_tree_entry_row(r)),
+            )
+            .optional()
+            .map_err(storage_err)?
+            .transpose()
+    }
+
+    /// Lists all materialized tree entries for `branch_id` ordered by `rel_path ASC`.
+    pub fn list_tree_entries(&self, branch_id: &BranchId) -> Result<Vec<TreeEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![branch_id.as_str()], |r| {
+                Ok(decode_tree_entry_row(r))
+            })
+            .map_err(storage_err)?;
+        rows.map(|r| r.map_err(storage_err)?).collect()
+    }
+
+    /// Computes the canonical BLAKE3 logical tree root hash for `branch_id`.
+    pub fn compute_tree_root(&self, branch_id: &BranchId) -> Result<ContentHash> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt
+            .query(params![branch_id.as_str()])
+            .map_err(storage_err)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut count = 0usize;
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let rel_path: String = row.get(0).map_err(storage_err)?;
+            let kind_str: String = row.get(1).map_err(storage_err)?;
+            let mode = to_u32(row.get(2).map_err(storage_err)?)?;
+            let blake3_hex: Option<String> = row.get(3).map_err(storage_err)?;
+            let blake3_or_empty = blake3_hex.as_deref().unwrap_or("");
+            let record = format!("{rel_path}\0{kind_str}\0{mode:o}\0{blake3_or_empty}\n");
+            hasher.update(record.as_bytes());
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(ContentHash::of(b""));
+        }
+        Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+    }
+
+    /// Queries event history newest-first (`ORDER BY seq DESC LIMIT limit`, default `50` when `limit == 0`).
+    pub fn query_history(&self, filter: &HistoryFilter) -> Result<Vec<WorkspaceEvent>> {
+        let mut sql = String::from(
+            "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events",
+        );
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(ref branch) = filter.branch {
+            args.push(Value::Text(branch.clone()));
+            clauses.push(format!("branch_id = ?{}", args.len()));
+        }
+        if let Some(ref path) = filter.path {
+            args.push(Value::Text(path.as_str().to_owned()));
+            let idx = args.len();
+            clauses.push(format!("(rel_path = ?{idx} OR dst_path = ?{idx})"));
+        }
+        if let Some(ref actor) = filter.actor {
+            args.push(Value::Text(actor.clone()));
+            clauses.push(format!("actor_id = ?{}", args.len()));
+        }
+        if let Some(ref session) = filter.session {
+            args.push(Value::Text(session.clone()));
+            clauses.push(format!("session_id = ?{}", args.len()));
+        }
+
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        let limit = if filter.limit == 0 { 50 } else { filter.limit };
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        args.push(Value::Integer(limit_i64));
+        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))
             .map_err(storage_err)?;
         rows.map(|r| r.map_err(storage_err)?).collect()
     }
@@ -349,4 +531,300 @@ fn tx_exists_in_events(conn: &Connection, tx_id: TxId) -> Result<bool> {
 
 fn storage_err(err: rusqlite::Error) -> EpochError {
     EpochError::Storage(err.to_string())
+}
+
+#[derive(Debug)]
+struct TreeDescendantRow {
+    rel_path: String,
+    kind: String,
+    mode: i64,
+    size: i64,
+    blake3: Option<String>,
+}
+
+fn dir_bounds(dir: &str) -> (String, String) {
+    (format!("{dir}/"), format!("{dir}0"))
+}
+
+fn upsert_tree_entry(
+    tx: &Transaction<'_>,
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+    default_kind: FileKind,
+    state: &FileState,
+    seq: Seq,
+) -> Result<()> {
+    if rel_path.is_root() {
+        return Ok(());
+    }
+    let kind = state.kind.unwrap_or(default_kind);
+    let blake3_hex = state.content_hash.as_ref().map(ContentHash::to_hex);
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(branch_id, rel_path) DO UPDATE SET
+               kind = excluded.kind,
+               mode = excluded.mode,
+               size = excluded.size,
+               blake3 = excluded.blake3,
+               updated_seq = excluded.updated_seq",
+        )
+        .map_err(storage_err)?;
+    stmt.execute(params![
+        branch_id.as_str(),
+        rel_path.as_str(),
+        enum_to_str(&kind)?,
+        i64::from(state.mode),
+        to_i64(state.size, "size")?,
+        blake3_hex.as_deref(),
+        to_i64(seq, "seq")?,
+    ])
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn delete_path_and_descendants(
+    tx: &Transaction<'_>,
+    branch_id: &BranchId,
+    path: &RelPath,
+) -> Result<()> {
+    let p = path.as_str();
+    let (slash, zero) = dir_bounds(p);
+    let mut stmt = tx
+        .prepare_cached(
+            "DELETE FROM tree_entries WHERE branch_id = ?1 AND (rel_path = ?2 OR (rel_path > ?3 AND rel_path < ?4))",
+        )
+        .map_err(storage_err)?;
+    stmt.execute(params![branch_id.as_str(), p, slash, zero])
+        .map_err(storage_err)?;
+    Ok(())
+}
+
+fn load_descendants(
+    tx: &Transaction<'_>,
+    branch_id: &BranchId,
+    dir: &RelPath,
+) -> Result<Vec<TreeDescendantRow>> {
+    let (slash, zero) = dir_bounds(dir.as_str());
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT rel_path, kind, mode, size, blake3 FROM tree_entries WHERE branch_id = ?1 AND rel_path > ?2 AND rel_path < ?3",
+        )
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map(params![branch_id.as_str(), slash, zero], |r| {
+            Ok(TreeDescendantRow {
+                rel_path: r.get(0)?,
+                kind: r.get(1)?,
+                mode: r.get(2)?,
+                size: r.get(3)?,
+                blake3: r.get(4)?,
+            })
+        })
+        .map_err(storage_err)?;
+    rows.map(|r| r.map_err(storage_err)).collect()
+}
+
+fn insert_rewritten_descendants(
+    tx: &Transaction<'_>,
+    branch_id: &BranchId,
+    old_prefix: &RelPath,
+    new_prefix: &RelPath,
+    rows: &[TreeDescendantRow],
+    seq: Seq,
+) -> Result<()> {
+    let old_slash = format!("{}/", old_prefix.as_str());
+    let seq_i64 = to_i64(seq, "seq")?;
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(storage_err)?;
+    for row in rows {
+        let suffix = row.rel_path.strip_prefix(&old_slash).ok_or_else(|| {
+            EpochError::Storage(format!(
+                "descendant '{}' missing prefix '{}'",
+                row.rel_path, old_slash
+            ))
+        })?;
+        let rewritten = format!("{}/{suffix}", new_prefix.as_str());
+        stmt.execute(params![
+            branch_id.as_str(),
+            rewritten,
+            row.kind,
+            row.mode,
+            row.size,
+            row.blake3.as_deref(),
+            seq_i64,
+        ])
+        .map_err(storage_err)?;
+    }
+    Ok(())
+}
+
+fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
+    match ev.op {
+        OpKind::Create
+        | OpKind::Write
+        | OpKind::Truncate
+        | OpKind::Chmod
+        | OpKind::Mkdir
+        | OpKind::Symlink => {
+            if ev.after_state.exists && !ev.rel_path.is_root() {
+                let default_kind = match ev.op {
+                    OpKind::Mkdir => FileKind::Dir,
+                    OpKind::Symlink => FileKind::Symlink,
+                    _ => FileKind::File,
+                };
+                upsert_tree_entry(
+                    tx,
+                    &ev.branch_id,
+                    &ev.rel_path,
+                    default_kind,
+                    &ev.after_state,
+                    ev.seq,
+                )?;
+            }
+        }
+        OpKind::Unlink => {
+            if !ev.rel_path.is_root() {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+                    )
+                    .map_err(storage_err)?;
+                stmt.execute(params![ev.branch_id.as_str(), ev.rel_path.as_str()])
+                    .map_err(storage_err)?;
+            }
+        }
+        OpKind::Rmdir => {
+            if !ev.rel_path.is_root() {
+                delete_path_and_descendants(tx, &ev.branch_id, &ev.rel_path)?;
+            }
+        }
+        OpKind::Rename => {
+            let dst = ev.dst_path.as_ref().ok_or_else(|| {
+                EpochError::InvalidArgument("Rename event missing dst_path".into())
+            })?;
+            let is_exchange = ev.meta.audit_reason.as_deref() == Some("rename_exchange");
+            if is_exchange {
+                if ev.rel_path == *dst {
+                    if ev.after_state.exists && !dst.is_root() {
+                        upsert_tree_entry(
+                            tx,
+                            &ev.branch_id,
+                            dst,
+                            FileKind::File,
+                            &ev.after_state,
+                            ev.seq,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                let old_desc = load_descendants(tx, &ev.branch_id, &ev.rel_path)?;
+                let dst_desc = load_descendants(tx, &ev.branch_id, dst)?;
+                delete_path_and_descendants(tx, &ev.branch_id, &ev.rel_path)?;
+                delete_path_and_descendants(tx, &ev.branch_id, dst)?;
+                insert_rewritten_descendants(
+                    tx,
+                    &ev.branch_id,
+                    &ev.rel_path,
+                    dst,
+                    &old_desc,
+                    ev.seq,
+                )?;
+                insert_rewritten_descendants(
+                    tx,
+                    &ev.branch_id,
+                    dst,
+                    &ev.rel_path,
+                    &dst_desc,
+                    ev.seq,
+                )?;
+                if ev.before_state.exists && !ev.rel_path.is_root() {
+                    upsert_tree_entry(
+                        tx,
+                        &ev.branch_id,
+                        &ev.rel_path,
+                        FileKind::File,
+                        &ev.before_state,
+                        ev.seq,
+                    )?;
+                }
+                if ev.after_state.exists && !dst.is_root() {
+                    upsert_tree_entry(
+                        tx,
+                        &ev.branch_id,
+                        dst,
+                        FileKind::File,
+                        &ev.after_state,
+                        ev.seq,
+                    )?;
+                }
+            } else if ev.rel_path == *dst {
+                if ev.after_state.exists && !dst.is_root() {
+                    upsert_tree_entry(
+                        tx,
+                        &ev.branch_id,
+                        dst,
+                        FileKind::File,
+                        &ev.after_state,
+                        ev.seq,
+                    )?;
+                }
+            } else {
+                let old_desc = load_descendants(tx, &ev.branch_id, &ev.rel_path)?;
+                delete_path_and_descendants(tx, &ev.branch_id, dst)?;
+                delete_path_and_descendants(tx, &ev.branch_id, &ev.rel_path)?;
+                insert_rewritten_descendants(
+                    tx,
+                    &ev.branch_id,
+                    &ev.rel_path,
+                    dst,
+                    &old_desc,
+                    ev.seq,
+                )?;
+                if ev.after_state.exists && !dst.is_root() {
+                    upsert_tree_entry(
+                        tx,
+                        &ev.branch_id,
+                        dst,
+                        FileKind::File,
+                        &ev.after_state,
+                        ev.seq,
+                    )?;
+                }
+            }
+        }
+        OpKind::Read
+        | OpKind::BypassWrite
+        | OpKind::Checkpoint
+        | OpKind::Restore
+        | OpKind::Fork
+        | OpKind::GitTransition => {}
+    }
+    Ok(())
+}
+
+fn decode_tree_entry_row(row: &Row<'_>) -> Result<TreeEntry> {
+    let branch: String = row.get(0).map_err(storage_err)?;
+    let rel_raw: String = row.get(1).map_err(storage_err)?;
+    let kind_raw: String = row.get(2).map_err(storage_err)?;
+    let mode = to_u32(row.get(3).map_err(storage_err)?)?;
+    let size = from_i64(row.get(4).map_err(storage_err)?, "size")?;
+    let blake3_raw: Option<String> = row.get(5).map_err(storage_err)?;
+    let updated_seq = from_i64(row.get(6).map_err(storage_err)?, "updated_seq")?;
+
+    Ok(TreeEntry {
+        branch_id: BranchId::new(branch),
+        rel_path: RelPath::parse_or_root(&rel_raw)?,
+        kind: str_to_enum(&kind_raw)?,
+        mode,
+        size,
+        content_hash: blake3_raw
+            .as_deref()
+            .map(ContentHash::from_str)
+            .transpose()?,
+        updated_seq,
+    })
 }
