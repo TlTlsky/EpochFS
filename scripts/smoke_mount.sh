@@ -113,7 +113,7 @@ assert stats["total_events"] >= 1, stats
 assert stats["write_events"] >= 1, stats
 assert stats["raw_write_ops"] >= 4, stats
 assert stats["bypass_events"] >= 1, stats
-assert "target/**" in stats["bypass_rules"], stats
+assert "**/target/**" in stats["bypass_rules"], stats
 PYEOF
 
 echo "=== 3. git smoke inside mount ==="
