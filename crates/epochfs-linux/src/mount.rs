@@ -1,5 +1,6 @@
 //! Mount path validation, stale-mount cleanup, and foreground FUSE session lifecycle.
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -68,6 +69,105 @@ pub fn validate_mount_paths(lower: &Path, mnt: &Path) -> Result<(PathBuf, PathBu
         )));
     }
     Ok((canon_lower, canon_mnt))
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn canonicalize_maybe_missing(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(EpochError::InvalidArgument(
+            "state dir path must not be empty".to_string(),
+        ));
+    }
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| EpochError::InvalidArgument(format!("cannot read current dir: {e}")))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut cur = abs.as_path();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canon_ancestor = loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                break fs::canonicalize(cur).map_err(|e| {
+                    EpochError::InvalidArgument(format!(
+                        "invalid state dir '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match cur.components().next_back() {
+                    Some(Component::Normal(seg)) => suffix.push(seg.to_os_string()),
+                    Some(Component::ParentDir) => suffix.push(OsString::from("..")),
+                    Some(Component::CurDir) => {}
+                    _ => {
+                        return Err(EpochError::InvalidArgument(format!(
+                            "invalid state dir '{}': no existing ancestor",
+                            path.display()
+                        )));
+                    }
+                }
+                cur = cur.parent().ok_or_else(|| {
+                    EpochError::InvalidArgument(format!(
+                        "invalid state dir '{}': no existing ancestor",
+                        path.display()
+                    ))
+                })?;
+            }
+            Err(e) => {
+                return Err(EpochError::InvalidArgument(format!(
+                    "invalid state dir '{}': {e}",
+                    path.display()
+                )));
+            }
+        }
+    };
+
+    let mut out = canon_ancestor;
+    for comp in suffix.iter().rev() {
+        if comp == ".." {
+            out.pop();
+        } else if comp != "." {
+            out.push(comp);
+        }
+    }
+    Ok(out)
+}
+
+/// Canonicalizes `state_dir` (even if missing) and rejects overlap with `lower` or `mnt`.
+pub fn validate_state_dir_placement(
+    state_dir: &Path,
+    lower: &Path,
+    mnt: Option<&Path>,
+) -> Result<PathBuf> {
+    let canon_state = canonicalize_maybe_missing(state_dir)?;
+    let canon_lower = fs::canonicalize(lower).map_err(|e| {
+        EpochError::InvalidArgument(format!("invalid lower dir '{}': {e}", lower.display()))
+    })?;
+    if paths_overlap(&canon_state, &canon_lower) {
+        return Err(EpochError::InvalidArgument(format!(
+            "state dir '{}' must not equal, be inside, or contain lower dir '{}'",
+            canon_state.display(),
+            canon_lower.display()
+        )));
+    }
+    if let Some(m) = mnt {
+        let canon_mnt = with_stale_recovery(m, || fs::canonicalize(m))?;
+        if paths_overlap(&canon_state, &canon_mnt) {
+            return Err(EpochError::InvalidArgument(format!(
+                "state dir '{}' must not equal, be inside, or contain mountpoint '{}'",
+                canon_state.display(),
+                canon_mnt.display()
+            )));
+        }
+    }
+    Ok(canon_state)
 }
 
 /// Mounts `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
@@ -220,5 +320,30 @@ mod tests {
         assert!(validate_mount_paths(&lower, &lower).is_err());
         assert!(validate_mount_paths(&lower, &non_empty_mnt).is_err());
         assert!(validate_mount_paths(&lower, &empty_mnt).is_ok());
+    }
+
+    #[test]
+    fn validate_state_dir_placement_checks_overlap_and_nonexistent_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let lower = root.join("ws/lower");
+        let mnt = root.join("ws/mnt");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&mnt).unwrap();
+
+        assert!(validate_state_dir_placement(&lower, &lower, None).is_err());
+        assert!(validate_state_dir_placement(&lower.join("new/nested"), &lower, None).is_err());
+        assert!(validate_state_dir_placement(&root.join("ws"), &lower, None).is_err());
+        assert!(validate_state_dir_placement(&mnt, &lower, Some(&mnt)).is_err());
+        assert!(validate_state_dir_placement(&mnt.join("sub"), &lower, Some(&mnt)).is_err());
+        assert!(validate_state_dir_placement(&root.join("ws"), &lower, Some(&mnt)).is_err());
+        assert!(
+            validate_state_dir_placement(&root.join("state/missing/../inside"), &lower, Some(&mnt))
+                .is_ok()
+        );
+        let sibling =
+            validate_state_dir_placement(&root.join("state/new_ws/sub"), &lower, Some(&mnt))
+                .unwrap();
+        assert_eq!(sibling, root.join("state/new_ws/sub"));
     }
 }

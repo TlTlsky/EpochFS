@@ -27,6 +27,13 @@ Run the end-to-end mount + Git smoke test:
 bash scripts/smoke_mount.sh
 ```
 
+## Day 2 Limits
+
+The Day 2 FUSE pass-through adapter has the following intentional limits:
+- Hard links (`link`) return `EPERM` to callers (the kernel FUSE layer translates the adapter's `ENOSYS` for `link` into `EPERM`).
+- Special device nodes and FIFOs (`mknod` / `mkfifo`) are unsupported (`ENOSYS`).
+- Extended attributes (`xattr`) and POSIX ACLs are not passed through, and directory ACL default masks are not applied.
+
 ## Crate Layout
 
 - `crates/epochfs-core`: Platform-independent domain model, platform traits, CAS, WAL/SQLite metadata, write coalescing, versioning, concurrency policies, ReadSet/claims, GC/privacy, and Git bridge.

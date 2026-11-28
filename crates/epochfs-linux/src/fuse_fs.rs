@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
     DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use fuser::{
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
 use nix::fcntl::{RenameFlags, renameat2};
-use nix::sys::stat::{UtimensatFlags, utimensat};
+use nix::sys::stat::{UtimensatFlags, futimens, utimensat};
 use nix::sys::statvfs::statvfs;
 use nix::sys::time::TimeSpec;
 
@@ -82,9 +83,29 @@ impl InodeTable {
         ino
     }
 
+    fn peek_or_alloc_ephemeral(&mut self, rel: &Path) -> u64 {
+        if let Some(&ino) = self.rel_to_ino.get(rel) {
+            return ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        ino
+    }
+
     fn remove_path(&mut self, rel: &Path) {
         if let Some(ino) = self.rel_to_ino.remove(rel) {
             self.ino_to_rel.remove(&ino);
+        }
+    }
+
+    fn remove_ino(&mut self, ino: u64) {
+        if ino == FUSE_ROOT_ID {
+            return;
+        }
+        if let Some(path) = self.ino_to_rel.remove(&ino)
+            && self.rel_to_ino.get(&path) == Some(&ino)
+        {
+            self.rel_to_ino.remove(&path);
         }
     }
 
@@ -108,11 +129,16 @@ impl InodeTable {
     }
 
     fn rename(&mut self, old_rel: &Path, new_rel: &Path, exchange: bool) {
+        if old_rel == new_rel {
+            return;
+        }
         let old_entries = self.collect_prefix(old_rel);
         if !exchange {
             for (ino, p) in self.collect_prefix(new_rel) {
                 self.ino_to_rel.remove(&ino);
-                self.rel_to_ino.remove(&p);
+                if self.rel_to_ino.get(&p) == Some(&ino) {
+                    self.rel_to_ino.remove(&p);
+                }
             }
             for (_, p) in &old_entries {
                 self.rel_to_ino.remove(p);
@@ -130,10 +156,21 @@ impl InodeTable {
 }
 
 #[derive(Debug)]
+struct OpenHandle {
+    ino: u64,
+    file: File,
+}
+
+#[derive(Debug)]
 struct DirEntryInfo {
     ino: u64,
     kind: FileType,
     name: OsString,
+}
+
+enum SetattrTarget<'a> {
+    Handle(&'a File),
+    Path(PathBuf),
 }
 
 /// Pure pass-through FUSE filesystem backed by `lower_dir` (Day 3 adds interception).
@@ -141,7 +178,8 @@ struct DirEntryInfo {
 pub struct EpochFuseFs {
     lower_dir: PathBuf,
     inodes: InodeTable,
-    handles: HashMap<u64, File>,
+    nlookup: HashMap<u64, u64>,
+    handles: HashMap<u64, OpenHandle>,
     dir_handles: HashMap<u64, Vec<DirEntryInfo>>,
     next_fh: u64,
 }
@@ -153,6 +191,7 @@ impl EpochFuseFs {
         Self {
             lower_dir,
             inodes: InodeTable::new(),
+            nlookup: HashMap::new(),
             handles: HashMap::new(),
             dir_handles: HashMap::new(),
             next_fh: 1,
@@ -163,6 +202,27 @@ impl EpochFuseFs {
         let fh = self.next_fh;
         self.next_fh += 1;
         fh
+    }
+
+    fn bump_nlookup(&mut self, ino: u64) {
+        *self.nlookup.entry(ino).or_insert(0) += 1;
+    }
+
+    fn has_open_handle(&self, ino: u64) -> bool {
+        self.handles.values().any(|h| h.ino == ino)
+    }
+
+    fn find_open_handle(&self, ino: u64) -> Option<&OpenHandle> {
+        self.handles.values().find(|h| h.ino == ino)
+    }
+
+    fn maybe_evict_inode(&mut self, ino: u64) {
+        if ino != FUSE_ROOT_ID
+            && self.nlookup.get(&ino).copied().unwrap_or(0) == 0
+            && !self.has_open_handle(ino)
+        {
+            self.inodes.remove_ino(ino);
+        }
     }
 
     fn resolve_abs(&self, ino: u64) -> Result<(PathBuf, PathBuf), libc::c_int> {
@@ -179,27 +239,65 @@ impl EpochFuseFs {
         Ok((rel.clone(), self.lower_dir.join(&rel)))
     }
 
-    fn reply_entry_path(&mut self, rel: PathBuf, abs: &Path, reply: ReplyEntry) {
-        let meta = or_io!(fs::symlink_metadata(abs), reply);
+    fn reply_entry_meta(&mut self, rel: PathBuf, meta: &fs::Metadata, reply: ReplyEntry) {
         let ino = self.inodes.get_or_alloc(rel);
-        reply.entry(&TTL, &metadata_to_attr(ino, &meta), 0);
+        self.bump_nlookup(ino);
+        reply.entry(&TTL, &metadata_to_attr(ino, meta), 0);
     }
 
-    fn stat_ino_or_fh(
+    fn reply_entry_path(&mut self, rel: PathBuf, abs: &Path, reply: ReplyEntry) {
+        let meta = or_io!(fs::symlink_metadata(abs), reply);
+        self.reply_entry_meta(rel, &meta, reply);
+    }
+
+    fn stat_ino_or_fh(&self, ino: u64, fh: Option<u64>) -> Result<FileAttr, libc::c_int> {
+        let meta = if let Some(id) = fh {
+            let handle = self.handles.get(&id).ok_or(libc::EBADF)?;
+            handle.file.metadata().map_err(|e| io_errno(&e))?
+        } else {
+            match self.resolve_abs(ino) {
+                Ok((_, abs)) => match fs::symlink_metadata(&abs) {
+                    Ok(meta) => meta,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                        let handle = self.find_open_handle(ino).ok_or(libc::ENOENT)?;
+                        handle.file.metadata().map_err(|err| io_errno(&err))?
+                    }
+                    Err(e) => return Err(io_errno(&e)),
+                },
+                Err(libc::ENOENT) => {
+                    let handle = self.find_open_handle(ino).ok_or(libc::ENOENT)?;
+                    handle.file.metadata().map_err(|err| io_errno(&err))?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        Ok(metadata_to_attr(ino, &meta))
+    }
+
+    fn resolve_setattr_target(
         &self,
         ino: u64,
         fh: Option<u64>,
-        abs: Option<&Path>,
-    ) -> Result<FileAttr, i32> {
-        let meta = if let Some(file) = fh.and_then(|id| self.handles.get(&id)) {
-            file.metadata().map_err(|e| io_errno(&e))?
-        } else if let Some(p) = abs {
-            fs::symlink_metadata(p).map_err(|e| io_errno(&e))?
-        } else {
-            let (_, p) = self.resolve_abs(ino)?;
-            fs::symlink_metadata(&p).map_err(|e| io_errno(&e))?
-        };
-        Ok(metadata_to_attr(ino, &meta))
+    ) -> Result<SetattrTarget<'_>, libc::c_int> {
+        if let Some(id) = fh {
+            let handle = self.handles.get(&id).ok_or(libc::EBADF)?;
+            return Ok(SetattrTarget::Handle(&handle.file));
+        }
+        match self.resolve_abs(ino) {
+            Ok((_, abs)) => match fs::symlink_metadata(&abs) {
+                Ok(_) => Ok(SetattrTarget::Path(abs)),
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => self
+                    .find_open_handle(ino)
+                    .map(|h| SetattrTarget::Handle(&h.file))
+                    .ok_or(libc::ENOENT),
+                Err(e) => Err(io_errno(&e)),
+            },
+            Err(libc::ENOENT) => self
+                .find_open_handle(ino)
+                .map(|h| SetattrTarget::Handle(&h.file))
+                .ok_or(libc::ENOENT),
+            Err(err) => Err(err),
+        }
     }
 
     fn remove_entry(&mut self, parent: u64, name: &OsStr, is_dir: bool, reply: ReplyEmpty) {
@@ -236,7 +334,7 @@ impl EpochFuseFs {
             let entry = item.map_err(|e| io_errno(&e))?;
             let name = entry.file_name();
             let ft = entry.file_type().map_err(|e| io_errno(&e))?;
-            let child_ino = self.inodes.get_or_alloc(rel.join(&name));
+            let child_ino = self.inodes.peek_or_alloc_ephemeral(&rel.join(&name));
             entries.push(DirEntryInfo {
                 ino: child_ino,
                 kind: map_file_type(ft),
@@ -248,7 +346,16 @@ impl EpochFuseFs {
 }
 
 fn io_errno(err: &io::Error) -> libc::c_int {
-    err.raw_os_error().unwrap_or(libc::EIO)
+    if let Some(raw) = err.raw_os_error() {
+        return raw;
+    }
+    match err.kind() {
+        io::ErrorKind::InvalidInput => libc::EINVAL,
+        io::ErrorKind::AlreadyExists => libc::EEXIST,
+        io::ErrorKind::NotFound => libc::ENOENT,
+        io::ErrorKind::PermissionDenied => libc::EACCES,
+        _ => libc::EIO,
+    }
 }
 
 fn map_file_type(ft: fs::FileType) -> FileType {
@@ -296,11 +403,11 @@ fn metadata_to_attr(ino: u64, meta: &fs::Metadata) -> FileAttr {
         crtime: UNIX_EPOCH,
         kind: map_file_type(meta.file_type()),
         perm: (meta.mode() & 0o7777) as u16,
-        nlink: meta.nlink() as u32,
+        nlink: u32::try_from(meta.nlink()).unwrap_or(u32::MAX),
         uid: meta.uid(),
         gid: meta.gid(),
-        rdev: meta.rdev() as u32,
-        blksize: meta.blksize() as u32,
+        rdev: u32::try_from(meta.rdev()).unwrap_or(u32::MAX),
+        blksize: u32::try_from(meta.blksize()).unwrap_or(u32::MAX),
         flags: 0,
     }
 }
@@ -330,23 +437,19 @@ fn to_timespec(ts: Option<TimeOrNow>) -> TimeSpec {
     }
 }
 
-fn build_open_options(flags: i32, mode: Option<u32>, extra: i32) -> OpenOptions {
+fn open_with_raw_flags(path: &Path, flags: i32, mode: Option<u32>, extra: i32) -> io::Result<File> {
     let acc = flags & libc::O_ACCMODE;
-    let sync = if flags & libc::O_SYNC != 0 {
-        libc::O_SYNC
-    } else {
-        0
-    };
+    let raw_extra = extra
+        | (flags
+            & (libc::O_APPEND | libc::O_TRUNC | libc::O_SYNC | libc::O_DSYNC | libc::O_NOATIME));
     let mut opts = OpenOptions::new();
     opts.read(acc == libc::O_RDONLY || acc == libc::O_RDWR)
         .write(acc == libc::O_WRONLY || acc == libc::O_RDWR)
-        .append(flags & libc::O_APPEND != 0)
-        .truncate(flags & libc::O_TRUNC != 0)
-        .custom_flags(libc::O_CLOEXEC | sync | extra);
+        .custom_flags(libc::O_CLOEXEC | raw_extra);
     if let Some(m) = mode {
         opts.mode(m);
     }
-    opts
+    opts.open(path)
 }
 
 impl Filesystem for EpochFuseFs {
@@ -355,10 +458,18 @@ impl Filesystem for EpochFuseFs {
         self.reply_entry_path(rel, &abs, reply);
     }
 
-    fn forget(&mut self, _req: &Request<'_>, _ino: u64, _nlookup: u64) {}
+    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        if let Some(count) = self.nlookup.get_mut(&ino) {
+            *count = count.saturating_sub(nlookup);
+            if *count == 0 {
+                self.nlookup.remove(&ino);
+            }
+        }
+        self.maybe_evict_inode(ino);
+    }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        let attr = or_err!(self.stat_ino_or_fh(ino, fh, None), reply);
+        let attr = or_err!(self.stat_ino_or_fh(ino, fh), reply);
         reply.attr(&TTL, &attr);
     }
 
@@ -380,43 +491,55 @@ impl Filesystem for EpochFuseFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        let (_, abs) = or_err!(self.resolve_abs(ino), reply);
+        let target = or_err!(self.resolve_setattr_target(ino, fh), reply);
         if uid.is_some() || gid.is_some() {
-            let cur = or_io!(fs::symlink_metadata(&abs), reply);
+            let cur = match &target {
+                SetattrTarget::Handle(file) => or_io!(file.metadata(), reply),
+                SetattrTarget::Path(abs) => or_io!(fs::symlink_metadata(abs), reply),
+            };
             if uid.is_some_and(|u| u != cur.uid()) || gid.is_some_and(|g| g != cur.gid()) {
                 return reply.error(libc::EPERM);
             }
         }
         if let Some(m) = mode {
-            or_io!(
-                fs::set_permissions(&abs, fs::Permissions::from_mode(m & 0o7777)),
-                reply
-            );
+            let perms = fs::Permissions::from_mode(m & 0o7777);
+            match &target {
+                SetattrTarget::Handle(file) => or_io!(file.set_permissions(perms), reply),
+                SetattrTarget::Path(abs) => or_io!(fs::set_permissions(abs, perms), reply),
+            }
         }
         if let Some(new_size) = size {
-            let res = if let Some(file) = fh.and_then(|id| self.handles.get(&id)) {
-                file.set_len(new_size)
-            } else {
-                OpenOptions::new()
+            let res = match &target {
+                SetattrTarget::Handle(file) => file.set_len(new_size),
+                SetattrTarget::Path(abs) => OpenOptions::new()
                     .write(true)
-                    .open(&abs)
-                    .and_then(|f| f.set_len(new_size))
+                    .open(abs)
+                    .and_then(|f| f.set_len(new_size)),
             };
             or_io!(res, reply);
         }
-        if (atime.is_some() || mtime.is_some())
-            && let Err(e) = utimensat(
-                None,
-                &abs,
-                &to_timespec(atime),
-                &to_timespec(mtime),
-                UtimensatFlags::NoFollowSymlink,
-            )
-        {
-            return reply.error(e as libc::c_int);
+        if atime.is_some() || mtime.is_some() {
+            let res = match &target {
+                SetattrTarget::Handle(file) => {
+                    futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
+                }
+                SetattrTarget::Path(abs) => utimensat(
+                    None,
+                    abs,
+                    &to_timespec(atime),
+                    &to_timespec(mtime),
+                    UtimensatFlags::NoFollowSymlink,
+                ),
+            };
+            if let Err(e) = res {
+                return reply.error(e as libc::c_int);
+            }
         }
-        let attr = or_err!(self.stat_ino_or_fh(ino, fh, Some(&abs)), reply);
-        reply.attr(&TTL, &attr);
+        let meta = match &target {
+            SetattrTarget::Handle(file) => or_io!(file.metadata(), reply),
+            SetattrTarget::Path(abs) => or_io!(fs::symlink_metadata(abs), reply),
+        };
+        reply.attr(&TTL, &metadata_to_attr(ino, &meta));
     }
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
@@ -436,14 +559,18 @@ impl Filesystem for EpochFuseFs {
     ) {
         let (rel, abs) = or_err!(self.resolve_child(parent, name), reply);
         let eff_mode = (mode & !umask) & 0o7777;
-        or_io!(
-            DirBuilder::new()
-                .mode(eff_mode)
-                .create(&abs)
-                .and_then(|()| fs::set_permissions(&abs, fs::Permissions::from_mode(eff_mode))),
-            reply
-        );
-        self.reply_entry_path(rel, &abs, reply);
+        or_io!(DirBuilder::new().mode(eff_mode).create(&abs), reply);
+        let mut meta = or_io!(fs::symlink_metadata(&abs), reply);
+        let actual = meta.mode() & 0o7777;
+        let desired = eff_mode | (actual & libc::S_ISGID);
+        if actual != desired {
+            or_io!(
+                fs::set_permissions(&abs, fs::Permissions::from_mode(desired)),
+                reply
+            );
+            meta = or_io!(fs::symlink_metadata(&abs), reply);
+        }
+        self.reply_entry_meta(rel, &meta, reply);
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -501,9 +628,9 @@ impl Filesystem for EpochFuseFs {
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         let (_, abs) = or_err!(self.resolve_abs(ino), reply);
-        let file = or_io!(build_open_options(flags, None, 0).open(&abs), reply);
+        let file = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
         let fh = self.alloc_fh();
-        self.handles.insert(fh, file);
+        self.handles.insert(fh, OpenHandle { ino, file });
         reply.opened(fh, 0);
     }
 
@@ -519,28 +646,35 @@ impl Filesystem for EpochFuseFs {
     ) {
         let (rel, abs) = or_err!(self.resolve_child(parent, name), reply);
         let eff_mode = (mode & !umask) & 0o7777;
-        let file = match build_open_options(flags, Some(eff_mode), libc::O_CREAT | libc::O_EXCL)
-            .open(&abs)
-        {
+        let create_flags = flags & !libc::O_TRUNC;
+        let (file, meta) = match open_with_raw_flags(
+            &abs,
+            create_flags,
+            Some(eff_mode),
+            libc::O_CREAT | libc::O_EXCL,
+        ) {
             Ok(f) => {
-                or_io!(
-                    f.set_permissions(fs::Permissions::from_mode(eff_mode)),
-                    reply
-                );
-                f
+                let mut meta = or_io!(f.metadata(), reply);
+                if (meta.mode() & 0o7777) != eff_mode {
+                    or_io!(
+                        f.set_permissions(fs::Permissions::from_mode(eff_mode)),
+                        reply
+                    );
+                    meta = or_io!(f.metadata(), reply);
+                }
+                (f, meta)
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && (flags & libc::O_EXCL) == 0 => {
-                or_io!(
-                    build_open_options(flags, Some(eff_mode), 0).open(&abs),
-                    reply
-                )
+                let f = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
+                let meta = or_io!(f.metadata(), reply);
+                (f, meta)
             }
             Err(e) => return reply.error(io_errno(&e)),
         };
-        let meta = or_io!(file.metadata(), reply);
         let ino = self.inodes.get_or_alloc(rel);
+        self.bump_nlookup(ino);
         let fh = self.alloc_fh();
-        self.handles.insert(fh, file);
+        self.handles.insert(fh, OpenHandle { ino, file });
         reply.created(&TTL, &metadata_to_attr(ino, &meta), 0, fh, 0);
     }
 
@@ -558,13 +692,16 @@ impl Filesystem for EpochFuseFs {
         if offset < 0 {
             return reply.error(libc::EINVAL);
         }
-        let Some(file) = self.handles.get(&fh) else {
+        let Some(handle) = self.handles.get(&fh) else {
             return reply.error(libc::EBADF);
         };
         let mut buf = vec![0u8; size as usize];
         let mut total = 0usize;
         while total < buf.len() {
-            match file.read_at(&mut buf[total..], offset as u64 + total as u64) {
+            match handle
+                .file
+                .read_at(&mut buf[total..], offset as u64 + total as u64)
+            {
                 Ok(0) => break,
                 Ok(n) => total += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -589,12 +726,15 @@ impl Filesystem for EpochFuseFs {
         if offset < 0 {
             return reply.error(libc::EINVAL);
         }
-        let Some(file) = self.handles.get(&fh) else {
+        let Some(handle) = self.handles.get(&fh) else {
             return reply.error(libc::EBADF);
         };
         let mut written = 0usize;
         while written < data.len() {
-            match file.write_at(&data[written..], offset as u64 + written as u64) {
+            match handle
+                .file
+                .write_at(&data[written..], offset as u64 + written as u64)
+            {
                 Ok(0) => return reply.error(libc::EIO),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -622,19 +762,21 @@ impl Filesystem for EpochFuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.handles.remove(&fh);
+        if let Some(handle) = self.handles.remove(&fh) {
+            self.maybe_evict_inode(handle.ino);
+        }
         reply.ok();
     }
 
     fn fsync(&mut self, _: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
-        let Some(file) = self.handles.get(&fh) else {
+        let Some(handle) = self.handles.get(&fh) else {
             return reply.error(libc::EBADF);
         };
         or_io!(
             if datasync {
-                file.sync_data()
+                handle.file.sync_data()
             } else {
-                file.sync_all()
+                handle.file.sync_all()
             },
             reply
         );
@@ -697,5 +839,90 @@ impl Filesystem for EpochFuseFs {
 
     fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
         reply.ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_errno_maps_expected_kinds() {
+        assert_eq!(
+            io_errno(&io::Error::from_raw_os_error(libc::ENOTEMPTY)),
+            libc::ENOTEMPTY
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::InvalidInput, "bad")),
+            libc::EINVAL
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::AlreadyExists, "dup")),
+            libc::EEXIST
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::NotFound, "miss")),
+            libc::ENOENT
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::PermissionDenied, "perm")),
+            libc::EACCES
+        );
+        assert_eq!(io_errno(&io::Error::other("other")), libc::EIO);
+    }
+
+    #[test]
+    fn readdir_does_not_insert_inodes_and_evict_respects_handles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        fs::write(dir.path().join("b.txt"), b"b").unwrap();
+
+        let mut fs_impl = EpochFuseFs::new(dir.path().to_path_buf());
+        let entries = fs_impl.read_dir_entries(FUSE_ROOT_ID).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(fs_impl.inodes.ino_to_rel.len(), 1);
+        assert_eq!(fs_impl.inodes.rel_to_ino.len(), 1);
+
+        let ino_a = fs_impl.inodes.get_or_alloc(PathBuf::from("a.txt"));
+        fs_impl.bump_nlookup(ino_a);
+        let fh_a = fs_impl.alloc_fh();
+        let file_a =
+            open_with_raw_flags(&dir.path().join("a.txt"), libc::O_RDONLY, None, 0).unwrap();
+        fs_impl.handles.insert(
+            fh_a,
+            OpenHandle {
+                ino: ino_a,
+                file: file_a,
+            },
+        );
+
+        // Decrement nlookup to 0 while open handle remains -> must stay until handle released.
+        fs_impl.nlookup.remove(&ino_a);
+        fs_impl.maybe_evict_inode(ino_a);
+        assert!(fs_impl.inodes.ino_to_rel.contains_key(&ino_a));
+
+        fs_impl.handles.remove(&fh_a);
+        fs_impl.maybe_evict_inode(ino_a);
+        assert!(!fs_impl.inodes.ino_to_rel.contains_key(&ino_a));
+        assert!(!fs_impl.inodes.rel_to_ino.contains_key(Path::new("a.txt")));
+    }
+
+    #[test]
+    fn getattr_falls_back_to_open_handle_when_unlinked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("gone.txt");
+        fs::write(&path, b"payload").unwrap();
+
+        let mut fs_impl = EpochFuseFs::new(dir.path().to_path_buf());
+        let ino = fs_impl.inodes.get_or_alloc(PathBuf::from("gone.txt"));
+        let fh = fs_impl.alloc_fh();
+        let file = open_with_raw_flags(&path, libc::O_RDONLY, None, 0).unwrap();
+        fs_impl.handles.insert(fh, OpenHandle { ino, file });
+
+        fs::remove_file(&path).unwrap();
+        fs_impl.inodes.remove_path(Path::new("gone.txt"));
+
+        let attr = fs_impl.stat_ino_or_fh(ino, None).unwrap();
+        assert_eq!(attr.size, 7);
     }
 }
