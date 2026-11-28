@@ -106,7 +106,7 @@ fn path_router_git_defaults_and_epochfsignore() {
     .unwrap();
 
     let router = PathRouter::load(dir.path()).unwrap();
-    assert!(router.rules().iter().any(|r| r == "target/**"));
+    assert!(router.rules().iter().any(|r| r == "**/target/**"));
     assert!(router.rules().iter().any(|r| r == "dist/"));
 
     assert_eq!(router.route(&RelPath::root()), PathRoute::Tracked);
@@ -137,14 +137,14 @@ fn path_router_git_defaults_and_epochfsignore() {
     assert_eq!(
         router.route(&RelPath::new("target/debug/deps/foo.d").unwrap()),
         PathRoute::Bypassed {
-            matched_rule: "target/**".into(),
+            matched_rule: "**/target/**".into(),
             group_prefix: RelPath::new("target").unwrap(),
         }
     );
     assert_eq!(
         router.route(&RelPath::new("target").unwrap()),
         PathRoute::Bypassed {
-            matched_rule: "target/**".into(),
+            matched_rule: "**/target/**".into(),
             group_prefix: RelPath::new("target").unwrap(),
         }
     );
@@ -752,7 +752,7 @@ fn live_read_only_history_and_stats_while_journal_holds_lock() {
         "main",
         "dup.txt",
         Some("final.txt"),
-        file_state(unique_bytes, 0o644),
+        FileState::default(),
         file_state(unique_bytes, 0o644),
     );
     ev3.actor_id = ActorId::new("agent:b");
@@ -838,4 +838,209 @@ fn live_read_only_history_and_stats_while_journal_holds_lock() {
     // Also ensure Connection::open_with_flags read-only didn't touch meta.db lock semantics.
     drop(ro);
     let _check_conn = Connection::open(state.join("meta.db")).unwrap();
+}
+
+#[test]
+fn path_router_root_and_nested_default_bypass_dirs() {
+    let dir = tempdir().unwrap();
+    let router = PathRouter::load(dir.path()).unwrap();
+
+    let cases = [
+        ("target", "**/target/**", "target"),
+        ("target/debug/app", "**/target/**", "target"),
+        ("crates/a/target", "**/target/**", "crates/a/target"),
+        (
+            "crates/a/target/debug/lib.rlib",
+            "**/target/**",
+            "crates/a/target",
+        ),
+        (
+            "node_modules/pkg/index.js",
+            "**/node_modules/**",
+            "node_modules",
+        ),
+        (
+            "apps/web/node_modules/x.js",
+            "**/node_modules/**",
+            "apps/web/node_modules",
+        ),
+        ("__pycache__/mod.pyc", "**/__pycache__/**", "__pycache__"),
+        (
+            "pkg/__pycache__/a.pyc",
+            "**/__pycache__/**",
+            "pkg/__pycache__",
+        ),
+        (
+            ".pytest_cache/README.md",
+            "**/.pytest_cache/**",
+            ".pytest_cache",
+        ),
+        (
+            "tests/.pytest_cache/v/cache",
+            "**/.pytest_cache/**",
+            "tests/.pytest_cache",
+        ),
+        ("src/main.o", "*.o", "src"),
+        ("a/b/c.d", "*.d", "a"),
+    ];
+
+    for (path, expected_rule, expected_prefix) in cases {
+        assert_eq!(
+            router.route(&RelPath::new(path).unwrap()),
+            PathRoute::Bypassed {
+                matched_rule: expected_rule.into(),
+                group_prefix: RelPath::new(expected_prefix).unwrap(),
+            },
+            "unexpected route for {path}"
+        );
+    }
+
+    for tracked in [
+        "crates/a/src/lib.rs",
+        "crates/a/target_other/lib.rs",
+        "pkg/src_pycache/a.py",
+        "apps/web/node_modules_bak/x.js",
+    ] {
+        assert_eq!(
+            router.route(&RelPath::new(tracked).unwrap()),
+            PathRoute::Tracked,
+            "expected Tracked for {tracked}"
+        );
+    }
+
+    // Verify baseline seeding also skips nested bypass directories while keeping sibling source files.
+    let lower = dir.path().join("lower");
+    let state = dir.path().join("state");
+    fs::create_dir_all(lower.join("crates/a/src")).unwrap();
+    fs::create_dir_all(lower.join("crates/a/target/debug")).unwrap();
+    fs::create_dir_all(lower.join("pkg/__pycache__")).unwrap();
+    fs::write(lower.join("crates/a/src/lib.rs"), b"pub fn a() {}\n").unwrap();
+    fs::write(lower.join("crates/a/target/debug/lib.rlib"), b"rlib").unwrap();
+    fs::write(lower.join("pkg/__pycache__/a.pyc"), b"pyc").unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let baseline = seed_workspace_baseline(&lower, &cas, &router, &BranchId::new("main")).unwrap();
+    let seeded_paths: Vec<&str> = baseline.iter().map(|e| e.rel_path.as_str()).collect();
+    assert_eq!(
+        seeded_paths,
+        vec![
+            "crates",
+            "crates/a",
+            "crates/a/src",
+            "crates/a/src/lib.rs",
+            "pkg",
+        ]
+    );
+}
+
+#[test]
+fn cas_logical_bytes_includes_mutated_and_deleted_baseline_files() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    let b_same = b"baseline-001"; // 12B
+    let b_diff = b"baseline-002"; // 12B
+    let b_del = b"baseline-del03"; // 14B
+    let b_victim = b"victim-file"; // 11B
+    let b_keep = b"keep-bytes"; // 10B
+
+    fs::write(lower.join("same.txt"), b_same).unwrap();
+    fs::write(lower.join("diff.txt"), b_diff).unwrap();
+    fs::write(lower.join("del.txt"), b_del).unwrap();
+    fs::write(lower.join("victim.txt"), b_victim).unwrap();
+    fs::write(lower.join("keep.txt"), b_keep).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let branch = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    assert_eq!(
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch)
+            .unwrap(),
+        5
+    );
+
+    // 1. Overwrite same.txt with identical bytes (deduped in CAS), then overwrite again with new bytes.
+    assert!(cas.put_bytes(b_same).unwrap().deduped);
+    let same_v2 = b"updated-same-v2"; // 15B
+    assert!(!cas.put_bytes(same_v2).unwrap().deduped);
+
+    // 2. Truncate diff.txt to new bytes.
+    let diff_v2 = b"new"; // 3B
+    assert!(!cas.put_bytes(diff_v2).unwrap().deduped);
+
+    // 3. Create mover.txt (5B) and rename over untouched baseline victim.txt.
+    let mover_bytes = b"mover"; // 5B
+    assert!(!cas.put_bytes(mover_bytes).unwrap().deduped);
+
+    let events = vec![
+        make_event(
+            OpKind::Write,
+            "main",
+            "same.txt",
+            None,
+            file_state(b_same, 0o644),
+            file_state(b_same, 0o644),
+        ),
+        make_event(
+            OpKind::Write,
+            "main",
+            "same.txt",
+            None,
+            file_state(b_same, 0o644),
+            file_state(same_v2, 0o644),
+        ),
+        make_event(
+            OpKind::Truncate,
+            "main",
+            "diff.txt",
+            None,
+            file_state(b_diff, 0o644),
+            file_state(diff_v2, 0o644),
+        ),
+        make_event(
+            OpKind::Unlink,
+            "main",
+            "del.txt",
+            None,
+            file_state(b_del, 0o644),
+            FileState::default(),
+        ),
+        make_event(
+            OpKind::Create,
+            "main",
+            "mover.txt",
+            None,
+            FileState::default(),
+            file_state(mover_bytes, 0o644),
+        ),
+        make_event(
+            OpKind::Rename,
+            "main",
+            "mover.txt",
+            Some("victim.txt"),
+            file_state(b_victim, 0o644),
+            file_state(mover_bytes, 0o644),
+        ),
+    ];
+    journal.commit(events).unwrap();
+
+    let stats = collect_workspace_stats(&state, &branch).unwrap();
+    // physical: 12 (b_same) + 12 (b_diff) + 14 (b_del) + 11 (b_victim) + 10 (b_keep) + 15 (same_v2) + 3 (diff_v2) + 5 (mover) = 82
+    assert_eq!(stats.cas_physical_bytes, 82);
+    // logical:
+    //   keep.txt (10, updated_seq=0)
+    //   + same.txt baseline (12) + Write1 (12) + Write2 (15) = 39
+    //   + diff.txt baseline (12) + Truncate (3) = 15
+    //   + del.txt baseline (14)
+    //   + mover.txt Create (5) + victim.txt overwritten baseline (11) = 16
+    //   total = 94
+    assert_eq!(stats.cas_logical_bytes, 94);
+    assert!(stats.cas_logical_bytes >= stats.cas_physical_bytes);
+    assert!(stats.cas_dedup_ratio > 0.0);
+    assert!((stats.cas_dedup_ratio - (1.0 - 82.0 / 94.0)).abs() < 1e-9);
 }
