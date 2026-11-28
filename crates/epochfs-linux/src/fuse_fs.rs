@@ -941,11 +941,9 @@ impl EpochFuseFs {
                             *pending_mtime = None;
 
                             // Refresh lower_file snapshot after promotion so subsequent fstat/read reflects promoted metadata.
-                            if let Ok(reopened) =
+                            *lower_file =
                                 open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
-                            {
-                                *lower_file = Some(reopened);
-                            }
+                                    .ok();
 
                             let after_state = FileState {
                                 exists: true,
@@ -1013,11 +1011,9 @@ impl EpochFuseFs {
                             .map_err(|e| io_errno(&e))?;
                             *pending_atime = None;
                             *pending_mtime = None;
-                            if let Ok(reopened) =
+                            *lower_file =
                                 open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
-                            {
-                                *lower_file = Some(reopened);
-                            }
+                                    .ok();
                             *dirty = false;
                             *is_new_file = false;
                             *create_count_pending = false;
@@ -1040,11 +1036,9 @@ impl EpochFuseFs {
                             .map_err(|e| io_errno(&e))?;
                             *pending_atime = None;
                             *pending_mtime = None;
-                            if let Ok(reopened) =
+                            *lower_file =
                                 open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
-                            {
-                                *lower_file = Some(reopened);
-                            }
+                                    .ok();
                             *dirty = false;
                             *is_new_file = false;
                             *create_count_pending = false;
@@ -1592,15 +1586,11 @@ fn capture_state_inner(
             } else {
                 match cas.put_file(abs) {
                     Ok(outcome) => (outcome.size, Some(outcome.hash)),
-                    Err(EpochError::Io(e))
-                        if e.kind() == io::ErrorKind::PermissionDenied && tree_lookup.is_some() =>
-                    {
-                        let (engine, branch_id, rel_path) =
-                            tree_lookup.expect("checked is_some above");
-                        (
-                            meta.len(),
-                            engine.lookup_tree_hash(branch_id, rel_path, meta.len()),
-                        )
+                    Err(EpochError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        let hash = tree_lookup.and_then(|(engine, branch_id, rel_path)| {
+                            engine.lookup_tree_hash(branch_id, rel_path, meta.len())
+                        });
+                        (meta.len(), hash)
                     }
                     Err(err) => return Err(epoch_error_to_io(err)),
                 }
@@ -2240,20 +2230,26 @@ impl Filesystem for EpochFuseFs {
                                 );
                                 let before_state =
                                     or_io!(capture_tracked_state(&abs, &rel_path, rt), reply);
-                                if let Some(new_size) = size {
+                                let (trunc_outcome, target_mode) = if let Some(new_size) = size {
                                     let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
-                                    or_io!(
-                                        rt.staging.atomic_truncate_file(
+                                    let outcome = or_io!(
+                                        rt.staging.atomic_truncate_with_cas(
                                             &abs,
                                             new_size,
                                             target_mode,
-                                            true
+                                            true,
+                                            &rt.cas,
+                                            before_state.content_hash.as_ref(),
                                         ),
                                         reply
                                     );
+                                    (Some(outcome), target_mode)
                                 } else if let Some(m) = mode {
                                     or_io!(set_non_symlink_permissions(&abs, m), reply);
-                                }
+                                    (None, m & 0o7777)
+                                } else {
+                                    (None, before_state.mode)
+                                };
                                 if (atime.is_some() || mtime.is_some())
                                     && let Err(e) = utimensat(
                                         None,
@@ -2265,8 +2261,17 @@ impl Filesystem for EpochFuseFs {
                                 {
                                     return reply.error(e as libc::c_int);
                                 }
-                                let after_state =
-                                    or_io!(capture_tracked_state(&abs, &rel_path, rt), reply);
+                                let after_state = if let Some(outcome) = trunc_outcome {
+                                    FileState {
+                                        exists: true,
+                                        kind: Some(FileKind::File),
+                                        size: outcome.size,
+                                        mode: target_mode,
+                                        content_hash: Some(outcome.hash),
+                                    }
+                                } else {
+                                    or_io!(capture_tracked_state(&abs, &rel_path, rt), reply)
+                                };
                                 (before_state, after_state, rt.branch_id.clone())
                             };
                             let op = if size.is_some() {
@@ -2341,37 +2346,44 @@ impl Filesystem for EpochFuseFs {
                                             libc::O_NOFOLLOW,
                                         )
                                         .ok();
-                                        if lower_file.is_some() {
-                                            if let Some(st) = staged.take() {
-                                                let _ = fs::remove_file(st.path());
-                                            }
-                                        } else {
-                                            if let Some(st) = staged.take() {
-                                                let _ = st.discard();
-                                            }
+                                        if let Some(st) = staged.take() {
+                                            let _ = st.discard();
+                                        }
+                                        if lower_file.is_none() {
                                             if let Some(ref new_after) = updated_after_state {
                                                 *staged = if new_after.size == 0 {
-                                                    Some(or_io!(
-                                                        rt.staging.create_empty(
-                                                            open_fh,
-                                                            *append_mode,
-                                                            *pending_mode
-                                                        ),
-                                                        reply
-                                                    ))
+                                                    match rt.staging.create_empty(
+                                                        open_fh,
+                                                        *append_mode,
+                                                        *pending_mode,
+                                                    ) {
+                                                        Ok(st) => Some(st),
+                                                        Err(err) => {
+                                                            eprintln!(
+                                                                "epochfs: failed to refresh empty staged handle {open_fh} after truncate: {err}"
+                                                            );
+                                                            None
+                                                        }
+                                                    }
                                                 } else if let Some(hash) = new_after.content_hash
                                                     && let Ok(cas_f) = rt.cas.open_object(&hash)
                                                 {
-                                                    let mut st = or_io!(
-                                                        rt.staging.materialize_from_file(
-                                                            open_fh,
-                                                            &cas_f,
-                                                            *append_mode
-                                                        ),
-                                                        reply
-                                                    );
-                                                    st.set_mode(*pending_mode);
-                                                    Some(st)
+                                                    match rt.staging.materialize_from_file(
+                                                        open_fh,
+                                                        &cas_f,
+                                                        *append_mode,
+                                                    ) {
+                                                        Ok(mut st) => {
+                                                            st.set_mode(*pending_mode);
+                                                            Some(st)
+                                                        }
+                                                        Err(err) => {
+                                                            eprintln!(
+                                                                "epochfs: failed to rematerialize staged handle {open_fh} after truncate: {err}"
+                                                            );
+                                                            None
+                                                        }
+                                                    }
                                                 } else {
                                                     None
                                                 };
@@ -2396,7 +2408,9 @@ impl Filesystem for EpochFuseFs {
                                             &to_timespec(mtime),
                                         )
                                     {
-                                        return reply.error(e as libc::c_int);
+                                        eprintln!(
+                                            "epochfs: failed to update timestamps on staged handle {open_fh}: {e}"
+                                        );
                                     }
                                 }
                             }
@@ -2753,8 +2767,11 @@ impl Filesystem for EpochFuseFs {
             let rt = self.intercept.as_ref().expect("intercept checked");
             match (&old_route, &new_route) {
                 (PathRoute::Tracked, PathRoute::Tracked) => {
-                    let mut moved_state =
-                        or_io!(capture_tracked_state(&new_abs, &new_rel_path, rt), reply);
+                    let mut moved_state = if exchange {
+                        or_io!(capture_state_from_path(&new_abs, Some(&rt.cas)), reply)
+                    } else {
+                        or_io!(capture_tracked_state(&new_abs, &new_rel_path, rt), reply)
+                    };
                     if moved_state.content_hash.is_none()
                         && moved_state.kind == old_before.kind
                         && moved_state.size == old_before.size

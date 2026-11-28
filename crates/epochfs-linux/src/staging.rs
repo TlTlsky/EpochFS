@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use epochfs_core::cas::{CasStore, PutOutcome};
 use epochfs_core::ensure_private_dir;
-use epochfs_core::model::{EpochError, Result};
+use epochfs_core::model::{ContentHash, EpochError, Result};
 use nix::sys::stat::futimens;
 use nix::sys::time::TimeSpec;
 
@@ -137,6 +137,41 @@ impl StagingManager {
         mode: u32,
         fsync: bool,
     ) -> io::Result<()> {
+        self.atomic_truncate_file_inner(target_path, new_len, mode, fsync, None, None)?;
+        Ok(())
+    }
+
+    /// Atomically truncates or extends `target_path` to `new_len` while persisting the resulting
+    /// payload in `cas`, falling back to `before_hash` when `target_path` is unreadable.
+    pub fn atomic_truncate_with_cas(
+        &self,
+        target_path: &Path,
+        new_len: u64,
+        mode: u32,
+        fsync: bool,
+        cas: &CasStore,
+        before_hash: Option<&ContentHash>,
+    ) -> io::Result<PutOutcome> {
+        let outcome = self.atomic_truncate_file_inner(
+            target_path,
+            new_len,
+            mode,
+            fsync,
+            Some(cas),
+            before_hash,
+        )?;
+        Ok(outcome.expect("CAS put outcome present when cas is Some"))
+    }
+
+    fn atomic_truncate_file_inner(
+        &self,
+        target_path: &Path,
+        new_len: u64,
+        mode: u32,
+        fsync: bool,
+        cas: Option<&CasStore>,
+        before_hash: Option<&ContentHash>,
+    ) -> io::Result<Option<PutOutcome>> {
         let parent = target_path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -150,16 +185,30 @@ impl StagingManager {
         let src_len = src_meta.len();
         let copy_len = src_len.min(new_len);
         let src = if copy_len > 0 {
-            Some(
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(target_path)?,
-            )
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(target_path)
+            {
+                Ok(file) => Some(file),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    if let (Some(cas_ref), Some(hash)) = (cas, before_hash) {
+                        Some(cas_ref.open_object(hash).map_err(epoch_error_to_io)?)
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
         let target_mode = mode & 0o7777;
+        let initial_mode = if cas.is_some() {
+            target_mode | 0o400
+        } else {
+            target_mode
+        };
         let seq = self.next_promote_seq();
         let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
         let mut tmp_guard = PromoteTmpGuard {
@@ -169,11 +218,11 @@ impl StagingManager {
         let mut tmp_file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(target_mode)
+            .mode(initial_mode)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)?;
-        if (tmp_file.metadata()?.mode() & 0o7777) != target_mode {
-            tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        if (tmp_file.metadata()?.mode() & 0o7777) != initial_mode {
+            tmp_file.set_permissions(fs::Permissions::from_mode(initial_mode))?;
         }
 
         let mut offset = 0u64;
@@ -198,6 +247,14 @@ impl StagingManager {
         if fsync {
             tmp_file.sync_all()?;
         }
+        let outcome = if let Some(cas_ref) = cas {
+            Some(cas_ref.put_file(&tmp_path).map_err(epoch_error_to_io)?)
+        } else {
+            None
+        };
+        if (tmp_file.metadata()?.mode() & 0o7777) != target_mode {
+            tmp_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
         drop(tmp_file);
         drop(src);
 
@@ -211,7 +268,7 @@ impl StagingManager {
                 .open(parent)?;
             dir_file.sync_all()?;
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -442,6 +499,13 @@ impl Drop for PromoteTmpGuard {
     }
 }
 
+fn epoch_error_to_io(err: EpochError) -> io::Error {
+    match err {
+        EpochError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
 fn remove_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -582,5 +646,48 @@ mod tests {
         staged.set_len(5).unwrap();
         assert_eq!(staged.len(), 5);
         assert_eq!(staged.read_at(0, 16).unwrap(), b"abc\0\0");
+    }
+
+    #[test]
+    fn atomic_truncate_with_cas_supports_unreadable_modes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+
+        let mgr = StagingManager::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+
+        let p200 = lower_dir.join("mode200.bin");
+        fs::write(&p200, b"0123456789").unwrap();
+        let seed_out = cas.put_file(&p200).unwrap();
+        fs::set_permissions(&p200, fs::Permissions::from_mode(0o200)).unwrap();
+
+        let shrink_out = mgr
+            .atomic_truncate_with_cas(&p200, 4, 0o200, true, &cas, Some(&seed_out.hash))
+            .unwrap();
+        assert_eq!(shrink_out.size, 4);
+        assert_eq!(shrink_out.hash, ContentHash::of(b"0123"));
+        assert_eq!(
+            fs::metadata(&p200).unwrap().permissions().mode() & 0o7777,
+            0o200
+        );
+        assert_eq!(cas.get(&shrink_out.hash).unwrap(), b"0123");
+        fs::set_permissions(&p200, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&p200).unwrap(), b"0123");
+
+        let p000 = lower_dir.join("mode000.bin");
+        fs::write(&p000, b"").unwrap();
+        fs::set_permissions(&p000, fs::Permissions::from_mode(0o000)).unwrap();
+        let ext_out = mgr
+            .atomic_truncate_with_cas(&p000, 5, 0o000, true, &cas, None)
+            .unwrap();
+        assert_eq!(ext_out.size, 5);
+        assert_eq!(ext_out.hash, ContentHash::of(b"\0\0\0\0\0"));
+        assert_eq!(
+            fs::metadata(&p000).unwrap().permissions().mode() & 0o7777,
+            0o000
+        );
+        assert_eq!(cas.get(&ext_out.hash).unwrap(), b"\0\0\0\0\0");
     }
 }
