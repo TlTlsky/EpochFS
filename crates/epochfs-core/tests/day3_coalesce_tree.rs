@@ -1044,3 +1044,83 @@ fn cas_logical_bytes_includes_mutated_and_deleted_baseline_files() {
     assert!(stats.cas_dedup_ratio > 0.0);
     assert!((stats.cas_dedup_ratio - (1.0 - 82.0 / 94.0)).abs() < 1e-9);
 }
+
+#[test]
+fn cas_logical_bytes_includes_chmodded_baseline_files() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("sub")).unwrap();
+
+    let b_only = b"chmod-baseline-bytes"; // 20B
+    let b_tw = b"chmod-then-write"; // 16B
+    let b_tw_v2 = b"updated-after-chmod!!"; // 21B
+
+    fs::write(lower.join("chmod_only.txt"), b_only).unwrap();
+    fs::write(lower.join("sub/chmod_then_write.txt"), b_tw).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let branch = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    assert_eq!(
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch)
+            .unwrap(),
+        3
+    );
+
+    assert!(!cas.put_bytes(b_tw_v2).unwrap().deduped);
+
+    let events = vec![
+        make_event(
+            OpKind::Chmod,
+            "main",
+            "chmod_only.txt",
+            None,
+            file_state(b_only, 0o644),
+            file_state(b_only, 0o755),
+        ),
+        make_event(
+            OpKind::Chmod,
+            "main",
+            "chmod_only.txt",
+            None,
+            file_state(b_only, 0o755),
+            file_state(b_only, 0o600),
+        ),
+        make_event(
+            OpKind::Chmod,
+            "main",
+            "sub",
+            None,
+            dir_state(0o755),
+            dir_state(0o700),
+        ),
+        make_event(
+            OpKind::Chmod,
+            "main",
+            "sub/chmod_then_write.txt",
+            None,
+            file_state(b_tw, 0o644),
+            file_state(b_tw, 0o755),
+        ),
+        make_event(
+            OpKind::Write,
+            "main",
+            "sub/chmod_then_write.txt",
+            None,
+            file_state(b_tw, 0o755),
+            file_state(b_tw_v2, 0o755),
+        ),
+    ];
+    journal.commit(events).unwrap();
+
+    let stats = collect_workspace_stats(&state, &branch).unwrap();
+    // physical: 20 (b_only) + 16 (b_tw) + 21 (b_tw_v2) = 57
+    assert_eq!(stats.cas_physical_bytes, 57);
+    // logical: 20 (chmod_only baseline counted once) + 16 (chmod_then_write baseline counted once) + 21 (Write) = 57
+    assert_eq!(stats.cas_logical_bytes, 57);
+    assert!(stats.cas_logical_bytes >= stats.cas_physical_bytes);
+}
