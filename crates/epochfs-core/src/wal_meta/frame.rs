@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -168,14 +169,23 @@ pub fn decode_event(bytes: &[u8]) -> Result<WorkspaceEvent> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// Opaque WAL writer position snapshot used to roll back uncommitted frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalPosition {
+    offset: u64,
+    next_seq: FrameSeq,
+}
+
 /// Append-only binary WAL writer with torn-tail recovery and corruption refusal on open.
 pub struct WalWriter {
     path: PathBuf,
     file: File,
+    write_offset: u64,
     next_seq: FrameSeq,
     next_tx_id: TxId,
     reserved_tx_ids: BTreeSet<TxId>,
-    open_txs: BTreeSet<TxId>,
+    open_txs: BTreeMap<TxId, FrameSeq>,
+    poisoned: AtomicBool,
 }
 
 impl WalWriter {
@@ -245,10 +255,12 @@ impl WalWriter {
             Self {
                 path,
                 file,
+                write_offset: report.valid_len,
                 next_seq,
                 next_tx_id,
                 reserved_tx_ids: BTreeSet::new(),
-                open_txs: BTreeSet::new(),
+                open_txs: BTreeMap::new(),
+                poisoned: AtomicBool::new(false),
             },
             report,
         ))
@@ -258,6 +270,44 @@ impl WalWriter {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns `true` if a `sync` or `rollback` failure poisoned this writer.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Snapshots the current write offset and next frame sequence for potential rollback.
+    #[must_use]
+    pub const fn position(&self) -> WalPosition {
+        WalPosition {
+            offset: self.write_offset,
+            next_seq: self.next_seq,
+        }
+    }
+
+    /// Truncates uncommitted WAL frames back to `pos`, fsyncs, seeks, and restores writer state.
+    pub fn rollback(&mut self, pos: WalPosition) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(poisoned_err());
+        }
+        if let Err(err) = self.rollback_inner(pos) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn rollback_inner(&mut self, pos: WalPosition) -> Result<()> {
+        self.file.set_len(pos.offset)?;
+        self.file.sync_all()?;
+        self.file.seek(SeekFrom::Start(pos.offset))?;
+        self.write_offset = pos.offset;
+        self.next_seq = pos.next_seq;
+        self.open_txs
+            .retain(|_, &mut prep_seq| prep_seq < pos.next_seq);
+        Ok(())
     }
 
     /// Allocates and returns the next monotonically increasing transaction id.
@@ -272,6 +322,9 @@ impl WalWriter {
 
     /// Appends a single WAL frame without calling `fsync`, returning its assigned [`FrameSeq`].
     pub fn append(&mut self, kind: FrameKind, tx_id: TxId, payload: &[u8]) -> Result<FrameSeq> {
+        if self.is_poisoned() {
+            return Err(poisoned_err());
+        }
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(EpochError::InvalidArgument(format!(
                 "WAL payload length {} exceeds maximum {MAX_PAYLOAD_LEN}",
@@ -281,7 +334,7 @@ impl WalWriter {
 
         match kind {
             FrameKind::Prepare => {
-                if self.open_txs.contains(&tx_id)
+                if self.open_txs.contains_key(&tx_id)
                     || (!self.reserved_tx_ids.contains(&tx_id) && tx_id < self.next_tx_id)
                 {
                     return Err(EpochError::InvalidArgument(format!(
@@ -290,7 +343,7 @@ impl WalWriter {
                 }
             }
             FrameKind::Payload | FrameKind::Commit | FrameKind::Abort => {
-                if !self.open_txs.contains(&tx_id) {
+                if !self.open_txs.contains_key(&tx_id) {
                     return Err(EpochError::InvalidArgument(format!(
                         "WAL cannot append {kind:?} for non-open tx_id {tx_id}"
                     )));
@@ -311,14 +364,15 @@ impl WalWriter {
         };
 
         let seq = self.next_seq;
-        self.file
-            .write_all(&encode_frame(kind, seq, tx_id, payload))?;
+        let encoded = encode_frame(kind, seq, tx_id, payload);
+        self.file.write_all(&encoded)?;
+        self.write_offset += encoded.len() as u64;
         self.next_seq = next_seq;
         self.next_tx_id = next_tx_id;
         match kind {
             FrameKind::Prepare => {
                 self.reserved_tx_ids.remove(&tx_id);
-                self.open_txs.insert(tx_id);
+                self.open_txs.insert(tx_id, seq);
             }
             FrameKind::Payload => {}
             FrameKind::Commit | FrameKind::Abort => {
@@ -330,12 +384,21 @@ impl WalWriter {
 
     /// Flushes OS buffers for this WAL file to durable storage (`fsync`).
     pub fn sync(&self) -> Result<()> {
-        self.file.sync_all()?;
+        if self.is_poisoned() {
+            return Err(poisoned_err());
+        }
+        if let Err(err) = self.file.sync_all() {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(err.into());
+        }
         Ok(())
     }
 
     /// Writes `Prepare`, one `Payload` frame per entry, `Commit`, and calls `fsync`.
     pub fn append_tx(&mut self, payloads: &[Vec<u8>]) -> Result<TxId> {
+        if self.is_poisoned() {
+            return Err(poisoned_err());
+        }
         for payload in payloads {
             if payload.len() > MAX_PAYLOAD_LEN {
                 return Err(EpochError::InvalidArgument(format!(
@@ -345,14 +408,27 @@ impl WalWriter {
             }
         }
         let tx_id = self.next_tx_id()?;
+        let pos = self.position();
+        if let Err(err) = self.append_tx_frames(tx_id, payloads) {
+            self.rollback(pos)?;
+            return Err(err);
+        }
+        self.sync()?;
+        Ok(tx_id)
+    }
+
+    fn append_tx_frames(&mut self, tx_id: TxId, payloads: &[Vec<u8>]) -> Result<()> {
         self.append(FrameKind::Prepare, tx_id, &[])?;
         for payload in payloads {
             self.append(FrameKind::Payload, tx_id, payload)?;
         }
         self.append(FrameKind::Commit, tx_id, &[])?;
-        self.sync()?;
-        Ok(tx_id)
+        Ok(())
     }
+}
+
+fn poisoned_err() -> EpochError {
+    EpochError::Storage("WAL writer poisoned; reopen the journal".into())
 }
 
 fn checked_next(max_seen: Option<u64>, label: &str) -> Result<u64> {

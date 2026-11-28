@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::{Duration, SystemTime};
 
+use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{
     ActorId, BranchId, ConflictStatus, ContentHash, EpochError, EventMeta, EvidenceSource,
     FileKind, FileState, InodeId, OpKind, RelPath, Seq, SessionId, ToolContext, TrustLevel, TxId,
     WorkspaceEvent,
 };
-use epochfs_core::wal_meta::{Journal, MetaDb, WalWriter, encode_event, scan};
+use epochfs_core::wal_meta::{Journal, MetaDb, WalWriter, decode_event, encode_event, scan};
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 fn make_event(
@@ -237,9 +240,10 @@ fn journal_commit_assigns_consecutive_seqs_and_continues_after_reopen() {
         RelPath::new("x.rs").unwrap(),
         Some(RelPath::new("y.rs").unwrap()),
     );
-    let (tx1, seqs1) = journal.commit(vec![e1, e2]).unwrap();
-    assert_eq!(tx1, 1);
-    assert_eq!(seqs1, vec![1, 2]);
+    let r1 = journal.commit(vec![e1, e2]).unwrap();
+    assert_eq!(r1.tx_id, 1);
+    assert_eq!(r1.seqs, vec![1, 2]);
+    assert!(r1.materialized);
     assert_eq!(journal.next_seq(), 3);
 
     let stored = journal.db().events_after(0, 10).unwrap();
@@ -253,9 +257,10 @@ fn journal_commit_assigns_consecutive_seqs_and_continues_after_reopen() {
     assert_eq!(journal2.next_seq(), 3);
 
     let e3 = make_event(0, 0, OpKind::Write, RelPath::new("y.rs").unwrap(), None);
-    let (tx2, seqs2) = journal2.commit(vec![e3]).unwrap();
-    assert_eq!(tx2, 2);
-    assert_eq!(seqs2, vec![3]);
+    let r2 = journal2.commit(vec![e3]).unwrap();
+    assert_eq!(r2.tx_id, 2);
+    assert_eq!(r2.seqs, vec![3]);
+    assert!(r2.materialized);
     assert_eq!(journal2.next_seq(), 4);
     assert_eq!(journal2.db().event_count().unwrap(), 3);
 }
@@ -320,4 +325,331 @@ fn ensure_private_dir_allows_symlinked_ancestor_but_rejects_symlink_target() {
         Journal::open(&link_state),
         Err(EpochError::Storage(_))
     ));
+}
+
+#[test]
+fn lock_injection_queues_pending_and_drains_in_order() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    journal
+        .db()
+        .conn()
+        .busy_timeout(Duration::from_millis(50))
+        .unwrap();
+
+    let r_a = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Create,
+            RelPath::new("a.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(r_a.materialized);
+    assert_eq!(r_a.seqs, vec![1]);
+    assert_eq!(journal.pending_txs(), 0);
+
+    // Hold SQLite writer lock via a second connection so materialization fails.
+    let locker = Connection::open(state_dir.join("meta.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let r_b = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Write,
+            RelPath::new("b.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(!r_b.materialized);
+    assert_eq!(r_b.seqs, vec![2]);
+    assert_eq!(journal.pending_txs(), 1);
+    assert_eq!(journal.next_seq(), 3);
+
+    // Explicit materialize_pending while locked must fail and preserve the queue.
+    assert!(journal.materialize_pending().is_err());
+    assert_eq!(journal.pending_txs(), 1);
+
+    // Release SQLite lock and commit c; b must drain before c.
+    locker.execute_batch("COMMIT;").unwrap();
+    drop(locker);
+
+    let r_c = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Write,
+            RelPath::new("c.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(r_c.materialized);
+    assert_eq!(r_c.seqs, vec![3]);
+    assert_eq!(journal.pending_txs(), 0);
+    assert_eq!(journal.next_seq(), 4);
+
+    let db_events = journal.db().events_after(0, 10).unwrap();
+    assert_eq!(db_events.len(), 3);
+    assert_eq!(
+        db_events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        db_events
+            .iter()
+            .map(|e| e.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.txt", "b.txt", "c.txt"]
+    );
+
+    // Every WAL committed event seq is unique and matches 1..=3.
+    let scan_report = scan(state_dir.join("wal/wal.log")).unwrap();
+    let mut wal_seqs = Vec::new();
+    for (_tx_id, payloads) in scan_report.committed_tx_payloads() {
+        for payload in payloads {
+            wal_seqs.push(decode_event(payload).unwrap().seq);
+        }
+    }
+    let unique_seqs: BTreeSet<Seq> = wal_seqs.iter().copied().collect();
+    assert_eq!(wal_seqs, vec![1, 2, 3]);
+    assert_eq!(unique_seqs.len(), wal_seqs.len());
+
+    drop(journal);
+    let (reopened, reopen_report) = Journal::open(&state_dir).unwrap();
+    assert_eq!(reopen_report.replayed_txs, 0);
+    assert_eq!(reopened.next_seq(), 4);
+    assert_eq!(reopened.db().event_count().unwrap(), 3);
+}
+
+#[test]
+fn crash_with_pending_tx_replays_on_reopen() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    journal
+        .db()
+        .conn()
+        .busy_timeout(Duration::from_millis(50))
+        .unwrap();
+
+    let r_a = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Create,
+            RelPath::new("a.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(r_a.materialized);
+
+    let locker = Connection::open(state_dir.join("meta.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let r_b = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Write,
+            RelPath::new("b.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(!r_b.materialized);
+    assert_eq!(journal.pending_txs(), 1);
+    assert_eq!(journal.db().event_count().unwrap(), 1);
+
+    // Simulate process drop while b is durable in WAL but unmaterialized in SQLite.
+    drop(journal);
+    locker.execute_batch("COMMIT;").unwrap();
+    drop(locker);
+
+    let (reopened, open_report) = Journal::open(&state_dir).unwrap();
+    assert_eq!(open_report.replayed_txs, 1);
+    assert_eq!(reopened.next_seq(), 3);
+    let events = reopened.db().events_after(0, 10).unwrap();
+    assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.txt", "b.txt"]
+    );
+}
+
+#[test]
+fn apply_committed_materializes_missing_tx_below_last_applied_tx() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal/wal.log");
+    let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+
+    let ev1 = make_event(
+        1,
+        1,
+        OpKind::Create,
+        RelPath::new("first.txt").unwrap(),
+        None,
+    );
+    let ev2 = make_event(
+        2,
+        2,
+        OpKind::Write,
+        RelPath::new("second.txt").unwrap(),
+        None,
+    );
+    let tx1 = writer.append_tx(&[encode_event(&ev1).unwrap()]).unwrap();
+    let tx2 = writer.append_tx(&[encode_event(&ev2).unwrap()]).unwrap();
+    assert_eq!((tx1, tx2), (1, 2));
+
+    let mut db = MetaDb::open(dir.path().join("meta.db")).unwrap();
+    // Insert higher tx_id first so last_applied_tx == 2 while tx 1 is absent.
+    db.insert_tx(tx2, std::slice::from_ref(&ev2)).unwrap();
+    assert_eq!(db.last_applied_tx().unwrap(), Some(2));
+    assert_eq!(db.event_count().unwrap(), 1);
+
+    let report = scan(&wal_path).unwrap();
+    assert_eq!(db.apply_committed(&report).unwrap(), 1);
+    assert_eq!(db.last_applied_tx().unwrap(), Some(2));
+    assert_eq!(db.events_after(0, 10).unwrap(), vec![ev1, ev2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn single_writer_lock_rejects_second_open_until_drop() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+
+    let (journal1, _) = Journal::open(&state_dir).unwrap();
+    let err = match Journal::open(&state_dir) {
+        Ok(_) => panic!("second Journal::open must fail with Conflict"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, EpochError::Conflict(_)), "got {err:?}");
+    assert!(
+        err.to_string()
+            .contains("workspace state dir is locked by another epochfs process")
+    );
+
+    drop(journal1);
+    let (_journal2, _) = Journal::open(&state_dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_is_read_only_and_reports_lock_pending_and_torn_tail() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+
+    // Missing state_dir returns clean zeroed status.
+    let empty = Journal::inspect(&state_dir).unwrap();
+    assert_eq!(empty.wal_frames, 0);
+    assert_eq!(empty.wal_valid_len, 0);
+    assert_eq!(empty.wal_file_len, 0);
+    assert_eq!(empty.tail, "clean");
+    assert_eq!(empty.committed_txs, 0);
+    assert_eq!(empty.unmaterialized_txs, 0);
+    assert_eq!(empty.event_count, 0);
+    assert_eq!(empty.max_seq, None);
+    assert_eq!(empty.schema_version, None);
+    assert!(!empty.locked);
+    assert!(!state_dir.exists());
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    journal
+        .db()
+        .conn()
+        .busy_timeout(Duration::from_millis(50))
+        .unwrap();
+    journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Create,
+            RelPath::new("a.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+
+    // Queue one unmaterialized durable tx to verify inspect counts it accurately.
+    let locker = Connection::open(state_dir.join("meta.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Write,
+            RelPath::new("b.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    locker.execute_batch("COMMIT;").unwrap();
+    drop(locker);
+
+    let wal_path = state_dir.join("wal/wal.log");
+    let db_path = state_dir.join("meta.db");
+    let wal_before = fs::read(&wal_path).unwrap();
+    let db_before = fs::read(&db_path).unwrap();
+    let wal_mtime_before: SystemTime = fs::metadata(&wal_path).unwrap().modified().unwrap();
+    let db_mtime_before: SystemTime = fs::metadata(&db_path).unwrap().modified().unwrap();
+
+    let status = Journal::inspect(&state_dir).unwrap();
+    assert!(status.locked);
+    assert_eq!(status.tail, "clean");
+    assert_eq!(status.wal_frames, 6);
+    assert_eq!(status.wal_valid_len, wal_before.len() as u64);
+    assert_eq!(status.wal_file_len, wal_before.len() as u64);
+    assert_eq!(status.committed_txs, 2);
+    assert_eq!(status.unmaterialized_txs, 1);
+    assert_eq!(status.event_count, 1);
+    assert_eq!(status.max_seq, Some(1));
+    assert_eq!(status.schema_version.as_deref(), Some("1"));
+    assert!(status.incomplete_txs.is_empty());
+    assert!(status.invalid_txs.is_empty());
+
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+    assert_eq!(fs::read(&db_path).unwrap(), db_before);
+    assert_eq!(
+        fs::metadata(&wal_path).unwrap().modified().unwrap(),
+        wal_mtime_before
+    );
+    assert_eq!(
+        fs::metadata(&db_path).unwrap().modified().unwrap(),
+        db_mtime_before
+    );
+
+    drop(journal);
+    let after_drop = Journal::inspect(&state_dir).unwrap();
+    assert!(!after_drop.locked);
+
+    // Append torn bytes to WAL and verify inspect reports torn@... without truncating.
+    let mut torn_wal = fs::read(&wal_path).unwrap();
+    let valid_len = torn_wal.len() as u64;
+    torn_wal.extend_from_slice(b"EPWL\x01\x01partial");
+    fs::write(&wal_path, &torn_wal).unwrap();
+    let torn_mtime = fs::metadata(&wal_path).unwrap().modified().unwrap();
+
+    let torn_status = Journal::inspect(&state_dir).unwrap();
+    assert_eq!(
+        torn_status.tail,
+        format!("torn@{valid_len}:TruncatedHeader")
+    );
+    assert_eq!(torn_status.wal_valid_len, valid_len);
+    assert_eq!(torn_status.wal_file_len, torn_wal.len() as u64);
+    assert_eq!(fs::read(&wal_path).unwrap(), torn_wal);
+    assert_eq!(
+        fs::metadata(&wal_path).unwrap().modified().unwrap(),
+        torn_mtime
+    );
+}
+
+#[test]
+fn crate_root_ensure_private_dir_works() {
+    let dir = tempdir().unwrap();
+    let nested = dir.path().join("a/b");
+    assert!(ensure_private_dir(&nested, 0o700).unwrap());
+    assert!(!ensure_private_dir(&nested, 0o700).unwrap());
 }

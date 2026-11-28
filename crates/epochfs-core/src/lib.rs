@@ -12,4 +12,5 @@ pub mod security_gc;
 pub mod version;
 pub mod wal_meta;
 
+pub use fsutil::ensure_private_dir;
 pub use platform::{AttributionProbe, BackingIo, LauncherRuntime, VfsSessionHost};
