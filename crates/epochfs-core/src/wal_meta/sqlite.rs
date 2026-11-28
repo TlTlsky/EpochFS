@@ -1,8 +1,12 @@
 //! Day 2 (§5.2, §5.3.1, §5.6.1): SQLite WAL metadata index (`meta.db`) and event serialization.
 
-use std::{fs, io::ErrorKind, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::ErrorKind,
+    path::Path,
+};
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::fsutil;
@@ -40,7 +44,8 @@ impl MetaDb {
     /// Opens or creates `meta.db`, enforces mode `0600`, configures WAL PRAGMAs, and initializes schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
             fsutil::ensure_private_dir(parent, DIR_MODE)?;
         }
         match fs::symlink_metadata(path) {
@@ -51,7 +56,9 @@ impl MetaDb {
                 )));
             }
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                precreate_private_db_file(path, parent)?;
+            }
             Err(e) => return Err(EpochError::Io(e)),
         }
 
@@ -149,20 +156,36 @@ impl MetaDb {
                 .map_err(storage_err)?;
             }
         }
+        let prev: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta_kv WHERE key = 'last_applied_tx'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        let new_last = match prev {
+            Some(raw) => {
+                let old = raw.parse::<TxId>().map_err(|e| {
+                    EpochError::Storage(format!("invalid last_applied_tx '{raw}': {e}"))
+                })?;
+                old.max(tx_id)
+            }
+            None => tx_id,
+        };
         tx.execute(
             "INSERT INTO meta_kv(key, value) VALUES ('last_applied_tx', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![tx_id.to_string()],
+            params![new_last.to_string()],
         )
         .map_err(storage_err)?;
         tx.commit().map_err(storage_err)
     }
 
-    /// Replays committed WAL transactions with `tx_id > last_applied_tx` in commit order (idempotent).
+    /// Replays committed WAL transactions missing from `events` in commit order (idempotent).
     pub fn apply_committed(&mut self, report: &ScanReport) -> Result<usize> {
-        let last_applied = self.last_applied_tx()?;
         let mut applied = 0usize;
         for (tx_id, payloads) in report.committed_tx_payloads() {
-            if last_applied.is_some_and(|prev| tx_id <= prev) {
+            if tx_exists_in_events(&self.conn, tx_id)? {
                 continue;
             }
             let events = payloads
@@ -179,6 +202,26 @@ impl MetaDb {
             applied += 1;
         }
         Ok(applied)
+    }
+
+    /// Reads `schema_version`, `event_count`, `max_seq`, and unmaterialized tx count read-only.
+    pub(crate) fn inspect_read_only(
+        path: &Path,
+        committed_txs: &[TxId],
+    ) -> Result<(Option<String>, u64, Option<Seq>, usize)> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(storage_err)?;
+        let db = Self { conn };
+        let schema_version = db.get_kv("schema_version")?;
+        let event_count = db.event_count()?;
+        let max_seq = db.max_seq()?;
+        let mut unmaterialized = 0usize;
+        for &tx_id in committed_txs {
+            if !tx_exists_in_events(&db.conn, tx_id)? {
+                unmaterialized += 1;
+            }
+        }
+        Ok((schema_version, event_count, max_seq, unmaterialized))
     }
 
     /// Queries up to `limit` events with `seq > after_seq`, ordered by `seq ASC`.
@@ -261,6 +304,47 @@ fn from_i64(val: i64, label: &str) -> Result<u64> {
 
 fn to_u32(val: i64) -> Result<u32> {
     u32::try_from(val).map_err(|_| EpochError::Storage(format!("pid/ppid out of range: {val}")))
+}
+
+fn precreate_private_db_file(path: &Path, parent: Option<&Path>) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(DB_FILE_MODE);
+    }
+    fsutil::open_nofollow(&mut opts);
+    match opts.open(path) {
+        Ok(file) => {
+            fsutil::set_file_mode(&file, DB_FILE_MODE)?;
+            fsutil::fsync_dir(parent.unwrap_or_else(|| Path::new(".")))?;
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(EpochError::Storage(format!(
+                    "meta.db path must be a regular non-symlink file: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(EpochError::Io(err)),
+    }
+}
+
+fn tx_exists_in_events(conn: &Connection, tx_id: TxId) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM events WHERE tx_id = ?1 LIMIT 1",
+            params![to_i64(tx_id, "tx_id")?],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    Ok(exists.is_some())
 }
 
 fn storage_err(err: rusqlite::Error) -> EpochError {
