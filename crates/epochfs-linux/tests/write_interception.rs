@@ -1119,6 +1119,80 @@ fn test13_path_truncate_with_open_dirty_handle_and_write_only_modes() {
     assert_eq!(fs::read(&p200_trunc).unwrap(), b"");
     assert_eq!(fs::read(lower.join("mode200_trunc0.txt")).unwrap(), b"");
 
+    // Scenario B1c: non-empty 0o200 shrink truncate(4) + O_WRONLY | O_APPEND "!" -> chmod 0o644 -> "0123!".
+    let p200_shrink = mnt.join("mode200_shrink.txt");
+    {
+        let mut f = raw_open(
+            &p200_shrink,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o200,
+        )
+        .unwrap();
+        f.write_all(b"0123456789").unwrap();
+    }
+    nix::unistd::truncate(&p200_shrink, 4).unwrap();
+    {
+        let mut f = raw_open(&p200_shrink, libc::O_WRONLY | libc::O_APPEND, 0).unwrap();
+        f.write_all(b"!").unwrap();
+    }
+    fs::set_permissions(&p200_shrink, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(&p200_shrink).unwrap(), b"0123!");
+    assert_eq!(
+        fs::read(lower.join("mode200_shrink.txt")).unwrap(),
+        b"0123!"
+    );
+
+    // Scenario B1d: empty 0o200 zero-extend truncate(5) + O_WRONLY | O_APPEND "x" -> chmod 0o644 -> b"\0\0\0\0\0x".
+    let p200_ext = mnt.join("mode200_extend.txt");
+    {
+        let _f = raw_open(
+            &p200_ext,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o200,
+        )
+        .unwrap();
+    }
+    nix::unistd::truncate(&p200_ext, 5).unwrap();
+    {
+        let mut f = raw_open(&p200_ext, libc::O_WRONLY | libc::O_APPEND, 0).unwrap();
+        f.write_all(b"x").unwrap();
+    }
+    fs::set_permissions(&p200_ext, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(&p200_ext).unwrap(), b"\0\0\0\0\0x");
+    assert_eq!(
+        fs::read(lower.join("mode200_extend.txt")).unwrap(),
+        b"\0\0\0\0\0x"
+    );
+
+    // Scenario B1e: O_RDWR readable file -> fchmod(fd, 0o200) -> write("fchmod-200") -> fsync(fd) -> fstat(fd).
+    let p_fchmod = mnt.join("fchmod200.txt");
+    {
+        let mut f = raw_open(
+            &p_fchmod,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )
+        .unwrap();
+        f.write_all(b"init").unwrap();
+    }
+    {
+        let mut f = raw_open(&p_fchmod, libc::O_RDWR, 0).unwrap();
+        f.set_permissions(fs::Permissions::from_mode(0o200))
+            .unwrap();
+        f.write_all(b"fchmod-200").unwrap();
+        f.sync_all().unwrap();
+        let meta = f.metadata().unwrap();
+        assert_eq!(meta.len(), 10);
+        assert_eq!(meta.mode() & 0o7777, 0o200);
+        assert_eq!(meta.nlink(), 1);
+    }
+    fs::set_permissions(&p_fchmod, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read(&p_fchmod).unwrap(), b"fchmod-200");
+    assert_eq!(
+        fs::read(lower.join("fchmod200.txt")).unwrap(),
+        b"fchmod-200"
+    );
+
     // Scenario B2: O_RDWR | O_CREAT 0o000 -> write -> same-handle read_at -> close -> chmod 0o600.
     let p000 = mnt.join("mode000.txt");
     {
@@ -1245,5 +1319,128 @@ fn test13_path_truncate_with_open_dirty_handle_and_write_only_modes() {
     assert_eq!(
         cas.get(&ContentHash::of(b"zero-mode")).unwrap(),
         b"zero-mode"
+    );
+
+    // Verify Scenario B1c history & CAS objects.
+    let mut p200_shrink_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("mode200_shrink.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    p200_shrink_events.sort_by_key(|e| e.seq);
+    assert_eq!(
+        p200_shrink_events.len(),
+        4,
+        "expected [Create, Truncate, Write, Chmod], got {p200_shrink_events:?}"
+    );
+    assert_eq!(p200_shrink_events[0].op, OpKind::Create);
+    assert_eq!(
+        p200_shrink_events[0].after_state.content_hash,
+        Some(ContentHash::of(b"0123456789"))
+    );
+    assert_eq!(p200_shrink_events[1].op, OpKind::Truncate);
+    assert_eq!(
+        p200_shrink_events[1].before_state,
+        p200_shrink_events[0].after_state
+    );
+    assert_eq!(p200_shrink_events[1].after_state.size, 4);
+    assert_eq!(p200_shrink_events[1].after_state.mode, 0o200);
+    assert_eq!(
+        p200_shrink_events[1].after_state.content_hash,
+        Some(ContentHash::of(b"0123"))
+    );
+    assert_eq!(p200_shrink_events[2].op, OpKind::Write);
+    assert_eq!(
+        p200_shrink_events[2].before_state,
+        p200_shrink_events[1].after_state
+    );
+    assert_eq!(
+        p200_shrink_events[2].after_state.content_hash,
+        Some(ContentHash::of(b"0123!"))
+    );
+    assert_eq!(p200_shrink_events[3].op, OpKind::Chmod);
+    assert_eq!(p200_shrink_events[3].after_state.mode, 0o644);
+    assert_eq!(cas.get(&ContentHash::of(b"0123")).unwrap(), b"0123");
+    assert_eq!(cas.get(&ContentHash::of(b"0123!")).unwrap(), b"0123!");
+
+    // Verify Scenario B1d history & CAS objects.
+    let mut p200_ext_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("mode200_extend.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    p200_ext_events.sort_by_key(|e| e.seq);
+    assert_eq!(
+        p200_ext_events.len(),
+        4,
+        "expected [Create, Truncate, Write, Chmod], got {p200_ext_events:?}"
+    );
+    assert_eq!(p200_ext_events[0].op, OpKind::Create);
+    assert_eq!(p200_ext_events[0].after_state.size, 0);
+    assert_eq!(p200_ext_events[1].op, OpKind::Truncate);
+    assert_eq!(
+        p200_ext_events[1].before_state,
+        p200_ext_events[0].after_state
+    );
+    assert_eq!(p200_ext_events[1].after_state.size, 5);
+    assert_eq!(p200_ext_events[1].after_state.mode, 0o200);
+    assert_eq!(
+        p200_ext_events[1].after_state.content_hash,
+        Some(ContentHash::of(b"\0\0\0\0\0"))
+    );
+    assert_eq!(p200_ext_events[2].op, OpKind::Write);
+    assert_eq!(
+        p200_ext_events[2].before_state,
+        p200_ext_events[1].after_state
+    );
+    assert_eq!(
+        p200_ext_events[2].after_state.content_hash,
+        Some(ContentHash::of(b"\0\0\0\0\0x"))
+    );
+    assert_eq!(p200_ext_events[3].op, OpKind::Chmod);
+    assert_eq!(p200_ext_events[3].after_state.mode, 0o644);
+    assert_eq!(
+        cas.get(&ContentHash::of(b"\0\0\0\0\0")).unwrap(),
+        b"\0\0\0\0\0"
+    );
+    assert_eq!(
+        cas.get(&ContentHash::of(b"\0\0\0\0\0x")).unwrap(),
+        b"\0\0\0\0\0x"
+    );
+
+    // Verify Scenario B1e history & CAS object.
+    let mut fchmod_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("fchmod200.txt").unwrap()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    fchmod_events.sort_by_key(|e| e.seq);
+    assert_eq!(
+        fchmod_events.len(),
+        4,
+        "expected [Create, Chmod(0o200), Write(fchmod-200), Chmod(0o644)], got {fchmod_events:?}"
+    );
+    assert_eq!(fchmod_events[0].op, OpKind::Create);
+    assert_eq!(fchmod_events[1].op, OpKind::Chmod);
+    assert_eq!(fchmod_events[1].after_state.mode, 0o200);
+    assert_eq!(fchmod_events[2].op, OpKind::Write);
+    assert_eq!(fchmod_events[2].before_state, fchmod_events[1].after_state);
+    assert_eq!(fchmod_events[2].after_state.size, 10);
+    assert_eq!(fchmod_events[2].after_state.mode, 0o200);
+    assert_eq!(
+        fchmod_events[2].after_state.content_hash,
+        Some(ContentHash::of(b"fchmod-200"))
+    );
+    assert_eq!(fchmod_events[3].op, OpKind::Chmod);
+    assert_eq!(fchmod_events[3].after_state.mode, 0o644);
+    assert_eq!(
+        cas.get(&ContentHash::of(b"fchmod-200")).unwrap(),
+        b"fchmod-200"
     );
 }
