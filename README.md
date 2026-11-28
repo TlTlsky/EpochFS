@@ -1,0 +1,24 @@
+# EpochFS
+
+A user-space, zero-intrusion, Git-coexisting versioned workspace and verifiable attribution filesystem for coding agents.
+
+## Environment Requirements
+
+- **Linux / WSL2 native `ext4` only**: Controlled workspaces and `$XDG_STATE_HOME/epochfs` must reside on native Linux `ext4`. Do **not** place them on `/mnt/<drive>` (`9p` / `drvfs`), which breaks POSIX lock semantics, timestamp fidelity, and performance.
+- **Toolchain**: Add Cargo to `PATH` before building or running:
+  ```bash
+  export PATH="$HOME/.cargo/bin:$PATH"
+  ```
+- **Preflight & Build**: Run `bash scripts/build.sh --check-only` to verify `ext4`, `/dev/fuse`, `fusermount3`, and toolchain prerequisites, or `bash scripts/build.sh` for a full release build (`libfuse3-dev` / `pkg-config` are not required because `fuser` uses its pure-Rust protocol stack).
+
+## Crate Layout
+
+- `crates/epochfs-core`: Platform-independent domain model, platform traits, CAS, WAL/SQLite metadata, write coalescing, versioning, concurrency policies, ReadSet/claims, GC/privacy, and Git bridge.
+- `crates/epochfs-linux`: Linux adapter using pure-Rust `fuser` (`/dev/fuse`), `fusermount3`, cgroup v2 / subreaper / `/proc` attribution.
+- `crates/epochfs-cli`: `epochfs` CLI binary and controlled session launcher (`epochfs run`).
+- `crates/epochfs-mcp`: Stdio JSON-RPC MCP server binary (`epochfs-mcp`) for coding agent integration.
+- `crates/epochfs-win` *(optional Day-11 work, not yet created)*: Planned Windows 11 WinFsp + Job Object adapter implementing the `epochfs-core` platform traits.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

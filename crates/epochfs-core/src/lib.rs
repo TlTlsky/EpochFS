@@ -1,0 +1,14 @@
+//! Platform-independent core engine for EpochFS.
+
+pub mod cas;
+pub mod coalesce;
+pub mod concurrency;
+pub mod git_bridge;
+pub mod model;
+pub mod platform;
+pub mod readset;
+pub mod security_gc;
+pub mod version;
+pub mod wal_meta;
+
+pub use platform::{AttributionProbe, BackingIo, LauncherRuntime, VfsSessionHost};

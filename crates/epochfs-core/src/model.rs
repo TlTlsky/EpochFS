@@ -1,0 +1,432 @@
+//! Core domain model: content hashes, identities, trust levels, events, relative paths, and errors.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
+
+/// Monotonic workspace event sequence number assigned under the engine write lock.
+pub type Seq = u64;
+
+/// Logical transaction / burst-coalescing batch identifier.
+pub type TxId = u64;
+
+/// Convenience result alias using [`EpochError`].
+pub type Result<T> = std::result::Result<T, EpochError>;
+
+/// Errors produced by `epochfs-core` and platform adapters.
+#[derive(Debug, Error)]
+pub enum EpochError {
+    #[error("invalid relative path '{path}': {reason}")]
+    InvalidPath { path: String, reason: &'static str },
+    #[error("invalid content hash '{0}'")]
+    InvalidHash(String),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("platform error: {0}")]
+    Platform(String),
+    #[error("conflict detected on '{0}'")]
+    Conflict(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+}
+
+const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+
+/// 32-byte BLAKE3 content digest serialized as a 64-character lowercase hex string.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContentHash([u8; 32]);
+
+impl ContentHash {
+    /// Computes the BLAKE3 digest of `data`.
+    #[must_use]
+    pub fn of(data: &[u8]) -> Self {
+        Self(*blake3::hash(data).as_bytes())
+    }
+
+    /// Wraps raw 32-byte digest bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the underlying 32-byte digest.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Formats the digest as 64 lowercase hexadecimal characters.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for b in self.0 {
+            out.push(HEX_CHARS[(b >> 4) as usize] as char);
+            out.push(HEX_CHARS[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+impl fmt::Display for ContentHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for ContentHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ContentHash({})", self.to_hex())
+    }
+}
+
+impl FromStr for ContentHash {
+    type Err = EpochError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s.len() != 64 {
+            return Err(EpochError::InvalidHash(s.to_string()));
+        }
+        let mut bytes = [0u8; 32];
+        let raw = s.as_bytes();
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            let hi =
+                decode_nibble(raw[i * 2]).ok_or_else(|| EpochError::InvalidHash(s.to_string()))?;
+            let lo = decode_nibble(raw[i * 2 + 1])
+                .ok_or_else(|| EpochError::InvalidHash(s.to_string()))?;
+            *slot = (hi << 4) | lo;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+const fn decode_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl Serialize for ContentHash {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentHash {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+macro_rules! string_newtype {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub struct $name(pub String);
+        impl $name {
+            #[must_use]
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+string_newtype!(
+    ActorId,
+    "Principal id, e.g. `user:local` or `agent:antigravity`."
+);
+string_newtype!(SessionId, "Session id, e.g. `agy-s1` or `human-main`.");
+string_newtype!(BranchId, "Workspace branch id, e.g. `main`.");
+
+/// Stable internal logical inode identifier preserved across renames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InodeId(pub u64);
+
+impl fmt::Display for InodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Process and executable context executing a workspace operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContext {
+    pub tool_name: String,
+    pub pid: u32,
+    pub ppid: u32,
+    pub exe_basename: String,
+}
+
+/// Objective attribution confidence tier (§5.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrustLevel {
+    /// Structural isolation: per-session mount view or cgroup v2 scope.
+    L3,
+    /// Process lineage (`subreaper` + `/proc` PPID chain) and token cross-check.
+    L2,
+    /// Short-lived PID cache fallback or untracked UID fallback.
+    L1,
+}
+
+/// Evidence backing the resolved attribution tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EvidenceSource {
+    MountView,
+    CgroupScope,
+    ProcLineage,
+    PidCache,
+    SessionToken,
+    UntrackedUid,
+    OpenHandle,
+}
+
+/// All 15 structured workspace operation kinds (§5.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpKind {
+    Create,
+    Write,
+    Truncate,
+    Unlink,
+    Rename,
+    Mkdir,
+    Rmdir,
+    Symlink,
+    Chmod,
+    Read,
+    Checkpoint,
+    Restore,
+    Fork,
+    GitTransition,
+    BypassWrite,
+}
+
+/// Filesystem object kind recorded in before/after state snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+/// File state before or after an observed workspace operation.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FileState {
+    pub exists: bool,
+    pub kind: Option<FileKind>,
+    pub size: u64,
+    pub mode: u32,
+    pub content_hash: Option<ContentHash>,
+}
+
+/// Write-write conflict status attached to an event.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConflictStatus {
+    #[default]
+    None,
+    WriteWriteConflict {
+        base: Option<ContentHash>,
+        prev: Option<ContentHash>,
+        curr: Option<ContentHash>,
+    },
+}
+
+/// Extended context metadata attached to a [`WorkspaceEvent`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EventMeta {
+    pub coalesced_count: u32,
+    pub conflict_status: ConflictStatus,
+    pub audit_reason: Option<String>,
+    pub git_head_before: Option<String>,
+    pub git_head_after: Option<String>,
+}
+
+/// Immutable structured workspace event (§5.2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEvent {
+    pub seq: Seq,
+    pub tx_id: TxId,
+    pub timestamp_ns: i64,
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub tool: ToolContext,
+    pub trust_level: TrustLevel,
+    pub evidence: EvidenceSource,
+    pub op: OpKind,
+    pub branch_id: BranchId,
+    pub rel_path: RelPath,
+    pub dst_path: Option<RelPath>,
+    pub inode_id: InodeId,
+    pub before_state: FileState,
+    pub after_state: FileState,
+    pub meta: EventMeta,
+}
+
+/// Normalized `/`-separated workspace-relative path (rejects empty, `/`-prefixed, `..`, NUL).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelPath(String);
+
+impl RelPath {
+    /// Validates and normalizes `raw` into a canonical workspace-relative path.
+    pub fn new(raw: &str) -> Result<Self> {
+        let err = |reason| EpochError::InvalidPath {
+            path: raw.to_string(),
+            reason,
+        };
+        if raw.contains('\0') {
+            return Err(err("contains NUL byte"));
+        }
+        if raw.starts_with('/') {
+            return Err(err("must be relative, not absolute"));
+        }
+        let mut parts = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => return Err(err("parent directory '..' is not allowed")),
+                other => parts.push(other),
+            }
+        }
+        if parts.is_empty() {
+            return Err(err("path must not be empty"));
+        }
+        Ok(Self(parts.join("/")))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RelPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for RelPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for RelPath {
+    type Err = EpochError;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
+}
+
+impl Serialize for RelPath {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RelPath {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::new(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hash_hex_roundtrip() {
+        let h = ContentHash::of(b"epochfs-v2");
+        let hex = h.to_string();
+        assert_eq!(hex.len(), 64);
+        assert_eq!(hex.parse::<ContentHash>().unwrap(), h);
+        assert!("abcd".parse::<ContentHash>().is_err());
+        assert!(format!("z{}", &hex[1..]).parse::<ContentHash>().is_err());
+    }
+
+    #[test]
+    fn rel_path_normalization_and_rejection() {
+        assert_eq!(
+            RelPath::new("src//./lib.rs/").unwrap().as_str(),
+            "src/lib.rs"
+        );
+        for bad in [
+            "",
+            "./.",
+            "/etc/passwd",
+            "../secret",
+            "src/../lib.rs",
+            "src/\0lib.rs",
+        ] {
+            assert!(RelPath::new(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_event_serde_json_roundtrip() {
+        let before = ContentHash::of(b"old");
+        let after = ContentHash::of(b"new");
+        let state = |h| FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: 3,
+            mode: 0o644,
+            content_hash: Some(h),
+        };
+        let ev = WorkspaceEvent {
+            seq: 42,
+            tx_id: 7,
+            timestamp_ns: 1_700_000_000_123_456_789,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s1"),
+            tool: ToolContext {
+                tool_name: "write_file".into(),
+                pid: 1234,
+                ppid: 1000,
+                exe_basename: "language_server".into(),
+            },
+            trust_level: TrustLevel::L3,
+            evidence: EvidenceSource::MountView,
+            op: OpKind::Write,
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("./src/lib.rs").unwrap(),
+            dst_path: Some(RelPath::new("src/lib_new.rs").unwrap()),
+            inode_id: InodeId(99),
+            before_state: state(before),
+            after_state: state(after),
+            meta: EventMeta {
+                coalesced_count: 3,
+                conflict_status: ConflictStatus::WriteWriteConflict {
+                    base: Some(before),
+                    prev: Some(before),
+                    curr: Some(after),
+                },
+                audit_reason: Some("burst flush".into()),
+                git_head_before: Some("deadbeef".into()),
+                git_head_after: None,
+            },
+        };
+        let decoded: WorkspaceEvent =
+            serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}

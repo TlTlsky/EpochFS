@@ -1,0 +1,11 @@
+[package]
+name = "epochfs-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochfs-core.workspace = true
+fuser.workspace = true
+nix.workspace = true
+libc.workspace = true
