@@ -126,3 +126,7 @@ epochfs mount --lower ~/ws_lower --mountpoint ~/ws --ready-file /tmp/epochfs.rea
 epochfs status --lower ~/ws_lower --json
 epochfs unmount --mountpoint ~/ws
 ```
+
+说明：
+- **状态目录互斥锁**：`epochfs mount` 在整个挂载生命周期内对 `<state_dir>/lock` 持有排他非阻塞 `flock`；同一工作区的第二次 `mount` 会在建立 FUSE 会话前立即返回冲突错误。
+- **只读状态查询**：`epochfs status` 仅执行只读检查（`Journal::inspect`），不获取状态目录锁，不截断或重放 WAL，也不创建或修改目录/文件权限，并输出 `locked`、`unmaterialized_txs`、`tail` 与 `wal_file_len` 等字段。

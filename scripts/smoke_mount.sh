@@ -48,6 +48,9 @@ cleanup() {
     if [[ -e "$MNT" ]] && is_mounted "$MNT"; then
         fusermount3 -uz "$MNT" 2>/dev/null || true
     fi
+    if [[ -e "$WORKDIR/mnt2" ]] && is_mounted "$WORKDIR/mnt2"; then
+        fusermount3 -uz "$WORKDIR/mnt2" 2>/dev/null || true
+    fi
     if [[ -n "$MOUNT_PID" ]]; then
         wait "$MOUNT_PID" 2>/dev/null || true
     fi
@@ -89,7 +92,7 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     git -C "$MNT" fsck --full --strict
 
-echo "=== 4. epochfs status --json ==="
+echo "=== 4. epochfs status --json (locked=true) & second mount refusal ==="
 STATUS_JSON="$("$BIN" status --lower "$LOWER" --json)"
 printf "%s\n" "$STATUS_JSON"
 python3 - "$STATUS_JSON" "$MNT" <<'PYEOF'
@@ -98,7 +101,26 @@ data = json.loads(sys.argv[1])
 mnt = sys.argv[2]
 assert mnt in data["mounts"], f"mount {mnt} missing from {data['mounts']}"
 assert data["schema_version"] == "1"
+assert data["locked"] is True, f"expected locked=True while mounted, got {data['locked']}"
+assert data["unmaterialized_txs"] == 0, f"unexpected unmaterialized_txs: {data['unmaterialized_txs']}"
+assert data["tail"] == "clean", f"unexpected tail: {data['tail']}"
 PYEOF
+
+MNT2="$WORKDIR/mnt2"
+mkdir -p "$MNT2"
+set +e
+timeout 5 "$BIN" mount --lower "$LOWER" --mountpoint "$MNT2" >"$WORKDIR/second_mount.out" 2>&1
+SECOND_RC=$?
+set -e
+if [[ "$SECOND_RC" -eq 0 ]]; then
+    echo "error: second mount unexpectedly succeeded" >&2
+    exit 1
+fi
+if is_mounted "$MNT2"; then
+    echo "error: second mount left $MNT2 mounted" >&2
+    exit 1
+fi
+echo "second mount refused (exit=$SECOND_RC): $(cat "$WORKDIR/second_mount.out")"
 
 echo "=== 5. epochfs unmount ==="
 "$BIN" unmount --mountpoint "$MNT"
@@ -120,6 +142,23 @@ wait "$MOUNT_PID"
 MOUNT_PID=""
 if is_mounted "$MNT"; then
     echo "error: $MNT still present in /proc/mounts after SIGTERM" >&2
+    exit 1
+fi
+
+echo "=== 7. --name discovery & state-dir placement guard ==="
+NAMED_LOWER="$WORKDIR/named_lower"
+mkdir -p "$NAMED_LOWER"
+"$BIN" init --lower "$NAMED_LOWER" --name smoke-named-ws
+NAMED_JSON="$("$BIN" status --lower "$NAMED_LOWER" --json)"
+python3 - "$NAMED_JSON" <<'PYEOF'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["ws_id"] == "smoke-named-ws", data
+assert data["locked"] is False, data
+PYEOF
+
+if "$BIN" init --lower "$LOWER" --state-dir "$LOWER/.bad_state" >"$WORKDIR/bad_init.out" 2>&1; then
+    echo "error: init --state-dir inside lower unexpectedly succeeded" >&2
     exit 1
 fi
 

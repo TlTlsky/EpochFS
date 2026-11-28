@@ -1,15 +1,16 @@
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use epochfs_core::cas::{CasConfig, CasStore};
+use epochfs_core::ensure_private_dir;
 use epochfs_core::model::ContentHash;
-use epochfs_core::wal_meta::{Journal, JournalOpenReport};
-use epochfs_linux::mount::validate_lower_dir;
+use epochfs_core::wal_meta::{Journal, JournalStatus};
+use epochfs_linux::mount::{validate_lower_dir, validate_state_dir_placement};
 use serde_json::{Value, json};
 
 pub fn default_ws_id(canon_lower: &Path) -> String {
@@ -17,7 +18,7 @@ pub fn default_ws_id(canon_lower: &Path) -> String {
     hash.to_hex()[..16].to_string()
 }
 
-pub fn default_state_dir(ws_id: &str) -> Result<PathBuf> {
+fn state_base_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(v) => PathBuf::from(v),
         None => {
@@ -25,7 +26,66 @@ pub fn default_state_dir(ws_id: &str) -> Result<PathBuf> {
             PathBuf::from(home).join(".local/state")
         }
     };
-    Ok(base.join("epochfs/workspaces").join(ws_id))
+    Ok(base)
+}
+
+pub fn default_state_dir(ws_id: &str) -> Result<PathBuf> {
+    Ok(state_base_dir()?.join("epochfs/workspaces").join(ws_id))
+}
+
+pub fn discover_state_dir(canon_lower: &Path) -> Result<PathBuf> {
+    let default_dir = default_state_dir(&default_ws_id(canon_lower))?;
+    if default_dir.join("workspace.json").is_file() {
+        return Ok(default_dir);
+    }
+    let workspaces_root = state_base_dir()?.join("epochfs/workspaces");
+    discover_state_dir_in(&workspaces_root, canon_lower)
+}
+
+fn discover_state_dir_in(workspaces_root: &Path, canon_lower: &Path) -> Result<PathBuf> {
+    let mut matches = Vec::new();
+    if workspaces_root.is_dir() {
+        for entry in fs::read_dir(workspaces_root)? {
+            let entry = entry?;
+            let candidate = entry.path();
+            let meta_path = candidate.join("workspace.json");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(stored) = meta.get("lower_dir").and_then(Value::as_str) else {
+                continue;
+            };
+            let stored_path = Path::new(stored);
+            if stored_path == canon_lower
+                || fs::canonicalize(stored_path).is_ok_and(|p| p == canon_lower)
+            {
+                matches.push(candidate);
+            }
+        }
+    }
+    matches.sort();
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        0 => bail!(
+            "no workspace found for '{}'; run `epochfs init --lower {}` or pass --state-dir",
+            canon_lower.display(),
+            canon_lower.display()
+        ),
+        _ => {
+            let dirs: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
+            bail!(
+                "multiple workspaces found for '{}': {}; specify --state-dir",
+                canon_lower.display(),
+                dirs.join(", ")
+            )
+        }
+    }
 }
 
 pub fn validate_ws_name(name: &str) -> Result<()> {
@@ -63,18 +123,6 @@ pub fn verify_workspace_lower(meta: &Value, canon_lower: &Path) -> Result<String
         .and_then(Value::as_str)
         .map(str::to_string)
         .context("workspace.json missing ws_id")
-}
-
-fn ensure_dir_0700(path: &Path) -> Result<()> {
-    if let Ok(m) = fs::symlink_metadata(path) {
-        if m.file_type().is_symlink() || !m.is_dir() {
-            bail!("expected non-symlink directory: {}", path.display());
-        }
-    } else {
-        DirBuilder::new().mode(0o700).create(path)?;
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
 }
 
 fn write_workspace_json(state_dir: &Path, ws_id: &str, canon_lower: &Path) -> Result<()> {
@@ -115,6 +163,7 @@ pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>
         Some(dir) => dir,
         None => default_state_dir(&ws_id)?,
     };
+    let state_dir = validate_state_dir_placement(&state_dir, &canon_lower, None)?;
 
     let meta_path = state_dir.join("workspace.json");
     let existing = if meta_path.exists() {
@@ -127,8 +176,8 @@ pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>
 
     let (_journal, report) = Journal::open(&state_dir)?;
     let _cas = CasStore::open(&state_dir, CasConfig::default())?;
-    ensure_dir_0700(&state_dir.join("forks"))?;
-    ensure_dir_0700(&state_dir.join("lost+found"))?;
+    ensure_private_dir(&state_dir.join("forks"), 0o700)?;
+    ensure_private_dir(&state_dir.join("lost+found"), 0o700)?;
 
     let final_ws_id = match existing {
         Some(id) => id,
@@ -174,7 +223,7 @@ pub fn run_status(
         (Some(l), None) => {
             let canon = fs::canonicalize(&l)
                 .with_context(|| format!("invalid lower dir '{}'", l.display()))?;
-            default_state_dir(&default_ws_id(&canon))?
+            discover_state_dir(&canon)?
         }
         (None, Some(s)) => s,
         _ => bail!("specify exactly one of --lower or --state-dir"),
@@ -191,10 +240,7 @@ pub fn run_status(
         .context("workspace.json missing lower_dir")?
         .to_string();
 
-    let (journal, report): (Journal, JournalOpenReport) = Journal::open(&state_dir)?;
-    let event_count = journal.db().event_count()?;
-    let max_seq = journal.db().max_seq()?;
-    let schema_version = journal.db().schema_version()?;
+    let status: JournalStatus = Journal::inspect(&state_dir)?;
     let mounts = find_mounts_for_ws(&ws_id)?;
 
     if json_out {
@@ -202,27 +248,37 @@ pub fn run_status(
             "ws_id": ws_id,
             "lower_dir": lower_dir,
             "state_dir": state_dir.to_string_lossy(),
-            "wal_frames": report.wal_frames,
-            "wal_valid_len": report.wal_valid_len,
-            "torn_tail_repaired": report.torn_tail_repaired,
-            "incomplete_txs": report.incomplete_txs,
-            "invalid_txs": report.invalid_txs,
-            "event_count": event_count,
-            "max_seq": max_seq,
-            "schema_version": schema_version,
+            "wal_frames": status.wal_frames,
+            "wal_valid_len": status.wal_valid_len,
+            "wal_file_len": status.wal_file_len,
+            "tail": status.tail,
+            "committed_txs": status.committed_txs,
+            "incomplete_txs": status.incomplete_txs,
+            "invalid_txs": status.invalid_txs,
+            "unmaterialized_txs": status.unmaterialized_txs,
+            "event_count": status.event_count,
+            "max_seq": status.max_seq,
+            "schema_version": status.schema_version,
+            "locked": status.locked,
             "mounts": mounts,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ws_id: {ws_id}\nlower: {lower_dir}\nstate_dir: {}\nschema_version: {schema_version}\nwal_frames: {} (valid_len={}, torn={}, incomplete={}, invalid={})\nevents: {event_count} (max_seq={:?})\nmounts: {}",
+            "ws_id: {ws_id}\nlower: {lower_dir}\nstate_dir: {}\nlocked: {}\nschema_version: {}\nwal_frames: {} (valid_len={}, file_len={}, tail={})\ntxs: committed={}, unmaterialized={}, incomplete={}, invalid={}\nevents: {} (max_seq={:?})\nmounts: {}",
             state_dir.display(),
-            report.wal_frames,
-            report.wal_valid_len,
-            report.torn_tail_repaired,
-            report.incomplete_txs.len(),
-            report.invalid_txs.len(),
-            max_seq,
+            status.locked,
+            status.schema_version.as_deref().unwrap_or("(none)"),
+            status.wal_frames,
+            status.wal_valid_len,
+            status.wal_file_len,
+            status.tail,
+            status.committed_txs,
+            status.unmaterialized_txs,
+            status.incomplete_txs.len(),
+            status.invalid_txs.len(),
+            status.event_count,
+            status.max_seq,
             if mounts.is_empty() {
                 "(none)".to_string()
             } else {
@@ -231,4 +287,58 @@ pub fn run_status(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("epochfs_cli_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_meta(ws_dir: &Path, ws_id: &str, lower: &Path) {
+        fs::create_dir_all(ws_dir).unwrap();
+        write_workspace_json(ws_dir, ws_id, lower).unwrap();
+    }
+
+    #[test]
+    fn discover_state_dir_in_handles_zero_one_and_many() {
+        let dir = TestDir::new("discover");
+        let ws_root = dir.0.join("workspaces");
+        let lower = dir.0.join("lower");
+        fs::create_dir_all(&ws_root).unwrap();
+        fs::create_dir_all(&lower).unwrap();
+        let canon_lower = fs::canonicalize(&lower).unwrap();
+
+        let err_none = discover_state_dir_in(&ws_root, &canon_lower).unwrap_err();
+        assert!(err_none.to_string().contains("epochfs init"));
+
+        let first = ws_root.join("named-a");
+        write_meta(&first, "named-a", &canon_lower);
+        assert_eq!(
+            discover_state_dir_in(&ws_root, &canon_lower).unwrap(),
+            first
+        );
+
+        let second = ws_root.join("named-b");
+        write_meta(&second, "named-b", &canon_lower);
+        let err_many = discover_state_dir_in(&ws_root, &canon_lower).unwrap_err();
+        let msg = err_many.to_string();
+        assert!(msg.contains("named-a") && msg.contains("named-b"));
+    }
 }
