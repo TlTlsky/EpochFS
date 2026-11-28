@@ -59,10 +59,7 @@
 
 > 全部工作区 Rust 依赖均为宽松开源许可证（`MIT`、`Apache-2.0`、`CC0-1.0`、`Apache-2.0 WITH LLVM-exception`）与 Public Domain（内置 SQLite），无 GPL 传染冲突；外部工具 `fusermount3`（`GPL-2.0`）仅作为独立系统子进程调用，未进行静态或动态链接。
 >
-> **Day 1 依赖清理说明**：`crates/epochfs-mcp/Cargo.toml` 暂移除未使用的 `epochfs-core` 依赖（将于 Day 9 实现 MCP 集成时重新接入）；在启用 `unused_dependencies` lint 时，工作区目前预期保留 4 条告警，待 Day 2 接线后消除：
-> - `epochfs-core`：`rusqlite`（Day 2 SQLite 索引层接入）
-> - `epochfs-cli`：`anyhow`、`epochfs-linux`（Day 2 CLI 挂载/子命令接入）
-> - `epochfs-linux`：`epochfs-core`（Day 2 VFS 适配器接入）
+> **Day 2 依赖清理说明**：已完成 `epochfs-core`（`rusqlite`）、`epochfs-linux`（`epochfs-core`）、`epochfs-cli`（`anyhow`、`epochfs-linux`）接线，并暂时移除 `crates/epochfs-mcp/Cargo.toml` 中尚未使用的 `serde` / `serde_json`（将于 Day 9 实现 MCP 时重新接入）。工作区 `unused_dependencies` 告警已清零（expected 0 after Day 2）。
 
 ---
 
@@ -119,3 +116,13 @@ bash scripts/build.sh --check-only --path /mnt/c
 `--check-only` 语义说明：
 - **状态目录无副作用**：不会创建或 `chmod` `${XDG_STATE_HOME:-$HOME/.local/state}/epochfs`。若目录已存在且权限为 `0700` 则为 `PASS`，权限非 `0700` 则为 `WARN`（提示构建模式会自动设为 `0700`）；若目录不存在，则检查最近已存在祖先目录是否为 `ext4` 上的可写目录，满足即 `PASS`（`creatable; not created in --check-only`），否则 `FAIL`。
 - **Manifest 按需写入**：仅在显式传入 `--manifest <file>` 时写入 JSON manifest；未传时仅打印 `manifest not written (--check-only; pass --manifest to write)`。非 `--check-only` 的完整构建模式保持自动创建 `0700` 状态目录并写入 `target/env_manifest.json`。
+
+### 6.3 Day 2 mount usage（无特权初始化、挂载、状态查询与卸载）
+
+```bash
+mkdir -p ~/ws_lower ~/ws
+epochfs init --lower ~/ws_lower
+epochfs mount --lower ~/ws_lower --mountpoint ~/ws --ready-file /tmp/epochfs.ready &
+epochfs status --lower ~/ws_lower --json
+epochfs unmount --mountpoint ~/ws
+```

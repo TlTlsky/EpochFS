@@ -213,7 +213,9 @@ for ep in "${EXTRA_PATHS[@]}"; do
 done
 
 # 4. State dir creatable with mode 0700 (read-only in --check-only)
-if [[ "$STATE_DIR_PATH_OK" -eq 1 ]]; then
+if [[ -L "$DEFAULT_STATE_DIR" ]]; then
+    record_check "FAIL" "state_dir_0700" "symlink" "symlinked state dir is not allowed: $DEFAULT_STATE_DIR"
+elif [[ "$STATE_DIR_PATH_OK" -eq 1 ]]; then
     if [[ "$CHECK_ONLY" -eq 1 ]]; then
         if [[ -d "$DEFAULT_STATE_DIR" ]]; then
             state_mode="$(stat -c %a "$DEFAULT_STATE_DIR" 2>/dev/null || echo "unknown")"

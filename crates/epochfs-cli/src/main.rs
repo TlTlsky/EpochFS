@@ -1,8 +1,11 @@
 //! `epochfs` CLI entrypoint.
 
+mod cmd_mount;
+mod cmd_workspace;
 mod launcher;
 mod output;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -21,17 +24,47 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Initialize a controlled EpochFS workspace (Day 2)
-    Init,
+    Init {
+        #[arg(long)]
+        lower: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Mount a controlled workspace view via /dev/fuse (Day 2)
-    Mount,
+    Mount {
+        #[arg(long)]
+        lower: PathBuf,
+        #[arg(long)]
+        mountpoint: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+    },
     /// Unmount a controlled workspace view (Day 2)
-    Unmount,
+    Unmount {
+        #[arg(long)]
+        mountpoint: PathBuf,
+    },
     /// Manage per-session isolated mount views (Day 4)
     View,
     /// Launch a controlled session with cgroup/subreaper attribution (Day 4)
     Run,
     /// Show workspace status, mounts, and attribution boundaries (Day 2)
-    Status,
+    Status {
+        #[arg(
+            long,
+            conflicts_with = "state_dir",
+            required_unless_present = "state_dir"
+        )]
+        lower: Option<PathBuf>,
+        #[arg(long, conflicts_with = "lower", required_unless_present = "lower")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Query workspace event history (Day 3)
     History,
     /// Show workspace attribution and storage statistics (Day 3)
@@ -58,14 +91,16 @@ enum Command {
     Fsck,
     /// Garbage-collect unreferenced CAS objects (Day 9)
     Gc,
-    /// Purge old branches or expired retention history (Day 9)
+    /// Physically purge a sensitive path from all history (Day 9)
     Purge,
 }
 
 impl Command {
     const fn planned_day(&self) -> u8 {
         match self {
-            Self::Init | Self::Mount | Self::Unmount | Self::Status => 2,
+            Self::Init { .. } | Self::Mount { .. } | Self::Unmount { .. } | Self::Status { .. } => {
+                2
+            }
             Self::History | Self::Stats => 3,
             Self::View | Self::Run => 4,
             Self::Diff | Self::Checkpoint | Self::Restore | Self::Rollback | Self::Fork => 5,
@@ -79,6 +114,32 @@ impl Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    eprintln!("not implemented yet (Day {})", cli.command.planned_day());
-    ExitCode::from(2)
+    let res = match cli.command {
+        Command::Init {
+            lower,
+            state_dir,
+            name,
+        } => cmd_workspace::run_init(lower, state_dir, name),
+        Command::Mount {
+            lower,
+            mountpoint,
+            state_dir,
+            ready_file,
+        } => cmd_mount::run_mount(lower, mountpoint, state_dir, ready_file),
+        Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
+        Command::Status {
+            lower,
+            state_dir,
+            json,
+        } => cmd_workspace::run_status(lower, state_dir, json),
+        other => {
+            eprintln!("not implemented yet (Day {})", other.planned_day());
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = res {
+        eprintln!("error: {err:#}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
