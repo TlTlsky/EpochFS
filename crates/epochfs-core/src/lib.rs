@@ -3,6 +3,7 @@
 pub mod cas;
 pub mod coalesce;
 pub mod concurrency;
+mod fsutil;
 pub mod git_bridge;
 pub mod model;
 pub mod platform;
