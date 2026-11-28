@@ -1,4 +1,4 @@
-//! Day 1 (§7.1): BLAKE3 content-addressed object store (`tmp -> fsync -> rename`) and deduplication.
+//! Day 1 (§7.1): BLAKE3 content-addressed object store (`tmp -> fsync -> link`) and deduplication.
 //!
 //! Layout inside `<state_dir>`:
 //! - `cas/` (`0700`): sharded immutable object store
@@ -8,7 +8,7 @@
 //! Files larger than [`CasConfig::large_file_threshold`] (default 64 MiB) are hashed only so
 //! callers can record metadata-only markers (§5.3.1, §5.9) without copying their payload bytes.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fsutil;
 use crate::model::{ContentHash, EpochError, Result};
 
 /// Default threshold above which files are metadata-hashed only and not copied into CAS (64 MiB).
@@ -96,18 +97,12 @@ impl CasStore {
     /// Opens or initializes `<state_dir>/cas/` and `<state_dir>/cas/tmp/` with mode `0700`.
     pub fn open(state_dir: impl AsRef<Path>, cfg: CasConfig) -> Result<Self> {
         let state_dir = state_dir.as_ref();
-        ensure_dir_mode(state_dir, DIR_MODE)?;
+        fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
 
         let cas_dir = state_dir.join("cas");
         let tmp_dir = cas_dir.join("tmp");
-        let created_cas = ensure_dir_mode(&cas_dir, DIR_MODE)?;
-        let created_tmp = ensure_dir_mode(&tmp_dir, DIR_MODE)?;
-        if created_cas {
-            fsync_dir(state_dir)?;
-        }
-        if created_tmp {
-            fsync_dir(&cas_dir)?;
-        }
+        fsutil::ensure_private_dir(&cas_dir, DIR_MODE)?;
+        fsutil::ensure_private_dir(&tmp_dir, DIR_MODE)?;
         Ok(Self {
             cas_dir,
             tmp_dir,
@@ -140,20 +135,20 @@ impl CasStore {
         self.cas_dir.join(&hex[..2]).join(&hex)
     }
 
-    /// Returns `true` if the CAS object for `hash` exists on disk as a regular file.
+    /// Returns `true` if the CAS object for `hash` exists on disk as a regular non-symlink file.
     #[must_use]
     pub fn contains(&self, hash: &ContentHash) -> bool {
-        self.object_path(hash).is_file()
+        fsutil::is_regular_file(&self.object_path(hash)).unwrap_or(false)
     }
 
-    /// Stores an in-memory byte slice using atomic `tmp -> fsync -> rename` durability.
+    /// Stores an in-memory byte slice using atomic `tmp -> fsync -> link` durability.
     pub fn put_bytes(&self, data: &[u8]) -> Result<PutOutcome> {
         let size = data.len() as u64;
         let hash = ContentHash::of(data);
         if size > self.cfg.large_file_threshold {
             return Ok(PutOutcome::skipped(hash, size));
         }
-        if self.object_path(&hash).try_exists()? {
+        if fsutil::is_regular_file(&self.object_path(&hash))? {
             return Ok(PutOutcome::stored(hash, size, true));
         }
 
@@ -167,7 +162,18 @@ impl CasStore {
     /// Streams `path` in a single pass into `cas/tmp/<unique>.part` while computing its BLAKE3
     /// digest, then `sync_all`s and atomically promotes (or deduplicates) the object.
     pub fn put_file(&self, path: &Path) -> Result<PutOutcome> {
-        let mut src = File::open(path)?;
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(EpochError::InvalidArgument(format!(
+                "cas put_file expects a regular non-symlink file: {}",
+                path.display()
+            )));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        fsutil::open_nofollow(&mut opts);
+        let mut src = opts.open(path)?;
         let meta = src.metadata()?;
         if !meta.is_file() {
             return Err(EpochError::InvalidArgument(format!(
@@ -212,8 +218,19 @@ impl CasStore {
 
     /// Opens a read-only handle to the stored object identified by `hash`.
     pub fn open_object(&self, hash: &ContentHash) -> Result<File> {
-        match File::open(self.object_path(hash)) {
-            Ok(file) => Ok(file),
+        let obj_path = self.object_path(hash);
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        fsutil::open_nofollow(&mut opts);
+        match opts.open(&obj_path) {
+            Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "CAS object is not a regular file: {hash}"
+                    )));
+                }
+                Ok(file)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 Err(EpochError::NotFound(format!("CAS object {hash}")))
             }
@@ -261,6 +278,7 @@ impl CasStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(TMP_FILE_MODE);
         }
+        fsutil::open_nofollow(&mut opts);
         let file = opts.open(&path)?;
         Ok((path, file))
     }
@@ -271,7 +289,7 @@ impl CasStore {
         mut guard: TempPartGuard,
         hash: &ContentHash,
     ) -> Result<bool> {
-        set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
+        fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
         self.commit_tmp_object(&mut guard, hash)
@@ -282,10 +300,8 @@ impl CasStore {
         let shard_dir = obj_path
             .parent()
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
-        if ensure_dir_mode(shard_dir, DIR_MODE)? {
-            fsync_dir(&self.cas_dir)?;
-        }
-        if obj_path.try_exists()? {
+        fsutil::ensure_private_dir(shard_dir, DIR_MODE)?;
+        if fsutil::is_regular_file(&obj_path)? {
             guard.remove_now()?;
             return Ok(true);
         }
@@ -293,17 +309,42 @@ impl CasStore {
         let tmp_path = guard
             .path()
             .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
-        match fs::rename(tmp_path, &obj_path) {
-            Ok(()) => {
-                guard.disarm();
-                fsync_dir(shard_dir)?;
-                Ok(false)
+        #[cfg(unix)]
+        {
+            match fs::hard_link(tmp_path, &obj_path) {
+                Ok(()) => {
+                    fsutil::fsync_dir(shard_dir)?;
+                    guard.remove_now()?;
+                    Ok(false)
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if fsutil::is_regular_file(&obj_path)? {
+                        guard.remove_now()?;
+                        Ok(true)
+                    } else {
+                        Err(EpochError::Storage(format!(
+                            "CAS object path is not a regular file: {}",
+                            obj_path.display()
+                        )))
+                    }
+                }
+                Err(err) => Err(EpochError::Io(err)),
             }
-            Err(_) if obj_path.is_file() => {
-                guard.remove_now()?;
-                Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::rename(tmp_path, &obj_path) {
+                Ok(()) => {
+                    guard.disarm();
+                    fsutil::fsync_dir(shard_dir)?;
+                    Ok(false)
+                }
+                Err(_) if fsutil::is_regular_file(&obj_path)? => {
+                    guard.remove_now()?;
+                    Ok(true)
+                }
+                Err(err) => Err(EpochError::Io(err)),
             }
-            Err(err) => Err(EpochError::Io(err)),
         }
     }
 }
@@ -361,6 +402,7 @@ impl TempPartGuard {
         self.path.as_deref()
     }
 
+    #[cfg(not(unix))]
     fn disarm(&mut self) {
         self.path = None;
     }
@@ -383,61 +425,6 @@ impl Drop for TempPartGuard {
             let _ = fs::remove_file(path);
         }
     }
-}
-
-fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<bool> {
-    if dir.try_exists()? {
-        set_path_mode(dir, mode)?;
-        return Ok(false);
-    }
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(mode);
-    }
-    match builder.create(dir) {
-        Ok(()) => {
-            set_path_mode(dir, mode)?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            set_path_mode(dir, mode)?;
-            Ok(false)
-        }
-        Err(err) => Err(EpochError::Io(err)),
-    }
-}
-
-fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
-    Ok(())
-}
-
-fn set_file_mode(file: &File, mode: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (file, mode);
-    Ok(())
-}
-
-fn fsync_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -541,13 +528,17 @@ mod tests {
             handles.push(thread::spawn(move || store.put_bytes(&payload).unwrap()));
         }
 
+        let mut outcomes = Vec::with_capacity(8);
         for h in handles {
             let out = h.join().unwrap();
             assert!(out.stored);
             assert_eq!(out.hash, expected_hash);
             assert_eq!(out.size, payload.len() as u64);
+            outcomes.push(out);
         }
 
+        assert_eq!(outcomes.iter().filter(|o| !o.deduped).count(), 1);
+        assert_eq!(outcomes.iter().filter(|o| o.deduped).count(), 7);
         assert!(store.contains(&expected_hash));
         assert!(store.verify(&expected_hash).unwrap());
         assert_eq!(count_files_recursive(store.cas_dir()), 1);
@@ -578,11 +569,11 @@ mod tests {
         assert!(store.verify(&out.hash).unwrap());
 
         let obj_path = store.object_path(&out.hash);
-        set_path_mode(&obj_path, 0o600).unwrap();
+        fsutil::set_path_mode(&obj_path, 0o600).unwrap();
         let mut raw = fs::read(&obj_path).unwrap();
         raw[0] ^= 0xff;
         fs::write(&obj_path, &raw).unwrap();
-        set_path_mode(&obj_path, OBJECT_FILE_MODE).unwrap();
+        fsutil::set_path_mode(&obj_path, OBJECT_FILE_MODE).unwrap();
 
         assert!(!store.verify(&out.hash).unwrap());
 
@@ -655,5 +646,73 @@ mod tests {
         assert_eq!(mode_of(store.tmp_dir()), 0o700);
         assert_eq!(mode_of(shard_dir), 0o700);
         assert_eq!(mode_of(&obj_path), 0o400);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_file_rejects_symlink_to_outside_file() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        let secret_bytes = b"outside-store-secret";
+        fs::write(&secret, secret_bytes).unwrap();
+
+        let state = tempdir().unwrap();
+        let store = CasStore::open(state.path(), CasConfig::default()).unwrap();
+
+        let link = state.path().join("link.txt");
+        symlink(&secret, &link).unwrap();
+
+        let err = store.put_file(&link).unwrap_err();
+        assert!(matches!(err, EpochError::InvalidArgument(_)));
+        assert!(!store.contains(&ContentHash::of(secret_bytes)));
+        assert_eq!(count_files_recursive(store.cas_dir()), 0);
+        assert_eq!(count_tmp_entries(&store), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_symlinked_state_dir_and_subdirectories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let sym_state = tmp.path().join("sym_state");
+        symlink(&real_dir, &sym_state).unwrap();
+
+        let err = CasStore::open(&sym_state, CasConfig::default()).unwrap_err();
+        assert!(matches!(err, EpochError::Storage(_)));
+
+        let state_cas_link = tmp.path().join("state_cas_link");
+        fs::create_dir(&state_cas_link).unwrap();
+        symlink(&real_dir, state_cas_link.join("cas")).unwrap();
+        let err = CasStore::open(&state_cas_link, CasConfig::default()).unwrap_err();
+        assert!(matches!(err, EpochError::Storage(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_object_path_is_not_treated_as_present() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside.bin");
+        let payload = b"planted-symlink-payload";
+        fs::write(&outside, payload).unwrap();
+        let hash = ContentHash::of(payload);
+
+        let state = tmp.path().join("state");
+        let store = CasStore::open(&state, CasConfig::default()).unwrap();
+        let obj_path = store.object_path(&hash);
+        fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
+        symlink(&outside, &obj_path).unwrap();
+
+        assert!(!store.contains(&hash));
+        assert!(matches!(
+            store.put_bytes(payload),
+            Err(EpochError::Storage(_))
+        ));
     }
 }

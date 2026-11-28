@@ -1,0 +1,615 @@
+//! Binary CRC32C WAL frame format, crash-safe scanning, and append-only writer.
+//!
+//! # Day-1 Binary WAL Frame Layout (`wal.log`)
+//!
+//! Every frame is little-endian and begins with a fixed 32-byte header followed by `payload_len`
+//! payload bytes (`payload_len <= 16 MiB`):
+//!
+//! ```text
+//! Offset  Size  Field        Description
+//! ------  ----  -----------  -----------------------------------------------------------------
+//! 0x00       4  magic        ASCII `b"EPWL"` (`0x4C_57_50_45` as little-endian `u32`)
+//! 0x04       1  version      Format version, currently `1`
+//! 0x05       1  kind         Frame kind: `1` Prepare, `2` Payload, `3` Commit, `4` Abort
+//! 0x06       2  hdr_check    Low 16 bits of `crc32c(hdr[0..6] ++ hdr[8..28])`
+//! 0x08       8  seq          Strictly increasing per-file physical frame counter (`FrameSeq`)
+//! 0x10       8  tx_id        Logical transaction identifier (`TxId`)
+//! 0x18       4  payload_len  Payload byte length (`<= 16 * 1024 * 1024`)
+//! 0x1C       4  crc32c       CRC32C (Castagnoli) over header bytes `[0..28]` + `payload`
+//! 0x20       N  payload      Raw payload bytes (`N = payload_len`)
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fsutil;
+use crate::model::{EpochError, Result, TxId, WorkspaceEvent};
+
+/// Physical per-file WAL frame sequence counter (distinct from `model::Seq`).
+pub type FrameSeq = u64;
+
+/// 4-byte frame magic (`b"EPWL"`).
+pub const WAL_MAGIC: [u8; 4] = *b"EPWL";
+/// Current binary WAL frame format version.
+pub const WAL_VERSION: u8 = 1;
+/// Fixed binary frame header size in bytes.
+pub const HEADER_LEN: usize = 32;
+/// Maximum permitted frame payload size (16 MiB).
+pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+
+const CRC_HEADER_LEN: usize = 28;
+const DIR_MODE: u32 = 0o700;
+const FILE_MODE: u32 = 0o600;
+const ZERO_SCAN_BUF: usize = 8192;
+
+/// Binary WAL frame kind tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FrameKind {
+    Prepare = 1,
+    Payload = 2,
+    Commit = 3,
+    Abort = 4,
+}
+
+impl FrameKind {
+    const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Prepare),
+            2 => Some(Self::Payload),
+            3 => Some(Self::Commit),
+            4 => Some(Self::Abort),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded binary WAL frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalFrame {
+    pub kind: FrameKind,
+    pub seq: FrameSeq,
+    pub tx_id: TxId,
+    pub payload: Vec<u8>,
+}
+
+/// Reason a WAL scan stopped before clean EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TornReason {
+    TruncatedHeader,
+    TruncatedPayload,
+    BadMagic,
+    BadVersion,
+    HeaderChecksum,
+    BadKind,
+    CrcMismatch,
+    NonMonotonicSeq,
+    OversizedPayload,
+}
+
+/// Tail integrity state observed when scanning a WAL file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TailState {
+    Clean,
+    Torn { offset: u64, reason: TornReason },
+    Corrupt { offset: u64, reason: TornReason },
+}
+
+/// Summary produced by [`scan`] and returned by [`WalWriter::open`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub frames: Vec<WalFrame>,
+    pub valid_len: u64,
+    pub file_len: u64,
+    pub tail: TailState,
+    pub committed_txs: Vec<TxId>,
+    pub incomplete_txs: Vec<TxId>,
+    pub invalid_txs: Vec<TxId>,
+}
+
+impl ScanReport {
+    /// Returns committed transactions' payload slices in the order their `Commit` frames appear.
+    #[must_use]
+    pub fn committed_tx_payloads(&self) -> Vec<(TxId, Vec<&[u8]>)> {
+        if self.committed_txs.is_empty() {
+            return Vec::new();
+        }
+        let mut by_tx: BTreeMap<TxId, Vec<&[u8]>> = self
+            .committed_txs
+            .iter()
+            .map(|&id| (id, Vec::new()))
+            .collect();
+        for frame in &self.frames {
+            if frame.kind == FrameKind::Payload
+                && let Some(list) = by_tx.get_mut(&frame.tx_id)
+            {
+                list.push(&frame.payload);
+            }
+        }
+        self.committed_txs
+            .iter()
+            .map(|&id| (id, by_tx.remove(&id).unwrap_or_default()))
+            .collect()
+    }
+}
+
+struct ParsedHeader {
+    kind: FrameKind,
+    seq: FrameSeq,
+    tx_id: TxId,
+    payload_len: usize,
+    expected_crc: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxPhase {
+    Open,
+    Committed,
+    Aborted,
+    Invalid,
+}
+
+/// Scans a WAL file from offset 0 until EOF or the first invalid/torn frame.
+pub fn scan(path: impl AsRef<Path>) -> Result<ScanReport> {
+    scan_open_file(&mut File::open(path.as_ref())?)
+}
+
+/// Serializes a [`WorkspaceEvent`] into JSON bytes for a WAL `Payload` frame.
+pub fn encode_event(event: &WorkspaceEvent) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(event)?)
+}
+
+/// Deserializes a [`WorkspaceEvent`] from a WAL `Payload` frame's bytes.
+pub fn decode_event(bytes: &[u8]) -> Result<WorkspaceEvent> {
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Append-only binary WAL writer with torn-tail recovery and corruption refusal on open.
+pub struct WalWriter {
+    path: PathBuf,
+    file: File,
+    next_seq: FrameSeq,
+    next_tx_id: TxId,
+    reserved_tx_ids: BTreeSet<TxId>,
+    open_txs: BTreeSet<TxId>,
+}
+
+impl WalWriter {
+    /// Opens or creates a WAL file, repairs a torn tail via truncate + `fsync`, refuses mid-log
+    /// corruption without modifying bytes, and returns the writer plus the pre-truncation [`ScanReport`].
+    pub fn open(path: impl AsRef<Path>) -> Result<(Self, ScanReport)> {
+        let path = path.as_ref().to_path_buf();
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            fsutil::ensure_private_dir(parent, DIR_MODE)?;
+        }
+
+        let existed = match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "WAL path must be a regular non-symlink file: {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => true,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(FILE_MODE);
+        }
+        fsutil::open_nofollow(&mut opts);
+        let mut file = opts.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(EpochError::Storage(format!(
+                "WAL path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        if !existed {
+            fsutil::fsync_dir(parent.unwrap_or_else(|| Path::new(".")))?;
+        }
+
+        let report = scan_open_file(&mut file)?;
+        match report.tail {
+            TailState::Clean => {}
+            TailState::Torn { .. } => {
+                file.set_len(report.valid_len)?;
+                file.sync_all()?;
+            }
+            TailState::Corrupt { offset, reason } => {
+                return Err(EpochError::Storage(format!(
+                    "WAL corrupt at offset {offset}: {reason:?}; refusing to truncate committed history, run `epochfs fsck` (Day 7)"
+                )));
+            }
+        }
+        fsutil::set_file_mode(&file, FILE_MODE)?;
+        file.seek(SeekFrom::Start(report.valid_len))?;
+
+        let next_seq = checked_next(report.frames.last().map(|f| f.seq), "frame sequence")?;
+        let next_tx_id = checked_next(
+            report.frames.iter().map(|f| f.tx_id).max(),
+            "transaction id",
+        )?;
+
+        Ok((
+            Self {
+                path,
+                file,
+                next_seq,
+                next_tx_id,
+                reserved_tx_ids: BTreeSet::new(),
+                open_txs: BTreeSet::new(),
+            },
+            report,
+        ))
+    }
+
+    /// Returns the filesystem path of the opened WAL file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Allocates and returns the next monotonically increasing transaction id.
+    pub fn next_tx_id(&mut self) -> Result<TxId> {
+        let id = self.next_tx_id;
+        self.next_tx_id = id
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("WAL transaction id overflow".into()))?;
+        self.reserved_tx_ids.insert(id);
+        Ok(id)
+    }
+
+    /// Appends a single WAL frame without calling `fsync`, returning its assigned [`FrameSeq`].
+    pub fn append(&mut self, kind: FrameKind, tx_id: TxId, payload: &[u8]) -> Result<FrameSeq> {
+        if payload.len() > MAX_PAYLOAD_LEN {
+            return Err(EpochError::InvalidArgument(format!(
+                "WAL payload length {} exceeds maximum {MAX_PAYLOAD_LEN}",
+                payload.len()
+            )));
+        }
+
+        match kind {
+            FrameKind::Prepare => {
+                if self.open_txs.contains(&tx_id)
+                    || (!self.reserved_tx_ids.contains(&tx_id) && tx_id < self.next_tx_id)
+                {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "WAL cannot Prepare tx_id {tx_id}: already open or stale"
+                    )));
+                }
+            }
+            FrameKind::Payload | FrameKind::Commit | FrameKind::Abort => {
+                if !self.open_txs.contains(&tx_id) {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "WAL cannot append {kind:?} for non-open tx_id {tx_id}"
+                    )));
+                }
+            }
+        }
+
+        let next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("WAL frame sequence overflow".into()))?;
+        let next_tx_id = if kind == FrameKind::Prepare && tx_id >= self.next_tx_id {
+            tx_id
+                .checked_add(1)
+                .ok_or_else(|| EpochError::Storage("WAL transaction id overflow".into()))?
+        } else {
+            self.next_tx_id
+        };
+
+        let seq = self.next_seq;
+        self.file
+            .write_all(&encode_frame(kind, seq, tx_id, payload))?;
+        self.next_seq = next_seq;
+        self.next_tx_id = next_tx_id;
+        match kind {
+            FrameKind::Prepare => {
+                self.reserved_tx_ids.remove(&tx_id);
+                self.open_txs.insert(tx_id);
+            }
+            FrameKind::Payload => {}
+            FrameKind::Commit | FrameKind::Abort => {
+                self.open_txs.remove(&tx_id);
+            }
+        }
+        Ok(seq)
+    }
+
+    /// Flushes OS buffers for this WAL file to durable storage (`fsync`).
+    pub fn sync(&self) -> Result<()> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Writes `Prepare`, one `Payload` frame per entry, `Commit`, and calls `fsync`.
+    pub fn append_tx(&mut self, payloads: &[Vec<u8>]) -> Result<TxId> {
+        for payload in payloads {
+            if payload.len() > MAX_PAYLOAD_LEN {
+                return Err(EpochError::InvalidArgument(format!(
+                    "WAL payload length {} exceeds maximum {MAX_PAYLOAD_LEN}",
+                    payload.len()
+                )));
+            }
+        }
+        let tx_id = self.next_tx_id()?;
+        self.append(FrameKind::Prepare, tx_id, &[])?;
+        for payload in payloads {
+            self.append(FrameKind::Payload, tx_id, payload)?;
+        }
+        self.append(FrameKind::Commit, tx_id, &[])?;
+        self.sync()?;
+        Ok(tx_id)
+    }
+}
+
+fn checked_next(max_seen: Option<u64>, label: &str) -> Result<u64> {
+    match max_seen {
+        Some(v) => v
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage(format!("WAL {label} overflow"))),
+        None => Ok(1),
+    }
+}
+
+fn scan_open_file(file: &mut File) -> Result<ScanReport> {
+    let file_len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+
+    let mut frames = Vec::new();
+    let mut offset: u64 = 0;
+    let mut prev_seq: Option<FrameSeq> = None;
+    let mut tail = TailState::Clean;
+
+    while offset < file_len {
+        let remaining = file_len - offset;
+        if remaining < HEADER_LEN as u64 {
+            tail = TailState::Torn {
+                offset,
+                reason: TornReason::TruncatedHeader,
+            };
+            break;
+        }
+        let mut hdr = [0u8; HEADER_LEN];
+        if !read_exact_or_eof(file, &mut hdr)? {
+            tail = TailState::Torn {
+                offset,
+                reason: TornReason::TruncatedHeader,
+            };
+            break;
+        }
+        let parsed = match parse_header(&hdr) {
+            Ok(p) => p,
+            Err(reason) => {
+                let is_zero =
+                    hdr.iter().all(|&b| b == 0) && all_zero_from(file, offset + HEADER_LEN as u64)?;
+                tail = classify_bad_tail(offset, reason, is_zero);
+                break;
+            }
+        };
+        if remaining - (HEADER_LEN as u64) < parsed.payload_len as u64 {
+            tail = TailState::Torn {
+                offset,
+                reason: TornReason::TruncatedPayload,
+            };
+            break;
+        }
+        let mut payload = vec![0u8; parsed.payload_len];
+        if !read_exact_or_eof(file, &mut payload)? {
+            tail = TailState::Torn {
+                offset,
+                reason: TornReason::TruncatedPayload,
+            };
+            break;
+        }
+        let frame_end = offset + HEADER_LEN as u64 + parsed.payload_len as u64;
+        if compute_frame_crc(&hdr[..CRC_HEADER_LEN], &payload) != parsed.expected_crc {
+            tail = classify_bad_tail(
+                offset,
+                TornReason::CrcMismatch,
+                all_zero_from(file, frame_end)?,
+            );
+            break;
+        }
+        if prev_seq.is_some_and(|prev| parsed.seq <= prev) {
+            tail = TailState::Corrupt {
+                offset,
+                reason: TornReason::NonMonotonicSeq,
+            };
+            break;
+        }
+        prev_seq = Some(parsed.seq);
+        offset = frame_end;
+        frames.push(WalFrame {
+            kind: parsed.kind,
+            seq: parsed.seq,
+            tx_id: parsed.tx_id,
+            payload,
+        });
+    }
+
+    let (committed_txs, incomplete_txs, invalid_txs) = classify_transactions(&frames);
+    Ok(ScanReport {
+        frames,
+        valid_len: offset,
+        file_len,
+        tail,
+        committed_txs,
+        incomplete_txs,
+        invalid_txs,
+    })
+}
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> Result<bool> {
+    match file.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+const fn classify_bad_tail(offset: u64, reason: TornReason, all_zero_tail: bool) -> TailState {
+    if all_zero_tail {
+        TailState::Torn { offset, reason }
+    } else {
+        TailState::Corrupt { offset, reason }
+    }
+}
+
+fn all_zero_from(file: &mut File, start: u64) -> Result<bool> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = [0u8; ZERO_SCAN_BUF];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+}
+
+fn parse_header(hdr: &[u8; HEADER_LEN]) -> std::result::Result<ParsedHeader, TornReason> {
+    if hdr[0..4] != WAL_MAGIC {
+        return Err(TornReason::BadMagic);
+    }
+    if hdr[4] != WAL_VERSION {
+        return Err(TornReason::BadVersion);
+    }
+    if u16::from_le_bytes(hdr[6..8].try_into().expect("2 bytes")) != compute_hdr_check(hdr) {
+        return Err(TornReason::HeaderChecksum);
+    }
+    let kind = FrameKind::from_u8(hdr[5]).ok_or(TornReason::BadKind)?;
+    let payload_len = u32::from_le_bytes(hdr[24..28].try_into().expect("4 bytes")) as usize;
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(TornReason::OversizedPayload);
+    }
+    Ok(ParsedHeader {
+        kind,
+        seq: u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes")),
+        tx_id: u64::from_le_bytes(hdr[16..24].try_into().expect("8 bytes")),
+        payload_len,
+        expected_crc: u32::from_le_bytes(hdr[28..32].try_into().expect("4 bytes")),
+    })
+}
+
+fn encode_frame(kind: FrameKind, seq: FrameSeq, tx_id: TxId, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+    buf.extend_from_slice(&WAL_MAGIC);
+    buf.push(WAL_VERSION);
+    buf.push(kind as u8);
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&tx_id.to_le_bytes());
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let hdr_check = compute_hdr_check(&buf);
+    buf[6..8].copy_from_slice(&hdr_check.to_le_bytes());
+    let crc = compute_frame_crc(&buf[..CRC_HEADER_LEN], payload);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+fn compute_hdr_check(hdr: &[u8]) -> u16 {
+    let crc = crc32c::crc32c(&hdr[0..6]);
+    crc32c::crc32c_append(crc, &hdr[8..CRC_HEADER_LEN]) as u16
+}
+
+fn compute_frame_crc(header_prefix: &[u8], payload: &[u8]) -> u32 {
+    crc32c::crc32c_append(crc32c::crc32c(header_prefix), payload)
+}
+
+fn classify_transactions(frames: &[WalFrame]) -> (Vec<TxId>, Vec<TxId>, Vec<TxId>) {
+    let mut states: BTreeMap<TxId, TxPhase> = BTreeMap::new();
+    let mut commit_order: Vec<TxId> = Vec::new();
+
+    for frame in frames {
+        let next = match (states.get(&frame.tx_id).copied(), frame.kind) {
+            (None, FrameKind::Prepare) => TxPhase::Open,
+            (None, _) => TxPhase::Invalid,
+            (Some(TxPhase::Open), FrameKind::Payload) => TxPhase::Open,
+            (Some(TxPhase::Open), FrameKind::Commit) => {
+                commit_order.push(frame.tx_id);
+                TxPhase::Committed
+            }
+            (Some(TxPhase::Open), FrameKind::Abort) => TxPhase::Aborted,
+            (Some(TxPhase::Open), FrameKind::Prepare)
+            | (Some(TxPhase::Committed | TxPhase::Aborted | TxPhase::Invalid), _) => {
+                TxPhase::Invalid
+            }
+        };
+        states.insert(frame.tx_id, next);
+    }
+
+    let committed = commit_order
+        .into_iter()
+        .filter(|id| states.get(id) == Some(&TxPhase::Committed))
+        .collect();
+    let (mut incomplete, mut invalid) = (Vec::new(), Vec::new());
+    for (tx_id, phase) in states {
+        match phase {
+            TxPhase::Open => incomplete.push(tx_id),
+            TxPhase::Invalid => invalid.push(tx_id),
+            TxPhase::Committed | TxPhase::Aborted => {}
+        }
+    }
+    (committed, incomplete, invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_encode_and_parse_roundtrip_and_check_order() {
+        let raw = encode_frame(FrameKind::Payload, 42, 7, b"abc");
+        let hdr: [u8; HEADER_LEN] = raw[..HEADER_LEN].try_into().unwrap();
+        let parsed = parse_header(&hdr).unwrap();
+        assert_eq!(
+            (parsed.kind, parsed.seq, parsed.tx_id, parsed.payload_len),
+            (FrameKind::Payload, 42, 7, 3)
+        );
+
+        let mut bad_len = hdr;
+        bad_len[24..28].copy_from_slice(&(8 * 1024 * 1024u32).to_le_bytes());
+        assert_eq!(
+            parse_header(&bad_len).err(),
+            Some(TornReason::HeaderChecksum)
+        );
+
+        let mut bad_kind = hdr;
+        bad_kind[5] = 99;
+        let hc = compute_hdr_check(&bad_kind);
+        bad_kind[6..8].copy_from_slice(&hc.to_le_bytes());
+        assert_eq!(parse_header(&bad_kind).err(), Some(TornReason::BadKind));
+    }
+
+    #[test]
+    fn sequence_and_tx_id_overflow_return_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("overflow.log");
+        let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+        writer.next_tx_id = u64::MAX;
+        assert!(matches!(writer.next_tx_id(), Err(EpochError::Storage(_))));
+
+        writer.next_tx_id = 1;
+        writer.next_seq = u64::MAX;
+        assert!(matches!(
+            writer.append(FrameKind::Prepare, 1, &[]),
+            Err(EpochError::Storage(_))
+        ));
+    }
+}
