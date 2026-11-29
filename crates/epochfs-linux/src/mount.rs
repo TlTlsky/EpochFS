@@ -1,20 +1,154 @@
-//! Mount path validation, stale-mount cleanup, and foreground FUSE session lifecycle.
+//! Mount path validation, stale-mount cleanup, foreground FUSE session lifecycle,
+//! and multi-view `<state_dir>/daemon.sock` control protocol (§4.2, §5.1.1).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use epochfs_core::cas::CasStore;
-use epochfs_core::model::{EpochError, Result};
+use epochfs_core::ensure_private_dir;
+use epochfs_core::model::{ActorId, EpochError, Result, SessionId, TrustLevel};
+use epochfs_core::platform::AttributionProbe;
 use epochfs_core::wal_meta::Journal;
-use fuser::Session;
+use fuser::{BackgroundSession, Session};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
+use serde::{Deserialize, Serialize};
 
-use crate::fuse_fs::{EpochFuseFs, InterceptConfig, mount_options};
+use crate::fuse_fs::{
+    DefaultProcProbe, EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options,
+};
+
+const DAEMON_SOCK_NAME: &str = "daemon.sock";
+const DAEMON_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_DAEMON_FRAME_BYTES: u64 = 64 * 1024;
+const UNIX_PATH_DIRECT_MAX: usize = 96;
+
+/// Metadata describing an active primary or secondary FUSE workspace view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveViewInfo {
+    pub view_id: String,
+    pub mountpoint: PathBuf,
+    pub is_primary: bool,
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub trust_level: TrustLevel,
+}
+
+/// Control request sent over `<state_dir>/daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonRequest {
+    Ping,
+    ListViews,
+    CreateView {
+        view_id: Option<String>,
+        mountpoint: PathBuf,
+        actor_id: ActorId,
+        session_id: SessionId,
+    },
+    RemoveView {
+        target: String,
+    },
+}
+
+/// Control response returned over `<state_dir>/daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonResponse {
+    Pong {
+        pid: u32,
+        ws_id: String,
+        lower_dir: PathBuf,
+        branch: String,
+    },
+    Views {
+        views: Vec<ActiveViewInfo>,
+    },
+    ViewCreated {
+        view: ActiveViewInfo,
+    },
+    ViewRemoved {
+        view_id: String,
+        mountpoint: PathBuf,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Lifecycle hooks invoked when secondary views are registered or unregistered.
+pub struct MultiViewCallbacks {
+    pub on_register_view: Box<dyn Fn(&ActiveViewInfo) + Send + Sync>,
+    pub on_unregister_view: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Default for MultiViewCallbacks {
+    fn default() -> Self {
+        Self {
+            on_register_view: Box::new(|_| {}),
+            on_unregister_view: Box::new(|_| {}),
+        }
+    }
+}
+
+impl std::fmt::Debug for MultiViewCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiViewCallbacks").finish_non_exhaustive()
+    }
+}
+
+/// Returns the control socket path `<state_dir>/daemon.sock`.
+#[must_use]
+pub fn daemon_socket_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(DAEMON_SOCK_NAME)
+}
+
+/// Sends a single-line JSON [`DaemonRequest`] to `<state_dir>/daemon.sock` and awaits a [`DaemonResponse`].
+pub fn send_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
+    let mut stream = connect_unix_socket(state_dir, DAEMON_SOCK_NAME)?;
+    verify_peer_uid(&stream)?;
+    let _ = stream.set_read_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
+
+    let mut payload = serde_json::to_string(req)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream.take(MAX_DAEMON_FRAME_BYTES));
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(EpochError::Platform(
+            "daemon closed control socket without sending a response".to_string(),
+        ));
+    }
+    let resp: DaemonResponse = serde_json::from_str(line.trim_end())?;
+    Ok(resp)
+}
+
+/// Queries active workspace views from `<state_dir>/daemon.sock`, returning `None` if no daemon is reachable.
+#[must_use]
+pub fn query_daemon_views(state_dir: &Path) -> Option<Vec<ActiveViewInfo>> {
+    if fs::symlink_metadata(daemon_socket_path(state_dir)).is_err() {
+        return None;
+    }
+    match send_daemon_request(state_dir, &DaemonRequest::ListViews).ok()? {
+        DaemonResponse::Views { views } => Some(views),
+        _ => None,
+    }
+}
 
 /// Validates that `lower` is an existing directory on native Linux `ext4` (not under `/mnt/<letter>/`).
 pub fn validate_lower_dir(lower: &Path) -> Result<PathBuf> {
@@ -182,7 +316,8 @@ pub fn run_mount(lower: &Path, mnt: &Path, ws_id: &str, ready_file: Option<&Path
     )
 }
 
-/// Mounts write-intercepted `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
+/// Mounts write-intercepted `EpochFuseFs` at `mnt`, exposes `<state_dir>/daemon.sock`,
+/// handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
 pub fn run_mount_intercepted(
     lower: &Path,
     mnt: &Path,
@@ -192,12 +327,728 @@ pub fn run_mount_intercepted(
     cas: CasStore,
     cfg: InterceptConfig,
 ) -> Result<()> {
-    run_session(
-        || EpochFuseFs::with_interception(lower.to_path_buf(), journal, cas, cfg),
+    run_mount_multiview(
+        lower,
         mnt,
         ws_id,
         ready_file,
+        journal,
+        cas,
+        cfg,
+        Arc::new(DefaultProcProbe),
+        MultiViewCallbacks::default(),
     )
+}
+
+struct ManagedView {
+    info: ActiveViewInfo,
+    session: Option<BackgroundSession>,
+}
+
+struct DaemonControlState {
+    ws_id: String,
+    canon_lower: PathBuf,
+    state_dir: PathBuf,
+    branch: String,
+    shared: Arc<SharedInterceptRuntime>,
+    callbacks: MultiViewCallbacks,
+    views: Mutex<Vec<ManagedView>>,
+}
+
+impl DaemonControlState {
+    fn prune_externally_unmounted_views(&self) {
+        let Some(mounted_set) = active_fuse_mountpoints_from_mountinfo() else {
+            return;
+        };
+        let mut stale_sessions = Vec::new();
+        {
+            let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idx = 0;
+            while idx < guard.len() {
+                if !guard[idx].info.is_primary && !mounted_set.contains(&guard[idx].info.mountpoint)
+                {
+                    let removed = guard.remove(idx);
+                    (self.callbacks.on_unregister_view)(&removed.info.view_id);
+                    if let Some(bg) = removed.session {
+                        stale_sessions.push(bg);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for bg in stale_sessions {
+            bg.join();
+        }
+    }
+
+    fn handle_request(&self, req: DaemonRequest) -> DaemonResponse {
+        match req {
+            DaemonRequest::Ping => DaemonResponse::Pong {
+                pid: std::process::id(),
+                ws_id: self.ws_id.clone(),
+                lower_dir: self.canon_lower.clone(),
+                branch: self.branch.clone(),
+            },
+            DaemonRequest::ListViews => {
+                self.prune_externally_unmounted_views();
+                let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+                let views = guard.iter().map(|v| v.info.clone()).collect();
+                DaemonResponse::Views { views }
+            }
+            DaemonRequest::CreateView {
+                view_id,
+                mountpoint,
+                actor_id,
+                session_id,
+            } => self.handle_create_view(view_id, mountpoint, actor_id, session_id),
+            DaemonRequest::RemoveView { target } => self.handle_remove_view(&target),
+        }
+    }
+
+    fn handle_create_view(
+        &self,
+        view_id: Option<String>,
+        mountpoint: PathBuf,
+        actor_id: ActorId,
+        session_id: SessionId,
+    ) -> DaemonResponse {
+        if actor_id.as_str().trim().is_empty() {
+            return DaemonResponse::Error {
+                message: "actor_id must not be empty".to_string(),
+            };
+        }
+        if session_id.as_str().trim().is_empty() {
+            return DaemonResponse::Error {
+                message: "session_id must not be empty".to_string(),
+            };
+        }
+
+        let resolved_view_id = view_id.unwrap_or_else(|| session_id.as_str().to_string());
+        if resolved_view_id.trim().is_empty() || resolved_view_id.contains('\0') {
+            return DaemonResponse::Error {
+                message: format!("invalid view_id '{resolved_view_id}'"),
+            };
+        }
+        if resolved_view_id == "primary" {
+            return DaemonResponse::Error {
+                message: "view_id 'primary' is reserved for the primary mount".to_string(),
+            };
+        }
+
+        self.prune_externally_unmounted_views();
+
+        {
+            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.iter().any(|v| v.info.view_id == resolved_view_id) {
+                return DaemonResponse::Error {
+                    message: format!("view_id '{resolved_view_id}' already exists"),
+                };
+            }
+        }
+
+        let mut created_dir = false;
+        if fs::symlink_metadata(&mountpoint).is_err() {
+            let parent = mountpoint.parent().filter(|p| !p.as_os_str().is_empty());
+            let leaf = mountpoint.file_name();
+            if let (Some(parent_dir), Some(leaf_name)) = (parent, leaf)
+                && parent_dir.is_dir()
+            {
+                let canon_parent = match fs::canonicalize(parent_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return DaemonResponse::Error {
+                            message: format!(
+                                "invalid parent directory '{}': {e}",
+                                parent_dir.display()
+                            ),
+                        };
+                    }
+                };
+                let candidate = canon_parent.join(leaf_name);
+                if paths_overlap(&candidate, &self.canon_lower) {
+                    return DaemonResponse::Error {
+                        message: format!(
+                            "lower '{}' and mountpoint '{}' must not be nested",
+                            self.canon_lower.display(),
+                            candidate.display()
+                        ),
+                    };
+                }
+                if paths_overlap(&candidate, &self.state_dir) {
+                    return DaemonResponse::Error {
+                        message: format!(
+                            "state dir '{}' must not overlap with mountpoint '{}'",
+                            self.state_dir.display(),
+                            candidate.display()
+                        ),
+                    };
+                }
+                {
+                    let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = guard
+                        .iter()
+                        .find(|v| paths_overlap(&candidate, &v.info.mountpoint))
+                    {
+                        return DaemonResponse::Error {
+                            message: format!(
+                                "view mountpoint '{}' overlaps with active view '{}' at '{}'",
+                                candidate.display(),
+                                existing.info.view_id,
+                                existing.info.mountpoint.display()
+                            ),
+                        };
+                    }
+                }
+                if let Err(e) = DirBuilder::new().mode(0o755).create(&mountpoint) {
+                    return DaemonResponse::Error {
+                        message: format!(
+                            "failed to create view mountpoint '{}': {e}",
+                            mountpoint.display()
+                        ),
+                    };
+                }
+                let _ = fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o755));
+                created_dir = true;
+            }
+        }
+
+        let cleanup_created = |created: bool, p: &Path| {
+            if created {
+                let _ = fs::remove_dir(p);
+            }
+        };
+
+        let (_, canon_view_mnt) = match validate_mount_paths(&self.canon_lower, &mountpoint) {
+            Ok(pair) => pair,
+            Err(e) => {
+                cleanup_created(created_dir, &mountpoint);
+                return DaemonResponse::Error {
+                    message: e.to_string(),
+                };
+            }
+        };
+
+        if let Err(e) =
+            validate_state_dir_placement(&self.state_dir, &self.canon_lower, Some(&canon_view_mnt))
+        {
+            cleanup_created(created_dir, &canon_view_mnt);
+            return DaemonResponse::Error {
+                message: e.to_string(),
+            };
+        }
+
+        {
+            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.iter().any(|v| v.info.view_id == resolved_view_id) {
+                cleanup_created(created_dir, &canon_view_mnt);
+                return DaemonResponse::Error {
+                    message: format!("view_id '{resolved_view_id}' already exists"),
+                };
+            }
+            if let Some(existing) = guard
+                .iter()
+                .find(|v| paths_overlap(&canon_view_mnt, &v.info.mountpoint))
+            {
+                cleanup_created(created_dir, &canon_view_mnt);
+                return DaemonResponse::Error {
+                    message: format!(
+                        "view mountpoint '{}' overlaps with active view '{}' at '{}'",
+                        canon_view_mnt.display(),
+                        existing.info.view_id,
+                        existing.info.mountpoint.display()
+                    ),
+                };
+            }
+        }
+
+        let view_info = ActiveViewInfo {
+            view_id: resolved_view_id.clone(),
+            mountpoint: canon_view_mnt.clone(),
+            is_primary: false,
+            actor_id,
+            session_id,
+            trust_level: TrustLevel::L3,
+        };
+
+        // Register view attribution BEFORE spawning FUSE background session so early VFS requests resolve L3.
+        (self.callbacks.on_register_view)(&view_info);
+
+        let fs_view = EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id);
+        match fuser::spawn_mount2(fs_view, &canon_view_mnt, &mount_options(&self.ws_id)) {
+            Ok(bg_session) => {
+                let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(ManagedView {
+                    info: view_info.clone(),
+                    session: Some(bg_session),
+                });
+                DaemonResponse::ViewCreated { view: view_info }
+            }
+            Err(e) => {
+                (self.callbacks.on_unregister_view)(&resolved_view_id);
+                cleanup_created(created_dir, &canon_view_mnt);
+                DaemonResponse::Error {
+                    message: format!(
+                        "failed to mount view '{}' at '{}': {e}",
+                        resolved_view_id,
+                        canon_view_mnt.display()
+                    ),
+                }
+            }
+        }
+    }
+
+    fn handle_remove_view(&self, target: &str) -> DaemonResponse {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return DaemonResponse::Error {
+                message: "target view_id or mountpoint must not be empty".to_string(),
+            };
+        }
+        let target_path = Path::new(trimmed);
+        let norm_target = normalize_mountpoint_lookup_path(target_path);
+
+        let removed = {
+            let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = guard.iter().position(|v| {
+                v.info.view_id == trimmed
+                    || v.info.mountpoint == target_path
+                    || norm_target.as_deref() == Some(v.info.mountpoint.as_path())
+            });
+            match pos {
+                None => None,
+                Some(idx) if guard[idx].info.is_primary => {
+                    return DaemonResponse::Error {
+                        message: format!(
+                            "cannot remove primary view '{}'; use `epochfs unmount --mountpoint {}` instead",
+                            guard[idx].info.view_id,
+                            guard[idx].info.mountpoint.display()
+                        ),
+                    };
+                }
+                Some(idx) => {
+                    let entry = guard.remove(idx);
+                    (self.callbacks.on_unregister_view)(&entry.info.view_id);
+                    Some(entry)
+                }
+            }
+        };
+
+        let Some(entry) = removed else {
+            self.prune_externally_unmounted_views();
+            return DaemonResponse::Error {
+                message: format!("view '{trimmed}' not found"),
+            };
+        };
+
+        if let Some(bg) = entry.session {
+            bg.join();
+        }
+        if is_mountpoint_mounted(&entry.info.mountpoint) {
+            let _ = run_fusermount("-uz", &entry.info.mountpoint);
+        }
+        self.prune_externally_unmounted_views();
+
+        DaemonResponse::ViewRemoved {
+            view_id: entry.info.view_id,
+            mountpoint: entry.info.mountpoint,
+        }
+    }
+
+    fn teardown_all_secondary_views(&self) {
+        let remaining: Vec<ManagedView> = {
+            let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sec = Vec::new();
+            let mut idx = 0;
+            while idx < guard.len() {
+                if !guard[idx].info.is_primary {
+                    sec.push(guard.remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            sec
+        };
+
+        for entry in remaining.into_iter().rev() {
+            (self.callbacks.on_unregister_view)(&entry.info.view_id);
+            if let Some(bg) = entry.session {
+                bg.join();
+            }
+            if is_mountpoint_mounted(&entry.info.mountpoint) {
+                let _ = run_fusermount("-uz", &entry.info.mountpoint);
+            }
+        }
+    }
+}
+
+/// Mounts the primary write-intercepted view at `mnt` and serves multi-view lifecycle requests
+/// over `<state_dir>/daemon.sock` until the primary mount exits.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mount_multiview(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
+    mut cfg: InterceptConfig,
+    probe: Arc<dyn AttributionProbe>,
+    callbacks: MultiViewCallbacks,
+) -> Result<()> {
+    let (canon_lower, canon_mnt) = validate_mount_paths(lower, mnt)?;
+    let state_dir = validate_state_dir_placement(&cfg.state_dir, &canon_lower, Some(&canon_mnt))?;
+    ensure_private_dir(&state_dir, 0o700)?;
+    cfg.state_dir = state_dir.clone();
+    let branch_name = cfg.branch_id.as_str().to_string();
+
+    let mut sigset = SigSet::empty();
+    sigset.add(Signal::SIGINT);
+    sigset.add(Signal::SIGTERM);
+    let mut old_mask = SigSet::empty();
+    pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&sigset), Some(&mut old_mask))
+        .map_err(|e| EpochError::Platform(format!("failed to block signals: {e}")))?;
+
+    let shared = match SharedInterceptRuntime::new(canon_lower.clone(), journal, cas, cfg, probe) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(err);
+        }
+    };
+
+    let primary_ident = shared.resolve_caller(
+        "primary",
+        std::process::id(),
+        nix::unistd::geteuid().as_raw(),
+    );
+    let primary_info = ActiveViewInfo {
+        view_id: "primary".to_string(),
+        mountpoint: canon_mnt.clone(),
+        is_primary: true,
+        actor_id: primary_ident.actor_id,
+        session_id: primary_ident.session_id,
+        trust_level: primary_ident.trust_level,
+    };
+
+    let primary_fs = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary");
+    let mut session = match Session::new(primary_fs, &canon_mnt, &mount_options(ws_id)) {
+        Ok(s) => s,
+        Err(e) => {
+            shared.shutdown();
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(EpochError::Platform(format!(
+                "failed to mount '{}': {e}",
+                canon_mnt.display()
+            )));
+        }
+    };
+
+    let sock_path = daemon_socket_path(&state_dir);
+    if let Err(err) = remove_stale_socket_if_exists(&sock_path) {
+        session.unmount();
+        shared.shutdown();
+        let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+        return Err(err);
+    }
+
+    let listener = match bind_unix_socket(&state_dir, DAEMON_SOCK_NAME, &sock_path) {
+        Ok(l) => l,
+        Err(err) => {
+            session.unmount();
+            shared.shutdown();
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(err);
+        }
+    };
+    set_listener_accept_timeout(&listener, DAEMON_ACCEPT_POLL_INTERVAL);
+
+    let daemon_state = Arc::new(DaemonControlState {
+        ws_id: ws_id.to_string(),
+        canon_lower,
+        state_dir: state_dir.clone(),
+        branch: branch_name,
+        shared: Arc::clone(&shared),
+        callbacks,
+        views: Mutex::new(vec![ManagedView {
+            info: primary_info,
+            session: None,
+        }]),
+    });
+
+    let daemon_stop = Arc::new(AtomicBool::new(false));
+    let bg_stop = Arc::clone(&daemon_stop);
+    let bg_state = Arc::clone(&daemon_state);
+    let listener_handle = match std::thread::Builder::new()
+        .name("epochfs-daemon-sock".to_string())
+        .spawn(move || daemon_accept_loop(listener, bg_state, bg_stop))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&sock_path);
+            session.unmount();
+            shared.shutdown();
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(EpochError::Platform(format!(
+                "failed to spawn daemon control thread: {e}"
+            )));
+        }
+    };
+
+    let mut unmounter = session.unmount_callable();
+    std::thread::spawn(move || {
+        if sigset.wait().is_ok() {
+            let _ = unmounter.unmount();
+        }
+    });
+
+    if let Some(rf) = ready_file
+        && let Err(err) = write_ready_file(rf, &canon_mnt)
+    {
+        daemon_stop.store(true, Ordering::Release);
+        let _ = connect_unix_socket(&state_dir, DAEMON_SOCK_NAME);
+        let _ = listener_handle.join();
+        let _ = fs::remove_file(&sock_path);
+        daemon_state.teardown_all_secondary_views();
+        session.unmount();
+        drop(session);
+        shared.shutdown();
+        let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+        return Err(err);
+    }
+
+    let run_res = session.run();
+
+    // 1. Stop daemon.sock listener and delete <state_dir>/daemon.sock.
+    daemon_stop.store(true, Ordering::Release);
+    let _ = connect_unix_socket(&state_dir, DAEMON_SOCK_NAME);
+    let _ = listener_handle.join();
+    let _ = fs::remove_file(&sock_path);
+
+    if let Some(rf) = ready_file {
+        let _ = fs::remove_file(rf);
+    }
+
+    // 2. Unmount and join all remaining secondary BackgroundSessions cleanly.
+    daemon_state.teardown_all_secondary_views();
+
+    // 3. Drop primary FUSE session and flush 100% of buffered coalescer events to WAL & SQLite.
+    drop(session);
+    shared.shutdown();
+
+    let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+    run_res.map_err(|e| EpochError::Platform(format!("FUSE session error: {e}")))
+}
+
+fn daemon_accept_loop(
+    listener: UnixListener,
+    state: Arc<DaemonControlState>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                handle_daemon_client(stream, &state);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn handle_daemon_client(mut stream: UnixStream, state: &DaemonControlState) {
+    if verify_peer_uid(&stream).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(DAEMON_SERVER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DAEMON_SERVER_IO_TIMEOUT));
+
+    let resp = {
+        let mut reader = BufReader::new((&mut stream).take(MAX_DAEMON_FRAME_BYTES));
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => match serde_json::from_str::<DaemonRequest>(line.trim_end()) {
+                Ok(req) => state.handle_request(req),
+                Err(e) => DaemonResponse::Error {
+                    message: format!("invalid daemon request JSON: {e}"),
+                },
+            },
+            Err(e) => DaemonResponse::Error {
+                message: format!("failed to read daemon request: {e}"),
+            },
+        }
+    };
+
+    if let Ok(mut encoded) = serde_json::to_string(&resp) {
+        encoded.push('\n');
+        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+fn verify_peer_uid(stream: &UnixStream) -> Result<()> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
+        let err = io::Error::last_os_error();
+        return Err(EpochError::Platform(format!(
+            "getsockopt(SO_PEERCRED) failed: {err}"
+        )));
+    }
+    let expected_uid = nix::unistd::geteuid().as_raw();
+    if cred.uid != expected_uid {
+        return Err(EpochError::Platform(format!(
+            "unauthorized daemon peer uid {} (expected {})",
+            cred.uid, expected_uid
+        )));
+    }
+    Ok(())
+}
+
+fn set_listener_accept_timeout(listener: &UnixListener, timeout: Duration) {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+}
+
+fn remove_stale_socket_if_exists(sock_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                return Err(EpochError::Storage(format!(
+                    "daemon socket path '{}' is unexpectedly a directory",
+                    sock_path.display()
+                )));
+            }
+            fs::remove_file(sock_path)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EpochError::Io(e)),
+    }
+}
+
+fn bind_unix_socket(state_dir: &Path, sock_name: &str, sock_path: &Path) -> Result<UnixListener> {
+    let listener = if sock_path.as_os_str().as_bytes().len() <= UNIX_PATH_DIRECT_MAX {
+        UnixListener::bind(sock_path)?
+    } else {
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(state_dir)?;
+        let proc_sock = format!("/proc/self/fd/{}/{sock_name}", dir_file.as_raw_fd());
+        UnixListener::bind(proc_sock)?
+    };
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn connect_unix_socket(state_dir: &Path, sock_name: &str) -> Result<UnixStream> {
+    let sock_path = state_dir.join(sock_name);
+    let stream = if sock_path.as_os_str().as_bytes().len() <= UNIX_PATH_DIRECT_MAX {
+        UnixStream::connect(&sock_path)?
+    } else {
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(state_dir)?;
+        let proc_sock = format!("/proc/self/fd/{}/{sock_name}", dir_file.as_raw_fd());
+        UnixStream::connect(proc_sock)?
+    };
+    Ok(stream)
+}
+
+fn unescape_mountinfo_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+fn active_fuse_mountpoints_from_mountinfo() -> Option<HashSet<PathBuf>> {
+    let raw = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut set = HashSet::new();
+    for line in raw.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut pre_fields = pre.split_whitespace();
+        let Some(mountpoint_field) = pre_fields.nth(4) else {
+            continue;
+        };
+        let fstype = post.split_whitespace().next().unwrap_or("");
+        if fstype.starts_with("fuse") {
+            set.insert(unescape_mountinfo_path(mountpoint_field));
+        }
+    }
+    Some(set)
+}
+
+fn is_mountpoint_mounted(mountpoint: &Path) -> bool {
+    active_fuse_mountpoints_from_mountinfo().is_some_and(|set| set.contains(mountpoint))
+}
+
+fn normalize_mountpoint_lookup_path(raw: &Path) -> Option<PathBuf> {
+    let parent = raw.parent()?;
+    let leaf = raw.file_name()?;
+    let base = if parent.as_os_str().is_empty() {
+        std::env::current_dir().ok()?
+    } else {
+        fs::canonicalize(parent).ok()?
+    };
+    Some(base.join(leaf))
 }
 
 fn run_session<F>(build_fs: F, mnt: &Path, ws_id: &str, ready_file: Option<&Path>) -> Result<()>
@@ -389,5 +1240,382 @@ mod tests {
             validate_state_dir_placement(&root.join("state/new_ws/sub"), &lower, Some(&mnt))
                 .unwrap();
         assert_eq!(sibling, root.join("state/new_ws/sub"));
+    }
+
+    #[test]
+    fn daemon_multiview_control_lifecycle_and_primary_exit_cleanup() {
+        use std::collections::HashMap;
+        use std::sync::RwLock;
+        use std::thread;
+        use std::time::Instant;
+
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::coalesce::PathRouter;
+        use epochfs_core::model::{BranchId, EvidenceSource, ToolContext};
+        use epochfs_core::platform::AttributedIdentity;
+        use epochfs_core::version::HistoryFilter;
+        use epochfs_core::wal_meta::MetaDb;
+
+        let fuse_ok = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok()
+            && Command::new("fusermount3")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !fuse_ok {
+            eprintln!("skipping daemon multiview test: FUSE unavailable");
+            return;
+        }
+
+        struct DynamicProbe {
+            table: RwLock<HashMap<String, (ActorId, SessionId, TrustLevel)>>,
+        }
+
+        impl AttributionProbe for DynamicProbe {
+            fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> Result<AttributedIdentity> {
+                let guard = self.table.read().unwrap();
+                if let Some((actor, session, trust)) = guard.get(view_id) {
+                    return Ok(AttributedIdentity {
+                        actor_id: actor.clone(),
+                        session_id: session.clone(),
+                        tool: ToolContext {
+                            tool_name: "test-agent".into(),
+                            pid,
+                            ppid: 1,
+                            exe_basename: "test-agent".into(),
+                        },
+                        trust_level: *trust,
+                        evidence: EvidenceSource::MountView,
+                    });
+                }
+                Ok(AttributedIdentity {
+                    actor_id: ActorId::new("user:local"),
+                    session_id: SessionId::new("human-main"),
+                    tool: ToolContext {
+                        tool_name: "shell".into(),
+                        pid,
+                        ppid: 1,
+                        exe_basename: "shell".into(),
+                    },
+                    trust_level: TrustLevel::L1,
+                    evidence: EvidenceSource::UntrackedUid,
+                })
+            }
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let lower = root.path().join("lower");
+        let primary_mnt = root.path().join("mnt_primary");
+        // Use a deeply nested state_dir (>108 bytes) to also exercise long UDS socket path handling.
+        let state_dir = root
+            .path()
+            .join("deep_state_dir_segment_for_exceeding_unix_domain_socket_sun_len_limit_0123456789abcdef")
+            .join("workspaces/mv-ws-long-path");
+        let ready_file = root.path().join("ready");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&primary_mnt).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(lower.join("seed.txt"), b"seed\n").unwrap();
+
+        // Leave a stale daemon.sock file to ensure startup cleans it up cleanly.
+        fs::write(daemon_socket_path(&state_dir), b"stale").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+            .unwrap();
+
+        let probe = Arc::new(DynamicProbe {
+            table: RwLock::new(HashMap::new()),
+        });
+        let registered_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let unregistered_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let cb_probe_reg = Arc::clone(&probe);
+        let cb_reg_log = Arc::clone(&registered_log);
+        let cb_probe_unreg = Arc::clone(&probe);
+        let cb_unreg_log = Arc::clone(&unregistered_log);
+
+        let callbacks = MultiViewCallbacks {
+            on_register_view: Box::new(move |info| {
+                cb_probe_reg.table.write().unwrap().insert(
+                    info.view_id.clone(),
+                    (
+                        info.actor_id.clone(),
+                        info.session_id.clone(),
+                        info.trust_level,
+                    ),
+                );
+                cb_reg_log.lock().unwrap().push(info.view_id.clone());
+            }),
+            on_unregister_view: Box::new(move |view_id| {
+                cb_probe_unreg.table.write().unwrap().remove(view_id);
+                cb_unreg_log.lock().unwrap().push(view_id.to_string());
+            }),
+        };
+
+        let lower_bg = lower.clone();
+        let mnt_bg = primary_mnt.clone();
+        let state_bg = state_dir.clone();
+        let ready_bg = ready_file.clone();
+        let probe_dyn: Arc<dyn AttributionProbe> = probe;
+        let daemon_thread = thread::spawn(move || {
+            run_mount_multiview(
+                &lower_bg,
+                &mnt_bg,
+                "mv-ws",
+                Some(&ready_bg),
+                journal,
+                cas,
+                InterceptConfig {
+                    state_dir: state_bg,
+                    branch_id: BranchId::new("main"),
+                    // Long coalesce window so buffered writes rely on shutdown() to flush!
+                    coalesce_window: Duration::from_secs(10),
+                },
+                probe_dyn,
+                callbacks,
+            )
+        });
+
+        let start = Instant::now();
+        while !ready_file.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for multiview daemon ready_file"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Verify daemon.sock exists with 0600 permissions.
+        let sock_meta = fs::symlink_metadata(daemon_socket_path(&state_dir)).unwrap();
+        assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+
+        // Ping -> Pong
+        let pong = send_daemon_request(&state_dir, &DaemonRequest::Ping).unwrap();
+        match pong {
+            DaemonResponse::Pong {
+                pid,
+                ws_id,
+                lower_dir,
+                branch,
+            } => {
+                assert_eq!(pid, std::process::id());
+                assert_eq!(ws_id, "mv-ws");
+                assert_eq!(lower_dir, fs::canonicalize(&lower).unwrap());
+                assert_eq!(branch, "main");
+            }
+            other => panic!("unexpected Ping response: {other:?}"),
+        }
+
+        // Initial ListViews has primary view only.
+        let initial_views = query_daemon_views(&state_dir).expect("daemon reachable");
+        assert_eq!(initial_views.len(), 1);
+        assert_eq!(initial_views[0].view_id, "primary");
+        assert!(initial_views[0].is_primary);
+
+        // Reject overriding "primary", removing "primary", or nesting inside lower_dir.
+        assert!(matches!(
+            send_daemon_request(
+                &state_dir,
+                &DaemonRequest::CreateView {
+                    view_id: Some("primary".into()),
+                    mountpoint: root.path().join("bad_primary"),
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new("s-bad"),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::Error { .. }
+        ));
+        let nested_in_lower = lower.join("nested_bad_view");
+        assert!(matches!(
+            send_daemon_request(
+                &state_dir,
+                &DaemonRequest::CreateView {
+                    view_id: Some("bad-nested".into()),
+                    mountpoint: nested_in_lower.clone(),
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new("s-nested"),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::Error { .. }
+        ));
+        assert!(
+            !nested_in_lower.exists(),
+            "failed nested CreateView must not pollute lower_dir"
+        );
+        assert!(matches!(
+            send_daemon_request(
+                &state_dir,
+                &DaemonRequest::RemoveView {
+                    target: "primary".into(),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::Error { .. }
+        ));
+
+        // CreateView A (auto-creates missing directory with 0755, default view_id = session_id).
+        let view_a_mnt = root.path().join("ws_agy_a");
+        assert!(!view_a_mnt.exists());
+        let resp_a = send_daemon_request(
+            &state_dir,
+            &DaemonRequest::CreateView {
+                view_id: None,
+                mountpoint: view_a_mnt.clone(),
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("agy-s1"),
+            },
+        )
+        .unwrap();
+        match resp_a {
+            DaemonResponse::ViewCreated { view } => {
+                assert_eq!(view.view_id, "agy-s1");
+                assert!(!view.is_primary);
+                assert_eq!(view.trust_level, TrustLevel::L3);
+            }
+            other => panic!("expected ViewCreated for agy-s1, got {other:?}"),
+        }
+        assert!(is_mountpoint_mounted(
+            &fs::canonicalize(&view_a_mnt).unwrap()
+        ));
+
+        // Duplicate view_id or overlapping mountpoint must fail cleanly.
+        assert!(matches!(
+            send_daemon_request(
+                &state_dir,
+                &DaemonRequest::CreateView {
+                    view_id: Some("agy-s1".into()),
+                    mountpoint: root.path().join("ws_dup"),
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new("agy-s1"),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::Error { .. }
+        ));
+
+        // CreateView B (remains active until primary unmount to verify cascade cleanup) & View C (externally unmounted).
+        let view_b_mnt = root.path().join("ws_agy_b");
+        assert!(matches!(
+            send_daemon_request(
+                &state_dir,
+                &DaemonRequest::CreateView {
+                    view_id: Some("view-b".into()),
+                    mountpoint: view_b_mnt.clone(),
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new("agy-s2"),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::ViewCreated { .. }
+        ));
+        let view_c_mnt = root.path().join("ws_agy_c");
+        assert!(matches!(
+            send_daemon_request(
+                &state_dir,
+                &DaemonRequest::CreateView {
+                    view_id: Some("view-c".into()),
+                    mountpoint: view_c_mnt.clone(),
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new("agy-s3"),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::ViewCreated { .. }
+        ));
+
+        assert_eq!(query_daemon_views(&state_dir).unwrap().len(), 4);
+
+        // Write through primary, view A, view B, and view C concurrently without fsync.
+        fs::write(primary_mnt.join("p.txt"), b"primary").unwrap();
+        fs::write(view_a_mnt.join("a.txt"), b"view-a").unwrap();
+        fs::write(view_b_mnt.join("b.txt"), b"view-b").unwrap();
+        fs::write(view_c_mnt.join("c.txt"), b"view-c").unwrap();
+        assert_eq!(fs::read(primary_mnt.join("b.txt")).unwrap(), b"view-b");
+
+        // Externally unmount view C via fusermount3 -u; ListViews must prune it and invoke on_unregister_view.
+        unmount(&view_c_mnt).unwrap();
+        let after_ext_unmount = query_daemon_views(&state_dir).unwrap();
+        assert_eq!(after_ext_unmount.len(), 3);
+        assert!(!after_ext_unmount.iter().any(|v| v.view_id == "view-c"));
+        assert!(
+            unregistered_log
+                .lock()
+                .unwrap()
+                .contains(&"view-c".to_string())
+        );
+
+        // RemoveView A by mountpoint path (with trailing slash) -> clean unmount + callback.
+        let remove_a = send_daemon_request(
+            &state_dir,
+            &DaemonRequest::RemoveView {
+                target: format!("{}/", view_a_mnt.display()),
+            },
+        )
+        .unwrap();
+        match remove_a {
+            DaemonResponse::ViewRemoved { view_id, .. } => assert_eq!(view_id, "agy-s1"),
+            other => panic!("expected ViewRemoved for agy-s1, got {other:?}"),
+        }
+        assert!(!is_mountpoint_mounted(&view_a_mnt));
+
+        // Now unmount primary while view-b is still active -> must stop daemon.sock, unmount view-b, and flush 10s coalescer!
+        let canon_view_b = fs::canonicalize(&view_b_mnt).unwrap();
+        assert!(is_mountpoint_mounted(&canon_view_b));
+        unmount(&primary_mnt).unwrap();
+        daemon_thread.join().unwrap().unwrap();
+
+        assert!(
+            fs::symlink_metadata(daemon_socket_path(&state_dir)).is_err(),
+            "daemon.sock must be removed on primary exit"
+        );
+        assert!(query_daemon_views(&state_dir).is_none());
+        assert!(
+            !is_mountpoint_mounted(&primary_mnt),
+            "primary mount must not remain mounted"
+        );
+        assert!(
+            !is_mountpoint_mounted(&canon_view_b),
+            "secondary view-b must be cleanly unmounted on primary exit"
+        );
+        assert_eq!(registered_log.lock().unwrap().len(), 3);
+        assert!(
+            unregistered_log
+                .lock()
+                .unwrap()
+                .contains(&"view-b".to_string())
+        );
+
+        // Check all 4 buffered writes were flushed to MetaDb by shared.shutdown() with exact attribution.
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                limit: 50,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        for (rel, expected_actor, expected_session, expected_trust) in [
+            ("p.txt", "user:local", "human-main", TrustLevel::L1),
+            ("a.txt", "agent:antigravity", "agy-s1", TrustLevel::L3),
+            ("b.txt", "agent:antigravity", "agy-s2", TrustLevel::L3),
+            ("c.txt", "agent:antigravity", "agy-s3", TrustLevel::L3),
+        ] {
+            let ev = events
+                .iter()
+                .find(|e| e.rel_path.as_str() == rel)
+                .unwrap_or_else(|| panic!("missing flushed event for {rel}"));
+            assert_eq!(ev.actor_id.as_str(), expected_actor);
+            assert_eq!(ev.session_id.as_str(), expected_session);
+            assert_eq!(ev.trust_level, expected_trust);
+        }
     }
 }
