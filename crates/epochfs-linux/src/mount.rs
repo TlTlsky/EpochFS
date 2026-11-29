@@ -2,7 +2,6 @@
 //! and multi-view `<state_dir>/daemon.sock` control protocol (§4.2, §5.1.1).
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -25,10 +24,12 @@ pub use epochfs_core::runtime::{
     ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo, unescape_mountinfo_path,
 };
 use epochfs_core::wal_meta::Journal;
+use epochfs_core::workspace::{canonicalize_maybe_missing, paths_overlap};
 use fuser::{Session, SessionUnmounter};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 
+pub use crate::LinuxBackingIo;
 use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 
@@ -274,75 +275,6 @@ pub fn validate_mount_paths(lower: &Path, mnt: &Path) -> Result<(PathBuf, PathBu
         )));
     }
     Ok((canon_lower, canon_mnt))
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
-
-fn canonicalize_maybe_missing(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return Err(EpochError::InvalidArgument(
-            "state dir path must not be empty".to_string(),
-        ));
-    }
-    let abs = if path.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| EpochError::InvalidArgument(format!("cannot read current dir: {e}")))?
-            .join(path)
-    } else {
-        path.to_path_buf()
-    };
-
-    let mut cur = abs.as_path();
-    let mut suffix: Vec<OsString> = Vec::new();
-    let canon_ancestor = loop {
-        match fs::symlink_metadata(cur) {
-            Ok(_) => {
-                break fs::canonicalize(cur).map_err(|e| {
-                    EpochError::InvalidArgument(format!(
-                        "invalid state dir '{}': {e}",
-                        path.display()
-                    ))
-                })?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match cur.components().next_back() {
-                    Some(Component::Normal(seg)) => suffix.push(seg.to_os_string()),
-                    Some(Component::ParentDir) => suffix.push(OsString::from("..")),
-                    Some(Component::CurDir) => {}
-                    _ => {
-                        return Err(EpochError::InvalidArgument(format!(
-                            "invalid state dir '{}': no existing ancestor",
-                            path.display()
-                        )));
-                    }
-                }
-                cur = cur.parent().ok_or_else(|| {
-                    EpochError::InvalidArgument(format!(
-                        "invalid state dir '{}': no existing ancestor",
-                        path.display()
-                    ))
-                })?;
-            }
-            Err(e) => {
-                return Err(EpochError::InvalidArgument(format!(
-                    "invalid state dir '{}': {e}",
-                    path.display()
-                )));
-            }
-        }
-    };
-
-    let mut out = canon_ancestor;
-    for comp in suffix.iter().rev() {
-        if comp == ".." {
-            out.pop();
-        } else if comp != "." {
-            out.push(comp);
-        }
-    }
-    Ok(out)
 }
 
 /// Canonicalizes `state_dir` (even if missing) and rejects overlap with `lower` or `mnt`.
