@@ -935,13 +935,22 @@ fn test5_dynamic_view_lifecycle_remove_view_and_zero_leak_cleanup() {
     assert!(is_fuse_mounted(&mnt_agy_a));
     assert!(is_fuse_mounted(&mnt_agy_b));
 
-    // 1) Verify `ListViews` returns all 3 active views (`primary`, `agy-a`, `agy-b`).
+    // 1) Verify `ListViews` returns all 3 active views (`primary`, `agy-a`, `agy-b`), and that
+    // the shared `"primary"` view reports its registered default `user:local` / `local` / `L1`
+    // (never polluted by the mount daemon's own parent process lineage or cgroup scope).
     let views = match send_daemon_request(&env.state_dir, &DaemonRequest::ListViews).unwrap() {
         DaemonResponse::Views { views } => views,
         other => panic!("expected DaemonResponse::Views, got {other:?}"),
     };
     assert_eq!(views.len(), 3);
-    assert!(views.iter().any(|v| v.view_id == "primary" && v.is_primary));
+    let primary_view = views
+        .iter()
+        .find(|v| v.view_id == "primary")
+        .expect("primary view present in ListViews");
+    assert!(primary_view.is_primary);
+    assert_eq!(primary_view.actor_id.as_str(), "user:local");
+    assert_eq!(primary_view.session_id.as_str(), "local");
+    assert_eq!(primary_view.trust_level, TrustLevel::L1);
     assert!(views.iter().any(|v| v.view_id == "agy-a" && !v.is_primary));
     assert!(views.iter().any(|v| v.view_id == "agy-b" && !v.is_primary));
     assert_eq!(env.probe.list_views().len(), 3);

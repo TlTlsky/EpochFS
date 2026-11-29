@@ -785,11 +785,10 @@ pub fn run_mount_multiview(
         }
     };
 
-    let primary_ident = shared.resolve_caller(
-        "primary",
-        std::process::id(),
-        nix::unistd::geteuid().as_raw(),
-    );
+    // Resolve view-level static registration (`pid = 0`) so a shared primary view always
+    // advertises its configured default `(actor_id, session_id, TrustLevel::L1)` rather than
+    // inheriting the mount daemon's own parent process lineage or cgroup scope.
+    let primary_ident = shared.resolve_caller("primary", 0, nix::unistd::geteuid().as_raw());
     let primary_info = ActiveViewInfo {
         view_id: "primary".to_string(),
         mountpoint: canon_mnt.clone(),
