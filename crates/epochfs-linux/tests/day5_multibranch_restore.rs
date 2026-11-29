@@ -4,7 +4,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::io::IntoRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -736,11 +736,11 @@ fn long_branch_128_chars_socket_and_stale_socket_skip_work_end_to_end() {
     )
     .unwrap();
 
-    // Leave stale non-listening sockets on both `main` and another fork directory.
+    // Leave stale non-listening sockets on both `main` and `<state_dir>/sockets/stale-dead.sock`.
     fs::write(daemon_socket_for_branch(&state_dir, "main"), b"stale").unwrap();
-    let stale_fork_dir = state_dir.join("forks/stale-dead");
-    fs::create_dir_all(&stale_fork_dir).unwrap();
-    fs::write(stale_fork_dir.join("daemon.sock"), b"stale").unwrap();
+    let sockets_dir = state_dir.join("sockets");
+    fs::create_dir_all(&sockets_dir).unwrap();
+    fs::write(daemon_socket_for_branch(&state_dir, "stale-dead"), b"stale").unwrap();
 
     let lower_long = state_dir.join("forks").join(&long_branch);
     let mut daemon_long = MountedBranchDaemon::start(
@@ -753,9 +753,23 @@ fn long_branch_128_chars_socket_and_stale_socket_skip_work_end_to_end() {
     );
     let canon_state = fs::canonicalize(&state_dir).unwrap();
 
-    // Verify socket path exceeds SUN_LEN (108 bytes) yet Ping and query_daemon_views succeed.
+    // Verify socket lives under `<state_dir>/sockets/<branch>.sock` (0700/0600), exceeds SUN_LEN
+    // (108 bytes), is absent from the mounted fork workspace root, and Ping/ListViews succeed.
+    assert!(
+        !daemon_long.mnt.join("daemon.sock").exists(),
+        "forked workspace root must not contain daemon.sock"
+    );
+    assert!(
+        !lower_long.join("daemon.sock").exists(),
+        "forked lower_dir must not contain daemon.sock"
+    );
+    let sockets_meta = fs::symlink_metadata(canon_state.join("sockets")).unwrap();
+    assert_eq!(sockets_meta.permissions().mode() & 0o777, 0o700);
+
     let sock_path = daemon_socket_for_branch(&canon_state, &long_branch);
     assert!(sock_path.as_os_str().len() > 108);
+    let sock_meta = fs::symlink_metadata(&sock_path).unwrap();
+    assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
 
     match send_branch_daemon_request(&canon_state, &long_branch, &DaemonRequest::Ping).unwrap() {
         DaemonResponse::Pong { branch, .. } => assert_eq!(branch, long_branch),
@@ -774,4 +788,184 @@ fn long_branch_128_chars_socket_and_stale_socket_skip_work_end_to_end() {
     daemon_long.shutdown();
     assert!(!is_fuse_mounted(&mnt_p));
     assert!(fs::symlink_metadata(&sock_path).is_err());
+}
+
+#[test]
+fn live_restore_on_mounted_forked_branch_preserves_control_socket_and_skips_git_target() {
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping mounted-fork live restore E2E test: FUSE unavailable");
+        return;
+    }
+
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir on native ext4");
+    let lower_main = root.path().join("lower_main");
+    let state_dir = root.path().join("state");
+    let mnt_fork = root.path().join("mnt_fork");
+    fs::create_dir_all(lower_main.join(".git")).unwrap();
+    fs::create_dir_all(lower_main.join("target/debug")).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    fs::write(lower_main.join("app.txt"), b"fork-v1\n").unwrap();
+    symlink("app.txt", lower_main.join("link.lnk")).unwrap();
+    fs::write(lower_main.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(lower_main.join("target/debug/out.bin"), b"bypass-init").unwrap();
+
+    {
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_main).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_main, &cas, &router, &BranchId::new("main"))
+            .unwrap();
+    }
+
+    let fork_name = "branch-restore";
+    fork_branch(
+        &state_dir,
+        &lower_main,
+        &BranchId::new("main"),
+        &ForkOptions {
+            new_branch: fork_name.to_string(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    let fork_lower = state_dir.join("forks").join(fork_name);
+    // `fork_branch` skips `.git` and `target` during materialization; seed local `.git` and `target`
+    // in the forked workspace before mounting so we can verify `Restore` skips them on the fork too.
+    fs::create_dir_all(fork_lower.join(".git")).unwrap();
+    fs::create_dir_all(fork_lower.join("target/debug")).unwrap();
+    fs::write(fork_lower.join(".git/HEAD"), b"ref: refs/heads/fork-git\n").unwrap();
+    fs::write(fork_lower.join("target/debug/out.bin"), b"fork-bypass-v1").unwrap();
+
+    let mut fork_daemon = MountedBranchDaemon::start(
+        &fork_lower,
+        &mnt_fork,
+        &state_dir,
+        "day5-fork-restore",
+        fork_name,
+        Duration::from_millis(50),
+    );
+    let canon_state = fs::canonicalize(&state_dir).unwrap();
+    let fork_sock = daemon_socket_for_branch(&canon_state, fork_name);
+    assert_eq!(fork_sock, canon_state.join("sockets/branch-restore.sock"));
+    assert!(fs::symlink_metadata(&fork_sock).is_ok());
+
+    // `daemon.sock` must NOT appear inside the mounted forked workspace root or its lower dir.
+    assert!(!fork_daemon.mnt.join("daemon.sock").exists());
+    assert!(!fork_lower.join("daemon.sock").exists());
+
+    // Create checkpoint on the live mounted fork.
+    assert!(matches!(
+        send_branch_daemon_request(
+            &canon_state,
+            fork_name,
+            &DaemonRequest::CheckpointCreate {
+                name: "cp-fork-base".into(),
+                note: Some("fork baseline".into()),
+                actor_id: Some(ActorId::new("user:local")),
+                session_id: Some(SessionId::new("human-fork")),
+            },
+        )
+        .unwrap(),
+        DaemonResponse::CheckpointCreated { .. }
+    ));
+
+    // Mutate tracked files, symlinks, `.git/**`, and `target/**` through the mounted fork.
+    fs::write(fork_daemon.mnt.join("app.txt"), b"fork-mutated\n").unwrap();
+    fs::write(fork_daemon.mnt.join("extra.txt"), b"fork-extra\n").unwrap();
+    fs::remove_file(fork_daemon.mnt.join("link.lnk")).unwrap();
+    symlink("extra.txt", fork_daemon.mnt.join("link.lnk")).unwrap();
+    fs::write(
+        fork_daemon.mnt.join(".git/HEAD"),
+        b"ref: refs/heads/fork-git-updated\n",
+    )
+    .unwrap();
+    fs::write(
+        fork_daemon.mnt.join("target/debug/out.bin"),
+        b"fork-bypass-v2",
+    )
+    .unwrap();
+
+    assert_eq!(
+        send_branch_daemon_request(&canon_state, fork_name, &DaemonRequest::Flush).unwrap(),
+        DaemonResponse::Flushed
+    );
+
+    // Execute live Restore on the mounted forked branch.
+    let restore_resp = send_branch_daemon_request(
+        &canon_state,
+        fork_name,
+        &DaemonRequest::Restore {
+            rev: "cp-fork-base".into(),
+            paths: Vec::new(),
+            force: false,
+            is_rollback: false,
+            actor_id: Some(ActorId::new("user:local")),
+            session_id: Some(SessionId::new("human-fork-restore")),
+        },
+    )
+    .unwrap();
+    match restore_resp {
+        DaemonResponse::Restored { report } => {
+            assert_eq!(report.branch_id, BranchId::new(fork_name));
+            assert_eq!(report.restored_files, 2);
+            assert_eq!(report.deleted_files, 1);
+            assert!(report.skipped_git);
+            assert!(report.skipped_bypass);
+        }
+        other => panic!("expected Restored response on forked branch, got {other:?}"),
+    }
+
+    // Verify files & symlinks restored cleanly while `.git/**` and `target/**` were skipped.
+    assert_eq!(
+        fs::read(fork_daemon.mnt.join("app.txt")).unwrap(),
+        b"fork-v1\n"
+    );
+    assert!(!fork_daemon.mnt.join("extra.txt").exists());
+    assert_eq!(
+        fs::read_link(fork_daemon.mnt.join("link.lnk")).unwrap(),
+        PathBuf::from("app.txt")
+    );
+    assert_eq!(
+        fs::read(fork_daemon.mnt.join(".git/HEAD")).unwrap(),
+        b"ref: refs/heads/fork-git-updated\n"
+    );
+    assert_eq!(
+        fs::read(fork_daemon.mnt.join("target/debug/out.bin")).unwrap(),
+        b"fork-bypass-v2"
+    );
+
+    // Verify fork control socket stayed alive across Restore: Ping & CheckpointCreate still succeed!
+    assert!(fs::symlink_metadata(&fork_sock).is_ok());
+    match send_branch_daemon_request(&canon_state, fork_name, &DaemonRequest::Ping).unwrap() {
+        DaemonResponse::Pong { branch, .. } => assert_eq!(branch, fork_name),
+        other => panic!("expected Pong after fork restore, got {other:?}"),
+    }
+    assert!(matches!(
+        send_branch_daemon_request(
+            &canon_state,
+            fork_name,
+            &DaemonRequest::CheckpointCreate {
+                name: "cp-after-restore".into(),
+                note: None,
+                actor_id: None,
+                session_id: None,
+            },
+        )
+        .unwrap(),
+        DaemonResponse::CheckpointCreated { .. }
+    ));
+
+    let mnt_p = fork_daemon.mnt.clone();
+    fork_daemon.shutdown();
+    assert!(!is_fuse_mounted(&mnt_p));
+    assert!(fs::symlink_metadata(&fork_sock).is_err());
 }
