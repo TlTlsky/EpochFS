@@ -421,6 +421,10 @@ pub fn systemd_user_usable() -> bool {
 }
 
 extern "C" fn forward_signal_to_child(sig: libc::c_int) {
+    // SAFETY: `__errno_location` returns a valid pointer to thread-local `errno`.
+    // Saving and restoring `errno` prevents async signal delivery from clobbering
+    // an interrupted thread's syscall error state.
+    let saved_errno = unsafe { *libc::__errno_location() };
     // Non-blocking `try_lock` avoids deadlocking if a signal interrupts the thread holding the
     // mutex; iterating the pre-initialized `HashSet<i32>` performs zero heap allocation.
     if let Ok(pids) = FOREGROUND_CHILD_PIDS.try_lock() {
@@ -436,6 +440,9 @@ extern "C" fn forward_signal_to_child(sig: libc::c_int) {
                 }
             }
         }
+    }
+    unsafe {
+        *libc::__errno_location() = saved_errno;
     }
 }
 
@@ -767,6 +774,24 @@ mod tests {
         drop(g_child2);
         drop(g_run2);
         reap_reparented_orphans_if_idle();
+
+        // Verify `forward_signal_to_child` preserves thread-local `errno` even when `getpgid`/`kill`
+        // fail with `ESRCH` on a non-existent PID (`i32::MAX` exceeds Linux `PID_MAX_LIMIT`).
+        {
+            let _bogus_child = ForegroundChildGuard::register(i32::MAX);
+            unsafe {
+                *libc::__errno_location() = libc::EACCES;
+            }
+            forward_signal_to_child(libc::SIGTERM);
+            assert_eq!(unsafe { *libc::__errno_location() }, libc::EACCES);
+
+            unsafe {
+                *libc::__errno_location() = libc::EAGAIN;
+            }
+            forward_signal_to_child(libc::SIGINT);
+            assert_eq!(unsafe { *libc::__errno_location() }, libc::EAGAIN);
+        }
+
         drop(g_run1);
         assert!(FOREGROUND_CHILD_PIDS.lock().unwrap().is_empty());
     }
