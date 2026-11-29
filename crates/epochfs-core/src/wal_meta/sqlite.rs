@@ -1,6 +1,7 @@
 //! Day 2 (§5.2, §5.3.1, §5.6.1): SQLite WAL metadata index (`meta.db`) and event serialization.
 
 use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, OpenOptions},
     io::ErrorKind,
     path::Path,
@@ -16,10 +17,11 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::fsutil;
 use crate::model::{
-    ActorId, BranchId, ContentHash, EpochError, FileKind, FileState, InodeId, OpKind, RelPath,
-    Result, Seq, SessionId, ToolContext, TxId, WorkspaceEvent,
+    ActorId, BranchId, BranchRecord, CheckpointRecord, ContentHash, EpochError, FileKind,
+    FileState, InFlightHandleInfo, InodeId, OpKind, RelPath, Result, Seq, SessionId, ToolContext,
+    TreeItemSnapshot, TxId, WorkspaceEvent,
 };
-use crate::version::{HistoryFilter, TreeEntry};
+use crate::version::{HistoryFilter, HistoryFilterExt, TreeEntry};
 use crate::wal_meta::frame::{ScanReport, decode_event};
 
 const SCHEMA_VERSION: &str = "1";
@@ -35,6 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_events_actor_session_seq ON events(actor_id, sess
 CREATE INDEX IF NOT EXISTS idx_events_tx_id ON events(tx_id);
 CREATE TABLE IF NOT EXISTS tree_entries (branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, size INTEGER NOT NULL, blake3 TEXT, updated_seq INTEGER NOT NULL, PRIMARY KEY(branch_id, rel_path));
 CREATE TABLE IF NOT EXISTS checkpoints (cp_id INTEGER PRIMARY KEY, name TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, tree_root TEXT NOT NULL, in_flight_handles TEXT NOT NULL DEFAULT '[]', note TEXT, created_ns INTEGER NOT NULL, UNIQUE(branch_id, name));
+CREATE TABLE IF NOT EXISTS branches (branch_id TEXT PRIMARY KEY, parent_branch TEXT, parent_seq INTEGER, fork_event_seq INTEGER NOT NULL, head_tree_root TEXT NOT NULL, created_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS readsets (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, content_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_read_ns INTEGER NOT NULL, PRIMARY KEY(session_id, branch_id, rel_path, content_hash));
 CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT);";
 
@@ -190,6 +193,23 @@ impl MetaDb {
         }
         for ev in events {
             apply_tree_event(&tx, ev)?;
+        }
+        let mut touched_branches: BTreeSet<String> = BTreeSet::new();
+        for ev in events {
+            if ev.branch_id.as_str() != "main" {
+                touched_branches.insert(ev.branch_id.as_str().to_owned());
+            }
+        }
+        for b in touched_branches {
+            let b_id = BranchId::new(&b);
+            if get_branch_row_conn(&tx, &b_id)?.is_some() {
+                let root = compute_tree_root_conn(&tx, &b_id)?;
+                tx.execute(
+                    "UPDATE branches SET head_tree_root = ?1 WHERE branch_id = ?2",
+                    params![root.to_hex(), b],
+                )
+                .map_err(storage_err)?;
+            }
         }
         let prev: Option<String> = tx
             .query_row(
@@ -349,35 +369,144 @@ impl MetaDb {
 
     /// Computes the canonical BLAKE3 logical tree root hash for `branch_id`.
     pub fn compute_tree_root(&self, branch_id: &BranchId) -> Result<ContentHash> {
+        compute_tree_root_conn(&self.conn, branch_id)
+    }
+
+    /// Reconstructs the logical tree of `branch_id` at `target_seq` by unwinding events with `seq > target_seq`.
+    pub fn reconstruct_tree_at_seq(
+        &self,
+        branch_id: &BranchId,
+        target_seq: Seq,
+    ) -> Result<Vec<TreeEntry>> {
+        reconstruct_tree_at_seq_conn(&self.conn, branch_id, target_seq, None)
+    }
+
+    /// Returns the maximum `seq` in `events` for `branch_id`, or `None` if no events exist on that branch.
+    pub fn max_seq_for_branch(&self, branch_id: &BranchId) -> Result<Option<Seq>> {
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE branch_id = ?1",
+                params![branch_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(storage_err)?;
+        val.map(|v| from_i64(v, "max_seq")).transpose()
+    }
+
+    /// Fetches a checkpoint by `(branch_id, name)`.
+    pub fn get_checkpoint(
+        &self,
+        branch_id: &BranchId,
+        name: &str,
+    ) -> Result<Option<CheckpointRecord>> {
+        get_checkpoint_conn(&self.conn, branch_id, name)
+    }
+
+    /// Resolves a checkpoint by `name` on `branch_id`, walking ancestor branches up to their `parent_seq`.
+    pub fn resolve_checkpoint_with_ancestors(
+        &self,
+        branch_id: &BranchId,
+        name: &str,
+    ) -> Result<Option<CheckpointRecord>> {
+        let mut cur_branch = branch_id.clone();
+        let mut max_ancestor_seq: Option<Seq> = None;
+        let mut visited: HashSet<String> = HashSet::new();
+
+        loop {
+            if !visited.insert(cur_branch.as_str().to_owned()) {
+                return Err(EpochError::Storage(format!(
+                    "branch ancestry cycle detected at '{}'",
+                    cur_branch
+                )));
+            }
+            if let Some(cp) = get_checkpoint_conn(&self.conn, &cur_branch, name)?
+                && max_ancestor_seq.is_none_or(|limit| cp.seq <= limit)
+            {
+                return Ok(Some(cp));
+            }
+            if cur_branch.as_str() == "main" {
+                return Ok(None);
+            }
+            let Some(branch_rec) = get_branch_row_conn(&self.conn, &cur_branch)? else {
+                return Ok(None);
+            };
+            let (Some(parent), Some(parent_seq)) =
+                (branch_rec.parent_branch, branch_rec.parent_seq)
+            else {
+                return Ok(None);
+            };
+            max_ancestor_seq = Some(match max_ancestor_seq {
+                Some(prev) => prev.min(parent_seq),
+                None => parent_seq,
+            });
+            cur_branch = parent;
+        }
+    }
+
+    /// Lists checkpoints (all branches if `branch_id` is `None`, or filtered by `branch_id`), ordered by `seq ASC, cp_id ASC`.
+    pub fn list_checkpoints(&self, branch_id: Option<&BranchId>) -> Result<Vec<CheckpointRecord>> {
+        if let Some(branch) = branch_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT cp_id, name, branch_id, seq, tree_root, in_flight_handles, note, created_ns FROM checkpoints WHERE branch_id = ?1 ORDER BY seq ASC, cp_id ASC",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map(params![branch.as_str()], |r| Ok(decode_checkpoint_row(r)))
+                .map_err(storage_err)?;
+            rows.map(|r| r.map_err(storage_err)?).collect()
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT cp_id, name, branch_id, seq, tree_root, in_flight_handles, note, created_ns FROM checkpoints ORDER BY seq ASC, cp_id ASC",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok(decode_checkpoint_row(r)))
+                .map_err(storage_err)?;
+            rows.map(|r| r.map_err(storage_err)?).collect()
+        }
+    }
+
+    /// Fetches a branch record by `branch_id` (synthesizing `"main"` if not explicitly stored).
+    pub fn get_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRecord>> {
+        if let Some(rec) = get_branch_row_conn(&self.conn, branch_id)? {
+            return Ok(Some(rec));
+        }
+        if branch_id.as_str() == "main" {
+            return Ok(Some(synthesize_main_branch(&self.conn)?));
+        }
+        Ok(None)
+    }
+
+    /// Lists all workspace branches with synthesized `"main"` first followed by `branches` ordered by `fork_event_seq ASC`.
+    pub fn list_branches(&self) -> Result<Vec<BranchRecord>> {
+        let mut out = vec![synthesize_main_branch(&self.conn)?];
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+                "SELECT branch_id, parent_branch, parent_seq, fork_event_seq, head_tree_root, created_ns FROM branches WHERE branch_id != 'main' ORDER BY fork_event_seq ASC",
             )
             .map_err(storage_err)?;
-        let mut rows = stmt
-            .query(params![branch_id.as_str()])
+        let rows = stmt
+            .query_map([], |r| Ok(decode_branch_row(r)))
             .map_err(storage_err)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut count = 0usize;
-        while let Some(row) = rows.next().map_err(storage_err)? {
-            let rel_path: String = row.get(0).map_err(storage_err)?;
-            let kind_str: String = row.get(1).map_err(storage_err)?;
-            let mode = to_u32(row.get(2).map_err(storage_err)?)?;
-            let blake3_hex: Option<String> = row.get(3).map_err(storage_err)?;
-            let blake3_or_empty = blake3_hex.as_deref().unwrap_or("");
-            let record = format!("{rel_path}\0{kind_str}\0{mode:o}\0{blake3_or_empty}\n");
-            hasher.update(record.as_bytes());
-            count += 1;
+        for row in rows {
+            out.push(row.map_err(storage_err)??);
         }
-        if count == 0 {
-            return Ok(ContentHash::of(b""));
-        }
-        Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+        Ok(out)
     }
 
     /// Queries event history newest-first (`ORDER BY seq DESC LIMIT limit`, default `50` when `limit == 0`).
     pub fn query_history(&self, filter: &HistoryFilter) -> Result<Vec<WorkspaceEvent>> {
+        self.query_history_ext(&HistoryFilterExt::from(filter.clone()))
+    }
+
+    /// Queries event history newest-first with extended `op`, `since_seq`, and `until_seq` filters.
+    pub fn query_history_ext(&self, filter: &HistoryFilterExt) -> Result<Vec<WorkspaceEvent>> {
         let mut sql = String::from(
             "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events",
         );
@@ -400,6 +529,18 @@ impl MetaDb {
         if let Some(ref session) = filter.session {
             args.push(Value::Text(session.clone()));
             clauses.push(format!("session_id = ?{}", args.len()));
+        }
+        if let Some(op) = filter.op {
+            args.push(Value::Text(enum_to_str(&op)?));
+            clauses.push(format!("op = ?{}", args.len()));
+        }
+        if let Some(since_seq) = filter.since_seq {
+            args.push(Value::Integer(to_i64(since_seq, "since_seq")?));
+            clauses.push(format!("seq >= ?{}", args.len()));
+        }
+        if let Some(until_seq) = filter.until_seq {
+            args.push(Value::Integer(to_i64(until_seq, "until_seq")?));
+            clauses.push(format!("seq <= ?{}", args.len()));
         }
 
         if !clauses.is_empty() {
@@ -796,10 +937,580 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                 }
             }
         }
+        OpKind::Checkpoint => {
+            if let Some(ref cm) = ev.meta.checkpoint {
+                let tree_root = compute_tree_root_conn(tx, &ev.branch_id)?;
+                let in_flight = serde_json::to_string(&cm.in_flight_handles)?;
+                tx.execute(
+                    "INSERT INTO checkpoints (name, branch_id, seq, tree_root, in_flight_handles, note, created_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        cm.name.as_str(),
+                        ev.branch_id.as_str(),
+                        to_i64(ev.seq, "seq")?,
+                        tree_root.to_hex(),
+                        in_flight,
+                        cm.note.as_deref(),
+                        ev.timestamp_ns,
+                    ],
+                )
+                .map_err(storage_err)?;
+            }
+        }
+        OpKind::Restore => {
+            if let Some(ref rm) = ev.meta.restore {
+                for delta in &rm.deltas {
+                    if delta.rel_path.is_root() {
+                        continue;
+                    }
+                    if let Some(ref after) = delta.after {
+                        upsert_tree_entry_snapshot(
+                            tx,
+                            &ev.branch_id,
+                            &delta.rel_path,
+                            after,
+                            ev.seq,
+                        )?;
+                    } else {
+                        let mut stmt = tx
+                            .prepare_cached(
+                                "DELETE FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+                            )
+                            .map_err(storage_err)?;
+                        stmt.execute(params![ev.branch_id.as_str(), delta.rel_path.as_str()])
+                            .map_err(storage_err)?;
+                    }
+                }
+            }
+        }
+        OpKind::Fork => {
+            if let Some(ref fm) = ev.meta.fork {
+                let entries = reconstruct_tree_at_seq_conn(
+                    tx,
+                    &fm.parent_branch,
+                    fm.parent_seq,
+                    Some(ev.seq),
+                )?;
+                tx.execute(
+                    "DELETE FROM tree_entries WHERE branch_id = ?1",
+                    params![ev.branch_id.as_str()],
+                )
+                .map_err(storage_err)?;
+                {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        )
+                        .map_err(storage_err)?;
+                    let seq_i64 = to_i64(ev.seq, "seq")?;
+                    for entry in &entries {
+                        let hash_hex = entry.content_hash.as_ref().map(ContentHash::to_hex);
+                        stmt.execute(params![
+                            ev.branch_id.as_str(),
+                            entry.rel_path.as_str(),
+                            enum_to_str(&entry.kind)?,
+                            i64::from(entry.mode),
+                            to_i64(entry.size, "size")?,
+                            hash_hex.as_deref(),
+                            seq_i64,
+                        ])
+                        .map_err(storage_err)?;
+                    }
+                }
+                let head_tree_root = compute_tree_root_conn(tx, &ev.branch_id)?;
+                tx.execute(
+                    "INSERT INTO branches (branch_id, parent_branch, parent_seq, fork_event_seq, head_tree_root, created_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        ev.branch_id.as_str(),
+                        fm.parent_branch.as_str(),
+                        to_i64(fm.parent_seq, "parent_seq")?,
+                        to_i64(ev.seq, "fork_event_seq")?,
+                        head_tree_root.to_hex(),
+                        ev.timestamp_ns,
+                    ],
+                )
+                .map_err(storage_err)?;
+            }
+        }
+        OpKind::Read | OpKind::BypassWrite | OpKind::GitTransition => {}
+    }
+    Ok(())
+}
+
+fn upsert_tree_entry_snapshot(
+    tx: &Transaction<'_>,
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+    snap: &TreeItemSnapshot,
+    seq: Seq,
+) -> Result<()> {
+    let blake3_hex = snap.content_hash.as_ref().map(ContentHash::to_hex);
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(branch_id, rel_path) DO UPDATE SET
+               kind = excluded.kind,
+               mode = excluded.mode,
+               size = excluded.size,
+               blake3 = excluded.blake3,
+               updated_seq = excluded.updated_seq",
+        )
+        .map_err(storage_err)?;
+    stmt.execute(params![
+        branch_id.as_str(),
+        rel_path.as_str(),
+        enum_to_str(&snap.kind)?,
+        i64::from(snap.mode),
+        to_i64(snap.size, "size")?,
+        blake3_hex.as_deref(),
+        to_i64(seq, "seq")?,
+    ])
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn compute_tree_root_conn(conn: &Connection, branch_id: &BranchId) -> Result<ContentHash> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+        )
+        .map_err(storage_err)?;
+    let mut rows = stmt
+        .query(params![branch_id.as_str()])
+        .map_err(storage_err)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut count = 0usize;
+    while let Some(row) = rows.next().map_err(storage_err)? {
+        let rel_path: String = row.get(0).map_err(storage_err)?;
+        let kind_str: String = row.get(1).map_err(storage_err)?;
+        let mode = to_u32(row.get(2).map_err(storage_err)?)?;
+        let blake3_hex: Option<String> = row.get(3).map_err(storage_err)?;
+        let blake3_or_empty = blake3_hex.as_deref().unwrap_or("");
+        let record = format!("{rel_path}\0{kind_str}\0{mode:o}\0{blake3_or_empty}\n");
+        hasher.update(record.as_bytes());
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(ContentHash::of(b""));
+    }
+    Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+fn get_checkpoint_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    name: &str,
+) -> Result<Option<CheckpointRecord>> {
+    conn.query_row(
+        "SELECT cp_id, name, branch_id, seq, tree_root, in_flight_handles, note, created_ns FROM checkpoints WHERE branch_id = ?1 AND name = ?2",
+        params![branch_id.as_str(), name],
+        |r| Ok(decode_checkpoint_row(r)),
+    )
+    .optional()
+    .map_err(storage_err)?
+    .transpose()
+}
+
+fn decode_checkpoint_row(row: &Row<'_>) -> Result<CheckpointRecord> {
+    let cp_id: i64 = row.get(0).map_err(storage_err)?;
+    let name: String = row.get(1).map_err(storage_err)?;
+    let branch_id: String = row.get(2).map_err(storage_err)?;
+    let seq = from_i64(row.get(3).map_err(storage_err)?, "seq")?;
+    let tree_root_hex: String = row.get(4).map_err(storage_err)?;
+    let handles_raw: String = row.get(5).map_err(storage_err)?;
+    let note: Option<String> = row.get(6).map_err(storage_err)?;
+    let created_ns: i64 = row.get(7).map_err(storage_err)?;
+
+    let in_flight_handles: Vec<InFlightHandleInfo> = serde_json::from_str(&handles_raw)?;
+    Ok(CheckpointRecord {
+        cp_id,
+        name,
+        branch_id: BranchId::new(branch_id),
+        seq,
+        tree_root: ContentHash::from_str(&tree_root_hex)?,
+        in_flight_handles,
+        note,
+        created_ns,
+    })
+}
+
+fn get_branch_row_conn(conn: &Connection, branch_id: &BranchId) -> Result<Option<BranchRecord>> {
+    conn.query_row(
+        "SELECT branch_id, parent_branch, parent_seq, fork_event_seq, head_tree_root, created_ns FROM branches WHERE branch_id = ?1",
+        params![branch_id.as_str()],
+        |r| Ok(decode_branch_row(r)),
+    )
+    .optional()
+    .map_err(storage_err)?
+    .transpose()
+}
+
+fn decode_branch_row(row: &Row<'_>) -> Result<BranchRecord> {
+    let branch_id: String = row.get(0).map_err(storage_err)?;
+    let parent_branch: Option<String> = row.get(1).map_err(storage_err)?;
+    let parent_seq: Option<i64> = row.get(2).map_err(storage_err)?;
+    let fork_event_seq = from_i64(row.get(3).map_err(storage_err)?, "fork_event_seq")?;
+    let head_tree_root_hex: String = row.get(4).map_err(storage_err)?;
+    let created_ns: i64 = row.get(5).map_err(storage_err)?;
+
+    Ok(BranchRecord {
+        branch_id: BranchId::new(branch_id),
+        parent_branch: parent_branch.map(BranchId::new),
+        parent_seq: parent_seq.map(|v| from_i64(v, "parent_seq")).transpose()?,
+        fork_event_seq,
+        head_tree_root: ContentHash::from_str(&head_tree_root_hex)?,
+        created_ns,
+    })
+}
+
+fn synthesize_main_branch(conn: &Connection) -> Result<BranchRecord> {
+    let main_id = BranchId::new("main");
+    let head_tree_root = compute_tree_root_conn(conn, &main_id)?;
+    let created_ns: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(timestamp_ns) FROM events WHERE branch_id = 'main'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage_err)?;
+    Ok(BranchRecord {
+        branch_id: main_id,
+        parent_branch: None,
+        parent_seq: None,
+        fork_event_seq: 0,
+        head_tree_root,
+        created_ns: created_ns.unwrap_or(0),
+    })
+}
+
+fn reconstruct_tree_at_seq_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    target_seq: Seq,
+    max_bound_seq: Option<Seq>,
+) -> Result<Vec<TreeEntry>> {
+    let max_seq: Option<i64> = if let Some(bound) = max_bound_seq {
+        conn.query_row(
+            "SELECT MAX(seq) FROM events WHERE seq <= ?1",
+            params![to_i64(bound, "bound_seq")?],
+            |r| r.get(0),
+        )
+        .map_err(storage_err)?
+    } else {
+        conn.query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
+            .map_err(storage_err)?
+    };
+    let max_seq = max_seq.map(|v| from_i64(v, "max_seq")).transpose()?;
+    if target_seq > 0 && max_seq.is_none_or(|m| target_seq > m) {
+        return Err(EpochError::NotFound(format!(
+            "target sequence {target_seq} is out of range (max_seq={max_seq:?})"
+        )));
+    }
+
+    if branch_id.as_str() != "main" {
+        let branch_rec = get_branch_row_conn(conn, branch_id)?
+            .ok_or_else(|| EpochError::NotFound(format!("branch '{}' not found", branch_id)))?;
+        if let (Some(parent_branch), Some(parent_seq)) =
+            (&branch_rec.parent_branch, branch_rec.parent_seq)
+        {
+            if target_seq <= parent_seq {
+                return reconstruct_tree_at_seq_conn(
+                    conn,
+                    parent_branch,
+                    target_seq,
+                    max_bound_seq,
+                );
+            }
+            if target_seq < branch_rec.fork_event_seq {
+                return Err(EpochError::InvalidArgument(format!(
+                    "target sequence {target_seq} lies between parent_seq {parent_seq} and fork_event_seq {} on branch '{}'",
+                    branch_rec.fork_event_seq, branch_id
+                )));
+            }
+        }
+    }
+
+    let mut map: BTreeMap<RelPath, TreeEntry> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![branch_id.as_str()], |r| {
+                Ok(decode_tree_entry_row(r))
+            })
+            .map_err(storage_err)?;
+        for row in rows {
+            let entry = row.map_err(storage_err)??;
+            map.insert(entry.rel_path.clone(), entry);
+        }
+    }
+
+    let events: Vec<WorkspaceEvent> = {
+        let target_i64 = to_i64(target_seq, "target_seq")?;
+        if let Some(bound) = max_bound_seq {
+            let bound_i64 = to_i64(bound, "bound_seq")?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events WHERE branch_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq DESC",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map(params![branch_id.as_str(), target_i64, bound_i64], |r| {
+                    Ok(decode_row(r))
+                })
+                .map_err(storage_err)?;
+            rows.map(|r| r.map_err(storage_err)?)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events WHERE branch_id = ?1 AND seq > ?2 ORDER BY seq DESC",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map(params![branch_id.as_str(), target_i64], |r| {
+                    Ok(decode_row(r))
+                })
+                .map_err(storage_err)?;
+            rows.map(|r| r.map_err(storage_err)?)
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
+
+    for ev in &events {
+        unwind_tree_event(&mut map, branch_id, ev)?;
+    }
+
+    Ok(map.into_values().collect())
+}
+
+fn entry_from_file_state(
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+    default_kind: FileKind,
+    state: &FileState,
+    updated_seq: Seq,
+) -> TreeEntry {
+    TreeEntry {
+        branch_id: branch_id.clone(),
+        rel_path: rel_path.clone(),
+        kind: state.kind.unwrap_or(default_kind),
+        mode: state.mode,
+        size: state.size,
+        content_hash: state.content_hash,
+        updated_seq,
+    }
+}
+
+fn entry_from_snapshot(
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+    snap: &TreeItemSnapshot,
+    updated_seq: Seq,
+) -> TreeEntry {
+    TreeEntry {
+        branch_id: branch_id.clone(),
+        rel_path: rel_path.clone(),
+        kind: snap.kind,
+        mode: snap.mode,
+        size: snap.size,
+        content_hash: snap.content_hash,
+        updated_seq,
+    }
+}
+
+fn extract_descendants(
+    map: &mut BTreeMap<RelPath, TreeEntry>,
+    prefix: &RelPath,
+) -> Vec<(String, TreeEntry)> {
+    let slash = format!("{}/", prefix.as_str());
+    let keys: Vec<RelPath> = map
+        .keys()
+        .filter(|k| k.as_str().starts_with(&slash))
+        .cloned()
+        .collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(entry) = map.remove(&key)
+            && let Some(suffix) = key.as_str().strip_prefix(&slash)
+        {
+            out.push((suffix.to_owned(), entry));
+        }
+    }
+    out
+}
+
+fn insert_descendants(
+    map: &mut BTreeMap<RelPath, TreeEntry>,
+    new_prefix: &RelPath,
+    items: Vec<(String, TreeEntry)>,
+) -> Result<()> {
+    for (suffix, mut entry) in items {
+        let new_rel = RelPath::new(&format!("{}/{}", new_prefix.as_str(), suffix))?;
+        entry.rel_path = new_rel.clone();
+        map.insert(new_rel, entry);
+    }
+    Ok(())
+}
+
+fn unwind_tree_event(
+    map: &mut BTreeMap<RelPath, TreeEntry>,
+    branch_id: &BranchId,
+    ev: &WorkspaceEvent,
+) -> Result<()> {
+    let prev_seq = ev.seq.saturating_sub(1);
+    match ev.op {
+        OpKind::Create
+        | OpKind::Write
+        | OpKind::Truncate
+        | OpKind::Chmod
+        | OpKind::Mkdir
+        | OpKind::Symlink => {
+            if !ev.rel_path.is_root() {
+                if ev.before_state.exists {
+                    let default_kind = match ev.op {
+                        OpKind::Mkdir => FileKind::Dir,
+                        OpKind::Symlink => FileKind::Symlink,
+                        _ => FileKind::File,
+                    };
+                    map.insert(
+                        ev.rel_path.clone(),
+                        entry_from_file_state(
+                            branch_id,
+                            &ev.rel_path,
+                            default_kind,
+                            &ev.before_state,
+                            prev_seq,
+                        ),
+                    );
+                } else {
+                    map.remove(&ev.rel_path);
+                }
+            }
+        }
+        OpKind::Unlink | OpKind::Rmdir => {
+            if !ev.rel_path.is_root() && ev.before_state.exists {
+                let default_kind = if ev.op == OpKind::Rmdir {
+                    FileKind::Dir
+                } else {
+                    FileKind::File
+                };
+                map.insert(
+                    ev.rel_path.clone(),
+                    entry_from_file_state(
+                        branch_id,
+                        &ev.rel_path,
+                        default_kind,
+                        &ev.before_state,
+                        prev_seq,
+                    ),
+                );
+            }
+        }
+        OpKind::Rename => {
+            let dst = ev.dst_path.as_ref().ok_or_else(|| {
+                EpochError::InvalidArgument("Rename event missing dst_path".into())
+            })?;
+            let is_exchange = ev.meta.audit_reason.as_deref() == Some("rename_exchange");
+            if is_exchange {
+                if ev.rel_path == *dst {
+                    if ev.before_state.exists && !ev.rel_path.is_root() {
+                        map.insert(
+                            ev.rel_path.clone(),
+                            entry_from_file_state(
+                                branch_id,
+                                &ev.rel_path,
+                                FileKind::File,
+                                &ev.before_state,
+                                prev_seq,
+                            ),
+                        );
+                    }
+                    return Ok(());
+                }
+                let src_desc = extract_descendants(map, &ev.rel_path);
+                let dst_desc = extract_descendants(map, dst);
+                let src_entry = map.remove(&ev.rel_path);
+                let dst_entry = map.remove(dst);
+
+                if let Some(mut e) = dst_entry {
+                    e.rel_path = ev.rel_path.clone();
+                    map.insert(ev.rel_path.clone(), e);
+                }
+                if let Some(mut e) = src_entry {
+                    e.rel_path = dst.clone();
+                    map.insert(dst.clone(), e);
+                }
+                insert_descendants(map, &ev.rel_path, dst_desc)?;
+                insert_descendants(map, dst, src_desc)?;
+            } else if ev.rel_path == *dst {
+                if ev.before_state.exists && !ev.rel_path.is_root() {
+                    map.insert(
+                        ev.rel_path.clone(),
+                        entry_from_file_state(
+                            branch_id,
+                            &ev.rel_path,
+                            FileKind::File,
+                            &ev.before_state,
+                            prev_seq,
+                        ),
+                    );
+                }
+            } else {
+                let moved_desc = extract_descendants(map, dst);
+                map.remove(dst);
+                let _ = extract_descendants(map, &ev.rel_path);
+                map.remove(&ev.rel_path);
+                insert_descendants(map, &ev.rel_path, moved_desc)?;
+
+                if ev.after_state.exists && !ev.rel_path.is_root() {
+                    map.insert(
+                        ev.rel_path.clone(),
+                        entry_from_file_state(
+                            branch_id,
+                            &ev.rel_path,
+                            FileKind::File,
+                            &ev.after_state,
+                            prev_seq,
+                        ),
+                    );
+                }
+                if ev.before_state.exists && !dst.is_root() {
+                    map.insert(
+                        dst.clone(),
+                        entry_from_file_state(
+                            branch_id,
+                            dst,
+                            FileKind::File,
+                            &ev.before_state,
+                            prev_seq,
+                        ),
+                    );
+                }
+            }
+        }
+        OpKind::Restore => {
+            if let Some(ref rm) = ev.meta.restore {
+                for delta in &rm.deltas {
+                    if delta.rel_path.is_root() {
+                        continue;
+                    }
+                    if let Some(ref before) = delta.before {
+                        map.insert(
+                            delta.rel_path.clone(),
+                            entry_from_snapshot(branch_id, &delta.rel_path, before, prev_seq),
+                        );
+                    } else {
+                        map.remove(&delta.rel_path);
+                    }
+                }
+            }
+        }
         OpKind::Read
         | OpKind::BypassWrite
         | OpKind::Checkpoint
-        | OpKind::Restore
         | OpKind::Fork
         | OpKind::GitTransition => {}
     }

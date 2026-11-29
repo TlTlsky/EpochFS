@@ -278,6 +278,42 @@ impl WalWriter {
         self.poisoned.load(Ordering::Acquire)
     }
 
+    /// Re-scans the WAL file if another writer modified it externally, repairs any torn tail,
+    /// updates internal writer offsets/counters, and returns `Some(ScanReport)` if re-scanned.
+    pub fn sync_external_growth(&mut self) -> Result<Option<ScanReport>> {
+        if self.is_poisoned() {
+            return Err(poisoned_err());
+        }
+        let file_len = self.file.metadata()?.len();
+        if file_len == self.write_offset {
+            return Ok(None);
+        }
+
+        let report = scan_open_file(&mut self.file)?;
+        match report.tail {
+            TailState::Clean => {}
+            TailState::Torn { .. } => {
+                self.file.set_len(report.valid_len)?;
+                self.file.sync_all()?;
+            }
+            TailState::Corrupt { offset, reason } => {
+                return Err(EpochError::Storage(format!(
+                    "WAL corrupt at offset {offset}: {reason:?}; refusing to truncate committed history, run `epochfs fsck` (Day 7)"
+                )));
+            }
+        }
+        self.file.seek(SeekFrom::Start(report.valid_len))?;
+        self.write_offset = report.valid_len;
+        self.next_seq = checked_next(report.frames.last().map(|f| f.seq), "frame sequence")?;
+        self.next_tx_id = checked_next(
+            report.frames.iter().map(|f| f.tx_id).max(),
+            "transaction id",
+        )?;
+        self.open_txs.clear();
+        self.reserved_tx_ids.clear();
+        Ok(Some(report))
+    }
+
     /// Snapshots the current write offset and next frame sequence for potential rollback.
     #[must_use]
     pub const fn position(&self) -> WalPosition {

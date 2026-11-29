@@ -1,0 +1,1184 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
+
+use epochfs_core::cas::{CasConfig, CasStore};
+use epochfs_core::coalesce::PathRouter;
+use epochfs_core::model::{
+    ActorId, BranchId, CheckpointEventMeta, ContentHash, EpochError, EventMeta, EvidenceSource,
+    FileKind, FileState, ForkEventMeta, InFlightHandleInfo, InodeId, OpKind, RelPath,
+    RestoreEventMeta, SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot, TrustLevel,
+    WorkspaceEvent,
+};
+use epochfs_core::version::{
+    CheckpointOptions, DiffChangeKind, ForkOptions, HistoryFilterExt, RestoreOptions, RevisionSpec,
+    RevisionTarget, collect_workspace_stats, create_checkpoint, diff_revisions, fork_branch,
+    restore_workspace, validate_checkpoint_name,
+};
+use epochfs_core::wal_meta::{Journal, MetaDb, RestoreIntent, WalWriter, encode_event, scan};
+use tempfile::tempdir;
+
+type TreeSnap = Vec<(String, FileKind, u32, Option<ContentHash>)>;
+
+fn test_tool() -> ToolContext {
+    ToolContext {
+        tool_name: "test".into(),
+        pid: 1001,
+        ppid: 1,
+        exe_basename: "epochfs-test".into(),
+    }
+}
+
+fn file_state(data: &[u8], mode: u32) -> FileState {
+    FileState {
+        exists: true,
+        kind: Some(FileKind::File),
+        size: data.len() as u64,
+        mode,
+        content_hash: Some(ContentHash::of(data)),
+    }
+}
+
+fn dir_state(mode: u32) -> FileState {
+    FileState {
+        exists: true,
+        kind: Some(FileKind::Dir),
+        size: 0,
+        mode,
+        content_hash: None,
+    }
+}
+
+fn sym_state(target: &[u8]) -> FileState {
+    FileState {
+        exists: true,
+        kind: Some(FileKind::Symlink),
+        size: target.len() as u64,
+        mode: 0o777,
+        content_hash: Some(ContentHash::of(target)),
+    }
+}
+
+fn make_event(
+    op: OpKind,
+    branch: &str,
+    rel_path: &str,
+    dst_path: Option<&str>,
+    before_state: FileState,
+    after_state: FileState,
+) -> WorkspaceEvent {
+    WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s1"),
+        tool: test_tool(),
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op,
+        branch_id: BranchId::new(branch),
+        rel_path: RelPath::parse_or_root(rel_path).unwrap(),
+        dst_path: dst_path.map(|p| RelPath::new(p).unwrap()),
+        inode_id: InodeId(42),
+        before_state,
+        after_state,
+        meta: EventMeta::default(),
+    }
+}
+
+fn tree_snapshot_map(entries: &[epochfs_core::version::TreeEntry]) -> TreeSnap {
+    let mut out: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.rel_path.as_str().to_owned(),
+                e.kind,
+                e.mode,
+                e.content_hash,
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn event_meta_day5_serde_backwards_compat_and_roundtrip() {
+    let default_json = serde_json::to_value(EventMeta::default()).unwrap();
+    let obj = default_json.as_object().unwrap();
+    assert!(!obj.contains_key("checkpoint"));
+    assert!(!obj.contains_key("restore"));
+    assert!(!obj.contains_key("fork"));
+
+    let meta = EventMeta {
+        coalesced_count: 1,
+        checkpoint: Some(CheckpointEventMeta {
+            name: "v1".into(),
+            note: Some("before refactor".into()),
+            in_flight_handles: vec![InFlightHandleInfo {
+                pid: 4242,
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("agy-s1"),
+                rel_path: RelPath::new("src/main.rs").unwrap(),
+                dirty: true,
+            }],
+        }),
+        restore: Some(RestoreEventMeta {
+            target_rev: "@cp:v1".into(),
+            target_seq: 5,
+            paths: vec![RelPath::new("src/main.rs").unwrap()],
+            restored_files: 1,
+            deleted_files: 0,
+            deltas: vec![TreeDeltaEntry {
+                rel_path: RelPath::new("src/main.rs").unwrap(),
+                before: Some(TreeItemSnapshot {
+                    kind: FileKind::File,
+                    mode: 0o644,
+                    size: 3,
+                    content_hash: Some(ContentHash::of(b"new")),
+                }),
+                after: Some(TreeItemSnapshot {
+                    kind: FileKind::File,
+                    mode: 0o644,
+                    size: 3,
+                    content_hash: Some(ContentHash::of(b"old")),
+                }),
+            }],
+        }),
+        fork: Some(ForkEventMeta {
+            parent_branch: BranchId::new("main"),
+            parent_seq: 5,
+            source_rev: "@cp:v1".into(),
+        }),
+        ..EventMeta::default()
+    };
+
+    let encoded = serde_json::to_string(&meta).unwrap();
+    let decoded: EventMeta = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, meta);
+}
+
+#[test]
+fn revision_spec_parser_and_checkpoint_name_validation() {
+    for valid in ["v1", "pre_edit-2.0", "cp_123"] {
+        validate_checkpoint_name(valid).unwrap();
+    }
+    for bad in ["", ".", "..", "a/b", r"a\b", "a:b", "a@b", "a b", "a\0b"] {
+        assert!(
+            validate_checkpoint_name(bad).is_err(),
+            "expected err for {bad:?}"
+        );
+    }
+
+    assert_eq!(
+        RevisionSpec::parse("@seq:0").unwrap(),
+        RevisionSpec {
+            branch: None,
+            target: RevisionTarget::Seq(0),
+        }
+    );
+    assert_eq!(
+        RevisionSpec::parse("main@seq:42").unwrap(),
+        RevisionSpec {
+            branch: Some(BranchId::new("main")),
+            target: RevisionTarget::Seq(42),
+        }
+    );
+    assert_eq!(
+        RevisionSpec::parse("feat-1@cp:base_cp").unwrap(),
+        RevisionSpec {
+            branch: Some(BranchId::new("feat-1")),
+            target: RevisionTarget::Checkpoint("base_cp".into()),
+        }
+    );
+    assert_eq!(
+        RevisionSpec::parse("@work").unwrap(),
+        RevisionSpec {
+            branch: None,
+            target: RevisionTarget::Work,
+        }
+    );
+    assert_eq!(
+        RevisionSpec::parse("feat-1@head").unwrap(),
+        RevisionSpec {
+            branch: Some(BranchId::new("feat-1")),
+            target: RevisionTarget::Head,
+        }
+    );
+    assert_eq!(
+        RevisionSpec::parse("v1.0").unwrap(),
+        RevisionSpec {
+            branch: None,
+            target: RevisionTarget::Checkpoint("v1.0".into()),
+        }
+    );
+
+    for bad in [
+        "",
+        "@",
+        "@unknown",
+        "feat@v1",
+        "@seq:",
+        "@seq:abc",
+        "@seq:-1",
+        "@cp:",
+        "@cp:a/b",
+        "../escape@head",
+    ] {
+        assert!(
+            RevisionSpec::parse(bad).is_err(),
+            "expected err for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn reconstruct_tree_at_seq_across_all_ops_and_wal_replay() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("dir_a")).unwrap();
+    fs::create_dir_all(lower.join("dir_b")).unwrap();
+    fs::write(lower.join("a.txt"), b"v0\n").unwrap();
+    fs::write(lower.join("dir_a/one.txt"), b"one\n").unwrap();
+    fs::write(lower.join("dir_b/two.txt"), b"two\n").unwrap();
+    symlink("a.txt", lower.join("link_a")).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+
+    // Baseline symlink target bytes must be persisted in CAS!
+    let link_entry = journal
+        .db()
+        .get_tree_entry(&main, &RelPath::new("link_a").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cas.get(&link_entry.content_hash.unwrap()).unwrap(),
+        b"a.txt"
+    );
+
+    let mut snapshots: Vec<TreeSnap> = Vec::new();
+    snapshots.push(tree_snapshot_map(
+        &journal.db().list_tree_entries(&main).unwrap(),
+    )); // seq 0
+
+    let v1 = b"v1-edited\n";
+    cas.put_bytes(v1).unwrap();
+    let new_bytes = b"created\n";
+    cas.put_bytes(new_bytes).unwrap();
+    let trunc_bytes = b"v1";
+    cas.put_bytes(trunc_bytes).unwrap();
+    cas.put_bytes(b"dir_b/two.txt").unwrap();
+
+    let mut ex_ev = make_event(
+        OpKind::Rename,
+        "main",
+        "dir_a",
+        Some("dir_b"),
+        dir_state(0o755),
+        dir_state(0o755),
+    );
+    ex_ev.meta.audit_reason = Some("rename_exchange".into());
+
+    let mut sym_ev = make_event(
+        OpKind::Symlink,
+        "main",
+        "sym_new",
+        None,
+        FileState::default(),
+        sym_state(b"new.txt"),
+    );
+    sym_ev.after_state.mode = 0o777;
+    cas.put_bytes(b"new.txt").unwrap();
+
+    let events = vec![
+        // seq 1: Write a.txt
+        make_event(
+            OpKind::Write,
+            "main",
+            "a.txt",
+            None,
+            file_state(b"v0\n", 0o644),
+            file_state(v1, 0o644),
+        ),
+        // seq 2: Chmod a.txt
+        make_event(
+            OpKind::Chmod,
+            "main",
+            "a.txt",
+            None,
+            file_state(v1, 0o644),
+            file_state(v1, 0o755),
+        ),
+        // seq 3: Create b.txt
+        make_event(
+            OpKind::Create,
+            "main",
+            "b.txt",
+            None,
+            FileState::default(),
+            file_state(new_bytes, 0o644),
+        ),
+        // seq 4: Truncate a.txt
+        make_event(
+            OpKind::Truncate,
+            "main",
+            "a.txt",
+            None,
+            file_state(v1, 0o755),
+            file_state(trunc_bytes, 0o755),
+        ),
+        // seq 5: Rename b.txt -> c.txt
+        make_event(
+            OpKind::Rename,
+            "main",
+            "b.txt",
+            Some("c.txt"),
+            FileState::default(),
+            file_state(new_bytes, 0o644),
+        ),
+        // seq 6: rename_exchange dir_a <-> dir_b
+        ex_ev,
+        // seq 7: Symlink sym_new
+        sym_ev,
+        // seq 8: Unlink c.txt
+        make_event(
+            OpKind::Unlink,
+            "main",
+            "c.txt",
+            None,
+            file_state(new_bytes, 0o644),
+            FileState::default(),
+        ),
+        // seq 9: Mkdir temp_dir
+        make_event(
+            OpKind::Mkdir,
+            "main",
+            "temp_dir",
+            None,
+            FileState::default(),
+            dir_state(0o755),
+        ),
+        // seq 10: Rmdir temp_dir
+        make_event(
+            OpKind::Rmdir,
+            "main",
+            "temp_dir",
+            None,
+            dir_state(0o755),
+            FileState::default(),
+        ),
+    ];
+
+    for ev in events {
+        journal.commit(vec![ev]).unwrap();
+        snapshots.push(tree_snapshot_map(
+            &journal.db().list_tree_entries(&main).unwrap(),
+        ));
+    }
+
+    assert_eq!(snapshots.len(), 11);
+    for (seq, expected) in snapshots.iter().enumerate() {
+        let reconstructed = journal
+            .db()
+            .reconstruct_tree_at_seq(&main, seq as u64)
+            .unwrap();
+        assert_eq!(
+            tree_snapshot_map(&reconstructed),
+            *expected,
+            "mismatch at seq {seq}"
+        );
+    }
+
+    // Out-of-range seq returns NotFound.
+    assert!(matches!(
+        journal.db().reconstruct_tree_at_seq(&main, 999),
+        Err(EpochError::NotFound(_))
+    ));
+}
+
+#[test]
+fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    fs::write(lower.join("code.txt"), b"line1\nline2\nline3\n").unwrap();
+    fs::write(lower.join("bin.dat"), b"\x00\x01\x02\xff").unwrap();
+    fs::write(lower.join("exec.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(lower.join("exec.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    symlink("target_v1", lower.join("sym")).unwrap();
+
+    // Large file to trigger Myers D > 2048 fallback.
+    let mut big_v1 = String::new();
+    for i in 0..2600 {
+        big_v1.push_str(&format!("old_{i}\n"));
+    }
+    fs::write(lower.join("big.txt"), big_v1.as_bytes()).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+    drop(journal);
+
+    let cp0 = create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "base".into(),
+            note: None,
+            in_flight_handles: Vec::new(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(cp0.name, "base");
+
+    // Mutate lower_dir offline (without committing to meta.db or cas/) to test @work scanner.
+    fs::write(
+        lower.join("code.txt"),
+        b"line1\nline2_changed\nline3\nline4\n",
+    )
+    .unwrap();
+    fs::write(lower.join("bin.dat"), b"\x00\x09\x08").unwrap();
+    fs::set_permissions(lower.join("exec.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(lower.join("sym")).unwrap();
+    symlink("target_v2", lower.join("sym")).unwrap();
+    fs::write(lower.join("added.txt"), b"hello\n").unwrap();
+
+    let mut big_v2 = String::new();
+    for i in 0..2600 {
+        big_v2.push_str(&format!("new_{i}\n"));
+    }
+    fs::write(lower.join("big.txt"), big_v2.as_bytes()).unwrap();
+
+    // Snapshot cas/ and meta.db mtime/counts before diff_revisions.
+    let cas_tmp_before: Vec<_> = fs::read_dir(state.join("cas/tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let meta_mtime_before = fs::metadata(state.join("meta.db"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let stats_before = collect_workspace_stats(&state, &main).unwrap();
+
+    let diff = diff_revisions(&state, &lower, &main, "@cp:base", "@work", &[]).unwrap();
+
+    // Verify diff_revisions is strictly read-only.
+    let cas_tmp_after: Vec<_> = fs::read_dir(state.join("cas/tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(cas_tmp_before, cas_tmp_after);
+    assert_eq!(
+        fs::metadata(state.join("meta.db"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        meta_mtime_before
+    );
+    let stats_after = collect_workspace_stats(&state, &main).unwrap();
+    assert_eq!(stats_before.cas_objects, stats_after.cas_objects);
+
+    assert_eq!(diff.summary.files_added, 1);
+    assert_eq!(diff.summary.files_modified, 4); // big.txt, bin.dat, code.txt, sym
+    assert_eq!(diff.summary.mode_changes, 1); // exec.sh
+
+    let by_path: std::collections::BTreeMap<_, _> = diff
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f))
+        .collect();
+
+    assert_eq!(by_path["added.txt"].change, DiffChangeKind::Added);
+    assert!(by_path["added.txt"].patch.contains("new file mode"));
+
+    assert_eq!(by_path["bin.dat"].change, DiffChangeKind::Modified);
+    assert!(by_path["bin.dat"].is_binary);
+    assert!(by_path["bin.dat"].patch.contains("Binary files"));
+
+    assert_eq!(by_path["exec.sh"].change, DiffChangeKind::ModeChanged);
+    assert!(by_path["exec.sh"].patch.contains("old mode 000644"));
+    assert!(by_path["exec.sh"].patch.contains("new mode 000755"));
+
+    assert_eq!(by_path["sym"].change, DiffChangeKind::Modified);
+    assert!(by_path["sym"].patch.contains("-symlink -> target_v1"));
+    assert!(by_path["sym"].patch.contains("+symlink -> target_v2"));
+
+    assert!(by_path["code.txt"].patch.contains("-line2"));
+    assert!(by_path["code.txt"].patch.contains("+line2_changed"));
+
+    assert!(by_path["big.txt"].patch.contains("-old_0"));
+    assert!(by_path["big.txt"].patch.contains("+new_2599"));
+
+    // Subset path filtering works too.
+    let sub = diff_revisions(
+        &state,
+        &lower,
+        &main,
+        "@cp:base",
+        "@work",
+        &[RelPath::new("code.txt").unwrap()],
+    )
+    .unwrap();
+    assert_eq!(sub.files.len(), 1);
+    assert_eq!(sub.files[0].rel_path.as_str(), "code.txt");
+}
+
+#[test]
+fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join(".git/objects")).unwrap();
+    fs::create_dir_all(lower.join("target/debug")).unwrap();
+    fs::create_dir_all(lower.join("ro_dir")).unwrap();
+
+    fs::write(lower.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(lower.join("target/debug/app.o"), b"obj").unwrap();
+    fs::write(lower.join("ro_dir/keep.txt"), b"v1-keep\n").unwrap();
+    fs::write(lower.join("app.txt"), b"app-v1\n").unwrap();
+    symlink("app.txt", lower.join("app_link")).unwrap();
+    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+    drop(journal);
+
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "clean".into(),
+            note: Some("baseline cp".into()),
+            in_flight_handles: Vec::new(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    // Mutate tree via journal events: update app.txt, add extra.txt, mutate ro_dir/keep.txt.
+    let app_v2 = b"app-v2\n";
+    let extra_bytes = b"extra\n";
+    let keep_v2 = b"v2-keep\n";
+    cas.put_bytes(app_v2).unwrap();
+    cas.put_bytes(extra_bytes).unwrap();
+    cas.put_bytes(keep_v2).unwrap();
+
+    fs::write(lower.join("app.txt"), app_v2).unwrap();
+    fs::write(lower.join("extra.txt"), extra_bytes).unwrap();
+    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(lower.join("ro_dir/keep.txt"), keep_v2).unwrap();
+    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::remove_file(lower.join("app_link")).unwrap();
+
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "app.txt",
+                    None,
+                    file_state(b"app-v1\n", 0o644),
+                    file_state(app_v2, 0o644),
+                ),
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "extra.txt",
+                    None,
+                    FileState::default(),
+                    file_state(extra_bytes, 0o644),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "ro_dir/keep.txt",
+                    None,
+                    file_state(b"v1-keep\n", 0o644),
+                    file_state(keep_v2, 0o644),
+                ),
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "app_link",
+                    None,
+                    sym_state(b"app.txt"),
+                    FileState::default(),
+                ),
+            ])
+            .unwrap();
+    }
+
+    // 1. Pre-flight .git/index.lock check must abort with ZERO side effects.
+    let wal_len_before = fs::metadata(state.join("wal/wal.log")).unwrap().len();
+    fs::write(lower.join(".git/index.lock"), b"").unwrap();
+    let err = restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "clean".into(),
+            paths: Vec::new(),
+            is_rollback: false,
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, EpochError::Conflict(_)));
+    assert_eq!(
+        fs::metadata(state.join("wal/wal.log")).unwrap().len(),
+        wal_len_before
+    );
+    assert_eq!(fs::read(lower.join("app.txt")).unwrap(), app_v2);
+    fs::remove_file(lower.join(".git/index.lock")).unwrap();
+
+    // 2. Two-phase WAL Prepare -> Abort test.
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        let seq_before = journal.next_seq();
+        let intent = RestoreIntent {
+            branch_id: main.clone(),
+            target_rev: "clean".into(),
+            target_seq: 1,
+            paths: Vec::new(),
+        };
+        let err = journal
+            .commit_restore_with_prepare(&intent, |_db, _seq| {
+                Err(EpochError::Storage("simulated materializer failure".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, EpochError::Storage(_)));
+        assert_eq!(journal.next_seq(), seq_before);
+    }
+    let wal_scan = scan(state.join("wal/wal.log")).unwrap();
+    assert!(wal_scan.incomplete_txs.is_empty());
+    assert!(wal_scan.invalid_txs.is_empty());
+
+    // 3. Subset restore of app.txt only.
+    let sub_report = restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "clean".into(),
+            paths: vec![RelPath::new("app.txt").unwrap()],
+            is_rollback: false,
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(sub_report.restored_files, 1);
+    assert_eq!(sub_report.deleted_files, 0);
+    assert_eq!(fs::read(lower.join("app.txt")).unwrap(), b"app-v1\n");
+    assert_eq!(fs::read(lower.join("ro_dir/keep.txt")).unwrap(), keep_v2);
+    assert!(lower.join("extra.txt").exists());
+
+    // 4. Full rollback to `clean`: handles 0555 dir, symlinks, deletes extra.txt, skips .git & target.
+    let full_report = restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "clean".into(),
+            paths: Vec::new(),
+            is_rollback: true,
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    assert!(full_report.skipped_git);
+    assert!(full_report.skipped_bypass);
+    assert_eq!(fs::read(lower.join("app.txt")).unwrap(), b"app-v1\n");
+    assert_eq!(
+        fs::read(lower.join("ro_dir/keep.txt")).unwrap(),
+        b"v1-keep\n"
+    );
+    assert_eq!(
+        fs::metadata(lower.join("ro_dir"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o555
+    );
+    assert!(!lower.join("extra.txt").exists());
+    assert_eq!(
+        fs::read_link(lower.join("app_link")).unwrap(),
+        Path::new("app.txt")
+    );
+    assert!(lower.join(".git/HEAD").exists());
+    assert!(lower.join("target/debug/app.o").exists());
+
+    // Verify materialized file is NOT hard-linked to 0400 CAS object!
+    let cas_obj = cas.object_path(&ContentHash::of(b"app-v1\n"));
+    let cas_meta = fs::metadata(&cas_obj).unwrap();
+    let work_meta = fs::metadata(lower.join("app.txt")).unwrap();
+    assert_ne!(cas_meta.ino(), work_meta.ino());
+    assert_eq!(cas_meta.permissions().mode() & 0o777, 0o400);
+    assert_eq!(work_meta.permissions().mode() & 0o777, 0o644);
+
+    // Check audit event metadata & history_ext query.
+    let ro_db = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+    let restores = ro_db
+        .query_history_ext(&HistoryFilterExt {
+            op: Some(OpKind::Restore),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(restores.len(), 2);
+    assert_eq!(restores[0].actor_id.as_str(), "system:epochfs");
+    assert_eq!(restores[0].session_id.as_str(), "restore");
+    assert!(
+        restores[0]
+            .meta
+            .audit_reason
+            .as_deref()
+            .unwrap()
+            .starts_with("rollback ")
+    );
+
+    // Pre-flight CAS corruption check: missing CAS object must abort without mutating work_dir.
+    let _ = fs::set_permissions(&cas_obj, fs::Permissions::from_mode(0o600));
+    fs::remove_file(&cas_obj).unwrap();
+    fs::write(lower.join("app.txt"), b"dirty\n").unwrap();
+    let cas_err = restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "clean".into(),
+            paths: Vec::new(),
+            is_rollback: false,
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(cas_err, EpochError::NotFound(_)));
+    assert_eq!(fs::read(lower.join("app.txt")).unwrap(), b"dirty\n");
+
+    // Make ro_dir writable so tempdir cleanup succeeds cleanly.
+    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn fork_branch_multibranch_locks_ancestors_shared_wal_and_stats() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    fs::write(lower.join("base.txt"), b"base-content").unwrap(); // 12B
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+
+    let cp_before = create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "cp_before".into(),
+            note: None,
+            in_flight_handles: Vec::new(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    // Event seq 2 on main.
+    let v2 = b"main-v2-bytes"; // 13B
+    cas.put_bytes(v2).unwrap();
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .commit(vec![make_event(
+                OpKind::Write,
+                "main",
+                "base.txt",
+                None,
+                file_state(b"base-content", 0o644),
+                file_state(v2, 0o644),
+            )])
+            .unwrap();
+    }
+
+    // Invalid fork inputs rejected.
+    assert!(matches!(
+        fork_branch(
+            &state,
+            &lower,
+            &main,
+            &ForkOptions {
+                new_branch: "main".into(),
+                source_rev: "@head".into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            }
+        ),
+        Err(EpochError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        fork_branch(
+            &state,
+            &lower,
+            &main,
+            &ForkOptions {
+                new_branch: "feat-1".into(),
+                source_rev: "@work".into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            }
+        ),
+        Err(EpochError::InvalidArgument(_))
+    ));
+
+    // Fork `feat-1` from `cp_before` (parent_seq = 1, while main is at seq 2 -> fork_event_seq = 3!).
+    let feat_rec = fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "feat-1".into(),
+            source_rev: "@cp:cp_before".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(feat_rec.branch_id.as_str(), "feat-1");
+    assert_eq!(feat_rec.parent_branch, Some(main.clone()));
+    assert_eq!(feat_rec.parent_seq, Some(cp_before.seq));
+    assert_eq!(feat_rec.fork_event_seq, 3);
+    assert_eq!(
+        fs::read(state.join("forks/feat-1/base.txt")).unwrap(),
+        b"base-content"
+    );
+
+    // Duplicate fork rejected.
+    assert!(matches!(
+        fork_branch(
+            &state,
+            &lower,
+            &main,
+            &ForkOptions {
+                new_branch: "feat-1".into(),
+                source_rev: "@head".into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            }
+        ),
+        Err(EpochError::Conflict(_))
+    ));
+
+    // Create checkpoint on main AFTER fork (`seq = 4`): must NOT be visible as ancestor on `feat-1`.
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "cp_after".into(),
+            note: None,
+            in_flight_handles: Vec::new(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    let feat_id = BranchId::new("feat-1");
+
+    // Multi-branch locking + cross-journal WAL sync!
+    {
+        let (mut j_main, _) = Journal::open_for_branch(&state, &main).unwrap();
+        let (mut j_feat, _) = Journal::open_for_branch(&state, &feat_id).unwrap();
+
+        // Second open on feat-1 must conflict.
+        assert!(matches!(
+            Journal::open_for_branch(&state, &feat_id),
+            Err(EpochError::Conflict(_))
+        ));
+
+        let status = Journal::inspect(&state).unwrap();
+        assert!(status.locked);
+
+        let feat_file = b"feat-only"; // 9B
+        cas.put_bytes(feat_file).unwrap();
+        let r_f = j_feat
+            .commit(vec![make_event(
+                OpKind::Create,
+                "feat-1",
+                "feat.txt",
+                None,
+                FileState::default(),
+                file_state(feat_file, 0o644),
+            )])
+            .unwrap();
+        let main_file = b"main-only";
+        cas.put_bytes(main_file).unwrap();
+        let r_m = j_main
+            .commit(vec![make_event(
+                OpKind::Create,
+                "main",
+                "main_only.txt",
+                None,
+                FileState::default(),
+                file_state(main_file, 0o644),
+            )])
+            .unwrap();
+        assert_eq!(r_f.seqs, vec![5]);
+        assert_eq!(r_m.seqs, vec![6]);
+
+        // Both journals should have unique seqs and see both events in meta.db after sync_external_growth.
+        let all_seqs: BTreeSet<_> = j_main
+            .db()
+            .events_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(all_seqs, BTreeSet::from([1, 2, 3, 4, 5, 6]));
+    }
+
+    assert!(!Journal::inspect(&state).unwrap().locked);
+
+    // Ancestor checkpoint resolution, reconstruction across fork boundary, list_branches, and stats!
+    let db = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+    assert!(
+        db.resolve_checkpoint_with_ancestors(&feat_id, "cp_before")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.resolve_checkpoint_with_ancestors(&feat_id, "cp_after")
+            .unwrap()
+            .is_none()
+    );
+
+    // Reconstruct feat-1 at seq <= parent_seq (seq 1) recurses to main; gap seq 2 errors InvalidArgument.
+    let at_parent = db.reconstruct_tree_at_seq(&feat_id, 1).unwrap();
+    assert_eq!(at_parent.len(), 1);
+    assert_eq!(at_parent[0].rel_path.as_str(), "base.txt");
+    assert!(matches!(
+        db.reconstruct_tree_at_seq(&feat_id, 2),
+        Err(EpochError::InvalidArgument(_))
+    ));
+    let at_fork = db.reconstruct_tree_at_seq(&feat_id, 3).unwrap();
+    assert_eq!(at_fork.len(), 1);
+    assert_eq!(at_fork[0].rel_path.as_str(), "base.txt");
+
+    let branches = db.list_branches().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0].branch_id.as_str(), "main");
+    assert_eq!(branches[0].fork_event_seq, 0);
+    assert_eq!(branches[1].branch_id.as_str(), "feat-1");
+    assert_eq!(branches[1].fork_event_seq, 3);
+
+    // Forked branch stats count untouched inherited entries (base.txt = 12B at updated_seq=3) + feat.txt (9B) = 21B.
+    let feat_stats = collect_workspace_stats(&state, &feat_id).unwrap();
+    assert_eq!(feat_stats.tree_entries, 2);
+    assert_eq!(feat_stats.tree_logical_bytes, 21);
+    assert_eq!(feat_stats.cas_logical_bytes, 21);
+
+    // Verify `Journal::inspect` reports locked when ONLY non-main branch lock is held!
+    let (_j_feat_only, _) = Journal::open_for_branch(&state, &feat_id).unwrap();
+    assert!(Journal::inspect(&state).unwrap().locked);
+}
+
+#[test]
+fn wal_replay_reconstructs_checkpoint_restore_and_fork_into_fresh_meta_db() {
+    let tmp = tempdir().unwrap();
+    let wal_path = tmp.path().join("wal/wal.log");
+    let db_path = tmp.path().join("meta.db");
+
+    let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+    let mut ev1 = make_event(
+        OpKind::Create,
+        "main",
+        "a.txt",
+        None,
+        FileState::default(),
+        file_state(b"hello", 0o644),
+    );
+    ev1.seq = 1;
+    ev1.tx_id = 1;
+    writer.append_tx(&[encode_event(&ev1).unwrap()]).unwrap();
+
+    let mut ev2 = make_event(
+        OpKind::Checkpoint,
+        "main",
+        "",
+        None,
+        FileState::default(),
+        FileState::default(),
+    );
+    ev2.seq = 2;
+    ev2.tx_id = 2;
+    ev2.meta.checkpoint = Some(CheckpointEventMeta {
+        name: "cp1".into(),
+        note: Some("replay cp".into()),
+        in_flight_handles: Vec::new(),
+    });
+    writer.append_tx(&[encode_event(&ev2).unwrap()]).unwrap();
+
+    let mut ev3 = make_event(
+        OpKind::Write,
+        "main",
+        "a.txt",
+        None,
+        file_state(b"hello", 0o644),
+        file_state(b"world!", 0o644),
+    );
+    ev3.seq = 3;
+    ev3.tx_id = 3;
+    writer.append_tx(&[encode_event(&ev3).unwrap()]).unwrap();
+
+    let mut ev4 = make_event(
+        OpKind::Restore,
+        "main",
+        "",
+        None,
+        FileState::default(),
+        FileState::default(),
+    );
+    ev4.seq = 4;
+    ev4.tx_id = 4;
+    ev4.meta.restore = Some(RestoreEventMeta {
+        target_rev: "@cp:cp1".into(),
+        target_seq: 2,
+        paths: Vec::new(),
+        restored_files: 1,
+        deleted_files: 0,
+        deltas: vec![TreeDeltaEntry {
+            rel_path: RelPath::new("a.txt").unwrap(),
+            before: Some(TreeItemSnapshot {
+                kind: FileKind::File,
+                mode: 0o644,
+                size: 6,
+                content_hash: Some(ContentHash::of(b"world!")),
+            }),
+            after: Some(TreeItemSnapshot {
+                kind: FileKind::File,
+                mode: 0o644,
+                size: 5,
+                content_hash: Some(ContentHash::of(b"hello")),
+            }),
+        }],
+    });
+    writer.append_tx(&[encode_event(&ev4).unwrap()]).unwrap();
+
+    let mut ev5 = make_event(
+        OpKind::Fork,
+        "feat-replay",
+        "",
+        None,
+        FileState::default(),
+        FileState::default(),
+    );
+    ev5.seq = 5;
+    ev5.tx_id = 5;
+    ev5.meta.fork = Some(ForkEventMeta {
+        parent_branch: BranchId::new("main"),
+        parent_seq: 2,
+        source_rev: "@cp:cp1".into(),
+    });
+    writer.append_tx(&[encode_event(&ev5).unwrap()]).unwrap();
+    drop(writer);
+
+    let report = scan(&wal_path).unwrap();
+    let mut db = MetaDb::open(&db_path).unwrap();
+    assert_eq!(db.apply_committed(&report).unwrap(), 5);
+
+    let main_id = BranchId::new("main");
+    let feat_id = BranchId::new("feat-replay");
+    assert_eq!(db.get_checkpoint(&main_id, "cp1").unwrap().unwrap().seq, 2);
+    assert_eq!(
+        db.get_tree_entry(&main_id, &RelPath::new("a.txt").unwrap())
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        Some(ContentHash::of(b"hello"))
+    );
+    assert_eq!(
+        db.get_tree_entry(&feat_id, &RelPath::new("a.txt").unwrap())
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        Some(ContentHash::of(b"hello"))
+    );
+    assert_eq!(db.get_branch(&feat_id).unwrap().unwrap().fork_event_seq, 5);
+    // Unwind main across OpKind::Restore back to seq 3!
+    let at_3 = db.reconstruct_tree_at_seq(&main_id, 3).unwrap();
+    assert_eq!(at_3[0].content_hash, Some(ContentHash::of(b"world!")));
+}
