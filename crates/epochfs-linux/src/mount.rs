@@ -1851,13 +1851,15 @@ mod tests {
         let root = tempfile::TempDir::new().unwrap();
         let lower = root.path().join("lower");
         let mnt = root.path().join("mnt");
-        let state_dir = root.path().join("state");
         fs::create_dir_all(&lower).unwrap();
         fs::create_dir_all(&mnt).unwrap();
 
-        for bad_ws in [
+        for (idx, bad_ws) in [
             "", ".", "..", "bad,ws", "bad ws", r"bad\ws", "bad:ws", "bad\nws",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let err_pass = run_mount(&lower, &mnt, bad_ws, None)
                 .expect_err("run_mount must reject invalid ws_id");
             assert!(
@@ -1865,8 +1867,33 @@ mod tests {
                 "expected InvalidArgument for '{bad_ws}', got {err_pass:?}"
             );
 
-            let (journal, _) = Journal::open(&state_dir).unwrap();
-            let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+            // Use a fresh per-iteration state directory so concurrent `fork() -> execve()` calls
+            // in sibling FUSE tests never hold a transient inherited `flock` on a reused lockfile.
+            let state_int = root.path().join(format!("state_int_{idx}"));
+            let (journal_int, _) = Journal::open(&state_int).unwrap();
+            let cas_int = CasStore::open(&state_int, CasConfig::default()).unwrap();
+            let err_int = run_mount_intercepted(
+                &lower,
+                &mnt,
+                bad_ws,
+                None,
+                journal_int,
+                cas_int,
+                InterceptConfig {
+                    state_dir: state_int,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: Duration::from_millis(50),
+                },
+            )
+            .expect_err("run_mount_intercepted must reject invalid ws_id");
+            assert!(
+                matches!(err_int, EpochError::InvalidArgument(_)),
+                "expected InvalidArgument for '{bad_ws}', got {err_int:?}"
+            );
+
+            let state_mv = root.path().join(format!("state_mv_{idx}"));
+            let (journal, _) = Journal::open(&state_mv).unwrap();
+            let cas = CasStore::open(&state_mv, CasConfig::default()).unwrap();
             let err_mv = run_mount_multiview(
                 &lower,
                 &mnt,
@@ -1875,7 +1902,7 @@ mod tests {
                 journal,
                 cas,
                 InterceptConfig {
-                    state_dir: state_dir.clone(),
+                    state_dir: state_mv,
                     branch_id: BranchId::new("main"),
                     coalesce_window: Duration::from_millis(50),
                 },
