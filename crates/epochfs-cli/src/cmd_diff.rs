@@ -1,13 +1,13 @@
-use std::fmt::Write as _;
-
 use anyhow::Result;
 use epochfs_core::model::BranchId;
-use epochfs_core::version::{DiffResult, RevisionSpec, diff_revisions};
+use epochfs_core::version::{RevisionSpec, diff_revisions_with_context};
 
 use crate::cmd_workspace::{
     WorkspaceLocator, meta_lower_dir, parse_rel_paths, resolve_target_branch, resolve_workspace,
     try_flush_branch_daemon,
 };
+
+const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
 
 pub fn run_diff(
     locator: WorkspaceLocator,
@@ -49,20 +49,16 @@ pub fn run_diff(
     }
 
     let parsed_paths = parse_rel_paths(&paths)?;
-    let mut result = diff_revisions(
+    let context_lines = context.unwrap_or(DEFAULT_DIFF_CONTEXT_LINES);
+    let result = diff_revisions_with_context(
         &state_dir,
         &lower_dir,
         &current_branch_id,
         &rev1,
         &to_rev,
         &parsed_paths,
+        context_lines,
     )?;
-
-    if let Some(ctx) = context
-        && ctx < 3
-    {
-        apply_diff_context(&mut result, ctx);
-    }
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -72,134 +68,92 @@ pub fn run_diff(
     Ok(())
 }
 
-fn apply_diff_context(diff: &mut DiffResult, context: usize) {
-    let mut rebuilt = String::new();
-    for file in &mut diff.files {
-        if !file.is_binary {
-            file.patch = recontext_patch(&file.patch, context);
-        }
-        rebuilt.push_str(&file.patch);
-    }
-    diff.unified_text = rebuilt;
-}
-
-fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_part, after_old) = rest.split_once(" +")?;
-    let (new_part, _) = after_old.split_once(" @@")?;
-    let old_start = old_part
-        .split_once(',')
-        .map_or(old_part, |(s, _)| s)
-        .parse::<usize>()
-        .ok()?;
-    let new_start = new_part
-        .split_once(',')
-        .map_or(new_part, |(s, _)| s)
-        .parse::<usize>()
-        .ok()?;
-    Some((old_start, new_start))
-}
-
-fn recontext_patch(patch: &str, context: usize) -> String {
-    let lines: Vec<&str> = patch.lines().collect();
-    let mut out = String::new();
-    let mut idx = 0usize;
-
-    while idx < lines.len() {
-        let line = lines[idx];
-        if let Some((old_start, new_start)) = parse_hunk_header(line) {
-            idx += 1;
-            let mut hunk_lines = Vec::new();
-            while idx < lines.len() && parse_hunk_header(lines[idx]).is_none() {
-                hunk_lines.push(lines[idx]);
-                idx += 1;
-            }
-            emit_recontexted_hunk(&hunk_lines, old_start, new_start, context, &mut out);
-        } else {
-            let _ = writeln!(out, "{line}");
-            idx += 1;
-        }
-    }
-    out
-}
-
-fn emit_recontexted_hunk(
-    hunk_lines: &[&str],
-    old_start: usize,
-    new_start: usize,
-    context: usize,
-    out: &mut String,
-) {
-    let mut change_indices = Vec::new();
-    for (i, line) in hunk_lines.iter().enumerate() {
-        if !line.starts_with(' ') {
-            change_indices.push(i);
-        }
-    }
-    if change_indices.is_empty() {
-        return;
-    }
-
-    let mut old_pos = vec![old_start; hunk_lines.len() + 1];
-    let mut new_pos = vec![new_start; hunk_lines.len() + 1];
-    for (i, line) in hunk_lines.iter().enumerate() {
-        let adv_old = usize::from(line.starts_with(' ') || line.starts_with('-'));
-        let adv_new = usize::from(line.starts_with(' ') || line.starts_with('+'));
-        old_pos[i + 1] = old_pos[i] + adv_old;
-        new_pos[i + 1] = new_pos[i] + adv_new;
-    }
-
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    for ci in change_indices {
-        let start = ci.saturating_sub(context);
-        let end = (ci + context + 1).min(hunk_lines.len());
-        if let Some(last) = groups.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            groups.push((start, end));
-        }
-    }
-
-    for (start, end) in groups {
-        let o_start = old_pos[start];
-        let n_start = new_pos[start];
-        let o_count = old_pos[end] - o_start;
-        let n_count = new_pos[end] - n_start;
-        let _ = writeln!(out, "@@ -{o_start},{o_count} +{n_start},{n_count} @@");
-        for line in &hunk_lines[start..end] {
-            let _ = writeln!(out, "{line}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use epochfs_core::cas::{CasConfig, CasStore};
+    use epochfs_core::coalesce::PathRouter;
+    use epochfs_core::version::{CheckpointOptions, create_checkpoint};
+    use epochfs_core::wal_meta::Journal;
+    use epochfs_core::workspace::write_workspace_json;
+
     use super::*;
 
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir()
+                .join(format!("epochfs_diff_{name}_{}_{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn recontext_patch_trims_and_splits_hunks_accurately() {
-        let patch = "\
-diff --git a/f.txt b/f.txt
---- a/f.txt
-+++ b/f.txt
-@@ -1,9 +1,9 @@
- l1
- l2
- l3
--l4
-+l4_edit
- l5
- l6
- l7
-";
-        let ctx0 = recontext_patch(patch, 0);
-        assert!(ctx0.contains("@@ -4,1 +4,1 @@\n-l4\n+l4_edit\n"), "{ctx0}");
-        let ctx1 = recontext_patch(patch, 1);
+    fn diff_revisions_with_context_supports_zero_and_large_context() {
+        let dir = TestDir::new("ctx");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&lower).unwrap();
+        let initial = (1..=12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(lower.join("f.txt"), &initial).unwrap();
+        write_workspace_json(&state, "diff-ctx", &lower).unwrap();
+
+        let main = BranchId::new("main");
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+            let router = PathRouter::load(&lower).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower, &cas, &router, &main)
+                .unwrap();
+        }
+        create_checkpoint(
+            &state,
+            &main,
+            &CheckpointOptions {
+                name: "base".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let updated = initial.replace("line 7\n", "line 7 edited\n");
+        fs::write(lower.join("f.txt"), updated).unwrap();
+
+        let d0 = diff_revisions_with_context(&state, &lower, &main, "@cp:base", "@work", &[], 0)
+            .unwrap();
         assert!(
-            ctx1.contains("@@ -3,3 +3,3 @@\n l3\n-l4\n+l4_edit\n l5\n"),
-            "{ctx1}"
+            d0.unified_text
+                .contains("@@ -7,1 +7,1 @@\n-line 7\n+line 7 edited\n"),
+            "{}",
+            d0.unified_text
+        );
+
+        let d5 = diff_revisions_with_context(&state, &lower, &main, "@cp:base", "@work", &[], 5)
+            .unwrap();
+        assert!(
+            d5.unified_text.contains("@@ -2,11 +2,11 @@\n line 2\n"),
+            "{}",
+            d5.unified_text
         );
     }
 }

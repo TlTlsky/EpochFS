@@ -685,6 +685,36 @@ assert by_id["branch-b"]["parent_branch"] == "main", by_id["branch-b"]
 assert len(hist_a) >= 1 and hist_a[0]["branch_id"] == "branch-a", hist_a
 PYEOF
 
+# Verify forked control sockets are NOT exposed inside forked workspace roots,
+# and verify live restore/rollback on mounted branch-a preserves daemon reachability.
+[[ ! -e "$DAY5_MNT_A/daemon.sock" ]]
+[[ ! -e "$DAY5_MNT_B/daemon.sock" ]]
+
+"$BIN" checkpoint create --mount "$DAY5_MNT_A" cp-branch-a --note "on branch-a" --json
+printf "from-branch-a-v2\n" > "$DAY5_MNT_A/divergent.txt"
+[[ "$(cat "$DAY5_MNT_A/divergent.txt")" == "from-branch-a-v2" ]]
+
+"$BIN" restore --mount "$DAY5_MNT_A" cp-branch-a --json
+[[ "$(cat "$DAY5_MNT_A/divergent.txt")" == "from-branch-a" ]]
+[[ "$(cat "$DAY5_MNT_B/divergent.txt")" == "from-branch-b" ]]
+[[ "$(cat "$DAY5_MNT/divergent.txt")" == "from-main" ]]
+
+"$BIN" rollback --mount "$DAY5_MNT_A" cp-init --json
+[[ ! -e "$DAY5_MNT_A/divergent.txt" ]]
+[[ ! -e "$DAY5_MNT_A/daemon.sock" ]]
+
+BRANCH_A_CPS="$("$BIN" checkpoint list --mount "$DAY5_MNT_A" --json)"
+BRANCH_A_STATUS="$("$BIN" status --mount "$DAY5_MNT_A" --json)"
+python3 - "$BRANCH_A_CPS" "$BRANCH_A_STATUS" "$DAY5_MNT_A" <<'PYEOF'
+import json, os, sys
+cps = json.loads(sys.argv[1])
+st = json.loads(sys.argv[2])
+mnt_a = os.path.realpath(sys.argv[3])
+assert any(c["name"] == "cp-branch-a" and c["branch_id"] == "branch-a" for c in cps), cps
+assert st["locked"] is True, st
+assert mnt_a in st["mounts"], st["mounts"]
+PYEOF
+
 "$BIN" unmount --mountpoint "$DAY5_MNT_A"
 wait "$BRANCH_A_PID"
 BRANCH_A_PID=""
