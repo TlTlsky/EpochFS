@@ -853,7 +853,7 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
 
     let probe = LinuxAttributionProbe::with_roots(fake_proc.clone(), runtime_dir);
 
-    // 1) `python3 -m pytest` -> `tool_name = "pytest"`, `exe_basename = "python3.12"`
+    // 1) `python3 -B -m pytest -q` -> `tool_name = "pytest"`, `exe_basename = "python3.12"`
     write_fake_proc(
         &fake_proc,
         &FakeProcEntry {
@@ -862,7 +862,7 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
             ppid: 1,
             starttime: 100,
             exe: Some("/usr/bin/python3.12"),
-            cmdline: Some(&["python3", "-u", "-m", "pytest", "-q", "tests/"]),
+            cmdline: Some(&["python3", "-B", "-m", "pytest", "-q"]),
             cgroup: Some("0::/\n"),
             environ: None,
         },
@@ -871,7 +871,7 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
     assert_eq!(t1.tool_name, "pytest");
     assert_eq!(t1.exe_basename, "python3.12");
 
-    // 2) `python3 /home/u/.local/bin/pytest` -> `tool_name = "pytest"`
+    // 2) `python3 /usr/bin/pytest tests/` -> `tool_name = "pytest"`
     write_fake_proc(
         &fake_proc,
         &FakeProcEntry {
@@ -880,11 +880,7 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
             ppid: 1,
             starttime: 101,
             exe: Some("/usr/bin/python3"),
-            cmdline: Some(&[
-                "/usr/bin/python3",
-                "/home/u/.local/bin/pytest",
-                "test_api.py",
-            ]),
+            cmdline: Some(&["python3", "/usr/bin/pytest", "tests/"]),
             cgroup: Some("0::/\n"),
             environ: None,
         },
@@ -893,7 +889,7 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
     assert_eq!(t2.tool_name, "pytest");
     assert_eq!(t2.exe_basename, "python3");
 
-    // 3) Regular `python3 script.py` (even with `pytest_report.json` arg) stays `python3`.
+    // 3) Regular `python3 scripts/bench_eval.py --suite pytest` MUST stay `"python3"` (never misclassified as `"pytest"`!).
     write_fake_proc(
         &fake_proc,
         &FakeProcEntry {
@@ -902,7 +898,7 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
             ppid: 1,
             starttime: 102,
             exe: Some("/usr/bin/python3"),
-            cmdline: Some(&["python3", "scripts/eval.py", "--out", "pytest_report.json"]),
+            cmdline: Some(&["python3", "scripts/bench_eval.py", "--suite", "pytest"]),
             cgroup: Some("0::/\n"),
             environ: None,
         },

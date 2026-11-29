@@ -11,23 +11,24 @@ use std::os::unix::fs::{
 };
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use epochfs_core::cas::CasStore;
-use epochfs_core::coalesce::{DraftEvent, PathRoute, PathRouter, WriteCoalescer};
+use epochfs_core::coalesce::{DraftEvent, PathRoute, PathRouter};
 use epochfs_core::model::{
     ActorId, BranchId, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
     InodeId, OpKind, RelPath, Result as CoreResult, SessionId, ToolContext, TrustLevel,
     WorkspaceEvent,
 };
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
+pub use epochfs_core::runtime::EngineState;
+use epochfs_core::runtime::{ROOT_INODE_ID, SharedInodeTable};
 use epochfs_core::wal_meta::Journal;
 use fuser::{
-    FUSE_ROOT_ID, FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow,
+    FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
 use nix::fcntl::{RenameFlags, renameat2};
 use nix::sys::stat::{UtimensatFlags, futimens, utimensat};
@@ -74,328 +75,6 @@ pub struct InterceptConfig {
     pub state_dir: PathBuf,
     pub branch_id: BranchId,
     pub coalesce_window: Duration,
-}
-
-#[derive(Debug)]
-struct InodeTable {
-    ino_to_rel: HashMap<u64, PathBuf>,
-    rel_to_ino: HashMap<PathBuf, u64>,
-    next_ino: u64,
-}
-
-impl InodeTable {
-    fn new() -> Self {
-        Self {
-            ino_to_rel: HashMap::from([(FUSE_ROOT_ID, PathBuf::new())]),
-            rel_to_ino: HashMap::from([(PathBuf::new(), FUSE_ROOT_ID)]),
-            next_ino: FUSE_ROOT_ID + 1,
-        }
-    }
-
-    fn get_rel(&self, ino: u64) -> Option<&PathBuf> {
-        self.ino_to_rel.get(&ino)
-    }
-
-    fn get_or_alloc(&mut self, rel: PathBuf) -> u64 {
-        if let Some(&ino) = self.rel_to_ino.get(&rel) {
-            return ino;
-        }
-        let ino = self.next_ino;
-        self.next_ino += 1;
-        self.ino_to_rel.insert(ino, rel.clone());
-        self.rel_to_ino.insert(rel, ino);
-        ino
-    }
-
-    fn peek_or_alloc_ephemeral(&mut self, rel: &Path) -> u64 {
-        if let Some(&ino) = self.rel_to_ino.get(rel) {
-            return ino;
-        }
-        let ino = self.next_ino;
-        self.next_ino += 1;
-        ino
-    }
-
-    fn remove_path(&mut self, rel: &Path) -> Option<u64> {
-        if let Some(ino) = self.rel_to_ino.remove(rel) {
-            self.ino_to_rel.remove(&ino);
-            return Some(ino);
-        }
-        None
-    }
-
-    fn remove_ino(&mut self, ino: u64) {
-        if ino == FUSE_ROOT_ID {
-            return;
-        }
-        if let Some(path) = self.ino_to_rel.remove(&ino)
-            && self.rel_to_ino.get(&path) == Some(&ino)
-        {
-            self.rel_to_ino.remove(&path);
-        }
-    }
-
-    fn collect_prefix(&self, prefix: &Path) -> Vec<(u64, PathBuf)> {
-        self.ino_to_rel
-            .iter()
-            .filter(|(_, p)| p.starts_with(prefix))
-            .map(|(&ino, p)| (ino, p.clone()))
-            .collect()
-    }
-
-    fn remap_entries(&mut self, entries: Vec<(u64, PathBuf)>, from: &Path, to: &Path) {
-        for (ino, p) in entries {
-            let updated = match p.strip_prefix(from) {
-                Ok(suffix) if !suffix.as_os_str().is_empty() => to.join(suffix),
-                _ => to.to_path_buf(),
-            };
-            self.ino_to_rel.insert(ino, updated.clone());
-            self.rel_to_ino.insert(updated, ino);
-        }
-    }
-
-    fn rename(&mut self, old_rel: &Path, new_rel: &Path, exchange: bool) -> Vec<u64> {
-        if old_rel == new_rel {
-            return Vec::new();
-        }
-        let old_entries = self.collect_prefix(old_rel);
-        if !exchange {
-            let mut overwritten = Vec::new();
-            for (ino, p) in self.collect_prefix(new_rel) {
-                self.ino_to_rel.remove(&ino);
-                if self.rel_to_ino.get(&p) == Some(&ino) {
-                    self.rel_to_ino.remove(&p);
-                }
-                overwritten.push(ino);
-            }
-            for (_, p) in &old_entries {
-                self.rel_to_ino.remove(p);
-            }
-            self.remap_entries(old_entries, old_rel, new_rel);
-            return overwritten;
-        }
-        let new_entries = self.collect_prefix(new_rel);
-        for (_, p) in old_entries.iter().chain(new_entries.iter()) {
-            self.rel_to_ino.remove(p);
-        }
-        self.remap_entries(old_entries, old_rel, new_rel);
-        self.remap_entries(new_entries, new_rel, old_rel);
-        Vec::new()
-    }
-}
-
-struct EngineInner {
-    journal: Journal,
-    coalescer: WriteCoalescer,
-    stop: bool,
-    last_error: Option<String>,
-}
-
-impl EngineInner {
-    fn commit_checked(&mut self, events: Vec<WorkspaceEvent>) -> Result<(), libc::c_int> {
-        if self.last_error.is_some() {
-            return Err(libc::EIO);
-        }
-        if events.is_empty() {
-            return Ok(());
-        }
-        if let Err(e) = self.journal.commit(events) {
-            eprintln!("epochfs: background WAL/SQLite commit error: {e}");
-            self.last_error = Some(e.to_string());
-            return Err(libc::EIO);
-        }
-        Ok(())
-    }
-}
-
-/// Shared mutex/condvar state coordinating synchronous FUSE commits and background coalescer flushes.
-pub struct EngineState {
-    inner: Mutex<EngineInner>,
-    cv: Condvar,
-}
-
-impl EngineState {
-    fn new(journal: Journal, coalesce_window: Duration) -> Self {
-        Self {
-            inner: Mutex::new(EngineInner {
-                journal,
-                coalescer: WriteCoalescer::new(coalesce_window),
-                stop: false,
-                last_error: None,
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn has_error(&self) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.last_error.is_some()
-    }
-
-    fn commit_events(&self, events: Vec<WorkspaceEvent>) -> Result<(), libc::c_int> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.commit_checked(events)
-    }
-
-    fn submit_write(&self, draft: DraftEvent) -> Result<(), libc::c_int> {
-        self.submit_write_with_create_flag(draft, false)
-    }
-
-    fn submit_write_with_create_flag(
-        &self,
-        draft: DraftEvent,
-        absorb_create_unit: bool,
-    ) -> Result<(), libc::c_int> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.last_error.is_some() {
-            return Err(libc::EIO);
-        }
-        let now = Instant::now();
-        let immediate = if absorb_create_unit {
-            guard.coalescer.submit_write_after_create(draft, now)
-        } else {
-            guard.coalescer.submit_write(draft, now)
-        };
-        guard.commit_checked(immediate)?;
-        self.cv.notify_one();
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_bypass_write(
-        &self,
-        branch_id: BranchId,
-        group_prefix: RelPath,
-        probe: &dyn AttributionProbe,
-        view_id: &str,
-        caller_pid: u32,
-        caller_uid: u32,
-        open_identity: Option<&AttributedIdentity>,
-        matched_rule: &str,
-    ) -> Result<(), libc::c_int> {
-        let ident =
-            resolve_with_probe_and_handle(probe, view_id, caller_pid, caller_uid, open_identity);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.last_error.is_some() {
-            return Err(libc::EIO);
-        }
-        let immediate = guard.coalescer.record_bypass_write(
-            branch_id,
-            group_prefix,
-            ident.actor_id,
-            ident.session_id,
-            ident.tool,
-            ident.trust_level,
-            ident.evidence,
-            now_timestamp_ns(),
-            matched_rule,
-            Instant::now(),
-        );
-        guard.commit_checked(immediate)?;
-        self.cv.notify_one();
-        Ok(())
-    }
-
-    fn on_external_access(
-        &self,
-        branch_id: &BranchId,
-        rel_path: &RelPath,
-        probe: &dyn AttributionProbe,
-        view_id: &str,
-        caller_pid: u32,
-        caller_uid: u32,
-    ) -> Result<(), libc::c_int> {
-        let ident = resolve_with_probe(probe, view_id, caller_pid, caller_uid);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.last_error.is_some() {
-            return Err(libc::EIO);
-        }
-        let flushed = guard.coalescer.on_external_access(
-            branch_id,
-            rel_path,
-            &ident.actor_id,
-            &ident.session_id,
-        );
-        guard.commit_checked(flushed)
-    }
-
-    fn flush_all(&self) -> Result<(), libc::c_int> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.last_error.is_some() {
-            return Err(libc::EIO);
-        }
-        let remaining = guard.coalescer.drain_all();
-        guard.commit_checked(remaining)
-    }
-
-    fn flush_path_or_prefix(
-        &self,
-        branch_id: &BranchId,
-        prefix: &RelPath,
-    ) -> Result<(), libc::c_int> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.last_error.is_some() {
-            return Err(libc::EIO);
-        }
-        let flushed = guard.coalescer.flush_path_or_prefix(branch_id, prefix);
-        guard.commit_checked(flushed)
-    }
-
-    fn flush_and_commit(&self, events: Vec<WorkspaceEvent>) -> Result<(), libc::c_int> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.commit_checked(events)
-    }
-
-    fn lookup_tree_hash(
-        &self,
-        branch_id: &BranchId,
-        rel_path: &RelPath,
-        expected_size: u64,
-    ) -> Option<ContentHash> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
-            && entry.size == expected_size
-        {
-            return entry.content_hash;
-        }
-        let flushed = guard.coalescer.flush_path_or_prefix(branch_id, rel_path);
-        if !flushed.is_empty()
-            && guard.commit_checked(flushed).is_ok()
-            && let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
-            && entry.size == expected_size
-        {
-            return entry.content_hash;
-        }
-        None
-    }
-}
-
-fn flusher_loop(engine: Arc<EngineState>) {
-    let mut guard = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if guard.stop {
-            break;
-        }
-        match guard.coalescer.next_deadline() {
-            None => {
-                guard = engine.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-            Some(deadline) => {
-                let now = Instant::now();
-                if deadline <= now {
-                    let expired = guard.coalescer.drain_expired(now);
-                    let _ = guard.commit_checked(expired);
-                } else {
-                    let dur = deadline.saturating_duration_since(now);
-                    let (next_guard, _) = engine
-                        .cv
-                        .wait_timeout(guard, dur)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = next_guard;
-                }
-            }
-        }
-    }
 }
 
 /// Default [`AttributionProbe`] adapter wrapping [`crate::proc_probe::probe_caller`].
@@ -452,18 +131,28 @@ fn resolve_with_probe_and_handle(
         && let Some(open_id) = open_identity
     {
         return AttributedIdentity {
-            actor_id: open_id.actor_id.clone(),
-            session_id: open_id.session_id.clone(),
-            tool: open_id.tool.clone(),
-            trust_level: open_id.trust_level,
             evidence: EvidenceSource::OpenHandle,
+            ..open_id.clone()
         };
     }
-    resolve_with_probe(probe, view_id, pid, uid)
+    let ident = resolve_with_probe(probe, view_id, pid, uid);
+    if ident.evidence == EvidenceSource::UntrackedUid
+        && ident.tool.tool_name == "unknown"
+        && let Some(open_id) = open_identity
+        && open_id.evidence != EvidenceSource::UntrackedUid
+    {
+        return AttributedIdentity {
+            evidence: EvidenceSource::OpenHandle,
+            ..open_id.clone()
+        };
+    }
+    ident
 }
 
-/// Shared multi-view interception runtime hosting CAS, staging, router, WAL/SQLite engine, and attribution probe (§4.2).
+/// Shared multi-view interception runtime hosting shared logical inodes, CAS, staging, router,
+/// WAL/SQLite engine, and attribution probe (§4.2, §5.2.1).
 pub struct SharedInterceptRuntime {
+    pub inodes: Arc<SharedInodeTable>,
     branch_id: BranchId,
     lower_dir: PathBuf,
     cas: CasStore,
@@ -479,6 +168,7 @@ impl std::fmt::Debug for SharedInterceptRuntime {
         f.debug_struct("SharedInterceptRuntime")
             .field("branch_id", &self.branch_id)
             .field("lower_dir", &self.lower_dir)
+            .field("inodes", &self.inodes)
             .field("staging", &self.staging)
             .finish_non_exhaustive()
     }
@@ -495,14 +185,10 @@ impl SharedInterceptRuntime {
     ) -> CoreResult<Arc<Self>> {
         let staging = Arc::new(StagingManager::open(&cfg.state_dir)?);
         let router = RwLock::new(PathRouter::load(&lower_dir)?);
-        let engine = Arc::new(EngineState::new(journal, cfg.coalesce_window));
-        let bg_engine = Arc::clone(&engine);
-        let flusher = thread::Builder::new()
-            .name("epochfs-coalesce".to_string())
-            .spawn(move || flusher_loop(bg_engine))
-            .map_err(|e| EpochError::Platform(format!("failed to spawn coalescer thread: {e}")))?;
+        let (engine, flusher) = EngineState::spawn(journal, cfg.coalesce_window)?;
 
         Ok(Arc::new(Self {
+            inodes: Arc::new(SharedInodeTable::new()),
             branch_id: cfg.branch_id,
             lower_dir,
             cas,
@@ -565,22 +251,37 @@ impl SharedInterceptRuntime {
         resolve_with_probe(self.probe.as_ref(), view_id, pid, uid)
     }
 
+    fn commit_events_errno(&self, events: Vec<WorkspaceEvent>) -> Result<(), libc::c_int> {
+        self.engine.commit_events(events).map_err(|_| libc::EIO)
+    }
+
+    fn submit_write_errno(&self, draft: DraftEvent) -> Result<(), libc::c_int> {
+        self.engine.submit_write(draft).map_err(|_| libc::EIO)
+    }
+
+    fn submit_write_with_create_flag_errno(
+        &self,
+        draft: DraftEvent,
+        absorb_create_unit: bool,
+    ) -> Result<(), libc::c_int> {
+        self.engine
+            .submit_write_with_create_flag(draft, absorb_create_unit)
+            .map_err(|_| libc::EIO)
+    }
+
+    fn flush_path_or_prefix_errno(&self, prefix: &RelPath) -> Result<(), libc::c_int> {
+        self.engine
+            .flush_path_or_prefix(&self.branch_id, prefix)
+            .map_err(|_| libc::EIO)
+    }
+
     /// Idempotently stops the background coalescer flusher and commits all buffered events to WAL/SQLite.
     pub fn shutdown(&self) {
         let handle = {
             let mut flusher_guard = self.flusher.lock().unwrap_or_else(|e| e.into_inner());
             flusher_guard.take()
         };
-        {
-            let mut guard = self.engine.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.stop = true;
-            let remaining = guard.coalescer.drain_all();
-            let _ = guard.commit_checked(remaining);
-            self.engine.cv.notify_all();
-        }
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
+        self.engine.shutdown(handle);
     }
 }
 
@@ -625,16 +326,17 @@ impl ViewInterceptContext {
         open_identity: Option<&AttributedIdentity>,
         matched_rule: &str,
     ) -> Result<(), libc::c_int> {
-        self.shared.engine.record_bypass_write(
-            self.shared.branch_id.clone(),
-            group_prefix,
-            self.shared.probe.as_ref(),
-            &self.view_id,
-            caller_pid,
-            caller_uid,
-            open_identity,
-            matched_rule,
-        )
+        let ident = self.resolve_with_handle(caller_pid, caller_uid, open_identity);
+        self.shared
+            .engine
+            .record_bypass_event(
+                self.shared.branch_id.clone(),
+                group_prefix,
+                ident,
+                now_timestamp_ns(),
+                matched_rule,
+            )
+            .map_err(|_| libc::EIO)
     }
 
     fn on_external_access(
@@ -643,14 +345,16 @@ impl ViewInterceptContext {
         caller_pid: u32,
         caller_uid: u32,
     ) -> Result<(), libc::c_int> {
-        self.shared.engine.on_external_access(
-            &self.shared.branch_id,
-            rel_path,
-            self.shared.probe.as_ref(),
-            &self.view_id,
-            caller_pid,
-            caller_uid,
-        )
+        let ident = self.resolve_caller(caller_pid, caller_uid);
+        self.shared
+            .engine
+            .on_external_access(
+                &self.shared.branch_id,
+                rel_path,
+                &ident.actor_id,
+                &ident.session_id,
+            )
+            .map_err(|_| libc::EIO)
     }
 }
 
@@ -755,7 +459,7 @@ enum TrackedOpenMode {
 pub struct EpochFuseFs {
     view_id: String,
     lower_dir: PathBuf,
-    inodes: InodeTable,
+    inodes: Arc<SharedInodeTable>,
     nlookup: HashMap<u64, u64>,
     handles: HashMap<u64, OpenHandle>,
     dir_handles: HashMap<u64, Vec<DirEntryInfo>>,
@@ -765,6 +469,7 @@ pub struct EpochFuseFs {
 
 impl Drop for EpochFuseFs {
     fn drop(&mut self) {
+        self.release_all_view_pins();
         if let Some(ctx) = &self.intercept {
             if Arc::strong_count(&ctx.shared) == 1 {
                 ctx.shared.shutdown();
@@ -782,7 +487,7 @@ impl EpochFuseFs {
         Self {
             view_id: "primary".to_string(),
             lower_dir,
-            inodes: InodeTable::new(),
+            inodes: Arc::new(SharedInodeTable::new()),
             nlookup: HashMap::new(),
             handles: HashMap::new(),
             dir_handles: HashMap::new(),
@@ -799,10 +504,11 @@ impl EpochFuseFs {
     ) -> Self {
         let view_id = view_id.into();
         let lower_dir = shared.lower_dir.clone();
+        let inodes = Arc::clone(&shared.inodes);
         Self {
             view_id: view_id.clone(),
             lower_dir,
-            inodes: InodeTable::new(),
+            inodes,
             nlookup: HashMap::new(),
             handles: HashMap::new(),
             dir_handles: HashMap::new(),
@@ -840,11 +546,61 @@ impl EpochFuseFs {
     }
 
     fn bump_nlookup(&mut self, ino: u64) {
-        *self.nlookup.entry(ino).or_insert(0) += 1;
+        let entry = self.nlookup.entry(ino).or_insert(0);
+        let was_zero = *entry == 0;
+        *entry = entry.saturating_add(1);
+        if was_zero {
+            self.inodes.pin(ino);
+        }
     }
 
-    fn has_open_handle(&self, ino: u64) -> bool {
-        self.handles.values().any(|h| h.ino == ino)
+    fn release_nlookup(&mut self, ino: u64, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(count) = self.nlookup.get_mut(&ino) {
+            *count = count.saturating_sub(delta);
+            if *count == 0 {
+                self.nlookup.remove(&ino);
+                self.inodes.unpin(ino);
+            }
+        }
+    }
+
+    fn undo_lookup(&mut self, ino: u64) {
+        self.release_nlookup(ino, 1);
+    }
+
+    fn rollback_created_lookup(&mut self, ino: u64) {
+        self.undo_lookup(ino);
+        self.inodes.remove_ino_if_unpinned(ino);
+    }
+
+    fn insert_handle(&mut self, fh: u64, handle: OpenHandle) {
+        self.inodes.pin(handle.ino);
+        if let Some(prev) = self.handles.insert(fh, handle) {
+            self.inodes.unpin(prev.ino);
+        }
+    }
+
+    fn remove_handle(&mut self, fh: u64) -> Option<OpenHandle> {
+        let removed = self.handles.remove(&fh);
+        if let Some(ref h) = removed {
+            self.inodes.unpin(h.ino);
+        }
+        removed
+    }
+
+    fn release_all_view_pins(&mut self) {
+        for (_, h) in self.handles.drain() {
+            self.inodes.unpin(h.ino);
+        }
+        for (ino, count) in self.nlookup.drain() {
+            if count > 0 {
+                self.inodes.unpin(ino);
+            }
+        }
+        self.dir_handles.clear();
     }
 
     fn find_open_handle(&self, ino: u64) -> Option<&OpenHandle> {
@@ -892,28 +648,10 @@ impl EpochFuseFs {
         })
     }
 
-    fn maybe_evict_inode(&mut self, ino: u64) {
-        if ino != FUSE_ROOT_ID
-            && self.nlookup.get(&ino).copied().unwrap_or(0) == 0
-            && !self.has_open_handle(ino)
-        {
-            self.inodes.remove_ino(ino);
-        }
-    }
-
-    fn undo_lookup(&mut self, ino: u64) {
-        if let Some(count) = self.nlookup.get_mut(&ino) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.nlookup.remove(&ino);
-            }
-        }
-        self.maybe_evict_inode(ino);
-    }
-
     fn resolve_abs(&self, ino: u64) -> Result<(PathBuf, PathBuf), libc::c_int> {
-        let rel = self.inodes.get_rel(ino).ok_or(libc::ENOENT)?.clone();
-        Ok((rel.clone(), self.lower_dir.join(&rel)))
+        let rel = self.inodes.get_rel(ino).ok_or(libc::ENOENT)?;
+        let abs = self.lower_dir.join(&rel);
+        Ok((rel, abs))
     }
 
     fn resolve_child(&self, parent: u64, name: &OsStr) -> Result<(PathBuf, PathBuf), libc::c_int> {
@@ -922,7 +660,8 @@ impl EpochFuseFs {
             return Err(libc::EINVAL);
         }
         let rel = self.inodes.get_rel(parent).ok_or(libc::ENOENT)?.join(name);
-        Ok((rel.clone(), self.lower_dir.join(&rel)))
+        let abs = self.lower_dir.join(&rel);
+        Ok((rel, abs))
     }
 
     fn route_for(&self, rel: &Path) -> Result<(RelPath, PathRoute), libc::c_int> {
@@ -1075,7 +814,7 @@ impl EpochFuseFs {
             return Err(libc::EBADF);
         };
         let ino = handle.ino;
-        let rel_opt = self.inodes.get_rel(ino).cloned();
+        let rel_opt = self.inodes.get_rel(ino);
 
         enum SealAction {
             None,
@@ -1330,9 +1069,9 @@ impl EpochFuseFs {
 
         match action {
             SealAction::None => Ok(()),
-            SealAction::SyncLowerAndFlushTracked(rel_path) => shared
-                .engine
-                .flush_path_or_prefix(&shared.branch_id, &rel_path),
+            SealAction::SyncLowerAndFlushTracked(rel_path) => {
+                shared.flush_path_or_prefix_errno(&rel_path)
+            }
             SealAction::BypassSeal {
                 matched_rule,
                 group_prefix,
@@ -1349,13 +1088,9 @@ impl EpochFuseFs {
                 rel_path,
                 absorb_create_unit,
             } => {
-                shared
-                    .engine
-                    .submit_write_with_create_flag(*draft, absorb_create_unit)?;
+                shared.submit_write_with_create_flag_errno(*draft, absorb_create_unit)?;
                 if fsync_requested {
-                    shared
-                        .engine
-                        .flush_path_or_prefix(&shared.branch_id, &rel_path)?;
+                    shared.flush_path_or_prefix_errno(&rel_path)?;
                 }
                 if rel_path.as_str() == ".epochfsignore" {
                     shared.reload_router();
@@ -1425,12 +1160,7 @@ impl EpochFuseFs {
             PathRoute::Tracked => {
                 let (before_state, branch_id) = {
                     let ctx = self.intercept.as_ref().expect("intercept checked");
-                    or_err!(
-                        ctx.shared
-                            .engine
-                            .flush_path_or_prefix(&ctx.shared.branch_id, &rel_path),
-                        reply
-                    );
+                    or_err!(ctx.shared.flush_path_or_prefix_errno(&rel_path), reply);
                     let before_state = match capture_tracked_state(&abs, &rel_path, &ctx.shared) {
                         Ok(s) => s,
                         Err(e) => return reply.error(io_errno(&e)),
@@ -1477,8 +1207,7 @@ impl EpochFuseFs {
                     };
                     or_err!(
                         ctx.shared
-                            .engine
-                            .commit_events(vec![draft.into_workspace_event()]),
+                            .commit_events_errno(vec![draft.into_workspace_event()]),
                         reply
                     );
                     if !is_dir && rel_path.as_str() == ".epochfsignore" {
@@ -1494,8 +1223,8 @@ impl EpochFuseFs {
         let (rel, abs) = self.resolve_abs(ino)?;
         let parent_ino = rel
             .parent()
-            .and_then(|p| self.inodes.rel_to_ino.get(p).copied())
-            .unwrap_or(FUSE_ROOT_ID);
+            .and_then(|p| self.inodes.get_ino(p))
+            .unwrap_or(ROOT_INODE_ID);
         let mut entries = vec![
             DirEntryInfo {
                 ino,
@@ -1560,8 +1289,7 @@ impl EpochFuseFs {
             },
         };
         ctx.shared
-            .engine
-            .commit_events(vec![draft.into_workspace_event()])
+            .commit_events_errno(vec![draft.into_workspace_event()])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1633,7 +1361,7 @@ impl EpochFuseFs {
             }
         };
 
-        self.handles.insert(
+        self.insert_handle(
             fh,
             OpenHandle {
                 ino,
@@ -1689,7 +1417,7 @@ fn apply_pending_times(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_moved_dir_children(
-    inodes: &InodeTable,
+    inodes: &SharedInodeTable,
     shared: &SharedInterceptRuntime,
     dir_rel: &Path,
     dir_abs: &Path,
@@ -1749,7 +1477,7 @@ fn collect_moved_dir_children(
                     Some(FileKind::Symlink) => OpKind::Symlink,
                     _ => OpKind::Create,
                 };
-                let child_ino = inodes.rel_to_ino.get(&child_rel).copied().unwrap_or(0);
+                let child_ino = inodes.get_ino(&child_rel).unwrap_or(0);
                 events_to_commit.push(
                     DraftEvent {
                         timestamp_ns: ts,
@@ -2014,6 +1742,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn destroy(&mut self) {
+        self.release_all_view_pins();
         if let Some(ctx) = &self.intercept {
             if Arc::strong_count(&ctx.shared) == 1 {
                 ctx.shared.shutdown();
@@ -2032,13 +1761,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
-        if let Some(count) = self.nlookup.get_mut(&ino) {
-            *count = count.saturating_sub(nlookup);
-            if *count == 0 {
-                self.nlookup.remove(&ino);
-            }
-        }
-        self.maybe_evict_inode(ino);
+        self.release_nlookup(ino, nlookup);
     }
 
     fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
@@ -2154,7 +1877,7 @@ impl Filesystem for EpochFuseFs {
             if uid.is_some_and(|u| u != cur_attr.uid) || gid.is_some_and(|g| g != cur_attr.gid) {
                 return reply.error(libc::EPERM);
             }
-            let rel_route_abs = self.inodes.get_rel(ino).cloned().and_then(|rel| {
+            let rel_route_abs = self.inodes.get_rel(ino).and_then(|rel| {
                 self.route_for(&rel)
                     .ok()
                     .map(|(rel_path, route)| (rel_path, route, self.lower_dir.join(&rel)))
@@ -2226,12 +1949,7 @@ impl Filesystem for EpochFuseFs {
                         if let Some(m) = mode {
                             let tracked_before =
                                 if let Some((rel_path, PathRoute::Tracked, abs)) = &rel_route_abs {
-                                    or_err!(
-                                        shared
-                                            .engine
-                                            .flush_path_or_prefix(&shared.branch_id, rel_path),
-                                        reply
-                                    );
+                                    or_err!(shared.flush_path_or_prefix_errno(rel_path), reply);
                                     let before =
                                         or_io!(capture_tracked_state(abs, rel_path, shared), reply);
                                     Some((rel_path.clone(), abs.clone(), before))
@@ -2432,7 +2150,7 @@ impl Filesystem for EpochFuseFs {
                 reply.attr(&TTL, &metadata_to_attr(ino, &meta));
             }
             SetattrTarget::Path(abs) => {
-                let rel = self.inodes.get_rel(ino).cloned().unwrap_or_default();
+                let rel = self.inodes.get_rel(ino).unwrap_or_default();
                 let (rel_path, route) = or_err!(self.route_for(&rel), reply);
                 let cur = or_io!(fs::symlink_metadata(&abs), reply);
                 if uid.is_some_and(|u| u != cur.uid()) || gid.is_some_and(|g| g != cur.gid()) {
@@ -2529,12 +2247,7 @@ impl Filesystem for EpochFuseFs {
                             let (before_state, after_state, branch_id) = {
                                 let ctx = self.intercept.as_ref().expect("intercept checked");
                                 let shared = &ctx.shared;
-                                or_err!(
-                                    shared
-                                        .engine
-                                        .flush_path_or_prefix(&shared.branch_id, &rel_path),
-                                    reply
-                                );
+                                or_err!(shared.flush_path_or_prefix_errno(&rel_path), reply);
                                 let before_state =
                                     or_io!(capture_tracked_state(&abs, &rel_path, shared), reply);
                                 let (trunc_outcome, target_mode) = if let Some(new_size) = size {
@@ -2757,12 +2470,7 @@ impl Filesystem for EpochFuseFs {
             if let PathRoute::Tracked = route
                 && let Some(ctx) = self.intercept.as_ref()
             {
-                or_err!(
-                    ctx.shared
-                        .engine
-                        .flush_path_or_prefix(&ctx.shared.branch_id, &rel_path),
-                    reply
-                );
+                or_err!(ctx.shared.flush_path_or_prefix_errno(&rel_path), reply);
             }
         }
 
@@ -2798,7 +2506,7 @@ impl Filesystem for EpochFuseFs {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = fs::remove_dir(&abs);
-                    self.undo_lookup(ino);
+                    self.rollback_created_lookup(ino);
                     return reply.error(err);
                 }
             };
@@ -2818,7 +2526,7 @@ impl Filesystem for EpochFuseFs {
                         )
                     {
                         let _ = fs::remove_dir(&abs);
-                        self.undo_lookup(ino);
+                        self.rollback_created_lookup(ino);
                         return reply.error(err);
                     }
                 }
@@ -2853,11 +2561,10 @@ impl Filesystem for EpochFuseFs {
                         };
                         if let Err(err) = ctx
                             .shared
-                            .engine
-                            .commit_events(vec![draft.into_workspace_event()])
+                            .commit_events_errno(vec![draft.into_workspace_event()])
                         {
                             let _ = fs::remove_dir(&abs);
-                            self.undo_lookup(ino);
+                            self.rollback_created_lookup(ino);
                             return reply.error(err);
                         }
                     }
@@ -2893,12 +2600,7 @@ impl Filesystem for EpochFuseFs {
             if let PathRoute::Tracked = route
                 && let Some(ctx) = self.intercept.as_ref()
             {
-                or_err!(
-                    ctx.shared
-                        .engine
-                        .flush_path_or_prefix(&ctx.shared.branch_id, &rel_path),
-                    reply
-                );
+                or_err!(ctx.shared.flush_path_or_prefix_errno(&rel_path), reply);
             }
         }
 
@@ -2918,7 +2620,7 @@ impl Filesystem for EpochFuseFs {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = fs::remove_file(&abs);
-                    self.undo_lookup(ino);
+                    self.rollback_created_lookup(ino);
                     return reply.error(err);
                 }
             };
@@ -2938,7 +2640,7 @@ impl Filesystem for EpochFuseFs {
                         )
                     {
                         let _ = fs::remove_file(&abs);
-                        self.undo_lookup(ino);
+                        self.rollback_created_lookup(ino);
                         return reply.error(err);
                     }
                 }
@@ -2947,7 +2649,7 @@ impl Filesystem for EpochFuseFs {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = fs::remove_file(&abs);
-                            self.undo_lookup(ino);
+                            self.rollback_created_lookup(ino);
                             return reply.error(io_errno(&e));
                         }
                     };
@@ -2974,11 +2676,10 @@ impl Filesystem for EpochFuseFs {
                         };
                         if let Err(err) = ctx
                             .shared
-                            .engine
-                            .commit_events(vec![draft.into_workspace_event()])
+                            .commit_events_errno(vec![draft.into_workspace_event()])
                         {
                             let _ = fs::remove_file(&abs);
-                            self.undo_lookup(ino);
+                            self.rollback_created_lookup(ino);
                             return reply.error(err);
                         }
                     }
@@ -3038,25 +2739,15 @@ impl Filesystem for EpochFuseFs {
             }
             Some(rf)
         };
-        let old_ino = self.inodes.rel_to_ino.get(&old_rel).copied().unwrap_or(0);
+        let old_ino = self.inodes.get_ino(&old_rel).unwrap_or(0);
 
         let (old_before, new_before) = {
             let shared = &self.intercept.as_ref().expect("intercept checked").shared;
             if matches!(old_route, PathRoute::Tracked) {
-                or_err!(
-                    shared
-                        .engine
-                        .flush_path_or_prefix(&shared.branch_id, &old_rel_path),
-                    reply
-                );
+                or_err!(shared.flush_path_or_prefix_errno(&old_rel_path), reply);
             }
             if matches!(new_route, PathRoute::Tracked) {
-                or_err!(
-                    shared
-                        .engine
-                        .flush_path_or_prefix(&shared.branch_id, &new_rel_path),
-                    reply
-                );
+                or_err!(shared.flush_path_or_prefix_errno(&new_rel_path), reply);
             }
             let ob = if matches!(old_route, PathRoute::Tracked) {
                 or_io!(
@@ -3200,7 +2891,7 @@ impl Filesystem for EpochFuseFs {
                         Some(FileKind::Symlink) => OpKind::Symlink,
                         _ => OpKind::Create,
                     };
-                    let new_ino = self.inodes.rel_to_ino.get(&new_rel).copied().unwrap_or(0);
+                    let new_ino = self.inodes.get_ino(&new_rel).unwrap_or(0);
                     events_to_commit.push(
                         DraftEvent {
                             timestamp_ns: ts,
@@ -3269,7 +2960,7 @@ impl Filesystem for EpochFuseFs {
             }
 
             if !events_to_commit.is_empty() {
-                or_err!(shared.engine.flush_and_commit(events_to_commit), reply);
+                or_err!(shared.commit_events_errno(events_to_commit), reply);
             }
             for (matched_rule, group_prefix) in bypass_ops {
                 or_err!(
@@ -3304,7 +2995,7 @@ impl Filesystem for EpochFuseFs {
         if self.intercept.is_none() {
             let file = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
             let fh = self.alloc_fh();
-            self.handles.insert(
+            self.insert_handle(
                 fh,
                 OpenHandle {
                     ino,
@@ -3319,7 +3010,7 @@ impl Filesystem for EpochFuseFs {
             PathRoute::GitProtected => {
                 let file = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
                 let fh = self.alloc_fh();
-                self.handles.insert(
+                self.insert_handle(
                     fh,
                     OpenHandle {
                         ino,
@@ -3340,7 +3031,7 @@ impl Filesystem for EpochFuseFs {
                     .expect("intercept checked")
                     .resolve_caller(req.pid(), req.uid());
                 let fh = self.alloc_fh();
-                self.handles.insert(
+                self.insert_handle(
                     fh,
                     OpenHandle {
                         ino,
@@ -3371,7 +3062,7 @@ impl Filesystem for EpochFuseFs {
                         reply
                     );
                     let fh = self.alloc_fh();
-                    self.handles.insert(
+                    self.insert_handle(
                         fh,
                         OpenHandle {
                             ino,
@@ -3452,7 +3143,7 @@ impl Filesystem for EpochFuseFs {
             let ino = self.inodes.get_or_alloc(rel);
             self.bump_nlookup(ino);
             let fh = self.alloc_fh();
-            self.handles.insert(
+            self.insert_handle(
                 fh,
                 OpenHandle {
                     ino,
@@ -3496,7 +3187,7 @@ impl Filesystem for EpochFuseFs {
                 let ino = self.inodes.get_or_alloc(rel);
                 self.bump_nlookup(ino);
                 let fh = self.alloc_fh();
-                self.handles.insert(
+                self.insert_handle(
                     fh,
                     OpenHandle {
                         ino,
@@ -3558,11 +3249,13 @@ impl Filesystem for EpochFuseFs {
                     drop(file);
                     if did_create {
                         let _ = fs::remove_file(&abs);
+                        self.rollback_created_lookup(ino);
+                    } else {
+                        self.undo_lookup(ino);
                     }
-                    self.undo_lookup(ino);
                     return reply.error(err);
                 }
-                self.handles.insert(
+                self.insert_handle(
                     fh,
                     OpenHandle {
                         ino,
@@ -3622,7 +3315,7 @@ impl Filesystem for EpochFuseFs {
                                 Ok(o) => o,
                                 Err(_) => {
                                     let _ = fs::remove_file(&abs);
-                                    self.undo_lookup(ino);
+                                    self.rollback_created_lookup(ino);
                                     return reply.error(libc::EIO);
                                 }
                             };
@@ -3648,7 +3341,7 @@ impl Filesystem for EpochFuseFs {
                             Ok(v) => v,
                             Err(err) => {
                                 let _ = fs::remove_file(&abs);
-                                self.undo_lookup(ino);
+                                self.rollback_created_lookup(ino);
                                 return reply.error(err);
                             }
                         };
@@ -3674,8 +3367,8 @@ impl Filesystem for EpochFuseFs {
                                     ..EventMeta::default()
                                 },
                             };
-                            if let Err(err) = shared.engine.submit_write(create_draft) {
-                                if let Some(h) = self.handles.remove(&fh)
+                            if let Err(err) = shared.submit_write_errno(create_draft) {
+                                if let Some(h) = self.remove_handle(fh)
                                     && let HandleKind::TrackedWritable {
                                         staged: Some(st), ..
                                     } = h.kind
@@ -3683,7 +3376,7 @@ impl Filesystem for EpochFuseFs {
                                     let _ = fs::remove_file(st.path());
                                 }
                                 let _ = fs::remove_file(&abs);
-                                self.undo_lookup(ino);
+                                self.rollback_created_lookup(ino);
                                 return reply.error(err);
                             }
                         }
@@ -3711,13 +3404,27 @@ impl Filesystem for EpochFuseFs {
                         self.bump_nlookup(ino);
                         let acc = flags & libc::O_ACCMODE;
                         if acc == libc::O_RDONLY {
-                            let file = or_io!(
-                                open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW),
-                                reply
-                            );
-                            let meta = or_io!(file.metadata(), reply);
+                            let file = match open_with_raw_flags(
+                                &abs,
+                                libc::O_RDONLY,
+                                None,
+                                libc::O_NOFOLLOW,
+                            ) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    self.undo_lookup(ino);
+                                    return reply.error(io_errno(&e));
+                                }
+                            };
+                            let meta = match file.metadata() {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    self.undo_lookup(ino);
+                                    return reply.error(io_errno(&e));
+                                }
+                            };
                             let fh = self.alloc_fh();
-                            self.handles.insert(
+                            self.insert_handle(
                                 fh,
                                 OpenHandle {
                                     ino,
@@ -3734,29 +3441,36 @@ impl Filesystem for EpochFuseFs {
                         } else {
                             let (before_state, open_identity) = {
                                 let ctx = self.intercept.as_ref().expect("intercept checked");
-                                let before_state = or_io!(
-                                    capture_tracked_state(&abs, &rel_path, &ctx.shared),
-                                    reply
-                                );
+                                let before_state =
+                                    match capture_tracked_state(&abs, &rel_path, &ctx.shared) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            self.undo_lookup(ino);
+                                            return reply.error(io_errno(&e));
+                                        }
+                                    };
                                 let open_identity = ctx.resolve_caller(req.pid(), req.uid());
                                 (before_state, open_identity)
                             };
-                            let (fh, reply_flags) = or_err!(
-                                self.open_tracked_writable(
-                                    ino,
-                                    &abs,
-                                    flags,
-                                    TrackedOpenMode::Existing,
-                                    before_state,
-                                    req.pid(),
-                                    open_identity,
-                                ),
-                                reply
-                            );
+                            let (fh, reply_flags) = match self.open_tracked_writable(
+                                ino,
+                                &abs,
+                                flags,
+                                TrackedOpenMode::Existing,
+                                before_state,
+                                req.pid(),
+                                open_identity,
+                            ) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    self.undo_lookup(ino);
+                                    return reply.error(err);
+                                }
+                            };
                             let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
                                 Ok(attr) => attr,
                                 Err(err) => {
-                                    self.handles.remove(&fh);
+                                    self.remove_handle(fh);
                                     self.undo_lookup(ino);
                                     return reply.error(err);
                                 }
@@ -3941,9 +3655,7 @@ impl Filesystem for EpochFuseFs {
         reply: ReplyEmpty,
     ) {
         let seal_res = self.seal_handle(req, fh, false);
-        if let Some(handle) = self.handles.remove(&fh) {
-            self.maybe_evict_inode(handle.ino);
-        }
+        self.remove_handle(fh);
         or_err!(seal_res, reply);
         reply.ok();
     }
@@ -4031,6 +3743,8 @@ impl Filesystem for EpochFuseFs {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -4059,41 +3773,48 @@ mod tests {
     }
 
     #[test]
-    fn readdir_does_not_insert_inodes_and_hides_internal_promote_files() {
+    fn readdir_does_not_insert_inodes_and_balances_pin_counts() {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(dir.path().join("a.txt"), b"a").unwrap();
         fs::write(dir.path().join("b.txt"), b"b").unwrap();
         fs::write(dir.path().join(".epochfs-promote.123.1"), b"tmp").unwrap();
 
         let mut fs_impl = EpochFuseFs::new(dir.path().to_path_buf());
-        let entries = fs_impl.read_dir_entries(FUSE_ROOT_ID).unwrap();
+        let entries = fs_impl.read_dir_entries(ROOT_INODE_ID).unwrap();
         assert_eq!(entries.len(), 4);
         assert!(!entries.iter().any(|e| e.name == ".epochfs-promote.123.1"));
-        assert_eq!(fs_impl.inodes.ino_to_rel.len(), 1);
-        assert_eq!(fs_impl.inodes.rel_to_ino.len(), 1);
+        assert_eq!(fs_impl.inodes.get_ino(Path::new("a.txt")), None);
+        assert_eq!(fs_impl.inodes.get_ino(Path::new("b.txt")), None);
 
         let ino_a = fs_impl.inodes.get_or_alloc(PathBuf::from("a.txt"));
         fs_impl.bump_nlookup(ino_a);
+        assert_eq!(fs_impl.inodes.pin_count(ino_a), 1);
+
         let fh_a = fs_impl.alloc_fh();
         let file_a =
             open_with_raw_flags(&dir.path().join("a.txt"), libc::O_RDONLY, None, 0).unwrap();
-        fs_impl.handles.insert(
+        fs_impl.insert_handle(
             fh_a,
             OpenHandle {
                 ino: ino_a,
                 kind: HandleKind::Passthrough { file: file_a },
             },
         );
+        assert_eq!(fs_impl.inodes.pin_count(ino_a), 2);
 
-        // Decrement nlookup to 0 while open handle remains -> must stay until handle released.
-        fs_impl.nlookup.remove(&ino_a);
-        fs_impl.maybe_evict_inode(ino_a);
-        assert!(fs_impl.inodes.ino_to_rel.contains_key(&ino_a));
+        // FORGET while live in tree drops nlookup pin, open handle pin remains, and live path stays mapped.
+        fs_impl.release_nlookup(ino_a, 1);
+        assert_eq!(fs_impl.inodes.pin_count(ino_a), 1);
+        assert_eq!(fs_impl.inodes.get_ino(Path::new("a.txt")), Some(ino_a));
 
-        fs_impl.handles.remove(&fh_a);
-        fs_impl.maybe_evict_inode(ino_a);
-        assert!(!fs_impl.inodes.ino_to_rel.contains_key(&ino_a));
-        assert!(!fs_impl.inodes.rel_to_ino.contains_key(Path::new("a.txt")));
+        // Unlink while handle is open: detached from rel_to_ino, kept in ino_to_rel until handle closes.
+        fs_impl.inodes.remove_path(Path::new("a.txt"));
+        assert_eq!(fs_impl.inodes.get_ino(Path::new("a.txt")), None);
+        assert_eq!(fs_impl.inodes.get_rel(ino_a), Some(PathBuf::from("a.txt")));
+
+        fs_impl.remove_handle(fh_a);
+        assert_eq!(fs_impl.inodes.pin_count(ino_a), 0);
+        assert_eq!(fs_impl.inodes.get_rel(ino_a), None);
     }
 
     #[test]
@@ -4106,7 +3827,7 @@ mod tests {
         let ino = fs_impl.inodes.get_or_alloc(PathBuf::from("gone.txt"));
         let fh = fs_impl.alloc_fh();
         let file = open_with_raw_flags(&path, libc::O_RDONLY, None, 0).unwrap();
-        fs_impl.handles.insert(
+        fs_impl.insert_handle(
             fh,
             OpenHandle {
                 ino,
@@ -4163,7 +3884,7 @@ mod tests {
 
         let ro_fh = fs_impl.alloc_fh();
         let ro_file = open_with_raw_flags(&file_path, libc::O_RDONLY, None, 0).unwrap();
-        fs_impl.handles.insert(
+        fs_impl.insert_handle(
             ro_fh,
             OpenHandle {
                 ino,
@@ -4200,16 +3921,57 @@ mod tests {
     fn engine_state_poison_blocks_subsequent_writes() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = dir.path().join("state");
-        let (journal, _) = Journal::open(&state_dir).unwrap();
-        let engine = EngineState::new(journal, Duration::from_millis(50));
-        assert!(!engine.has_error());
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
 
-        {
-            let mut guard = engine.inner.lock().unwrap();
-            guard.last_error = Some("simulated journal failure".to_string());
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_millis(50),
+            },
+            Arc::new(DefaultProcProbe),
+        )
+        .unwrap();
+        assert!(!shared.engine.has_error());
+
+        let mut oversized = DraftEvent {
+            timestamp_ns: 1_700_000_000_000_000_000,
+            actor_id: ActorId::new("user:local"),
+            session_id: SessionId::new("local"),
+            tool: ToolContext {
+                tool_name: "test".into(),
+                pid: 1,
+                ppid: 1,
+                exe_basename: "test".into(),
+            },
+            trust_level: TrustLevel::L1,
+            evidence: EvidenceSource::UntrackedUid,
+            op: OpKind::Write,
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("huge.txt").unwrap(),
+            dst_path: None,
+            inode_id: InodeId(2),
+            before_state: FileState::default(),
+            after_state: FileState::default(),
+            meta: EventMeta {
+                coalesced_count: 1,
+                ..EventMeta::default()
+            },
         }
-        assert!(engine.has_error());
-        assert_eq!(engine.flush_and_commit(Vec::new()), Err(libc::EIO));
+        .into_workspace_event();
+        oversized.meta.audit_reason =
+            Some("x".repeat(epochfs_core::wal_meta::MAX_PAYLOAD_LEN + 64));
+
+        assert_eq!(shared.commit_events_errno(vec![oversized]), Err(libc::EIO));
+        assert!(shared.engine.has_error());
+        assert_eq!(shared.commit_events_errno(Vec::new()), Err(libc::EIO));
+        shared.shutdown();
     }
 
     #[test]
@@ -4424,7 +4186,7 @@ mod tests {
         let bypass_ino = fs_view.inodes.get_or_alloc(PathBuf::from("target/app.o"));
         let bypass_file = open_with_raw_flags(&bypass_abs, libc::O_RDWR, None, 0).unwrap();
         let bypass_fh = fs_view.alloc_fh();
-        fs_view.handles.insert(
+        fs_view.insert_handle(
             bypass_fh,
             OpenHandle {
                 ino: bypass_ino,
@@ -4473,6 +4235,75 @@ mod tests {
         assert_eq!(bypass_ev.session_id.as_str(), "agy-s1");
         assert_eq!(bypass_ev.trust_level, TrustLevel::L3);
         assert_eq!(bypass_ev.evidence, EvidenceSource::OpenHandle);
+    }
+
+    #[test]
+    fn exited_nonzero_pid_past_ttl_falls_back_to_open_handle_identity() {
+        use crate::proc_probe::{
+            ControlledSessionRecord, LinuxAttributionProbe, generate_token, now_unix_ns,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let fake_proc = dir.path().join("proc");
+        let rt_dir = dir.path().join("runtime");
+        fs::create_dir_all(&fake_proc).unwrap();
+
+        let probe = LinuxAttributionProbe::with_roots_and_ttl(
+            fake_proc.clone(),
+            rt_dir,
+            Duration::from_millis(20),
+        );
+        let tok = generate_token();
+        let scope = format!("epochfs-run-{tok}.scope");
+        probe
+            .registry()
+            .register(&ControlledSessionRecord {
+                token: tok,
+                actor_id: ActorId::new("agent:codex"),
+                session_id: SessionId::new("codex-long-handle"),
+                root_pid: 500,
+                root_starttime: 1000,
+                cgroup_scope: Some(scope.clone()),
+                created_ns: now_unix_ns(),
+                ended_ns: None,
+            })
+            .unwrap();
+
+        // Simulate PID 501 alive at open() time (`L3` + `CgroupScope`), then holding the handle > TTL and exiting.
+        let pid_dir = fake_proc.join("501");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::write(
+            pid_dir.join("stat"),
+            "501 (python3) S 500 501 501 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 1010 0 0",
+        )
+        .unwrap();
+        fs::write(pid_dir.join("exe"), "/usr/bin/python3\n").unwrap();
+        fs::write(pid_dir.join("cgroup"), format!("0::/user.slice/{scope}\n")).unwrap();
+
+        let open_id = probe.resolve("primary", 501, 1000).unwrap();
+        assert_eq!(open_id.evidence, EvidenceSource::CgroupScope);
+        assert_eq!(open_id.trust_level, TrustLevel::L3);
+
+        // Process exits and TTL expires (> 20ms).
+        fs::remove_dir_all(&pid_dir).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        // Both PID 501 (expired from PidLruCache) and u32::MAX (never cached) must fall back to OpenHandle!
+        for exited_pid in [501, u32::MAX] {
+            let sealed_id =
+                resolve_with_probe_and_handle(&probe, "primary", exited_pid, 1000, Some(&open_id));
+            assert_eq!(sealed_id.actor_id.as_str(), "agent:codex");
+            assert_eq!(sealed_id.session_id.as_str(), "codex-long-handle");
+            assert_eq!(sealed_id.tool.tool_name, "python3");
+            assert_eq!(sealed_id.trust_level, TrustLevel::L3);
+            assert_eq!(sealed_id.evidence, EvidenceSource::OpenHandle);
+        }
+
+        // Untracked open_identity (`EvidenceSource::UntrackedUid`) must NOT be promoted to OpenHandle.
+        let untracked_open = fallback_identity(u32::MAX);
+        let untracked_sealed =
+            resolve_with_probe_and_handle(&probe, "primary", u32::MAX, 1000, Some(&untracked_open));
+        assert_eq!(untracked_sealed.evidence, EvidenceSource::UntrackedUid);
     }
 
     #[test]
