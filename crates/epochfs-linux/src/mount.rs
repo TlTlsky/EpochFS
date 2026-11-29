@@ -19,6 +19,7 @@ use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{ActorId, EpochError, Result, SessionId, TrustLevel};
 use epochfs_core::platform::AttributionProbe;
+use epochfs_core::runtime::validate_ws_id;
 pub use epochfs_core::runtime::{
     ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo, unescape_mountinfo_path,
 };
@@ -258,6 +259,7 @@ pub fn validate_state_dir_placement(
 
 /// Mounts pass-through `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
 pub fn run_mount(lower: &Path, mnt: &Path, ws_id: &str, ready_file: Option<&Path>) -> Result<()> {
+    validate_ws_id(ws_id)?;
     run_session(
         || Ok(EpochFuseFs::new(lower.to_path_buf())),
         mnt,
@@ -353,6 +355,7 @@ pub fn run_mount_intercepted(
     cas: CasStore,
     cfg: InterceptConfig,
 ) -> Result<()> {
+    validate_ws_id(ws_id)?;
     let (probe, callbacks) = build_multiview_probe(mnt, None, None)?;
     run_mount_multiview(
         lower, mnt, ws_id, ready_file, journal, cas, cfg, probe, callbacks,
@@ -380,9 +383,17 @@ struct DaemonControlState {
 }
 
 impl DaemonControlState {
+    fn active_fuse_mountpoints_from_mountinfo(&self) -> Option<HashSet<PathBuf>> {
+        active_fuse_mountpoints_from_mountinfo(Some(&self.ws_id))
+    }
+
+    fn is_mountpoint_currently_mounted(&self, mountpoint: &Path) -> bool {
+        is_mountpoint_currently_mounted(mountpoint, Some(&self.ws_id))
+    }
+
     fn wait_briefly_for_unmounted_exit(&self, target_view_id: Option<&str>) {
         for _ in 0..25 {
-            let Some(mounted_set) = active_fuse_mountpoints_from_mountinfo() else {
+            let Some(mounted_set) = self.active_fuse_mountpoints_from_mountinfo() else {
                 break;
             };
             let any_stopping = {
@@ -405,7 +416,7 @@ impl DaemonControlState {
 
     fn prune_externally_unmounted_views(&self) {
         self.wait_briefly_for_unmounted_exit(None);
-        let Some(mounted_set) = active_fuse_mountpoints_from_mountinfo() else {
+        let Some(mounted_set) = self.active_fuse_mountpoints_from_mountinfo() else {
             return;
         };
         let mut stale_entries = Vec::new();
@@ -722,7 +733,7 @@ impl DaemonControlState {
             };
         };
 
-        if is_mountpoint_mounted(&mountpoint) {
+        if !is_finished && self.is_mountpoint_currently_mounted(&mountpoint) {
             if let Err(err) = run_fusermount("-u", &mountpoint) {
                 return DaemonResponse::Error {
                     message: format!(
@@ -795,7 +806,13 @@ impl DaemonControlState {
             let mountpoint = entry.info.mountpoint;
             let mut session_opt = entry.session;
 
-            if is_mountpoint_mounted(&mountpoint) && run_fusermount("-u", &mountpoint).is_err() {
+            let sec_alive = session_opt
+                .as_ref()
+                .is_some_and(|sec| !sec.join_handle.is_finished());
+            if sec_alive
+                && self.is_mountpoint_currently_mounted(&mountpoint)
+                && run_fusermount("-u", &mountpoint).is_err()
+            {
                 let _ = run_fusermount("-uz", &mountpoint);
                 if let Some(ref mut sec) = session_opt {
                     let _ = sec.unmounter.unmount();
@@ -837,6 +854,7 @@ pub fn run_mount_multiview(
     probe: Arc<dyn AttributionProbe>,
     callbacks: MultiViewCallbacks,
 ) -> Result<()> {
+    validate_ws_id(ws_id)?;
     let (canon_lower, canon_mnt) = validate_mount_paths(lower, mnt)?;
     let state_dir = validate_state_dir_placement(&cfg.state_dir, &canon_lower, Some(&canon_mnt))?;
     ensure_private_dir(&state_dir, 0o700)?;
@@ -1134,18 +1152,23 @@ fn connect_unix_socket(state_dir: &Path, sock_name: &str) -> Result<UnixStream> 
     Ok(stream)
 }
 
-fn active_fuse_mountpoints_from_mountinfo() -> Option<HashSet<PathBuf>> {
+fn active_fuse_mountpoints_from_mountinfo(filter_ws_id: Option<&str>) -> Option<HashSet<PathBuf>> {
     let raw = fs::read_to_string("/proc/self/mountinfo").ok()?;
     Some(
-        parse_epochfs_mountinfo(&raw, None)
+        parse_epochfs_mountinfo(&raw, filter_ws_id)
             .into_iter()
             .map(|(_, mp)| PathBuf::from(mp))
             .collect(),
     )
 }
 
+fn is_mountpoint_currently_mounted(mountpoint: &Path, filter_ws_id: Option<&str>) -> bool {
+    active_fuse_mountpoints_from_mountinfo(filter_ws_id).is_some_and(|set| set.contains(mountpoint))
+}
+
+#[cfg(test)]
 fn is_mountpoint_mounted(mountpoint: &Path) -> bool {
-    active_fuse_mountpoints_from_mountinfo().is_some_and(|set| set.contains(mountpoint))
+    is_mountpoint_currently_mounted(mountpoint, None)
 }
 
 fn normalize_mountpoint_lookup_path(raw: &Path) -> Option<PathBuf> {
@@ -1817,5 +1840,196 @@ mod tests {
             assert_eq!(ev.session_id.as_str(), expected_session);
             assert_eq!(ev.trust_level, expected_trust);
         }
+    }
+
+    #[test]
+    fn run_mount_and_run_mount_multiview_reject_invalid_ws_id() {
+        use crate::fuse_fs::DefaultProcProbe;
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::model::BranchId;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let lower = root.path().join("lower");
+        let mnt = root.path().join("mnt");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&mnt).unwrap();
+
+        for (idx, bad_ws) in [
+            "", ".", "..", "bad,ws", "bad ws", r"bad\ws", "bad:ws", "bad\nws",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err_pass = run_mount(&lower, &mnt, bad_ws, None)
+                .expect_err("run_mount must reject invalid ws_id");
+            assert!(
+                matches!(err_pass, EpochError::InvalidArgument(_)),
+                "expected InvalidArgument for '{bad_ws}', got {err_pass:?}"
+            );
+
+            // Use a fresh per-iteration state directory so concurrent `fork() -> execve()` calls
+            // in sibling FUSE tests never hold a transient inherited `flock` on a reused lockfile.
+            let state_int = root.path().join(format!("state_int_{idx}"));
+            let (journal_int, _) = Journal::open(&state_int).unwrap();
+            let cas_int = CasStore::open(&state_int, CasConfig::default()).unwrap();
+            let err_int = run_mount_intercepted(
+                &lower,
+                &mnt,
+                bad_ws,
+                None,
+                journal_int,
+                cas_int,
+                InterceptConfig {
+                    state_dir: state_int,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: Duration::from_millis(50),
+                },
+            )
+            .expect_err("run_mount_intercepted must reject invalid ws_id");
+            assert!(
+                matches!(err_int, EpochError::InvalidArgument(_)),
+                "expected InvalidArgument for '{bad_ws}', got {err_int:?}"
+            );
+
+            let state_mv = root.path().join(format!("state_mv_{idx}"));
+            let (journal, _) = Journal::open(&state_mv).unwrap();
+            let cas = CasStore::open(&state_mv, CasConfig::default()).unwrap();
+            let err_mv = run_mount_multiview(
+                &lower,
+                &mnt,
+                bad_ws,
+                None,
+                journal,
+                cas,
+                InterceptConfig {
+                    state_dir: state_mv,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: Duration::from_millis(50),
+                },
+                Arc::new(DefaultProcProbe),
+                MultiViewCallbacks::default(),
+            )
+            .expect_err("run_mount_multiview must reject invalid ws_id");
+            assert!(
+                matches!(err_mv, EpochError::InvalidArgument(_)),
+                "expected InvalidArgument for '{bad_ws}', got {err_mv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiview_ws_id_mountinfo_filter_never_unmounts_foreign_workspace_mount() {
+        use crate::fuse_fs::DefaultProcProbe;
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::model::BranchId;
+        use std::thread;
+        use std::time::Instant;
+
+        let fuse_ok = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok()
+            && Command::new("fusermount3")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !fuse_ok {
+            eprintln!("skipping foreign ws_id mountinfo isolation test: FUSE unavailable");
+            return;
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let lower_a = root.path().join("lower_a");
+        let lower_b = root.path().join("lower_b");
+        let mnt_a = root.path().join("mnt_a");
+        let shared_sec_mnt = root.path().join("reused_sec");
+        let state_a = root.path().join("state_a");
+        let ready_a = root.path().join("ready_a");
+        let ready_b = root.path().join("ready_b");
+        fs::create_dir_all(&lower_a).unwrap();
+        fs::create_dir_all(&lower_b).unwrap();
+        fs::create_dir_all(&mnt_a).unwrap();
+        fs::create_dir_all(&shared_sec_mnt).unwrap();
+        fs::write(lower_b.join("foreign.txt"), b"from-ws-b").unwrap();
+
+        let (journal_a, _) = Journal::open(&state_a).unwrap();
+        let cas_a = CasStore::open(&state_a, CasConfig::default()).unwrap();
+        let lower_a_bg = lower_a.clone();
+        let mnt_a_bg = mnt_a.clone();
+        let state_a_bg = state_a.clone();
+        let ready_a_bg = ready_a.clone();
+        let daemon_a = thread::spawn(move || {
+            run_mount_multiview(
+                &lower_a_bg,
+                &mnt_a_bg,
+                "ws-alpha",
+                Some(&ready_a_bg),
+                journal_a,
+                cas_a,
+                InterceptConfig {
+                    state_dir: state_a_bg,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: Duration::from_millis(50),
+                },
+                Arc::new(DefaultProcProbe),
+                MultiViewCallbacks::default(),
+            )
+        });
+
+        let start = Instant::now();
+        while !ready_a.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(matches!(
+            send_daemon_request(
+                &state_a,
+                &DaemonRequest::CreateView {
+                    view_id: Some("sec-a".into()),
+                    mountpoint: shared_sec_mnt.clone(),
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new("s-a"),
+                },
+            )
+            .unwrap(),
+            DaemonResponse::ViewCreated { .. }
+        ));
+
+        // Externally unmount ws-alpha's secondary view, then mount ws-beta on the SAME directory!
+        unmount(&shared_sec_mnt).unwrap();
+        let lower_b_bg = lower_b.clone();
+        let sec_b_bg = shared_sec_mnt.clone();
+        let ready_b_bg = ready_b.clone();
+        let daemon_b =
+            thread::spawn(move || run_mount(&lower_b_bg, &sec_b_bg, "ws-beta", Some(&ready_b_bg)));
+        let start_b = Instant::now();
+        while !ready_b.exists() {
+            assert!(start_b.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(15));
+        }
+        let canon_sec = fs::canonicalize(&shared_sec_mnt).unwrap();
+        assert!(is_mountpoint_currently_mounted(&canon_sec, Some("ws-beta")));
+        assert!(!is_mountpoint_currently_mounted(
+            &canon_sec,
+            Some("ws-alpha")
+        ));
+
+        // Shutting down ws-alpha MUST prune its exited secondary view WITHOUT unmounting ws-beta!
+        unmount(&mnt_a).unwrap();
+        daemon_a.join().unwrap().unwrap();
+
+        assert!(
+            is_mountpoint_currently_mounted(&canon_sec, Some("ws-beta")),
+            "ws-alpha teardown must NEVER unmount ws-beta mounted at the reused directory"
+        );
+        assert_eq!(
+            fs::read(shared_sec_mnt.join("foreign.txt")).unwrap(),
+            b"from-ws-b"
+        );
+
+        unmount(&shared_sec_mnt).unwrap();
+        daemon_b.join().unwrap().unwrap();
     }
 }

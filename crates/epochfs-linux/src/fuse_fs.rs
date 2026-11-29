@@ -137,7 +137,6 @@ fn resolve_with_probe_and_handle(
     }
     let ident = resolve_with_probe(probe, view_id, pid, uid);
     if ident.evidence == EvidenceSource::UntrackedUid
-        && ident.tool.tool_name == "unknown"
         && let Some(open_id) = open_identity
         && open_id.evidence != EvidenceSource::UntrackedUid
     {
@@ -345,7 +344,37 @@ impl ViewInterceptContext {
         caller_pid: u32,
         caller_uid: u32,
     ) -> Result<(), libc::c_int> {
+        if !self
+            .shared
+            .engine
+            .has_pending_write(&self.shared.branch_id, rel_path)
+        {
+            return Ok(());
+        }
         let ident = self.resolve_caller(caller_pid, caller_uid);
+        self.shared
+            .engine
+            .on_external_access(
+                &self.shared.branch_id,
+                rel_path,
+                &ident.actor_id,
+                &ident.session_id,
+            )
+            .map_err(|_| libc::EIO)
+    }
+
+    fn on_external_access_with_identity(
+        &self,
+        rel_path: &RelPath,
+        ident: &AttributedIdentity,
+    ) -> Result<(), libc::c_int> {
+        if !self
+            .shared
+            .engine
+            .has_pending_write(&self.shared.branch_id, rel_path)
+        {
+            return Ok(());
+        }
         self.shared
             .engine
             .on_external_access(
@@ -417,6 +446,72 @@ fn record_writer_pid(writer_pids: &mut Vec<u32>, pid: u32) {
     if !writer_pids.contains(&pid) {
         writer_pids.push(pid);
     }
+}
+
+fn clear_writable_dirty_flags(
+    dirty: &mut bool,
+    is_new_file: &mut bool,
+    create_count_pending: &mut bool,
+    had_trunc: &mut bool,
+    write_ops: &mut u32,
+) {
+    *dirty = false;
+    *is_new_file = false;
+    *create_count_pending = false;
+    *had_trunc = false;
+    *write_ops = 0;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_writable_staged<'a>(
+    staging: &StagingManager,
+    fh: u64,
+    lower_file: Option<&File>,
+    staged: &'a mut Option<StagedFile>,
+    append_mode: bool,
+    pending_mode: u32,
+    pending_atime: Option<TimeSpec>,
+    pending_mtime: Option<TimeSpec>,
+    force_empty: bool,
+) -> io::Result<&'a mut StagedFile> {
+    if staged.is_none() {
+        let mut st = if force_empty {
+            staging.create_empty(fh, append_mode, pending_mode)?
+        } else if let Some(lf) = lower_file {
+            staging.materialize_from_file(fh, lf, append_mode)?
+        } else {
+            staging.create_empty(fh, append_mode, pending_mode)?
+        };
+        apply_pending_times(st.file(), pending_atime, pending_mtime)?;
+        st.set_mode(pending_mode);
+        *staged = Some(st);
+    }
+    Ok(staged.as_mut().expect("staged initialized above"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn promote_staged_and_refresh_lower(
+    st: &mut StagedFile,
+    staging: &StagingManager,
+    abs: &Path,
+    fsync_requested: bool,
+    pending_atime: &mut Option<TimeSpec>,
+    pending_mtime: &mut Option<TimeSpec>,
+    lower_file: &mut Option<File>,
+) -> Result<(), libc::c_int> {
+    st.promote_to_lower(
+        staging,
+        abs,
+        Some(st.mode()),
+        fsync_requested,
+        *pending_atime,
+        *pending_mtime,
+    )
+    .map_err(|e| io_errno(&e))?;
+    *pending_atime = None;
+    *pending_mtime = None;
+    *lower_file = open_with_raw_flags(abs, libc::O_RDONLY, None, libc::O_NOFOLLOW).ok();
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -649,7 +744,7 @@ impl EpochFuseFs {
     }
 
     fn resolve_abs(&self, ino: u64) -> Result<(PathBuf, PathBuf), libc::c_int> {
-        let rel = self.inodes.get_rel(ino).ok_or(libc::ENOENT)?;
+        let rel = self.inodes.get_live_rel(ino).ok_or(libc::ENOENT)?;
         let abs = self.lower_dir.join(&rel);
         Ok((rel, abs))
     }
@@ -659,7 +754,11 @@ impl EpochFuseFs {
         if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') || b.contains(&0) {
             return Err(libc::EINVAL);
         }
-        let rel = self.inodes.get_rel(parent).ok_or(libc::ENOENT)?.join(name);
+        let rel = self
+            .inodes
+            .get_live_rel(parent)
+            .ok_or(libc::ENOENT)?
+            .join(name);
         let abs = self.lower_dir.join(&rel);
         Ok((rel, abs))
     }
@@ -671,6 +770,190 @@ impl EpochFuseFs {
             None => PathRoute::GitProtected,
         };
         Ok((rel_path, route))
+    }
+
+    fn flush_tracked_before_create(&self, rel: &Path) -> Result<(), libc::c_int> {
+        if let Some(ctx) = self.intercept.as_ref() {
+            let (rel_path, route) = self.route_for(rel)?;
+            if matches!(route, PathRoute::Tracked) {
+                ctx.shared.flush_path_or_prefix_errno(&rel_path)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_created_node(
+        &mut self,
+        req: &Request<'_>,
+        rel: PathBuf,
+        abs: &Path,
+        is_dir: bool,
+        meta: &fs::Metadata,
+        op: OpKind,
+        reply: ReplyEntry,
+    ) {
+        let ino = self.inodes.get_or_alloc(rel.clone());
+        self.bump_nlookup(ino);
+
+        if self.intercept.is_some() {
+            let (rel_path, route) = match self.route_for(&rel) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = remove_lower_entry(abs, is_dir);
+                    self.rollback_created_lookup(ino);
+                    return reply.error(err);
+                }
+            };
+            match route {
+                PathRoute::GitProtected => {}
+                PathRoute::Bypassed {
+                    matched_rule,
+                    group_prefix,
+                } => {
+                    if let Some(ctx) = self.intercept.as_ref()
+                        && let Err(err) = ctx.record_bypass_write(
+                            group_prefix,
+                            req.pid(),
+                            req.uid(),
+                            None,
+                            &matched_rule,
+                        )
+                    {
+                        let _ = remove_lower_entry(abs, is_dir);
+                        self.rollback_created_lookup(ino);
+                        return reply.error(err);
+                    }
+                }
+                PathRoute::Tracked => {
+                    let after_state = if is_dir {
+                        FileState {
+                            exists: true,
+                            kind: Some(FileKind::Dir),
+                            size: 0,
+                            mode: meta.mode() & 0o7777,
+                            content_hash: None,
+                        }
+                    } else {
+                        match capture_state_from_path(abs, None) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = remove_lower_entry(abs, is_dir);
+                                self.rollback_created_lookup(ino);
+                                return reply.error(io_errno(&e));
+                            }
+                        }
+                    };
+                    let branch_id = self
+                        .intercept
+                        .as_ref()
+                        .expect("intercept checked")
+                        .shared
+                        .branch_id
+                        .clone();
+                    if let Err(err) = self.commit_metadata_event(
+                        req,
+                        ino,
+                        op,
+                        branch_id,
+                        rel_path,
+                        FileState::default(),
+                        after_state,
+                    ) {
+                        let _ = remove_lower_entry(abs, is_dir);
+                        self.rollback_created_lookup(ino);
+                        return reply.error(err);
+                    }
+                }
+            }
+        }
+
+        reply.entry(&TTL, &metadata_to_attr(ino, meta), 0);
+    }
+
+    fn open_passthrough_handle(
+        &mut self,
+        ino: u64,
+        abs: &Path,
+        flags: i32,
+    ) -> Result<u64, libc::c_int> {
+        let file = open_with_raw_flags(abs, flags, None, 0).map_err(|e| io_errno(&e))?;
+        let fh = self.alloc_fh();
+        self.insert_handle(
+            fh,
+            OpenHandle {
+                ino,
+                kind: HandleKind::Passthrough { file },
+            },
+        );
+        Ok(fh)
+    }
+
+    fn create_passthrough_handle(
+        &mut self,
+        rel: PathBuf,
+        abs: &Path,
+        flags: i32,
+        eff_mode: u32,
+    ) -> Result<(FileAttr, u64), libc::c_int> {
+        let (file, meta, _) =
+            open_or_create_untracked(abs, flags, eff_mode).map_err(|e| io_errno(&e))?;
+        let ino = self.inodes.get_or_alloc(rel);
+        self.bump_nlookup(ino);
+        let fh = self.alloc_fh();
+        self.insert_handle(
+            fh,
+            OpenHandle {
+                ino,
+                kind: HandleKind::Passthrough { file },
+            },
+        );
+        Ok((metadata_to_attr(ino, &meta), fh))
+    }
+
+    fn open_existing_tracked_ino(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        abs: &Path,
+        rel_path: &RelPath,
+        flags: i32,
+    ) -> Result<(u64, u32), libc::c_int> {
+        let acc = flags & libc::O_ACCMODE;
+        if acc == libc::O_RDONLY {
+            if let Some(ctx) = self.intercept.as_ref() {
+                ctx.on_external_access(rel_path, req.pid(), req.uid())?;
+            }
+            let file = open_with_raw_flags(abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
+                .map_err(|e| io_errno(&e))?;
+            let fh = self.alloc_fh();
+            self.insert_handle(
+                fh,
+                OpenHandle {
+                    ino,
+                    kind: HandleKind::TrackedReadOnly { file },
+                },
+            );
+            Ok((fh, fuser::consts::FOPEN_DIRECT_IO))
+        } else {
+            let (before_state, open_identity) = {
+                let ctx = self.intercept.as_ref().expect("intercept checked");
+                let open_identity = ctx.resolve_caller(req.pid(), req.uid());
+                ctx.on_external_access_with_identity(rel_path, &open_identity)?;
+                let before_state =
+                    capture_tracked_state(abs, rel_path, &ctx.shared).map_err(|e| io_errno(&e))?;
+                (before_state, open_identity)
+            };
+            self.open_tracked_writable(
+                ino,
+                abs,
+                flags,
+                TrackedOpenMode::Existing,
+                before_state,
+                req.pid(),
+                open_identity,
+            )
+        }
     }
 
     fn reply_entry_meta(&mut self, rel: PathBuf, meta: &fs::Metadata, reply: ReplyEntry) {
@@ -814,7 +1097,8 @@ impl EpochFuseFs {
             return Err(libc::EBADF);
         };
         let ino = handle.ino;
-        let rel_opt = self.inodes.get_rel(ino);
+        let rel_opt = self.inodes.get_live_rel(ino);
+        let ino_is_live = self.inodes.is_live(ino);
 
         enum SealAction {
             None,
@@ -886,9 +1170,20 @@ impl EpochFuseFs {
                 open_identity,
                 ..
             } => {
-                if !*dirty && !*is_new_file {
+                if *unlinked || !ino_is_live {
+                    *unlinked = true;
+                    clear_writable_dirty_flags(
+                        dirty,
+                        is_new_file,
+                        create_count_pending,
+                        had_trunc,
+                        write_ops,
+                    );
+                    *pending_atime = None;
+                    *pending_mtime = None;
+                    SealAction::None
+                } else if !*dirty && !*is_new_file {
                     if fsync_requested
-                        && !*unlinked
                         && let Some(rel) = rel_opt
                         && let Ok(rel_path) = path_to_relpath(&rel)
                         && matches!(shared.route(&rel_path), PathRoute::Tracked)
@@ -897,15 +1192,6 @@ impl EpochFuseFs {
                     } else {
                         SealAction::None
                     }
-                } else if *unlinked {
-                    *dirty = false;
-                    *is_new_file = false;
-                    *create_count_pending = false;
-                    *had_trunc = false;
-                    *write_ops = 0;
-                    *pending_atime = None;
-                    *pending_mtime = None;
-                    SealAction::None
                 } else {
                     if shared.engine.has_error() {
                         return Err(libc::EIO);
@@ -917,45 +1203,32 @@ impl EpochFuseFs {
                     let route = shared.route(&rel_path);
                     let abs = self.lower_dir.join(&rel);
 
-                    if staged.is_none() {
-                        let mut st = if let Some(lf) = lower_file.as_ref() {
-                            shared
-                                .staging
-                                .materialize_from_file(fh, lf, *append_mode)
-                                .map_err(|e| io_errno(&e))?
-                        } else {
-                            shared
-                                .staging
-                                .create_empty(fh, *append_mode, *pending_mode)
-                                .map_err(|e| io_errno(&e))?
-                        };
-                        apply_pending_times(st.file(), *pending_atime, *pending_mtime)
-                            .map_err(|e| io_errno(&e))?;
-                        st.set_mode(*pending_mode);
-                        *staged = Some(st);
-                    }
-                    let st = staged.as_mut().expect("staged initialized above");
+                    let st = ensure_writable_staged(
+                        &shared.staging,
+                        fh,
+                        lower_file.as_ref(),
+                        staged,
+                        *append_mode,
+                        *pending_mode,
+                        *pending_atime,
+                        *pending_mtime,
+                        false,
+                    )
+                    .map_err(|e| io_errno(&e))?;
                     st.set_mode(*pending_mode);
 
                     match route {
                         PathRoute::Tracked => {
                             let outcome = st.store_in_cas(&shared.cas).map_err(|_| libc::EIO)?;
-                            st.promote_to_lower(
+                            promote_staged_and_refresh_lower(
+                                st,
                                 &shared.staging,
                                 &abs,
-                                Some(st.mode()),
                                 fsync_requested,
-                                *pending_atime,
-                                *pending_mtime,
-                            )
-                            .map_err(|e| io_errno(&e))?;
-                            *pending_atime = None;
-                            *pending_mtime = None;
-
-                            // Refresh lower_file snapshot after promotion so subsequent fstat/read reflects promoted metadata.
-                            *lower_file =
-                                open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
-                                    .ok();
+                                pending_atime,
+                                pending_mtime,
+                                lower_file,
+                            )?;
 
                             let after_state = FileState {
                                 exists: true,
@@ -975,11 +1248,13 @@ impl EpochFuseFs {
                             let absorb_create_unit = *create_count_pending;
                             let prev_before = std::mem::replace(before_state, after_state.clone());
 
-                            *dirty = false;
-                            *is_new_file = false;
-                            *create_count_pending = false;
-                            *had_trunc = false;
-                            *write_ops = 0;
+                            clear_writable_dirty_flags(
+                                dirty,
+                                is_new_file,
+                                create_count_pending,
+                                had_trunc,
+                                write_ops,
+                            );
 
                             let ident = ctx.resolve_with_handle(
                                 caller_pid,
@@ -1015,25 +1290,22 @@ impl EpochFuseFs {
                             matched_rule,
                             group_prefix,
                         } => {
-                            st.promote_to_lower(
+                            promote_staged_and_refresh_lower(
+                                st,
                                 &shared.staging,
                                 &abs,
-                                Some(st.mode()),
                                 fsync_requested,
-                                *pending_atime,
-                                *pending_mtime,
-                            )
-                            .map_err(|e| io_errno(&e))?;
-                            *pending_atime = None;
-                            *pending_mtime = None;
-                            *lower_file =
-                                open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
-                                    .ok();
-                            *dirty = false;
-                            *is_new_file = false;
-                            *create_count_pending = false;
-                            *had_trunc = false;
-                            *write_ops = 0;
+                                pending_atime,
+                                pending_mtime,
+                                lower_file,
+                            )?;
+                            clear_writable_dirty_flags(
+                                dirty,
+                                is_new_file,
+                                create_count_pending,
+                                had_trunc,
+                                write_ops,
+                            );
                             SealAction::BypassSeal {
                                 matched_rule,
                                 group_prefix,
@@ -1041,25 +1313,22 @@ impl EpochFuseFs {
                             }
                         }
                         PathRoute::GitProtected => {
-                            st.promote_to_lower(
+                            promote_staged_and_refresh_lower(
+                                st,
                                 &shared.staging,
                                 &abs,
-                                Some(st.mode()),
                                 fsync_requested,
-                                *pending_atime,
-                                *pending_mtime,
-                            )
-                            .map_err(|e| io_errno(&e))?;
-                            *pending_atime = None;
-                            *pending_mtime = None;
-                            *lower_file =
-                                open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW)
-                                    .ok();
-                            *dirty = false;
-                            *is_new_file = false;
-                            *create_count_pending = false;
-                            *had_trunc = false;
-                            *write_ops = 0;
+                                pending_atime,
+                                pending_mtime,
+                                lower_file,
+                            )?;
+                            clear_writable_dirty_flags(
+                                dirty,
+                                is_new_file,
+                                create_count_pending,
+                                had_trunc,
+                                write_ops,
+                            );
                             SealAction::None
                         }
                     }
@@ -1110,12 +1379,7 @@ impl EpochFuseFs {
     ) {
         let (rel, abs) = or_err!(self.resolve_child(parent, name), reply);
         if self.intercept.is_none() {
-            let res = if is_dir {
-                fs::remove_dir(&abs)
-            } else {
-                fs::remove_file(&abs)
-            };
-            or_io!(res, reply);
+            or_io!(remove_lower_entry(&abs, is_dir), reply);
             self.inodes.remove_path(&rel);
             return reply.ok();
         }
@@ -1123,12 +1387,7 @@ impl EpochFuseFs {
         let (rel_path, route) = or_err!(self.route_for(&rel), reply);
         match route {
             PathRoute::GitProtected => {
-                let res = if is_dir {
-                    fs::remove_dir(&abs)
-                } else {
-                    fs::remove_file(&abs)
-                };
-                or_io!(res, reply);
+                or_io!(remove_lower_entry(&abs, is_dir), reply);
                 self.inodes.remove_path(&rel);
                 reply.ok();
             }
@@ -1136,12 +1395,7 @@ impl EpochFuseFs {
                 matched_rule,
                 group_prefix,
             } => {
-                let res = if is_dir {
-                    fs::remove_dir(&abs)
-                } else {
-                    fs::remove_file(&abs)
-                };
-                or_io!(res, reply);
+                or_io!(remove_lower_entry(&abs, is_dir), reply);
                 self.inodes.remove_path(&rel);
                 if let Some(ctx) = self.intercept.as_ref() {
                     or_err!(
@@ -1161,58 +1415,40 @@ impl EpochFuseFs {
                 let (before_state, branch_id) = {
                     let ctx = self.intercept.as_ref().expect("intercept checked");
                     or_err!(ctx.shared.flush_path_or_prefix_errno(&rel_path), reply);
-                    let before_state = match capture_tracked_state(&abs, &rel_path, &ctx.shared) {
-                        Ok(s) => s,
-                        Err(e) => return reply.error(io_errno(&e)),
-                    };
+                    let before_state =
+                        or_io!(capture_tracked_state(&abs, &rel_path, &ctx.shared), reply);
                     (before_state, ctx.shared.branch_id.clone())
                 };
 
-                let res = if is_dir {
-                    fs::remove_dir(&abs)
-                } else {
-                    fs::remove_file(&abs)
-                };
-                or_io!(res, reply);
+                or_io!(remove_lower_entry(&abs, is_dir), reply);
 
                 let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
                 if !is_dir && removed_ino != 0 {
                     self.mark_unlinked_handles(removed_ino);
                 }
 
-                if let Some(ctx) = self.intercept.as_ref() {
-                    let ident = ctx.resolve_caller(req.pid(), req.uid());
-                    let draft = DraftEvent {
-                        timestamp_ns: now_timestamp_ns(),
-                        actor_id: ident.actor_id,
-                        session_id: ident.session_id,
-                        tool: ident.tool,
-                        trust_level: ident.trust_level,
-                        evidence: ident.evidence,
-                        op: if is_dir {
-                            OpKind::Rmdir
-                        } else {
-                            OpKind::Unlink
-                        },
+                let op = if is_dir {
+                    OpKind::Rmdir
+                } else {
+                    OpKind::Unlink
+                };
+                or_err!(
+                    self.commit_metadata_event(
+                        req,
+                        removed_ino,
+                        op,
                         branch_id,
-                        rel_path: rel_path.clone(),
-                        dst_path: None,
-                        inode_id: InodeId(removed_ino),
+                        rel_path.clone(),
                         before_state,
-                        after_state: FileState::default(),
-                        meta: EventMeta {
-                            coalesced_count: 1,
-                            ..EventMeta::default()
-                        },
-                    };
-                    or_err!(
-                        ctx.shared
-                            .commit_events_errno(vec![draft.into_workspace_event()]),
-                        reply
-                    );
-                    if !is_dir && rel_path.as_str() == ".epochfsignore" {
-                        ctx.shared.reload_router();
-                    }
+                        FileState::default(),
+                    ),
+                    reply
+                );
+                if !is_dir
+                    && rel_path.as_str() == ".epochfsignore"
+                    && let Some(ctx) = self.intercept.as_ref()
+                {
+                    ctx.shared.reload_router();
                 }
                 reply.ok();
             }
@@ -1394,12 +1630,210 @@ impl EpochFuseFs {
     }
 }
 
+fn remove_lower_entry(abs: &Path, is_dir: bool) -> io::Result<()> {
+    if is_dir {
+        fs::remove_dir(abs)
+    } else {
+        fs::remove_file(abs)
+    }
+}
+
 fn set_non_symlink_permissions(abs: &Path, mode: u32) -> io::Result<()> {
     let meta = fs::symlink_metadata(abs)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
     fs::set_permissions(abs, fs::Permissions::from_mode(mode & 0o7777))
+}
+
+fn check_chown_noop(
+    cur_uid: u32,
+    cur_gid: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<(), libc::c_int> {
+    if uid.is_some_and(|u| u != cur_uid) || gid.is_some_and(|g| g != cur_gid) {
+        Err(libc::EPERM)
+    } else {
+        Ok(())
+    }
+}
+
+fn apply_fd_utimens(
+    file: &File,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+) -> Result<(), libc::c_int> {
+    if atime.is_some() || mtime.is_some() {
+        futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
+            .map_err(|e| e as libc::c_int)?;
+    }
+    Ok(())
+}
+
+fn apply_path_utimens(
+    abs: &Path,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+) -> Result<(), libc::c_int> {
+    if atime.is_some() || mtime.is_some() {
+        utimensat(
+            None,
+            abs,
+            &to_timespec(atime),
+            &to_timespec(mtime),
+            UtimensatFlags::NoFollowSymlink,
+        )
+        .map_err(|e| e as libc::c_int)?;
+    }
+    Ok(())
+}
+
+fn apply_handle_setattr(
+    file: &File,
+    mode: Option<u32>,
+    size: Option<u64>,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+) -> Result<(), libc::c_int> {
+    if let Some(m) = mode {
+        file.set_permissions(fs::Permissions::from_mode(m & 0o7777))
+            .map_err(|e| io_errno(&e))?;
+    }
+    if let Some(new_size) = size {
+        file.set_len(new_size).map_err(|e| io_errno(&e))?;
+    }
+    apply_fd_utimens(file, atime, mtime)
+}
+
+fn apply_path_setattr(
+    abs: &Path,
+    mode: Option<u32>,
+    size: Option<u64>,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+) -> Result<(), libc::c_int> {
+    if let Some(m) = mode {
+        set_non_symlink_permissions(abs, m).map_err(|e| io_errno(&e))?;
+    }
+    if let Some(new_size) = size {
+        OpenOptions::new()
+            .write(true)
+            .open(abs)
+            .and_then(|f| f.set_len(new_size))
+            .map_err(|e| io_errno(&e))?;
+    }
+    apply_path_utimens(abs, atime, mtime)
+}
+
+fn create_exclusive_with_mode(
+    abs: &Path,
+    create_flags: i32,
+    eff_mode: u32,
+    extra_flags: i32,
+) -> io::Result<(File, fs::Metadata)> {
+    let f = open_with_raw_flags(
+        abs,
+        create_flags,
+        Some(eff_mode),
+        libc::O_CREAT | libc::O_EXCL | extra_flags,
+    )?;
+    let mut meta = match f.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(f);
+            let _ = fs::remove_file(abs);
+            return Err(e);
+        }
+    };
+    if (meta.mode() & 0o7777) != eff_mode {
+        if let Err(e) = f.set_permissions(fs::Permissions::from_mode(eff_mode)) {
+            drop(f);
+            let _ = fs::remove_file(abs);
+            return Err(e);
+        }
+        meta = match f.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                drop(f);
+                let _ = fs::remove_file(abs);
+                return Err(e);
+            }
+        };
+    }
+    Ok((f, meta))
+}
+
+fn open_or_create_untracked(
+    abs: &Path,
+    flags: i32,
+    eff_mode: u32,
+) -> io::Result<(File, fs::Metadata, bool)> {
+    let create_flags = flags & !libc::O_TRUNC;
+    match create_exclusive_with_mode(abs, create_flags, eff_mode, 0) {
+        Ok((f, meta)) => Ok((f, meta, true)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && (flags & libc::O_EXCL) == 0 => {
+            let f = open_with_raw_flags(abs, flags, None, 0)?;
+            let meta = f.metadata()?;
+            Ok((f, meta, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn create_lower_dir_with_mode(abs: &Path, eff_mode: u32) -> io::Result<fs::Metadata> {
+    DirBuilder::new().mode(eff_mode).create(abs)?;
+    let mut meta = match fs::symlink_metadata(abs) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir(abs);
+            return Err(e);
+        }
+    };
+    let actual = meta.mode() & 0o7777;
+    let desired = eff_mode | (actual & libc::S_ISGID);
+    if actual != desired {
+        if let Err(e) = fs::set_permissions(abs, fs::Permissions::from_mode(desired)) {
+            let _ = fs::remove_dir(abs);
+            return Err(e);
+        }
+        meta = match fs::symlink_metadata(abs) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir(abs);
+                return Err(e);
+            }
+        };
+    }
+    Ok(meta)
+}
+
+fn read_up_to_at(file: &File, offset: u64, size: u32) -> Result<Vec<u8>, libc::c_int> {
+    let mut buf = vec![0u8; size as usize];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read_at(&mut buf[total..], offset + total as u64) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_errno(&e)),
+        }
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
+fn write_all_at(file: &File, offset: u64, data: &[u8]) -> Result<u32, libc::c_int> {
+    let mut written = 0usize;
+    while written < data.len() {
+        match file.write_at(&data[written..], offset + written as u64) {
+            Ok(0) => return Err(libc::EIO),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_errno(&e)),
+        }
+    }
+    Ok(written as u32)
 }
 
 fn apply_pending_times(
@@ -1422,11 +1856,11 @@ fn collect_moved_dir_children(
     dir_rel: &Path,
     dir_abs: &Path,
     ts: i64,
-    actor_id: &epochfs_core::model::ActorId,
-    session_id: &epochfs_core::model::SessionId,
-    tool: &epochfs_core::model::ToolContext,
-    trust_level: epochfs_core::model::TrustLevel,
-    evidence: epochfs_core::model::EvidenceSource,
+    actor_id: &ActorId,
+    session_id: &SessionId,
+    tool: &ToolContext,
+    trust_level: TrustLevel,
+    evidence: EvidenceSource,
     events_to_commit: &mut Vec<WorkspaceEvent>,
     bypass_ops: &mut Vec<(String, RelPath)>,
 ) -> Result<(), libc::c_int> {
@@ -1795,56 +2229,19 @@ impl Filesystem for EpochFuseFs {
     ) {
         if self.intercept.is_none() {
             let target = or_err!(self.resolve_setattr_target(ino, fh), reply);
-            if uid.is_some() || gid.is_some() {
-                let cur = match &target {
-                    SetattrTarget::Handle(file) => or_io!(file.metadata(), reply),
-                    SetattrTarget::Path(abs) => or_io!(fs::symlink_metadata(abs), reply),
-                };
-                if uid.is_some_and(|u| u != cur.uid()) || gid.is_some_and(|g| g != cur.gid()) {
-                    return reply.error(libc::EPERM);
-                }
-            }
-            if let Some(m) = mode {
-                match &target {
-                    SetattrTarget::Handle(file) => or_io!(
-                        file.set_permissions(fs::Permissions::from_mode(m & 0o7777)),
-                        reply
-                    ),
-                    SetattrTarget::Path(abs) => {
-                        or_io!(set_non_symlink_permissions(abs, m), reply)
-                    }
-                }
-            }
-            if let Some(new_size) = size {
-                let res = match &target {
-                    SetattrTarget::Handle(file) => file.set_len(new_size),
-                    SetattrTarget::Path(abs) => OpenOptions::new()
-                        .write(true)
-                        .open(abs)
-                        .and_then(|f| f.set_len(new_size)),
-                };
-                or_io!(res, reply);
-            }
-            if atime.is_some() || mtime.is_some() {
-                let res = match &target {
-                    SetattrTarget::Handle(file) => {
-                        futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
-                    }
-                    SetattrTarget::Path(abs) => utimensat(
-                        None,
-                        abs,
-                        &to_timespec(atime),
-                        &to_timespec(mtime),
-                        UtimensatFlags::NoFollowSymlink,
-                    ),
-                };
-                if let Err(e) = res {
-                    return reply.error(e as libc::c_int);
-                }
-            }
             let meta = match &target {
-                SetattrTarget::Handle(file) => or_io!(file.metadata(), reply),
-                SetattrTarget::Path(abs) => or_io!(fs::symlink_metadata(abs), reply),
+                SetattrTarget::Handle(file) => {
+                    let cur = or_io!(file.metadata(), reply);
+                    or_err!(check_chown_noop(cur.uid(), cur.gid(), uid, gid), reply);
+                    or_err!(apply_handle_setattr(file, mode, size, atime, mtime), reply);
+                    or_io!(file.metadata(), reply)
+                }
+                SetattrTarget::Path(abs) => {
+                    let cur = or_io!(fs::symlink_metadata(abs), reply);
+                    or_err!(check_chown_noop(cur.uid(), cur.gid(), uid, gid), reply);
+                    or_err!(apply_path_setattr(abs, mode, size, atime, mtime), reply);
+                    or_io!(fs::symlink_metadata(abs), reply)
+                }
             };
             return reply.attr(&TTL, &metadata_to_attr(ino, &meta));
         }
@@ -1874,10 +2271,11 @@ impl Filesystem for EpochFuseFs {
 
         if let Some(id) = effective_fh {
             let cur_attr = or_err!(self.stat_ino_or_fh(ino, Some(id)), reply);
-            if uid.is_some_and(|u| u != cur_attr.uid) || gid.is_some_and(|g| g != cur_attr.gid) {
-                return reply.error(libc::EPERM);
-            }
-            let rel_route_abs = self.inodes.get_rel(ino).and_then(|rel| {
+            or_err!(
+                check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid),
+                reply
+            );
+            let rel_route_abs = self.inodes.get_live_rel(ino).and_then(|rel| {
                 self.route_for(&rel)
                     .ok()
                     .map(|(rel_path, route)| (rel_path, route, self.lower_dir.join(&rel)))
@@ -1892,21 +2290,7 @@ impl Filesystem for EpochFuseFs {
                 };
                 match &mut handle.kind {
                     HandleKind::Passthrough { file } => {
-                        if let Some(m) = mode {
-                            or_io!(
-                                file.set_permissions(fs::Permissions::from_mode(m & 0o7777)),
-                                reply
-                            );
-                        }
-                        if let Some(new_size) = size {
-                            or_io!(file.set_len(new_size), reply);
-                        }
-                        if (atime.is_some() || mtime.is_some())
-                            && let Err(e) =
-                                futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
-                        {
-                            return reply.error(e as libc::c_int);
-                        }
+                        or_err!(apply_handle_setattr(file, mode, size, atime, mtime), reply);
                     }
                     HandleKind::Bypassed {
                         file,
@@ -1916,21 +2300,7 @@ impl Filesystem for EpochFuseFs {
                         open_identity,
                         ..
                     } => {
-                        if let Some(m) = mode {
-                            or_io!(
-                                file.set_permissions(fs::Permissions::from_mode(m & 0o7777)),
-                                reply
-                            );
-                        }
-                        if let Some(new_size) = size {
-                            or_io!(file.set_len(new_size), reply);
-                        }
-                        if (atime.is_some() || mtime.is_some())
-                            && let Err(e) =
-                                futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
-                        {
-                            return reply.error(e as libc::c_int);
-                        }
+                        or_err!(apply_handle_setattr(file, mode, size, atime, mtime), reply);
                         if mode.is_some() || size.is_some() || atime.is_some() || mtime.is_some() {
                             record_writer_pid(writer_pids, req.pid());
                         }
@@ -1956,19 +2326,10 @@ impl Filesystem for EpochFuseFs {
                                 } else {
                                     None
                                 };
-                            or_io!(
-                                file.set_permissions(fs::Permissions::from_mode(m & 0o7777)),
+                            or_err!(
+                                apply_handle_setattr(file, Some(m), None, atime, mtime),
                                 reply
                             );
-                            if (atime.is_some() || mtime.is_some())
-                                && let Err(e) = futimens(
-                                    file.as_raw_fd(),
-                                    &to_timespec(atime),
-                                    &to_timespec(mtime),
-                                )
-                            {
-                                return reply.error(e as libc::c_int);
-                            }
                             if let Some((rel_path, abs, before_state)) = tracked_before {
                                 if before_state.exists {
                                     let after_state = or_io!(
@@ -1994,11 +2355,8 @@ impl Filesystem for EpochFuseFs {
                                 bypass_record =
                                     Some((matched_rule.clone(), group_prefix.clone(), None));
                             }
-                        } else if (atime.is_some() || mtime.is_some())
-                            && let Err(e) =
-                                futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
-                        {
-                            return reply.error(e as libc::c_int);
+                        } else {
+                            or_err!(apply_fd_utimens(file, atime, mtime), reply);
                         }
                     }
                     HandleKind::TrackedWritable {
@@ -2014,38 +2372,20 @@ impl Filesystem for EpochFuseFs {
                         ..
                     } => {
                         if mode.is_some() || size.is_some() {
-                            if staged.is_none() {
-                                let st = if size == Some(0) {
-                                    or_io!(
-                                        shared.staging.create_empty(
-                                            id,
-                                            *append_mode,
-                                            *pending_mode
-                                        ),
-                                        reply
-                                    )
-                                } else if let Some(lf) = lower_file.as_ref() {
-                                    or_io!(
-                                        shared.staging.materialize_from_file(id, lf, *append_mode),
-                                        reply
-                                    )
-                                } else {
-                                    or_io!(
-                                        shared.staging.create_empty(
-                                            id,
-                                            *append_mode,
-                                            *pending_mode
-                                        ),
-                                        reply
-                                    )
-                                };
-                                or_io!(
-                                    apply_pending_times(st.file(), *pending_atime, *pending_mtime),
-                                    reply
-                                );
-                                *staged = Some(st);
-                            }
-                            let st = staged.as_mut().expect("staged initialized");
+                            let st = or_io!(
+                                ensure_writable_staged(
+                                    &shared.staging,
+                                    id,
+                                    lower_file.as_ref(),
+                                    staged,
+                                    *append_mode,
+                                    *pending_mode,
+                                    *pending_atime,
+                                    *pending_mtime,
+                                    size == Some(0),
+                                ),
+                                reply
+                            );
                             if let Some(m) = mode {
                                 *pending_mode = m & 0o7777;
                                 st.set_mode(*pending_mode);
@@ -2066,21 +2406,9 @@ impl Filesystem for EpochFuseFs {
                                 *pending_mtime = Some(to_timespec(Some(m)));
                             }
                             if let Some(st) = staged.as_ref() {
-                                if let Err(e) = futimens(
-                                    st.file().as_raw_fd(),
-                                    &to_timespec(atime),
-                                    &to_timespec(mtime),
-                                ) {
-                                    return reply.error(e as libc::c_int);
-                                }
-                            } else if let Some(lf) = lower_file.as_ref()
-                                && let Err(e) = futimens(
-                                    lf.as_raw_fd(),
-                                    &to_timespec(atime),
-                                    &to_timespec(mtime),
-                                )
-                            {
-                                return reply.error(e as libc::c_int);
+                                or_err!(apply_fd_utimens(st.file(), atime, mtime), reply);
+                            } else if let Some(lf) = lower_file.as_ref() {
+                                or_err!(apply_fd_utimens(lf, atime, mtime), reply);
                             }
                         }
                         if mode.is_some() || size.is_some() || atime.is_some() || mtime.is_some() {
@@ -2127,89 +2455,27 @@ impl Filesystem for EpochFuseFs {
             SetattrTarget::Handle(file) => {
                 if uid.is_some() || gid.is_some() {
                     let cur = or_io!(file.metadata(), reply);
-                    if uid.is_some_and(|u| u != cur.uid()) || gid.is_some_and(|g| g != cur.gid()) {
-                        return reply.error(libc::EPERM);
-                    }
+                    or_err!(check_chown_noop(cur.uid(), cur.gid(), uid, gid), reply);
                 }
-                if let Some(m) = mode {
-                    or_io!(
-                        file.set_permissions(fs::Permissions::from_mode(m & 0o7777)),
-                        reply
-                    );
-                }
-                if let Some(new_size) = size {
-                    or_io!(file.set_len(new_size), reply);
-                }
-                if (atime.is_some() || mtime.is_some())
-                    && let Err(e) =
-                        futimens(file.as_raw_fd(), &to_timespec(atime), &to_timespec(mtime))
-                {
-                    return reply.error(e as libc::c_int);
-                }
+                or_err!(apply_handle_setattr(file, mode, size, atime, mtime), reply);
                 let meta = or_io!(file.metadata(), reply);
                 reply.attr(&TTL, &metadata_to_attr(ino, &meta));
             }
             SetattrTarget::Path(abs) => {
-                let rel = self.inodes.get_rel(ino).unwrap_or_default();
+                let rel = or_err!(self.inodes.get_live_rel(ino).ok_or(libc::ENOENT), reply);
                 let (rel_path, route) = or_err!(self.route_for(&rel), reply);
                 let cur = or_io!(fs::symlink_metadata(&abs), reply);
-                if uid.is_some_and(|u| u != cur.uid()) || gid.is_some_and(|g| g != cur.gid()) {
-                    return reply.error(libc::EPERM);
-                }
+                or_err!(check_chown_noop(cur.uid(), cur.gid(), uid, gid), reply);
 
                 match route {
                     PathRoute::GitProtected => {
-                        if let Some(m) = mode {
-                            or_io!(set_non_symlink_permissions(&abs, m), reply);
-                        }
-                        if let Some(new_size) = size {
-                            or_io!(
-                                OpenOptions::new()
-                                    .write(true)
-                                    .open(&abs)
-                                    .and_then(|f| f.set_len(new_size)),
-                                reply
-                            );
-                        }
-                        if (atime.is_some() || mtime.is_some())
-                            && let Err(e) = utimensat(
-                                None,
-                                &abs,
-                                &to_timespec(atime),
-                                &to_timespec(mtime),
-                                UtimensatFlags::NoFollowSymlink,
-                            )
-                        {
-                            return reply.error(e as libc::c_int);
-                        }
+                        or_err!(apply_path_setattr(&abs, mode, size, atime, mtime), reply);
                     }
                     PathRoute::Bypassed {
                         matched_rule,
                         group_prefix,
                     } => {
-                        if let Some(m) = mode {
-                            or_io!(set_non_symlink_permissions(&abs, m), reply);
-                        }
-                        if let Some(new_size) = size {
-                            or_io!(
-                                OpenOptions::new()
-                                    .write(true)
-                                    .open(&abs)
-                                    .and_then(|f| f.set_len(new_size)),
-                                reply
-                            );
-                        }
-                        if (atime.is_some() || mtime.is_some())
-                            && let Err(e) = utimensat(
-                                None,
-                                &abs,
-                                &to_timespec(atime),
-                                &to_timespec(mtime),
-                                UtimensatFlags::NoFollowSymlink,
-                            )
-                        {
-                            return reply.error(e as libc::c_int);
-                        }
+                        or_err!(apply_path_setattr(&abs, mode, size, atime, mtime), reply);
                         if (mode.is_some() || size.is_some())
                             && let Some(ctx) = self.intercept.as_ref()
                         {
@@ -2270,17 +2536,7 @@ impl Filesystem for EpochFuseFs {
                                 } else {
                                     (None, before_state.mode)
                                 };
-                                if (atime.is_some() || mtime.is_some())
-                                    && let Err(e) = utimensat(
-                                        None,
-                                        &abs,
-                                        &to_timespec(atime),
-                                        &to_timespec(mtime),
-                                        UtimensatFlags::NoFollowSymlink,
-                                    )
-                                {
-                                    return reply.error(e as libc::c_int);
-                                }
+                                or_err!(apply_path_utimens(&abs, atime, mtime), reply);
                                 let after_state = if let Some(outcome) = trunc_outcome {
                                     FileState {
                                         exists: true,
@@ -2319,17 +2575,7 @@ impl Filesystem for EpochFuseFs {
                             }
                             Some(after_state)
                         } else {
-                            if (atime.is_some() || mtime.is_some())
-                                && let Err(e) = utimensat(
-                                    None,
-                                    &abs,
-                                    &to_timespec(atime),
-                                    &to_timespec(mtime),
-                                    UtimensatFlags::NoFollowSymlink,
-                                )
-                            {
-                                return reply.error(e as libc::c_int);
-                            }
+                            or_err!(apply_path_utimens(&abs, atime, mtime), reply);
                             None
                         };
                         if mode.is_some() || size.is_some() || atime.is_some() || mtime.is_some() {
@@ -2422,11 +2668,7 @@ impl Filesystem for EpochFuseFs {
                                     }
                                     if (atime.is_some() || mtime.is_some())
                                         && let Some(st) = staged.as_ref()
-                                        && let Err(e) = futimens(
-                                            st.file().as_raw_fd(),
-                                            &to_timespec(atime),
-                                            &to_timespec(mtime),
-                                        )
+                                        && let Err(e) = apply_fd_utimens(st.file(), atime, mtime)
                                     {
                                         eprintln!(
                                             "epochfs: failed to update timestamps on staged handle {open_fh}: {e}"
@@ -2464,115 +2706,9 @@ impl Filesystem for EpochFuseFs {
         }
         let (rel, abs) = or_err!(self.resolve_child(parent, name), reply);
         let eff_mode = (mode & !umask) & 0o7777;
-
-        if self.intercept.is_some() {
-            let (rel_path, route) = or_err!(self.route_for(&rel), reply);
-            if let PathRoute::Tracked = route
-                && let Some(ctx) = self.intercept.as_ref()
-            {
-                or_err!(ctx.shared.flush_path_or_prefix_errno(&rel_path), reply);
-            }
-        }
-
-        or_io!(DirBuilder::new().mode(eff_mode).create(&abs), reply);
-        let mut meta = match fs::symlink_metadata(&abs) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = fs::remove_dir(&abs);
-                return reply.error(io_errno(&e));
-            }
-        };
-        let actual = meta.mode() & 0o7777;
-        let desired = eff_mode | (actual & libc::S_ISGID);
-        if actual != desired {
-            if let Err(e) = fs::set_permissions(&abs, fs::Permissions::from_mode(desired)) {
-                let _ = fs::remove_dir(&abs);
-                return reply.error(io_errno(&e));
-            }
-            meta = match fs::symlink_metadata(&abs) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = fs::remove_dir(&abs);
-                    return reply.error(io_errno(&e));
-                }
-            };
-        }
-
-        let ino = self.inodes.get_or_alloc(rel.clone());
-        self.bump_nlookup(ino);
-
-        if self.intercept.is_some() {
-            let (rel_path, route) = match self.route_for(&rel) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = fs::remove_dir(&abs);
-                    self.rollback_created_lookup(ino);
-                    return reply.error(err);
-                }
-            };
-            match route {
-                PathRoute::GitProtected => {}
-                PathRoute::Bypassed {
-                    matched_rule,
-                    group_prefix,
-                } => {
-                    if let Some(ctx) = self.intercept.as_ref()
-                        && let Err(err) = ctx.record_bypass_write(
-                            group_prefix,
-                            req.pid(),
-                            req.uid(),
-                            None,
-                            &matched_rule,
-                        )
-                    {
-                        let _ = fs::remove_dir(&abs);
-                        self.rollback_created_lookup(ino);
-                        return reply.error(err);
-                    }
-                }
-                PathRoute::Tracked => {
-                    let after_state = FileState {
-                        exists: true,
-                        kind: Some(FileKind::Dir),
-                        size: 0,
-                        mode: meta.mode() & 0o7777,
-                        content_hash: None,
-                    };
-                    if let Some(ctx) = self.intercept.as_ref() {
-                        let ident = ctx.resolve_caller(req.pid(), req.uid());
-                        let draft = DraftEvent {
-                            timestamp_ns: now_timestamp_ns(),
-                            actor_id: ident.actor_id,
-                            session_id: ident.session_id,
-                            tool: ident.tool,
-                            trust_level: ident.trust_level,
-                            evidence: ident.evidence,
-                            op: OpKind::Mkdir,
-                            branch_id: ctx.shared.branch_id.clone(),
-                            rel_path,
-                            dst_path: None,
-                            inode_id: InodeId(ino),
-                            before_state: FileState::default(),
-                            after_state,
-                            meta: EventMeta {
-                                coalesced_count: 1,
-                                ..EventMeta::default()
-                            },
-                        };
-                        if let Err(err) = ctx
-                            .shared
-                            .commit_events_errno(vec![draft.into_workspace_event()])
-                        {
-                            let _ = fs::remove_dir(&abs);
-                            self.rollback_created_lookup(ino);
-                            return reply.error(err);
-                        }
-                    }
-                }
-            }
-        }
-
-        reply.entry(&TTL, &metadata_to_attr(ino, &meta), 0);
+        or_err!(self.flush_tracked_before_create(&rel), reply);
+        let meta = or_io!(create_lower_dir_with_mode(&abs, eff_mode), reply);
+        self.finish_created_node(req, rel, &abs, true, &meta, OpKind::Mkdir, reply);
     }
 
     fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -2595,15 +2731,7 @@ impl Filesystem for EpochFuseFs {
             return reply.error(libc::EACCES);
         }
         let (rel, abs) = or_err!(self.resolve_child(parent, link_name), reply);
-        if self.intercept.is_some() {
-            let (rel_path, route) = or_err!(self.route_for(&rel), reply);
-            if let PathRoute::Tracked = route
-                && let Some(ctx) = self.intercept.as_ref()
-            {
-                or_err!(ctx.shared.flush_path_or_prefix_errno(&rel_path), reply);
-            }
-        }
-
+        or_err!(self.flush_tracked_before_create(&rel), reply);
         or_io!(std::os::unix::fs::symlink(target, &abs), reply);
         let meta = match fs::symlink_metadata(&abs) {
             Ok(m) => m,
@@ -2612,82 +2740,7 @@ impl Filesystem for EpochFuseFs {
                 return reply.error(io_errno(&e));
             }
         };
-        let ino = self.inodes.get_or_alloc(rel.clone());
-        self.bump_nlookup(ino);
-
-        if self.intercept.is_some() {
-            let (rel_path, route) = match self.route_for(&rel) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = fs::remove_file(&abs);
-                    self.rollback_created_lookup(ino);
-                    return reply.error(err);
-                }
-            };
-            match route {
-                PathRoute::GitProtected => {}
-                PathRoute::Bypassed {
-                    matched_rule,
-                    group_prefix,
-                } => {
-                    if let Some(ctx) = self.intercept.as_ref()
-                        && let Err(err) = ctx.record_bypass_write(
-                            group_prefix,
-                            req.pid(),
-                            req.uid(),
-                            None,
-                            &matched_rule,
-                        )
-                    {
-                        let _ = fs::remove_file(&abs);
-                        self.rollback_created_lookup(ino);
-                        return reply.error(err);
-                    }
-                }
-                PathRoute::Tracked => {
-                    let after_state = match capture_state_from_path(&abs, None) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = fs::remove_file(&abs);
-                            self.rollback_created_lookup(ino);
-                            return reply.error(io_errno(&e));
-                        }
-                    };
-                    if let Some(ctx) = self.intercept.as_ref() {
-                        let ident = ctx.resolve_caller(req.pid(), req.uid());
-                        let draft = DraftEvent {
-                            timestamp_ns: now_timestamp_ns(),
-                            actor_id: ident.actor_id,
-                            session_id: ident.session_id,
-                            tool: ident.tool,
-                            trust_level: ident.trust_level,
-                            evidence: ident.evidence,
-                            op: OpKind::Symlink,
-                            branch_id: ctx.shared.branch_id.clone(),
-                            rel_path,
-                            dst_path: None,
-                            inode_id: InodeId(ino),
-                            before_state: FileState::default(),
-                            after_state,
-                            meta: EventMeta {
-                                coalesced_count: 1,
-                                ..EventMeta::default()
-                            },
-                        };
-                        if let Err(err) = ctx
-                            .shared
-                            .commit_events_errno(vec![draft.into_workspace_event()])
-                        {
-                            let _ = fs::remove_file(&abs);
-                            self.rollback_created_lookup(ino);
-                            return reply.error(err);
-                        }
-                    }
-                }
-            }
-        }
-
-        reply.entry(&TTL, &metadata_to_attr(ino, &meta), 0);
+        self.finish_created_node(req, rel, &abs, false, &meta, OpKind::Symlink, reply);
     }
 
     fn rename(
@@ -2993,30 +3046,14 @@ impl Filesystem for EpochFuseFs {
         let (rel, abs) = or_err!(self.resolve_abs(ino), reply);
 
         if self.intercept.is_none() {
-            let file = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
-            let fh = self.alloc_fh();
-            self.insert_handle(
-                fh,
-                OpenHandle {
-                    ino,
-                    kind: HandleKind::Passthrough { file },
-                },
-            );
+            let fh = or_err!(self.open_passthrough_handle(ino, &abs, flags), reply);
             return reply.opened(fh, 0);
         }
 
         let (rel_path, route) = or_err!(self.route_for(&rel), reply);
         match route {
             PathRoute::GitProtected => {
-                let file = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
-                let fh = self.alloc_fh();
-                self.insert_handle(
-                    fh,
-                    OpenHandle {
-                        ino,
-                        kind: HandleKind::Passthrough { file },
-                    },
-                );
+                let fh = or_err!(self.open_passthrough_handle(ino, &abs, flags), reply);
                 reply.opened(fh, 0);
             }
             PathRoute::Bypassed {
@@ -3049,49 +3086,11 @@ impl Filesystem for EpochFuseFs {
                 reply.opened(fh, 0);
             }
             PathRoute::Tracked => {
-                if let Some(ctx) = self.intercept.as_ref() {
-                    or_err!(
-                        ctx.on_external_access(&rel_path, req.pid(), req.uid()),
-                        reply
-                    );
-                }
-                let acc = flags & libc::O_ACCMODE;
-                if acc == libc::O_RDONLY {
-                    let file = or_io!(
-                        open_with_raw_flags(&abs, libc::O_RDONLY, None, libc::O_NOFOLLOW),
-                        reply
-                    );
-                    let fh = self.alloc_fh();
-                    self.insert_handle(
-                        fh,
-                        OpenHandle {
-                            ino,
-                            kind: HandleKind::TrackedReadOnly { file },
-                        },
-                    );
-                    reply.opened(fh, fuser::consts::FOPEN_DIRECT_IO);
-                } else {
-                    let (before_state, open_identity) = {
-                        let ctx = self.intercept.as_ref().expect("intercept checked");
-                        let before_state =
-                            or_io!(capture_tracked_state(&abs, &rel_path, &ctx.shared), reply);
-                        let open_identity = ctx.resolve_caller(req.pid(), req.uid());
-                        (before_state, open_identity)
-                    };
-                    let (fh, reply_flags) = or_err!(
-                        self.open_tracked_writable(
-                            ino,
-                            &abs,
-                            flags,
-                            TrackedOpenMode::Existing,
-                            before_state,
-                            req.pid(),
-                            open_identity,
-                        ),
-                        reply
-                    );
-                    reply.opened(fh, reply_flags);
-                }
+                let (fh, reply_flags) = or_err!(
+                    self.open_existing_tracked_ino(req, ino, &abs, &rel_path, flags),
+                    reply
+                );
+                reply.opened(fh, reply_flags);
             }
         }
     }
@@ -3113,121 +3112,28 @@ impl Filesystem for EpochFuseFs {
         let eff_mode = (mode & !umask) & 0o7777;
 
         if self.intercept.is_none() {
-            let create_flags = flags & !libc::O_TRUNC;
-            let (file, meta) = match open_with_raw_flags(
-                &abs,
-                create_flags,
-                Some(eff_mode),
-                libc::O_CREAT | libc::O_EXCL,
-            ) {
-                Ok(f) => {
-                    let mut meta = or_io!(f.metadata(), reply);
-                    if (meta.mode() & 0o7777) != eff_mode {
-                        or_io!(
-                            f.set_permissions(fs::Permissions::from_mode(eff_mode)),
-                            reply
-                        );
-                        meta = or_io!(f.metadata(), reply);
-                    }
-                    (f, meta)
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::AlreadyExists && (flags & libc::O_EXCL) == 0 =>
-                {
-                    let f = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
-                    let meta = or_io!(f.metadata(), reply);
-                    (f, meta)
-                }
-                Err(e) => return reply.error(io_errno(&e)),
-            };
-            let ino = self.inodes.get_or_alloc(rel);
-            self.bump_nlookup(ino);
-            let fh = self.alloc_fh();
-            self.insert_handle(
-                fh,
-                OpenHandle {
-                    ino,
-                    kind: HandleKind::Passthrough { file },
-                },
+            let (attr, fh) = or_err!(
+                self.create_passthrough_handle(rel, &abs, flags, eff_mode),
+                reply
             );
-            return reply.created(&TTL, &metadata_to_attr(ino, &meta), 0, fh, 0);
+            return reply.created(&TTL, &attr, 0, fh, 0);
         }
 
         let (rel_path, route) = or_err!(self.route_for(&rel), reply);
         match route {
             PathRoute::GitProtected => {
-                let create_flags = flags & !libc::O_TRUNC;
-                let (file, meta) = match open_with_raw_flags(
-                    &abs,
-                    create_flags,
-                    Some(eff_mode),
-                    libc::O_CREAT | libc::O_EXCL,
-                ) {
-                    Ok(f) => {
-                        let mut meta = or_io!(f.metadata(), reply);
-                        if (meta.mode() & 0o7777) != eff_mode {
-                            or_io!(
-                                f.set_permissions(fs::Permissions::from_mode(eff_mode)),
-                                reply
-                            );
-                            meta = or_io!(f.metadata(), reply);
-                        }
-                        (f, meta)
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::AlreadyExists
-                            && (flags & libc::O_EXCL) == 0 =>
-                    {
-                        let f = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
-                        let meta = or_io!(f.metadata(), reply);
-                        (f, meta)
-                    }
-                    Err(e) => return reply.error(io_errno(&e)),
-                };
-                let ino = self.inodes.get_or_alloc(rel);
-                self.bump_nlookup(ino);
-                let fh = self.alloc_fh();
-                self.insert_handle(
-                    fh,
-                    OpenHandle {
-                        ino,
-                        kind: HandleKind::Passthrough { file },
-                    },
+                let (attr, fh) = or_err!(
+                    self.create_passthrough_handle(rel, &abs, flags, eff_mode),
+                    reply
                 );
-                reply.created(&TTL, &metadata_to_attr(ino, &meta), 0, fh, 0);
+                reply.created(&TTL, &attr, 0, fh, 0);
             }
             PathRoute::Bypassed {
                 matched_rule,
                 group_prefix,
             } => {
-                let create_flags = flags & !libc::O_TRUNC;
-                let (file, meta, did_create) = match open_with_raw_flags(
-                    &abs,
-                    create_flags,
-                    Some(eff_mode),
-                    libc::O_CREAT | libc::O_EXCL,
-                ) {
-                    Ok(f) => {
-                        let mut meta = or_io!(f.metadata(), reply);
-                        if (meta.mode() & 0o7777) != eff_mode {
-                            or_io!(
-                                f.set_permissions(fs::Permissions::from_mode(eff_mode)),
-                                reply
-                            );
-                            meta = or_io!(f.metadata(), reply);
-                        }
-                        (f, meta, true)
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::AlreadyExists
-                            && (flags & libc::O_EXCL) == 0 =>
-                    {
-                        let f = or_io!(open_with_raw_flags(&abs, flags, None, 0), reply);
-                        let meta = or_io!(f.metadata(), reply);
-                        (f, meta, false)
-                    }
-                    Err(e) => return reply.error(io_errno(&e)),
-                };
+                let (file, meta, did_create) =
+                    or_io!(open_or_create_untracked(&abs, flags, eff_mode), reply);
                 let ino = self.inodes.get_or_alloc(rel);
                 self.bump_nlookup(ino);
                 let open_identity = self
@@ -3274,37 +3180,8 @@ impl Filesystem for EpochFuseFs {
             }
             PathRoute::Tracked => {
                 let create_flags = flags & !libc::O_TRUNC;
-                match open_with_raw_flags(
-                    &abs,
-                    create_flags,
-                    Some(eff_mode),
-                    libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
-                ) {
-                    Ok(f) => {
-                        let mut meta = match f.metadata() {
-                            Ok(m) => m,
-                            Err(e) => {
-                                drop(f);
-                                let _ = fs::remove_file(&abs);
-                                return reply.error(io_errno(&e));
-                            }
-                        };
-                        if (meta.mode() & 0o7777) != eff_mode {
-                            if let Err(e) = f.set_permissions(fs::Permissions::from_mode(eff_mode))
-                            {
-                                drop(f);
-                                let _ = fs::remove_file(&abs);
-                                return reply.error(io_errno(&e));
-                            }
-                            meta = match f.metadata() {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    drop(f);
-                                    let _ = fs::remove_file(&abs);
-                                    return reply.error(io_errno(&e));
-                                }
-                            };
-                        }
+                match create_exclusive_with_mode(&abs, create_flags, eff_mode, libc::O_NOFOLLOW) {
+                    Ok((f, meta)) => {
                         drop(f);
                         let ino = self.inodes.get_or_alloc(rel);
                         self.bump_nlookup(ino);
@@ -3394,89 +3271,29 @@ impl Filesystem for EpochFuseFs {
                         if e.kind() == io::ErrorKind::AlreadyExists
                             && (flags & libc::O_EXCL) == 0 =>
                     {
-                        if let Some(ctx) = self.intercept.as_ref() {
-                            or_err!(
-                                ctx.on_external_access(&rel_path, req.pid(), req.uid()),
-                                reply
-                            );
-                        }
                         let ino = self.inodes.get_or_alloc(rel);
                         self.bump_nlookup(ino);
-                        let acc = flags & libc::O_ACCMODE;
-                        if acc == libc::O_RDONLY {
-                            let file = match open_with_raw_flags(
-                                &abs,
-                                libc::O_RDONLY,
-                                None,
-                                libc::O_NOFOLLOW,
-                            ) {
-                                Ok(f) => f,
-                                Err(e) => {
-                                    self.undo_lookup(ino);
-                                    return reply.error(io_errno(&e));
+                        let (fh, reply_flags) = match self
+                            .open_existing_tracked_ino(req, ino, &abs, &rel_path, flags)
+                        {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.undo_lookup(ino);
+                                if !abs.exists() {
+                                    self.inodes.remove_ino_if_unpinned(ino);
                                 }
-                            };
-                            let meta = match file.metadata() {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    self.undo_lookup(ino);
-                                    return reply.error(io_errno(&e));
-                                }
-                            };
-                            let fh = self.alloc_fh();
-                            self.insert_handle(
-                                fh,
-                                OpenHandle {
-                                    ino,
-                                    kind: HandleKind::TrackedReadOnly { file },
-                                },
-                            );
-                            reply.created(
-                                &TTL,
-                                &metadata_to_attr(ino, &meta),
-                                0,
-                                fh,
-                                fuser::consts::FOPEN_DIRECT_IO,
-                            );
-                        } else {
-                            let (before_state, open_identity) = {
-                                let ctx = self.intercept.as_ref().expect("intercept checked");
-                                let before_state =
-                                    match capture_tracked_state(&abs, &rel_path, &ctx.shared) {
-                                        Ok(s) => s,
-                                        Err(e) => {
-                                            self.undo_lookup(ino);
-                                            return reply.error(io_errno(&e));
-                                        }
-                                    };
-                                let open_identity = ctx.resolve_caller(req.pid(), req.uid());
-                                (before_state, open_identity)
-                            };
-                            let (fh, reply_flags) = match self.open_tracked_writable(
-                                ino,
-                                &abs,
-                                flags,
-                                TrackedOpenMode::Existing,
-                                before_state,
-                                req.pid(),
-                                open_identity,
-                            ) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    self.undo_lookup(ino);
-                                    return reply.error(err);
-                                }
-                            };
-                            let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
-                                Ok(attr) => attr,
-                                Err(err) => {
-                                    self.remove_handle(fh);
-                                    self.undo_lookup(ino);
-                                    return reply.error(err);
-                                }
-                            };
-                            reply.created(&TTL, &attr, 0, fh, reply_flags);
-                        }
+                                return reply.error(err);
+                            }
+                        };
+                        let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
+                            Ok(attr) => attr,
+                            Err(err) => {
+                                self.remove_handle(fh);
+                                self.undo_lookup(ino);
+                                return reply.error(err);
+                            }
+                        };
+                        reply.created(&TTL, &attr, 0, fh, reply_flags);
                     }
                     Err(e) => reply.error(io_errno(&e)),
                 }
@@ -3515,17 +3332,8 @@ impl Filesystem for EpochFuseFs {
             | HandleKind::Passthrough { file }
             | HandleKind::Bypassed { file, .. }
             | HandleKind::TrackedReadOnly { file } => {
-                let mut buf = vec![0u8; size as usize];
-                let mut total = 0usize;
-                while total < buf.len() {
-                    match file.read_at(&mut buf[total..], offset as u64 + total as u64) {
-                        Ok(0) => break,
-                        Ok(n) => total += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return reply.error(io_errno(&e)),
-                    }
-                }
-                reply.data(&buf[..total]);
+                let data = or_err!(read_up_to_at(file, offset as u64, size), reply);
+                reply.data(&data);
             }
             HandleKind::TrackedWritable {
                 staged: None,
@@ -3555,16 +3363,8 @@ impl Filesystem for EpochFuseFs {
         };
         match &mut handle.kind {
             HandleKind::Passthrough { file } => {
-                let mut written = 0usize;
-                while written < data.len() {
-                    match file.write_at(&data[written..], offset as u64 + written as u64) {
-                        Ok(0) => return reply.error(libc::EIO),
-                        Ok(n) => written += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return reply.error(io_errno(&e)),
-                    }
-                }
-                reply.written(written as u32);
+                let written = or_err!(write_all_at(file, offset as u64, data), reply);
+                reply.written(written);
             }
             HandleKind::Bypassed {
                 file,
@@ -3572,18 +3372,10 @@ impl Filesystem for EpochFuseFs {
                 writer_pids,
                 ..
             } => {
-                let mut written = 0usize;
-                while written < data.len() {
-                    match file.write_at(&data[written..], offset as u64 + written as u64) {
-                        Ok(0) => return reply.error(libc::EIO),
-                        Ok(n) => written += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return reply.error(io_errno(&e)),
-                    }
-                }
+                let written = or_err!(write_all_at(file, offset as u64, data), reply);
                 record_writer_pid(writer_pids, req.pid());
                 *dirty = true;
-                reply.written(written as u32);
+                reply.written(written);
             }
             HandleKind::TrackedReadOnly { .. } => reply.error(libc::EBADF),
             HandleKind::TrackedWritable {
@@ -3601,27 +3393,20 @@ impl Filesystem for EpochFuseFs {
                 let Some(ctx) = self.intercept.as_ref() else {
                     return reply.error(libc::EIO);
                 };
-                let shared = &ctx.shared;
-                if staged.is_none() {
-                    let mut st = if let Some(lf) = lower_file.as_ref() {
-                        or_io!(
-                            shared.staging.materialize_from_file(fh, lf, *append_mode),
-                            reply
-                        )
-                    } else {
-                        or_io!(
-                            shared.staging.create_empty(fh, *append_mode, *pending_mode),
-                            reply
-                        )
-                    };
-                    or_io!(
-                        apply_pending_times(st.file(), *pending_atime, *pending_mtime),
-                        reply
-                    );
-                    st.set_mode(*pending_mode);
-                    *staged = Some(st);
-                }
-                let st = staged.as_mut().expect("staged initialized above");
+                let st = or_io!(
+                    ensure_writable_staged(
+                        &ctx.shared.staging,
+                        fh,
+                        lower_file.as_ref(),
+                        staged,
+                        *append_mode,
+                        *pending_mode,
+                        *pending_atime,
+                        *pending_mtime,
+                        false,
+                    ),
+                    reply
+                );
                 let written = or_io!(st.write_at(offset as u64, data), reply);
                 record_writer_pid(writer_pids, req.pid());
                 *dirty = true;
@@ -3743,6 +3528,7 @@ impl Filesystem for EpochFuseFs {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
     use super::*;
@@ -3807,9 +3593,10 @@ mod tests {
         assert_eq!(fs_impl.inodes.pin_count(ino_a), 1);
         assert_eq!(fs_impl.inodes.get_ino(Path::new("a.txt")), Some(ino_a));
 
-        // Unlink while handle is open: detached from rel_to_ino, kept in ino_to_rel until handle closes.
+        // Unlink while handle is open: detached from rel_to_ino, get_live_rel is None, get_rel stays until handle closes.
         fs_impl.inodes.remove_path(Path::new("a.txt"));
         assert_eq!(fs_impl.inodes.get_ino(Path::new("a.txt")), None);
+        assert_eq!(fs_impl.inodes.get_live_rel(ino_a), None);
         assert_eq!(fs_impl.inodes.get_rel(ino_a), Some(PathBuf::from("a.txt")));
 
         fs_impl.remove_handle(fh_a);
@@ -3865,7 +3652,7 @@ mod tests {
         fs::create_dir_all(&lower_dir).unwrap();
 
         let (journal, _) = Journal::open(&state_dir).unwrap();
-        let cas = epochfs_core::cas::CasStore::open(&state_dir, Default::default()).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
         let mut fs_impl = EpochFuseFs::with_interception(
             lower_dir.clone(),
             journal,
@@ -3982,7 +3769,7 @@ mod tests {
         fs::create_dir_all(&lower_dir).unwrap();
 
         let (journal, _) = Journal::open(&state_dir).unwrap();
-        let cas = epochfs_core::cas::CasStore::open(&state_dir, Default::default()).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
         let mut fs_impl = EpochFuseFs::with_interception(
             lower_dir.clone(),
             journal,
@@ -4238,7 +4025,7 @@ mod tests {
     }
 
     #[test]
-    fn exited_nonzero_pid_past_ttl_falls_back_to_open_handle_identity() {
+    fn exited_or_live_untracked_kworker_pid_falls_back_to_open_handle_identity() {
         use crate::proc_probe::{
             ControlledSessionRecord, LinuxAttributionProbe, generate_token, now_unix_ns,
         };
@@ -4284,14 +4071,29 @@ mod tests {
         assert_eq!(open_id.evidence, EvidenceSource::CgroupScope);
         assert_eq!(open_id.trust_level, TrustLevel::L3);
 
-        // Process exits and TTL expires (> 20ms).
+        // Also create a LIVE untracked kernel worker PID 88 (`tool_name = "kworker/u16:2"`, `UntrackedUid`)
+        // simulating `delayed_fput` or PID reuse on close!
+        let kw_dir = fake_proc.join("88");
+        fs::create_dir_all(&kw_dir).unwrap();
+        fs::write(
+            kw_dir.join("stat"),
+            "88 (kworker/u16:2) I 2 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 50 0 0",
+        )
+        .unwrap();
+        fs::write(kw_dir.join("cgroup"), "0::/\n").unwrap();
+        let kw_direct = probe.resolve("primary", 88, 0).unwrap();
+        assert_eq!(kw_direct.tool.tool_name, "kworker/u16:2");
+        assert_eq!(kw_direct.evidence, EvidenceSource::UntrackedUid);
+
+        // Process 501 exits and TTL expires (> 20ms).
         fs::remove_dir_all(&pid_dir).unwrap();
         thread::sleep(Duration::from_millis(50));
 
-        // Both PID 501 (expired from PidLruCache) and u32::MAX (never cached) must fall back to OpenHandle!
-        for exited_pid in [501, u32::MAX] {
+        // Exited PID 501 (past TTL), u32::MAX (never cached), AND live untracked `kworker/u16:2` (PID 88)
+        // MUST all fall back to `open_id` (`L3` + `EvidenceSource::OpenHandle`)!
+        for release_pid in [501, u32::MAX, 88] {
             let sealed_id =
-                resolve_with_probe_and_handle(&probe, "primary", exited_pid, 1000, Some(&open_id));
+                resolve_with_probe_and_handle(&probe, "primary", release_pid, 1000, Some(&open_id));
             assert_eq!(sealed_id.actor_id.as_str(), "agent:codex");
             assert_eq!(sealed_id.session_id.as_str(), "codex-long-handle");
             assert_eq!(sealed_id.tool.tool_name, "python3");
@@ -4301,9 +4103,126 @@ mod tests {
 
         // Untracked open_identity (`EvidenceSource::UntrackedUid`) must NOT be promoted to OpenHandle.
         let untracked_open = fallback_identity(u32::MAX);
-        let untracked_sealed =
-            resolve_with_probe_and_handle(&probe, "primary", u32::MAX, 1000, Some(&untracked_open));
-        assert_eq!(untracked_sealed.evidence, EvidenceSource::UntrackedUid);
+        for release_pid in [u32::MAX, 88] {
+            let untracked_sealed = resolve_with_probe_and_handle(
+                &probe,
+                "primary",
+                release_pid,
+                1000,
+                Some(&untracked_open),
+            );
+            assert_eq!(untracked_sealed.evidence, EvidenceSource::UntrackedUid);
+        }
+    }
+
+    #[test]
+    fn on_external_access_skips_probe_without_pending_write_and_writable_open_resolves_once() {
+        #[derive(Default)]
+        struct CountingProbe {
+            calls: AtomicUsize,
+        }
+
+        impl AttributionProbe for CountingProbe {
+            fn resolve(
+                &self,
+                _view_id: &str,
+                pid: u32,
+                _uid: u32,
+            ) -> CoreResult<AttributedIdentity> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(AttributedIdentity {
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new(format!("s-{pid}")),
+                    tool: ToolContext {
+                        tool_name: "rustc".into(),
+                        pid,
+                        ppid: 1,
+                        exe_basename: "rustc".into(),
+                    },
+                    trust_level: TrustLevel::L3,
+                    evidence: EvidenceSource::CgroupScope,
+                })
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        let file_abs = lower_dir.join("hot.rs");
+        fs::write(&file_abs, b"fn main() {}\n").unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let counting_probe = Arc::new(CountingProbe::default());
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_secs(10),
+            },
+            Arc::clone(&counting_probe) as Arc<dyn AttributionProbe>,
+        )
+        .unwrap();
+
+        let fs_view = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary");
+        let ctx = fs_view.intercept.as_ref().unwrap();
+        let rel_path = RelPath::new("hot.rs").unwrap();
+
+        // 1. No pending write in coalescer -> `on_external_access` performs ZERO probe calls!
+        ctx.on_external_access(&rel_path, 1001, 1000).unwrap();
+        assert_eq!(counting_probe.calls.load(Ordering::Relaxed), 0);
+
+        // 2. Buffer a pending write from session `s-1001`, then trigger external access from `1002` -> 1 probe call.
+        shared
+            .submit_write_errno(DraftEvent {
+                timestamp_ns: 1_700_000_000_000_000_000,
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("s-1001"),
+                tool: ToolContext {
+                    tool_name: "rustc".into(),
+                    pid: 1001,
+                    ppid: 1,
+                    exe_basename: "rustc".into(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::CgroupScope,
+                op: OpKind::Write,
+                branch_id: BranchId::new("main"),
+                rel_path: rel_path.clone(),
+                dst_path: None,
+                inode_id: InodeId(2),
+                before_state: FileState::default(),
+                after_state: FileState {
+                    exists: true,
+                    kind: Some(FileKind::File),
+                    size: 13,
+                    mode: 0o644,
+                    content_hash: Some(ContentHash::of(b"fn main() {}\n")),
+                },
+                meta: EventMeta {
+                    coalesced_count: 1,
+                    ..EventMeta::default()
+                },
+            })
+            .unwrap();
+        assert!(
+            shared
+                .engine
+                .has_pending_write(&BranchId::new("main"), &rel_path)
+        );
+        ctx.on_external_access(&rel_path, 1002, 1000).unwrap();
+        assert_eq!(counting_probe.calls.load(Ordering::Relaxed), 1);
+        assert!(
+            !shared
+                .engine
+                .has_pending_write(&BranchId::new("main"), &rel_path)
+        );
+
+        shared.shutdown();
     }
 
     #[test]

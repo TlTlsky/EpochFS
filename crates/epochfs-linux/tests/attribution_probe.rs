@@ -6,15 +6,17 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use epochfs_core::model::{ActorId, EvidenceSource, SessionId, TrustLevel};
 use epochfs_core::platform::{AttributionProbe, LaunchSpec, LauncherRuntime};
 use epochfs_linux::proc_probe::{
-    ControlledSessionRecord, LaunchOptions, LinuxAttributionProbe, LinuxSessionLauncher,
-    PID_CACHE_CAPACITY, SessionRegistry, ViewKind, ViewRegistration, generate_token,
-    is_valid_token, now_unix_ns, parse_proc_stat, probe_caller, systemd_user_usable,
+    ControlledSessionRecord, LaunchOptions, LinuxAttributionProbe, LinuxProcInspector,
+    LinuxSessionLauncher, PID_CACHE_CAPACITY, SessionRegistry, ViewKind, ViewRegistration,
+    generate_token, is_valid_token, now_unix_ns, parse_proc_stat, probe_caller,
+    systemd_user_usable,
 };
 use tempfile::TempDir;
 
@@ -107,7 +109,10 @@ fn session_registry_permissions_token_validation_symlink_defense_and_gc() {
     let fake_proc = tmp.path().join("proc");
     fs::create_dir_all(&fake_proc).unwrap();
 
-    let registry = SessionRegistry::with_proc_root(runtime_dir.clone(), fake_proc.clone());
+    let registry = SessionRegistry::with_inspector(
+        runtime_dir.clone(),
+        Arc::new(LinuxProcInspector::new(fake_proc.clone())),
+    );
     let tok_active = SessionRegistry::generate_token();
     assert_eq!(tok_active.len(), 32);
     assert!(is_valid_token(&tok_active));
@@ -889,23 +894,24 @@ fn tool_name_normalization_handles_pytest_antigravity_builtin_and_static_patcher
     assert_eq!(t2.tool_name, "pytest");
     assert_eq!(t2.exe_basename, "python3");
 
-    // 3) Regular `python3 scripts/bench_eval.py --suite pytest` MUST stay `"python3"` (never misclassified as `"pytest"`!).
+    // 3) Regular `python3.10 scripts/bench_eval.py --suite pytest` MUST normalize `tool_name = "python3"`
+    // while preserving `exe_basename = "python3.10"` (never misclassified as `"pytest"`!).
     write_fake_proc(
         &fake_proc,
         &FakeProcEntry {
             pid: 7003,
-            comm: "python3",
+            comm: "python3.10",
             ppid: 1,
             starttime: 102,
-            exe: Some("/usr/bin/python3"),
-            cmdline: Some(&["python3", "scripts/bench_eval.py", "--suite", "pytest"]),
+            exe: Some("/usr/bin/python3.10"),
+            cmdline: Some(&["python3.10", "scripts/bench_eval.py", "--suite", "pytest"]),
             cgroup: Some("0::/\n"),
             environ: None,
         },
     );
     let t3 = probe.resolve("primary", 7003, 1000).unwrap().tool;
     assert_eq!(t3.tool_name, "python3");
-    assert_eq!(t3.exe_basename, "python3");
+    assert_eq!(t3.exe_basename, "python3.10");
 
     // 4) Antigravity `language_server` -> `tool_name = "antigravity-builtin"`, `exe_basename = "language_server"`
     write_fake_proc(
