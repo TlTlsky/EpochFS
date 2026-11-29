@@ -25,9 +25,8 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 use serde::{Deserialize, Serialize};
 
-use crate::fuse_fs::{
-    DefaultProcProbe, EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options,
-};
+use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
+use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 
 const DAEMON_SOCK_NAME: &str = "daemon.sock";
 const DAEMON_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -316,6 +315,82 @@ pub fn run_mount(lower: &Path, mnt: &Path, ws_id: &str, ready_file: Option<&Path
     )
 }
 
+/// Builds a [`LinuxAttributionProbe`] pre-registered with the `"primary"` mount view and
+/// matching [`MultiViewCallbacks`] for dynamic secondary view registration/unregistration (§5.1.1).
+pub fn build_multiview_probe(
+    primary_mnt: &Path,
+    runtime_dir: Option<PathBuf>,
+    primary_isolated: Option<(ActorId, SessionId)>,
+) -> Result<(Arc<LinuxAttributionProbe>, MultiViewCallbacks)> {
+    let probe = match runtime_dir {
+        Some(dir) => Arc::new(LinuxAttributionProbe::new(dir)),
+        None => Arc::new(LinuxAttributionProbe::with_default_runtime()?),
+    };
+
+    let primary_is_isolated = primary_isolated.is_some();
+    let (primary_kind, default_actor, default_session) = match primary_isolated {
+        Some((actor, session)) => {
+            if actor.as_str().trim().is_empty() {
+                return Err(EpochError::InvalidArgument(
+                    "primary isolated actor_id must not be empty".to_string(),
+                ));
+            }
+            if session.as_str().trim().is_empty() {
+                return Err(EpochError::InvalidArgument(
+                    "primary isolated session_id must not be empty".to_string(),
+                ));
+            }
+            (ViewKind::IsolatedSession, actor, session)
+        }
+        None => (
+            ViewKind::PrimaryShared,
+            ActorId::new("user:local"),
+            SessionId::new("local"),
+        ),
+    };
+
+    let mount_point = fs::canonicalize(primary_mnt).unwrap_or_else(|_| primary_mnt.to_path_buf());
+    probe.register_view(ViewRegistration {
+        view_id: "primary".to_string(),
+        mount_point,
+        kind: primary_kind,
+        default_actor,
+        default_session,
+    });
+
+    let probe_reg = Arc::clone(&probe);
+    let probe_unreg = Arc::clone(&probe);
+    let callbacks = MultiViewCallbacks {
+        on_register_view: Box::new(move |info| {
+            let kind = if info.is_primary {
+                if primary_is_isolated
+                    || probe_reg
+                        .get_view(&info.view_id)
+                        .is_some_and(|existing| existing.kind == ViewKind::IsolatedSession)
+                {
+                    ViewKind::IsolatedSession
+                } else {
+                    ViewKind::PrimaryShared
+                }
+            } else {
+                ViewKind::IsolatedSession
+            };
+            probe_reg.register_view(ViewRegistration {
+                view_id: info.view_id.clone(),
+                mount_point: info.mountpoint.clone(),
+                kind,
+                default_actor: info.actor_id.clone(),
+                default_session: info.session_id.clone(),
+            });
+        }),
+        on_unregister_view: Box::new(move |view_id| {
+            probe_unreg.unregister_view(view_id);
+        }),
+    };
+
+    Ok((probe, callbacks))
+}
+
 /// Mounts write-intercepted `EpochFuseFs` at `mnt`, exposes `<state_dir>/daemon.sock`,
 /// handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.
 pub fn run_mount_intercepted(
@@ -327,16 +402,9 @@ pub fn run_mount_intercepted(
     cas: CasStore,
     cfg: InterceptConfig,
 ) -> Result<()> {
+    let (probe, callbacks) = build_multiview_probe(mnt, None, None)?;
     run_mount_multiview(
-        lower,
-        mnt,
-        ws_id,
-        ready_file,
-        journal,
-        cas,
-        cfg,
-        Arc::new(DefaultProcProbe),
-        MultiViewCallbacks::default(),
+        lower, mnt, ws_id, ready_file, journal, cas, cfg, probe, callbacks,
     )
 }
 
@@ -717,11 +785,10 @@ pub fn run_mount_multiview(
         }
     };
 
-    let primary_ident = shared.resolve_caller(
-        "primary",
-        std::process::id(),
-        nix::unistd::geteuid().as_raw(),
-    );
+    // Resolve view-level static registration (`pid = 0`) so a shared primary view always
+    // advertises its configured default `(actor_id, session_id, TrustLevel::L1)` rather than
+    // inheriting the mount daemon's own parent process lineage or cgroup scope.
+    let primary_ident = shared.resolve_caller("primary", 0, nix::unistd::geteuid().as_raw());
     let primary_info = ActiveViewInfo {
         view_id: "primary".to_string(),
         mountpoint: canon_mnt.clone(),
@@ -1240,6 +1307,98 @@ mod tests {
             validate_state_dir_placement(&root.join("state/new_ws/sub"), &lower, Some(&mnt))
                 .unwrap();
         assert_eq!(sibling, root.join("state/new_ws/sub"));
+    }
+
+    #[test]
+    fn build_multiview_probe_wires_primary_modes_and_dynamic_callbacks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let primary_mnt = dir.path().join("mnt_primary");
+        let rt_dir = dir.path().join("runtime");
+        fs::create_dir_all(&primary_mnt).unwrap();
+
+        assert!(
+            build_multiview_probe(
+                &primary_mnt,
+                Some(rt_dir.clone()),
+                Some((ActorId::new(""), SessionId::new("s1"))),
+            )
+            .is_err()
+        );
+        assert!(
+            build_multiview_probe(
+                &primary_mnt,
+                Some(rt_dir.clone()),
+                Some((ActorId::new("agent:antigravity"), SessionId::new("  "))),
+            )
+            .is_err()
+        );
+
+        let (probe, callbacks) =
+            build_multiview_probe(&primary_mnt, Some(rt_dir.clone()), None).unwrap();
+        let primary_reg = probe.get_view("primary").expect("primary registered");
+        assert_eq!(primary_reg.kind, ViewKind::PrimaryShared);
+        assert_eq!(primary_reg.default_actor.as_str(), "user:local");
+        assert_eq!(primary_reg.default_session.as_str(), "local");
+        assert_eq!(
+            primary_reg.mount_point,
+            fs::canonicalize(&primary_mnt).unwrap()
+        );
+
+        let sec_mnt = dir.path().join("mnt_sec");
+        (callbacks.on_register_view)(&ActiveViewInfo {
+            view_id: "agy-s1".to_string(),
+            mountpoint: sec_mnt.clone(),
+            is_primary: false,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s1"),
+            trust_level: TrustLevel::L3,
+        });
+        let sec_reg = probe.get_view("agy-s1").expect("secondary registered");
+        assert_eq!(sec_reg.kind, ViewKind::IsolatedSession);
+        assert_eq!(sec_reg.default_actor.as_str(), "agent:antigravity");
+        assert_eq!(sec_reg.default_session.as_str(), "agy-s1");
+
+        // Re-registering primary on a PrimaryShared probe keeps PrimaryShared.
+        (callbacks.on_register_view)(&ActiveViewInfo {
+            view_id: "primary".to_string(),
+            mountpoint: primary_reg.mount_point.clone(),
+            is_primary: true,
+            actor_id: ActorId::new("user:local"),
+            session_id: SessionId::new("local"),
+            trust_level: TrustLevel::L1,
+        });
+        assert_eq!(
+            probe.get_view("primary").unwrap().kind,
+            ViewKind::PrimaryShared
+        );
+
+        (callbacks.on_unregister_view)("agy-s1");
+        assert!(probe.get_view("agy-s1").is_none());
+
+        // Isolated primary mode registers primary as IsolatedSession.
+        let (iso_probe, iso_cb) = build_multiview_probe(
+            &primary_mnt,
+            Some(dir.path().join("runtime_iso")),
+            Some((ActorId::new("agent:antigravity"), SessionId::new("agy-iso"))),
+        )
+        .unwrap();
+        let iso_primary = iso_probe.get_view("primary").unwrap();
+        assert_eq!(iso_primary.kind, ViewKind::IsolatedSession);
+        assert_eq!(iso_primary.default_actor.as_str(), "agent:antigravity");
+        assert_eq!(iso_primary.default_session.as_str(), "agy-iso");
+
+        (iso_cb.on_register_view)(&ActiveViewInfo {
+            view_id: "primary".to_string(),
+            mountpoint: iso_primary.mount_point,
+            is_primary: true,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-iso"),
+            trust_level: TrustLevel::L3,
+        });
+        assert_eq!(
+            iso_probe.get_view("primary").unwrap().kind,
+            ViewKind::IsolatedSession
+        );
     }
 
     #[test]
