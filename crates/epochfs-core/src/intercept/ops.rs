@@ -3038,4 +3038,159 @@ mod tests {
         handle.join().unwrap();
         assert!(completed.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn create_checkpoint_live_and_restore_live_handle_conflict_detach_estale_and_inode_invalidation()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_secs(10),
+            },
+            Arc::new(DummyProbe),
+        )
+        .unwrap();
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let pid = std::process::id();
+
+        // Create and seal `app.txt` = b"v1\n".
+        let (attr_app, fh_init, _) = core
+            .create_file(
+                pid,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("app.txt"),
+                0o644,
+                0,
+                open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+            )
+            .unwrap();
+        core.write_handle(pid, fh_init, 0, b"v1\n").unwrap();
+        core.release_handle(pid, 1000, fh_init).unwrap();
+
+        let cp1 = shared
+            .create_checkpoint_live(
+                "cp-v1",
+                Some("baseline".into()),
+                Some((ActorId::new("user:local"), SessionId::new("s1"))),
+            )
+            .unwrap();
+        assert!(cp1.in_flight_handles.is_empty());
+        assert_eq!(cp1.note.as_deref(), Some("baseline"));
+
+        // Create and seal `extra.txt` (kept pinned via `nlookup` to verify inode invalidation).
+        let (attr_extra, fh_extra, _) = core
+            .create_file(
+                pid,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("extra.txt"),
+                0o644,
+                0,
+                open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+            )
+            .unwrap();
+        core.write_handle(pid, fh_extra, 0, b"extra\n").unwrap();
+        core.release_handle(pid, 1000, fh_extra).unwrap();
+        let ino_extra = attr_extra.ino;
+        assert_eq!(core.inodes.get_ino(Path::new("extra.txt")), Some(ino_extra));
+        assert!(core.inodes.is_live(ino_extra));
+
+        // Re-open `app.txt` writable and leave dirty bytes in staging without sealing.
+        let (fh_app, _) = core
+            .open_existing(pid, 1000, attr_app.ino, open_flags::O_RDWR)
+            .unwrap();
+        core.write_handle(pid, fh_app, 0, b"dirty-in-flight")
+            .unwrap();
+
+        let cp2 = shared
+            .create_checkpoint_live("cp-in-flight", None, None)
+            .unwrap();
+        assert_eq!(cp2.in_flight_handles.len(), 1);
+        assert_eq!(cp2.in_flight_handles[0].rel_path.as_str(), "app.txt");
+        assert!(cp2.in_flight_handles[0].dirty);
+        assert_eq!(cp2.in_flight_handles[0].pid, pid);
+        assert_eq!(
+            cp2.in_flight_handles[0].actor_id,
+            ActorId::new("user:local")
+        );
+        assert_eq!(cp2.in_flight_handles[0].session_id, SessionId::new("local"));
+
+        // Without `force`, `restore_live` rejects with `Conflict` listing pid/actor/session/path and mutates nothing.
+        let err = shared
+            .restore_live(crate::version::RestoreOptions {
+                rev: "cp-v1".into(),
+                force: false,
+                ..Default::default()
+            })
+            .unwrap_err();
+        match err {
+            crate::model::EpochError::Conflict(msg) => {
+                assert!(msg.contains("app.txt"), "unexpected conflict: {msg}");
+                assert!(msg.contains(&pid.to_string()), "unexpected conflict: {msg}");
+                assert!(msg.contains("user:local"), "unexpected conflict: {msg}");
+                assert!(msg.contains("local"), "unexpected conflict: {msg}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert!(lower_dir.join("extra.txt").exists());
+        assert_eq!(fs::read(lower_dir.join("app.txt")).unwrap(), b"v1\n");
+        assert_eq!(shared.snapshot_in_flight_handles().len(), 1);
+
+        // With `force = true`, `restore_live` detaches overlapping handles, deletes `extra.txt`,
+        // clears `extra.txt` from `inodes`, and restores `app.txt`.
+        let report = shared
+            .restore_live(crate::version::RestoreOptions {
+                rev: "cp-v1".into(),
+                force: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(report.detached_handles, 1);
+        assert_eq!(report.deleted_files, 1);
+        assert!(!lower_dir.join("extra.txt").exists());
+        assert_eq!(fs::read(lower_dir.join("app.txt")).unwrap(), b"v1\n");
+        assert_eq!(core.inodes.get_ino(Path::new("extra.txt")), None);
+        assert!(!core.inodes.is_live(ino_extra));
+        assert!(shared.snapshot_in_flight_handles().is_empty());
+
+        // Subsequent operations on detached handle return ESTALE.
+        assert_eq!(
+            core.write_handle(pid, fh_app, 0, b"more"),
+            Err(errno::ESTALE)
+        );
+        assert_eq!(core.flush_handle(pid, 1000, fh_app), Err(errno::ESTALE));
+        assert_eq!(
+            core.fsync_handle(pid, 1000, fh_app, false),
+            Err(errno::ESTALE)
+        );
+        assert_eq!(
+            core.setattr_op(
+                pid,
+                1000,
+                attr_app.ino,
+                SetattrSpec {
+                    mode: Some(0o600),
+                    fh: Some(fh_app),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::ESTALE)
+        );
+
+        // Releasing the detached handle discards staging without overwriting restored `app.txt`.
+        core.release_handle(pid, 1000, fh_app).unwrap();
+        assert_eq!(fs::read(lower_dir.join("app.txt")).unwrap(), b"v1\n");
+    }
 }

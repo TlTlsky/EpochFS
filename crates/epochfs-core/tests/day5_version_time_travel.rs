@@ -650,13 +650,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         &main,
         &RestoreOptions {
             rev: "clean".into(),
-            paths: Vec::new(),
-            is_rollback: false,
-            actor_id: None,
-            session_id: None,
-            tool: None,
-            trust_level: None,
-            evidence: None,
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -698,12 +692,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         &RestoreOptions {
             rev: "clean".into(),
             paths: vec![RelPath::new("app.txt").unwrap()],
-            is_rollback: false,
-            actor_id: None,
-            session_id: None,
-            tool: None,
-            trust_level: None,
-            evidence: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -720,13 +709,8 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         &main,
         &RestoreOptions {
             rev: "clean".into(),
-            paths: Vec::new(),
             is_rollback: true,
-            actor_id: None,
-            session_id: None,
-            tool: None,
-            trust_level: None,
-            evidence: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -791,13 +775,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         &main,
         &RestoreOptions {
             rev: "clean".into(),
-            paths: Vec::new(),
-            is_rollback: false,
-            actor_id: None,
-            session_id: None,
-            tool: None,
-            trust_level: None,
-            evidence: None,
+            ..Default::default()
         },
     )
     .unwrap_err();

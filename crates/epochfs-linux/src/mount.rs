@@ -17,12 +17,13 @@ use std::time::Duration;
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
-use epochfs_core::model::{ActorId, EpochError, Result, SessionId, TrustLevel};
+use epochfs_core::model::{ActorId, EpochError, RelPath, Result, SessionId, TrustLevel};
 use epochfs_core::platform::{AttributionProbe, VfsSessionHost, ViewMountSpec};
 use epochfs_core::runtime::validate_ws_id;
 pub use epochfs_core::runtime::{
     ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo, unescape_mountinfo_path,
 };
+use epochfs_core::version::RestoreOptions;
 use epochfs_core::wal_meta::Journal;
 use epochfs_core::workspace::{canonicalize_maybe_missing, paths_overlap};
 use fuser::{Session, SessionUnmounter};
@@ -514,6 +515,104 @@ impl DaemonControlState {
                 session_id,
             } => self.handle_create_view(view_id, mountpoint, actor_id, session_id),
             DaemonRequest::RemoveView { target } => self.handle_remove_view(&target),
+            DaemonRequest::Flush => match self.shared.flush_coalescer() {
+                Ok(()) => DaemonResponse::Flushed,
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            DaemonRequest::CheckpointCreate {
+                name,
+                note,
+                actor_id,
+                session_id,
+            } => self.handle_checkpoint_create(name, note, actor_id, session_id),
+            DaemonRequest::Restore {
+                rev,
+                paths,
+                force,
+                is_rollback,
+                actor_id,
+                session_id,
+            } => self.handle_restore(rev, paths, force, is_rollback, actor_id, session_id),
+        }
+    }
+
+    fn validate_optional_actor_session(
+        actor_id: Option<ActorId>,
+        session_id: Option<SessionId>,
+    ) -> Result<(Option<ActorId>, Option<SessionId>)> {
+        if let Some(ref actor) = actor_id {
+            reject_control_chars("actor_id", actor.as_str())?;
+        }
+        if let Some(ref session) = session_id {
+            reject_control_chars("session_id", session.as_str())?;
+        }
+        Ok((actor_id, session_id))
+    }
+
+    fn handle_checkpoint_create(
+        &self,
+        name: String,
+        note: Option<String>,
+        actor_id: Option<ActorId>,
+        session_id: Option<SessionId>,
+    ) -> DaemonResponse {
+        let (actor_id, session_id) =
+            match Self::validate_optional_actor_session(actor_id, session_id) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+        let actor = match (actor_id, session_id) {
+            (Some(a), Some(s)) => Some((a, s)),
+            (Some(a), None) => Some((a, SessionId::new("checkpoint"))),
+            (None, Some(s)) => Some((ActorId::new("system:epochfs"), s)),
+            (None, None) => None,
+        };
+        match self.shared.create_checkpoint_live(&name, note, actor) {
+            Ok(checkpoint) => DaemonResponse::CheckpointCreated { checkpoint },
+            Err(err) => DaemonResponse::Error {
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn handle_restore(
+        &self,
+        rev: String,
+        paths: Vec<RelPath>,
+        force: bool,
+        is_rollback: bool,
+        actor_id: Option<ActorId>,
+        session_id: Option<SessionId>,
+    ) -> DaemonResponse {
+        let (actor_id, session_id) =
+            match Self::validate_optional_actor_session(actor_id, session_id) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+        let opts = RestoreOptions {
+            rev,
+            paths,
+            force,
+            is_rollback,
+            actor_id,
+            session_id,
+            ..Default::default()
+        };
+        match self.shared.restore_live(opts) {
+            Ok(report) => DaemonResponse::Restored { report },
+            Err(err) => DaemonResponse::Error {
+                message: err.to_string(),
+            },
         }
     }
 

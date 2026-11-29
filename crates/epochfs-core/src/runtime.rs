@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::coalesce::{DraftEvent, WriteCoalescer};
 use crate::model::{
-    ActorId, BranchId, ContentHash, EpochError, EvidenceSource, RelPath, Result, SessionId,
-    ToolContext, TrustLevel, WorkspaceEvent,
+    ActorId, BranchId, CheckpointRecord, ContentHash, EpochError, EvidenceSource,
+    InFlightHandleInfo, RelPath, RestoreReport, Result, SessionId, ToolContext, TrustLevel,
+    WorkspaceEvent,
 };
 use crate::platform::AttributedIdentity;
 use crate::wal_meta::Journal;
@@ -1017,43 +1018,13 @@ pub struct ActiveViewInfo {
 }
 
 /// Wire representation of an active in-flight `TrackedWritable` file handle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WireInFlightHandle {
-    pub pid: u32,
-    pub actor_id: ActorId,
-    pub session_id: SessionId,
-    pub rel_path: RelPath,
-    pub dirty: bool,
-}
+pub type WireInFlightHandle = InFlightHandleInfo;
 
 /// Wire representation of a workspace checkpoint returned over `daemon.sock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WireCheckpointInfo {
-    pub cp_id: i64,
-    pub name: String,
-    pub branch_id: BranchId,
-    pub seq: u64,
-    pub tree_root: ContentHash,
-    #[serde(default)]
-    pub in_flight_handles: Vec<WireInFlightHandle>,
-    #[serde(default)]
-    pub note: Option<String>,
-    pub created_ns: i64,
-}
+pub type WireCheckpointInfo = CheckpointRecord;
 
 /// Wire representation of a workspace restore/rollback report returned over `daemon.sock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WireRestoreReport {
-    pub branch_id: BranchId,
-    pub target_rev: String,
-    pub target_seq: u64,
-    pub audit_seq: u64,
-    pub restored_files: u64,
-    pub deleted_files: u64,
-    pub skipped_git: bool,
-    pub skipped_bypass: bool,
-    pub detached_handles: usize,
-}
+pub type WireRestoreReport = RestoreReport;
 
 /// Control request sent over `<state_dir>/daemon.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1115,10 +1086,10 @@ pub enum DaemonResponse {
     },
     Flushed,
     CheckpointCreated {
-        checkpoint: WireCheckpointInfo,
+        checkpoint: CheckpointRecord,
     },
     Restored {
-        report: WireRestoreReport,
+        report: RestoreReport,
     },
     Error {
         message: String,

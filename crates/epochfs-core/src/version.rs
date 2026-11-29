@@ -1393,7 +1393,7 @@ fn format_unified_hunks(ops: &[LineEdit<'_>], out: &mut String) {
 // ---------------------------------------------------------------------------
 
 /// Options for creating a named checkpoint on a branch.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CheckpointOptions {
     pub name: String,
     pub note: Option<String>,
@@ -1478,10 +1478,11 @@ pub fn create_checkpoint(
 }
 
 /// Options for restoring or rolling back a branch's working tree to a target revision.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {
     pub rev: String,
     pub paths: Vec<RelPath>,
+    pub force: bool,
     pub is_rollback: bool,
     pub actor_id: Option<ActorId>,
     pub session_id: Option<SessionId>,

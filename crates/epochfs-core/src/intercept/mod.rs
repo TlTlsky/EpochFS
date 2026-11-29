@@ -14,10 +14,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::attribution::{resolve_with_probe, resolve_with_probe_and_handle};
 use crate::cas::CasStore;
 use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
-use crate::model::{BranchId, EpochError, RelPath, Result as CoreResult, WorkspaceEvent};
+use crate::model::{
+    ActorId, BranchId, CheckpointRecord, EpochError, InFlightHandleInfo, OpKind, RelPath,
+    RestoreReport, Result as CoreResult, SessionId, WorkspaceEvent,
+};
 use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo};
-use crate::runtime::{EngineState, SharedInodeTable, WireInFlightHandle};
+use crate::runtime::{EngineState, SharedInodeTable};
 use crate::staging::StagingManager;
+use crate::version::{
+    CheckpointOptions, HistoryFilterExt, RestoreOptions, create_checkpoint_with_journal,
+    restore_with_journal,
+};
 use crate::wal_meta::Journal;
 
 pub use backing::{
@@ -207,8 +214,8 @@ impl SharedInterceptRuntime {
     /// Captures a snapshot of currently active, non-detached `TrackedWritable` handles across all
     /// views, resolving each handle's `ino` to its live workspace-relative path.
     #[must_use]
-    pub fn snapshot_in_flight_handles(&self) -> Vec<WireInFlightHandle> {
-        let mut handles: Vec<WireInFlightHandle> = self
+    pub fn snapshot_in_flight_handles(&self) -> Vec<InFlightHandleInfo> {
+        let mut handles: Vec<InFlightHandleInfo> = self
             .active_handles
             .snapshot()
             .into_iter()
@@ -216,7 +223,7 @@ impl SharedInterceptRuntime {
             .filter_map(|entry| {
                 let rel = self.inodes.get_live_rel(entry.ino)?;
                 let rel_path = handles::path_to_relpath(&rel).ok()?;
-                Some(WireInFlightHandle {
+                Some(InFlightHandleInfo {
                     pid: entry.owner_pid,
                     actor_id: entry.open_identity.actor_id,
                     session_id: entry.open_identity.session_id,
@@ -235,7 +242,7 @@ impl SharedInterceptRuntime {
     pub fn overlapping_in_flight_handles(
         &self,
         target_paths: &[RelPath],
-    ) -> Vec<WireInFlightHandle> {
+    ) -> Vec<InFlightHandleInfo> {
         self.snapshot_in_flight_handles()
             .into_iter()
             .filter(|h| rel_path_overlaps_targets(&h.rel_path, target_paths))
@@ -280,14 +287,7 @@ impl SharedInterceptRuntime {
             return Ok(0);
         }
         if !force {
-            let summary = overlapping
-                .iter()
-                .map(|h| format!("{} (pid {}, dirty={})", h.rel_path, h.pid, h.dirty))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(EpochError::Conflict(format!(
-                "active in-flight writable handle(s) block restore (pass force to detach): {summary}"
-            )));
+            return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
         }
         Ok(self.detach_overlapping_handles(target_paths))
     }
@@ -301,6 +301,93 @@ impl SharedInterceptRuntime {
                     .remove_path_or_subtree(Path::new(rel_path.as_str()));
             }
         }
+    }
+
+    /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, snapshots active
+    /// in-flight `TrackedWritable` handles, and commits an [`OpKind::Checkpoint`] event.
+    pub fn create_checkpoint_live(
+        &self,
+        name: &str,
+        note: Option<String>,
+        actor: Option<(ActorId, SessionId)>,
+    ) -> CoreResult<CheckpointRecord> {
+        let _barrier = self.write_restore_barrier();
+        let in_flight_handles = self.snapshot_in_flight_handles();
+        let (actor_id, session_id) = match actor {
+            Some((a, s)) => (Some(a), Some(s)),
+            None => (None, None),
+        };
+        let opts = CheckpointOptions {
+            name: name.to_string(),
+            note,
+            in_flight_handles,
+            actor_id,
+            session_id,
+            ..Default::default()
+        };
+        self.engine.with_journal_mut(true, |journal| {
+            create_checkpoint_with_journal(journal, &self.branch_id, &opts)
+        })
+    }
+
+    /// Acquires `restore_barrier.write()`, validates/detaches overlapping `TrackedWritable` handles,
+    /// flushes the coalescer, restores `lower_dir` to `opts.rev`, clears stale `self.inodes`
+    /// entries for deleted or type-changed paths, and reloads `.epochfsignore`.
+    pub fn restore_live(&self, opts: RestoreOptions) -> CoreResult<RestoreReport> {
+        let _barrier = self.write_restore_barrier();
+        let overlapping = self.overlapping_in_flight_handles(&opts.paths);
+        if !overlapping.is_empty() && !opts.force {
+            return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+        }
+
+        let router = self
+            .router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (mut report, invalidated_paths) = self.engine.with_journal_mut(true, |journal| {
+            let report = restore_with_journal(
+                journal,
+                &self.lower_dir,
+                &self.branch_id,
+                &self.cas,
+                &router,
+                &opts,
+            )?;
+            let events = journal.db().query_history_ext(&HistoryFilterExt {
+                branch: Some(self.branch_id.as_str().to_string()),
+                op: Some(OpKind::Restore),
+                since_seq: Some(report.audit_seq),
+                until_seq: Some(report.audit_seq),
+                limit: 1,
+                ..Default::default()
+            })?;
+            let invalidated = events
+                .first()
+                .and_then(|ev| ev.meta.restore.as_ref())
+                .map(|rm| {
+                    rm.deltas
+                        .iter()
+                        .filter(|d| {
+                            d.after.is_none()
+                                || d.before
+                                    .as_ref()
+                                    .zip(d.after.as_ref())
+                                    .is_some_and(|(b, a)| b.kind != a.kind)
+                        })
+                        .map(|d| d.rel_path.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok((report, invalidated))
+        })?;
+
+        if opts.force {
+            report.detached_handles = self.detach_overlapping_handles(&opts.paths);
+        }
+        self.remove_inodes_for_paths(&invalidated_paths);
+        self.reload_router();
+        Ok(report)
     }
 
     /// Resolves caller attribution for `(view_id, pid, uid)`, falling back safely on probe errors.
@@ -477,4 +564,18 @@ fn rel_path_overlaps_targets(handle_rel: &RelPath, target_paths: &[RelPath]) -> 
             || (h.starts_with(t) && h.as_bytes().get(t.len()) == Some(&b'/'))
             || (t.starts_with(h) && t.as_bytes().get(h.len()) == Some(&b'/'))
     })
+}
+
+fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
+    let summary = overlapping
+        .iter()
+        .map(|h| {
+            format!(
+                "{} (pid={}, actor={}, session={}, dirty={})",
+                h.rel_path, h.pid, h.actor_id, h.session_id, h.dirty
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
 }

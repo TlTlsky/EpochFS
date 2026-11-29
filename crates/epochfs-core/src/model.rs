@@ -316,6 +316,7 @@ pub struct CheckpointRecord {
     pub tree_root: ContentHash,
     #[serde(default)]
     pub in_flight_handles: Vec<InFlightHandleInfo>,
+    #[serde(default)]
     pub note: Option<String>,
     pub created_ns: i64,
 }
