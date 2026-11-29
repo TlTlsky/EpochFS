@@ -158,6 +158,11 @@ impl MetaDb {
             .transpose()
     }
 
+    /// Returns `true` if `tx_id` is already materialized in `events`.
+    pub fn tx_exists(&self, tx_id: TxId) -> Result<bool> {
+        tx_exists_in_events(&self.conn, tx_id)
+    }
+
     /// Atomically inserts `events` and updates `last_applied_tx` inside a single `BEGIN IMMEDIATE` tx.
     pub fn insert_tx(&mut self, tx_id: TxId, events: &[WorkspaceEvent]) -> Result<()> {
         let tx = self

@@ -13,8 +13,8 @@ use epochfs_core::model::{
 };
 use epochfs_core::version::{
     CheckpointOptions, DiffChangeKind, ForkOptions, HistoryFilterExt, RestoreOptions, RevisionSpec,
-    RevisionTarget, collect_workspace_stats, create_checkpoint, diff_revisions, fork_branch,
-    restore_workspace, validate_checkpoint_name,
+    RevisionTarget, branch_work_dir, collect_workspace_stats, create_checkpoint, diff_revisions,
+    diff_revisions_with_context, fork_branch, restore_workspace, validate_checkpoint_name,
 };
 use epochfs_core::wal_meta::{Journal, MetaDb, RestoreIntent, WalWriter, encode_event, scan};
 use tempfile::tempdir;
@@ -1159,4 +1159,121 @@ fn wal_replay_reconstructs_checkpoint_restore_and_fork_into_fresh_meta_db() {
     // Unwind main across OpKind::Restore back to seq 3!
     let at_3 = db.reconstruct_tree_at_seq(&main_id, 3).unwrap();
     assert_eq!(at_3[0].content_hash, Some(ContentHash::of(b"world!")));
+}
+
+#[test]
+fn concurrent_fork_branch_eliminates_toctou_and_replays_cleanly() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    fs::write(lower.join("file.txt"), b"shared-base\n").unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let state_c = state.clone();
+        let lower_c = lower.clone();
+        let main_c = main.clone();
+        let b_c = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b_c.wait();
+            fork_branch(
+                &state_c,
+                &lower_c,
+                &main_c,
+                &ForkOptions {
+                    new_branch: "race-feat".into(),
+                    source_rev: "@head".into(),
+                    actor_id: None,
+                    session_id: None,
+                    tool: None,
+                    trust_level: None,
+                    evidence: None,
+                },
+            )
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let conflict_count = results
+        .iter()
+        .filter(|r| matches!(r, Err(EpochError::Conflict(_))))
+        .count();
+    assert_eq!(ok_count, 1, "expected exactly 1 fork winner: {results:?}");
+    assert_eq!(
+        conflict_count, 1,
+        "expected exactly 1 Conflict loser: {results:?}"
+    );
+
+    // Verify no leftover `.fork-tmp-*` directories and valid materialized branch.
+    for entry in fs::read_dir(state.join("forks")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".fork-tmp-"), "stale temp dir: {name}");
+    }
+    assert_eq!(
+        fs::read(branch_work_dir(&state, &lower, &BranchId::new("race-feat")).join("file.txt"))
+            .unwrap(),
+        b"shared-base\n"
+    );
+
+    // Reopen journal cleanly and verify WAL replay works from fresh meta.db.
+    let (reopened, report) = Journal::open(&state).unwrap();
+    assert_eq!(report.replayed_txs, 0);
+    assert_eq!(reopened.db().list_branches().unwrap().len(), 2);
+}
+
+#[test]
+fn diff_revisions_with_context_honors_zero_and_large_context_lines() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    let mut lines_v1 = String::new();
+    for i in 1..=20 {
+        lines_v1.push_str(&format!("L{i:02}\n"));
+    }
+    fs::write(lower.join("doc.txt"), lines_v1.as_bytes()).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+
+    let mut lines_v2 = String::new();
+    for i in 1..=20 {
+        if i == 10 {
+            lines_v2.push_str("L10_MOD\n");
+        } else {
+            lines_v2.push_str(&format!("L{i:02}\n"));
+        }
+    }
+    fs::write(lower.join("doc.txt"), lines_v2.as_bytes()).unwrap();
+
+    let d0 = diff_revisions_with_context(&state, &lower, &main, "@seq:0", "@work", &[], 0).unwrap();
+    assert!(d0.unified_text.contains("@@ -10,1 +10,1 @@"));
+    assert!(!d0.unified_text.contains(" L09"));
+
+    let d8 = diff_revisions_with_context(&state, &lower, &main, "@seq:0", "@work", &[], 8).unwrap();
+    assert!(d8.unified_text.contains("@@ -2,17 +2,17 @@"));
+    assert!(d8.unified_text.contains(" L02"));
+    assert!(d8.unified_text.contains(" L18"));
 }

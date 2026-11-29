@@ -295,6 +295,78 @@ impl Journal {
         Ok(())
     }
 
+    /// Atomically promotes a staged fork directory (`tmp_fork_dir` -> `final_fork_dir`) and
+    /// commits the `OpKind::Fork` event under `wal/commit.lock`, preventing TOCTOU races.
+    ///
+    /// On WAL failure before durable commit, cleans up `final_fork_dir` best-effort.
+    pub fn commit_fork_with_dir(
+        &mut self,
+        tmp_fork_dir: &Path,
+        final_fork_dir: &Path,
+        mut fork_event: WorkspaceEvent,
+    ) -> Result<CommitReceipt> {
+        if self.wal.is_poisoned() {
+            return Err(EpochError::Storage(
+                "WAL writer poisoned; reopen the journal".into(),
+            ));
+        }
+
+        #[cfg(unix)]
+        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        self.sync_with_external()?;
+
+        if self.db.get_branch(&fork_event.branch_id)?.is_some() {
+            return Err(EpochError::Conflict(format!(
+                "branch '{}' already exists",
+                fork_event.branch_id
+            )));
+        }
+        match fs::symlink_metadata(final_fork_dir) {
+            Ok(_) => {
+                return Err(EpochError::Conflict(format!(
+                    "fork directory already exists: {}",
+                    final_fork_dir.display()
+                )));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+
+        let new_next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))?;
+        let tx_id = self.wal.next_tx_id()?;
+        let seq = self.next_seq;
+        fork_event.seq = seq;
+        fork_event.tx_id = tx_id;
+        let payload = encode_event(&fork_event)?;
+
+        fs::rename(tmp_fork_dir, final_fork_dir)?;
+        if let Some(parent) = final_fork_dir.parent() {
+            fsutil::fsync_dir(parent)?;
+        }
+
+        let pos = self.wal.position();
+        if let Err(err) = self.write_wal_frames(tx_id, &[payload]) {
+            let _ = self.wal.rollback(pos);
+            cleanup_dir_best_effort(final_fork_dir);
+            return Err(err);
+        }
+        if let Err(err) = self.wal.sync() {
+            cleanup_dir_best_effort(final_fork_dir);
+            return Err(err);
+        }
+        self.next_seq = new_next_seq;
+
+        let materialized = self.materialize_committed_tx(tx_id, vec![fork_event]);
+        Ok(CommitReceipt {
+            tx_id,
+            seqs: vec![seq],
+            materialized,
+        })
+    }
+
     fn sync_with_external(&mut self) -> Result<()> {
         if let Some(scan_report) = self.wal.sync_external_growth()? {
             let ext_next = compute_next_seq(&self.db, &scan_report)?;
@@ -330,10 +402,15 @@ impl Journal {
         Ok(())
     }
 
-    /// Drains pending durable WAL transactions into `meta.db` in FIFO order.
+    /// Drains pending durable WAL transactions into `meta.db` in FIFO order, skipping any
+    /// transactions already materialized by another writer.
     pub fn materialize_pending(&mut self) -> Result<usize> {
         let mut applied = 0usize;
         while let Some((tx_id, events)) = self.pending.front() {
+            if self.db.tx_exists(*tx_id)? {
+                self.pending.pop_front();
+                continue;
+            }
             self.db.insert_tx(*tx_id, events)?;
             self.pending.pop_front();
             applied += 1;
@@ -657,6 +734,34 @@ fn fcntl_lock(file: &File, cmd: libc::c_int, l_type: libc::c_short) -> Result<()
         }
         return Err(EpochError::Io(err));
     }
+}
+
+fn cleanup_dir_best_effort(dir: &Path) {
+    let _ = make_dir_tree_writable(dir);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn make_dir_tree_writable(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cur = meta.permissions().mode() & 0o7777;
+        if (cur & 0o700) != 0o700 {
+            let _ = fsutil::set_path_mode(dir, cur | 0o700);
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if fs::symlink_metadata(&p)?.is_dir() {
+            let _ = make_dir_tree_writable(&p);
+        }
+    }
+    Ok(())
 }
 
 fn format_tail(tail: TailState) -> String {
