@@ -534,6 +534,16 @@ impl WriteCoalescer {
         self.entries.iter().map(|e| e.deadline).min()
     }
 
+    /// Returns `true` if a tracked write event is currently buffered for `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        self.entries.iter().any(|e| {
+            e.kind == EntryKind::Write
+                && e.event.branch_id == *branch_id
+                && e.event.rel_path == *rel_path
+        })
+    }
+
     /// Returns the number of currently buffered entries.
     #[must_use]
     pub fn pending_count(&self) -> usize {
