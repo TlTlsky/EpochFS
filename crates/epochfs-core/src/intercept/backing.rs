@@ -1,0 +1,1062 @@
+//! Concrete [`BackingIo`] implementation (`LocalBackingIo`) and OS-symmetric low-level backing
+//! filesystem helpers (`lower_dir` file/dir creation, `utimens`, `rename`, errno mapping, and
+//! content-addressed `FileState` capture) (§4.4.1, §5.3).
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::cas::CasStore;
+use crate::fsutil;
+use crate::model::{BranchId, ContentHash, EpochError, FileKind, FileState, RelPath, Result};
+use crate::platform::BackingIo;
+use crate::runtime::EngineState;
+use crate::staging::{
+    PROMOTE_PREFIX, PendingFileTime, PromoteTmpGuard, STAGE_COPY_BUF, apply_file_times,
+    epoch_error_to_io, file_read_at, file_write_at, fsync_parent_dir_io, metadata_mode,
+    open_new_nofollow, open_readonly_nofollow, set_file_permissions_io, system_time_from_unix,
+};
+
+static BACKING_PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// POSIX-compatible integer error code returned by [`super::ViewSessionCore`] operations.
+pub type VfsErrno = i32;
+
+/// Portable POSIX errno constants shared across VFS protocol adapters.
+pub mod errno {
+    use super::VfsErrno;
+
+    #[cfg(unix)]
+    pub const EPERM: VfsErrno = libc::EPERM;
+    #[cfg(not(unix))]
+    pub const EPERM: VfsErrno = 1;
+
+    #[cfg(unix)]
+    pub const ENOENT: VfsErrno = libc::ENOENT;
+    #[cfg(not(unix))]
+    pub const ENOENT: VfsErrno = 2;
+
+    #[cfg(unix)]
+    pub const EIO: VfsErrno = libc::EIO;
+    #[cfg(not(unix))]
+    pub const EIO: VfsErrno = 5;
+
+    #[cfg(unix)]
+    pub const EBADF: VfsErrno = libc::EBADF;
+    #[cfg(not(unix))]
+    pub const EBADF: VfsErrno = 9;
+
+    #[cfg(unix)]
+    pub const EACCES: VfsErrno = libc::EACCES;
+    #[cfg(not(unix))]
+    pub const EACCES: VfsErrno = 13;
+
+    #[cfg(unix)]
+    pub const EEXIST: VfsErrno = libc::EEXIST;
+    #[cfg(not(unix))]
+    pub const EEXIST: VfsErrno = 17;
+
+    #[cfg(unix)]
+    pub const EXDEV: VfsErrno = libc::EXDEV;
+    #[cfg(not(unix))]
+    pub const EXDEV: VfsErrno = 18;
+
+    #[cfg(unix)]
+    pub const ENOTDIR: VfsErrno = libc::ENOTDIR;
+    #[cfg(not(unix))]
+    pub const ENOTDIR: VfsErrno = 20;
+
+    #[cfg(unix)]
+    pub const EISDIR: VfsErrno = libc::EISDIR;
+    #[cfg(not(unix))]
+    pub const EISDIR: VfsErrno = 21;
+
+    #[cfg(unix)]
+    pub const EINVAL: VfsErrno = libc::EINVAL;
+    #[cfg(not(unix))]
+    pub const EINVAL: VfsErrno = 22;
+
+    #[cfg(unix)]
+    pub const ENOSYS: VfsErrno = libc::ENOSYS;
+    #[cfg(not(unix))]
+    pub const ENOSYS: VfsErrno = 38;
+
+    #[cfg(unix)]
+    pub const ENOTEMPTY: VfsErrno = libc::ENOTEMPTY;
+    #[cfg(not(unix))]
+    pub const ENOTEMPTY: VfsErrno = 39;
+
+    #[cfg(unix)]
+    pub const ELOOP: VfsErrno = libc::ELOOP;
+    #[cfg(not(unix))]
+    pub const ELOOP: VfsErrno = 40;
+
+    #[cfg(unix)]
+    pub const EOPNOTSUPP: VfsErrno = libc::EOPNOTSUPP;
+    #[cfg(not(unix))]
+    pub const EOPNOTSUPP: VfsErrno = 95;
+}
+
+/// Portable open-mode flags and reply flag constants for VFS handle state machines.
+pub mod open_flags {
+    #[cfg(unix)]
+    pub const O_RDONLY: i32 = libc::O_RDONLY;
+    #[cfg(not(unix))]
+    pub const O_RDONLY: i32 = 0;
+
+    #[cfg(unix)]
+    pub const O_WRONLY: i32 = libc::O_WRONLY;
+    #[cfg(not(unix))]
+    pub const O_WRONLY: i32 = 1;
+
+    #[cfg(unix)]
+    pub const O_RDWR: i32 = libc::O_RDWR;
+    #[cfg(not(unix))]
+    pub const O_RDWR: i32 = 2;
+
+    #[cfg(unix)]
+    pub const O_ACCMODE: i32 = libc::O_ACCMODE;
+    #[cfg(not(unix))]
+    pub const O_ACCMODE: i32 = 3;
+
+    #[cfg(unix)]
+    pub const O_CREAT: i32 = libc::O_CREAT;
+    #[cfg(not(unix))]
+    pub const O_CREAT: i32 = 0o100;
+
+    #[cfg(unix)]
+    pub const O_EXCL: i32 = libc::O_EXCL;
+    #[cfg(not(unix))]
+    pub const O_EXCL: i32 = 0o200;
+
+    #[cfg(unix)]
+    pub const O_TRUNC: i32 = libc::O_TRUNC;
+    #[cfg(not(unix))]
+    pub const O_TRUNC: i32 = 0o1000;
+
+    #[cfg(unix)]
+    pub const O_APPEND: i32 = libc::O_APPEND;
+    #[cfg(not(unix))]
+    pub const O_APPEND: i32 = 0o2000;
+
+    #[cfg(unix)]
+    pub const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
+    #[cfg(not(unix))]
+    pub const O_NOFOLLOW: i32 = 0;
+
+    /// Direct-I/O open reply bit (`FOPEN_DIRECT_IO = 1 << 0`).
+    pub const VFS_FOPEN_DIRECT_IO: u32 = 1;
+}
+
+/// OS-neutral VFS directory entry / inode kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VfsEntryKind {
+    RegularFile,
+    Directory,
+    Symlink,
+    BlockDevice,
+    CharDevice,
+    NamedPipe,
+    Socket,
+}
+
+/// OS-neutral VFS inode attributes projected to OS mount hosts (e.g. `fuser::FileAttr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfsAttr {
+    pub ino: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub atime: SystemTime,
+    pub mtime: SystemTime,
+    pub ctime: SystemTime,
+    pub crtime: SystemTime,
+    pub kind: VfsEntryKind,
+    pub perm: u16,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u32,
+    pub blksize: u32,
+    pub flags: u32,
+}
+
+/// Maps [`io::Error`] into a deterministic [`VfsErrno`].
+#[must_use]
+pub fn io_errno(err: &io::Error) -> VfsErrno {
+    if let Some(raw) = err.raw_os_error() {
+        return raw;
+    }
+    match err.kind() {
+        io::ErrorKind::InvalidInput => errno::EINVAL,
+        io::ErrorKind::AlreadyExists => errno::EEXIST,
+        io::ErrorKind::NotFound => errno::ENOENT,
+        io::ErrorKind::PermissionDenied => errno::EACCES,
+        io::ErrorKind::Unsupported => errno::EOPNOTSUPP,
+        _ => errno::EIO,
+    }
+}
+
+pub(crate) fn epoch_err_errno(err: &EpochError) -> VfsErrno {
+    match err {
+        EpochError::Io(io_err) => io_errno(io_err),
+        EpochError::InvalidArgument(_) => errno::EINVAL,
+        EpochError::NotFound(_) => errno::ENOENT,
+        _ => errno::EIO,
+    }
+}
+
+/// Maps `std::fs::FileType` to [`VfsEntryKind`].
+#[must_use]
+pub fn map_vfs_entry_kind(ft: fs::FileType) -> VfsEntryKind {
+    if ft.is_dir() {
+        return VfsEntryKind::Directory;
+    }
+    if ft.is_file() {
+        return VfsEntryKind::RegularFile;
+    }
+    if ft.is_symlink() {
+        return VfsEntryKind::Symlink;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_block_device() {
+            return VfsEntryKind::BlockDevice;
+        }
+        if ft.is_char_device() {
+            return VfsEntryKind::CharDevice;
+        }
+        if ft.is_fifo() {
+            return VfsEntryKind::NamedPipe;
+        }
+        if ft.is_socket() {
+            return VfsEntryKind::Socket;
+        }
+    }
+    VfsEntryKind::RegularFile
+}
+
+/// Converts [`fs::Metadata`] and logical `ino` into an OS-neutral [`VfsAttr`].
+#[must_use]
+pub fn metadata_to_vfs_attr(ino: u64, meta: &fs::Metadata) -> VfsAttr {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        VfsAttr {
+            ino,
+            size: meta.len(),
+            blocks: meta.blocks(),
+            atime: system_time_from_unix(meta.atime(), meta.atime_nsec()),
+            mtime: system_time_from_unix(meta.mtime(), meta.mtime_nsec()),
+            ctime: system_time_from_unix(meta.ctime(), meta.ctime_nsec()),
+            crtime: UNIX_EPOCH,
+            kind: map_vfs_entry_kind(meta.file_type()),
+            perm: (meta.mode() & 0o7777) as u16,
+            nlink: u32::try_from(meta.nlink()).unwrap_or(u32::MAX),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            rdev: u32::try_from(meta.rdev()).unwrap_or(u32::MAX),
+            blksize: u32::try_from(meta.blksize()).unwrap_or(u32::MAX),
+            flags: 0,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let size = meta.len();
+        let atime = meta.accessed().unwrap_or(UNIX_EPOCH);
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        let crtime = meta.created().unwrap_or(UNIX_EPOCH);
+        VfsAttr {
+            ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime,
+            mtime,
+            ctime: mtime,
+            crtime,
+            kind: map_vfs_entry_kind(meta.file_type()),
+            perm: metadata_mode(meta) as u16,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+}
+
+pub(crate) fn metadata_uid_gid(meta: &fs::Metadata) -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.uid(), meta.gid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+/// Default local filesystem [`BackingIo`] implementation against `lower_dir` (§4.4.1).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalBackingIo;
+
+impl BackingIo for LocalBackingIo {
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        let mut file = open_readonly_nofollow(path)?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    fn write_atomic(&self, path: &Path, data: &[u8], mode: u32) -> Result<()> {
+        let parent = path.parent().ok_or_else(|| {
+            EpochError::InvalidArgument(format!("path '{}' has no parent", path.display()))
+        })?;
+        let target_mode = mode & 0o7777;
+        let seq = BACKING_PROMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+        let mut guard = PromoteTmpGuard {
+            path: Some(tmp_path.clone()),
+        };
+
+        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        if metadata_mode(&tmp_file.metadata()?) != target_mode {
+            set_file_permissions_io(&tmp_file, target_mode)?;
+        }
+        tmp_file.write_all(data)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+
+        fs::rename(&tmp_path, path)?;
+        guard.path = None;
+        fsutil::fsync_dir(parent)?;
+        Ok(())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        fs::rename(from, to).map_err(EpochError::Io)
+    }
+
+    fn promote_staged(&self, staged: &Path, target: &Path) -> Result<()> {
+        let parent = target.parent().ok_or_else(|| {
+            EpochError::InvalidArgument(format!("target '{}' has no parent", target.display()))
+        })?;
+        let src = open_readonly_nofollow(staged)?;
+        let target_mode = metadata_mode(&src.metadata()?);
+        let seq = BACKING_PROMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+        let mut guard = PromoteTmpGuard {
+            path: Some(tmp_path.clone()),
+        };
+
+        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        if metadata_mode(&tmp_file.metadata()?) != target_mode {
+            set_file_permissions_io(&tmp_file, target_mode)?;
+        }
+
+        let mut buf = [0u8; STAGE_COPY_BUF];
+        let mut offset = 0u64;
+        loop {
+            match file_read_at(&src, &mut buf, offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tmp_file.write_all(&buf[..n])?;
+                    offset += n as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(EpochError::Io(err)),
+            }
+        }
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        drop(src);
+
+        fs::rename(&tmp_path, target)?;
+        guard.path = None;
+        fsutil::fsync_dir(parent)?;
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            #[cfg(unix)]
+            return Err(EpochError::Io(io::Error::from_raw_os_error(libc::EISDIR)));
+            #[cfg(not(unix))]
+            return Err(EpochError::Io(io::Error::other("is a directory")));
+        }
+        fs::remove_file(path).map_err(EpochError::Io)
+    }
+
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<()> {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let is_dir = if meta.file_type().is_symlink() {
+                    fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+                } else {
+                    meta.is_dir()
+                };
+                if !is_dir {
+                    return Err(EpochError::Io(io::Error::from_raw_os_error(errno::EEXIST)));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    self.mkdir_all(parent, mode)?;
+                }
+                match create_lower_dir_with_mode(path, mode & 0o7777) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+                            Ok(())
+                        } else {
+                            Err(EpochError::Io(e))
+                        }
+                    }
+                    Err(e) => Err(EpochError::Io(e)),
+                }
+            }
+            Err(err) => Err(EpochError::Io(err)),
+        }
+    }
+
+    fn symlink(&self, target: &Path, link: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).map_err(EpochError::Io)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).map_err(EpochError::Io)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(EpochError::Platform(
+                "symlinks are unsupported on this platform".to_string(),
+            ))
+        }
+    }
+
+    fn read_link(&self, path: &Path) -> Result<PathBuf> {
+        fs::read_link(path).map_err(EpochError::Io)
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        set_non_symlink_permissions(path, mode).map_err(EpochError::Io)
+    }
+
+    fn metadata(&self, path: &Path) -> Result<FileState> {
+        capture_state_from_path(path, None).map_err(EpochError::Io)
+    }
+}
+
+/// Opens `path` translating POSIX `flags` and optional `mode`/`extra` flags.
+pub fn open_with_raw_flags(
+    path: &Path,
+    flags: i32,
+    mode: Option<u32>,
+    extra: i32,
+) -> io::Result<File> {
+    let acc = flags & open_flags::O_ACCMODE;
+    let mut opts = OpenOptions::new();
+    opts.read(acc == open_flags::O_RDONLY || acc == open_flags::O_RDWR)
+        .write(acc == open_flags::O_WRONLY || acc == open_flags::O_RDWR);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let raw_extra = extra
+            | (flags
+                & (libc::O_APPEND
+                    | libc::O_TRUNC
+                    | libc::O_SYNC
+                    | libc::O_DSYNC
+                    | libc::O_NOATIME));
+        opts.custom_flags(libc::O_CLOEXEC | raw_extra);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        if (flags & open_flags::O_APPEND) != 0 {
+            opts.append(true);
+        }
+        if (flags & open_flags::O_TRUNC) != 0 {
+            opts.truncate(true);
+        }
+        if (extra & open_flags::O_CREAT) != 0 && (extra & open_flags::O_EXCL) != 0 {
+            opts.create_new(true);
+        } else if (extra & open_flags::O_CREAT) != 0 {
+            opts.create(true);
+        }
+    }
+
+    opts.open(path)
+}
+
+pub(crate) fn create_exclusive_with_mode(
+    abs: &Path,
+    create_flags: i32,
+    eff_mode: u32,
+    extra_flags: i32,
+) -> io::Result<(File, fs::Metadata)> {
+    let f = open_with_raw_flags(
+        abs,
+        create_flags,
+        Some(eff_mode),
+        open_flags::O_CREAT | open_flags::O_EXCL | extra_flags,
+    )?;
+    let mut meta = match f.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(f);
+            let _ = fs::remove_file(abs);
+            return Err(e);
+        }
+    };
+    if metadata_mode(&meta) != eff_mode {
+        if let Err(e) = set_file_permissions_io(&f, eff_mode) {
+            drop(f);
+            let _ = fs::remove_file(abs);
+            return Err(e);
+        }
+        meta = match f.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                drop(f);
+                let _ = fs::remove_file(abs);
+                return Err(e);
+            }
+        };
+    }
+    Ok((f, meta))
+}
+
+pub(crate) fn open_or_create_untracked(
+    abs: &Path,
+    flags: i32,
+    eff_mode: u32,
+) -> io::Result<(File, fs::Metadata, bool)> {
+    let create_flags = flags & !open_flags::O_TRUNC;
+    match create_exclusive_with_mode(abs, create_flags, eff_mode, 0) {
+        Ok((f, meta)) => Ok((f, meta, true)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && (flags & open_flags::O_EXCL) == 0 => {
+            let f = open_with_raw_flags(abs, flags, None, 0)?;
+            let meta = f.metadata()?;
+            Ok((f, meta, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn create_lower_dir_with_mode(abs: &Path, eff_mode: u32) -> io::Result<fs::Metadata> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(eff_mode);
+    }
+    builder.create(abs)?;
+    let mut meta = match fs::symlink_metadata(abs) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir(abs);
+            return Err(e);
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let actual = meta.mode() & 0o7777;
+        #[allow(clippy::unnecessary_cast)]
+        let desired = eff_mode | (actual & (libc::S_ISGID as u32));
+        if actual != desired {
+            if let Err(e) = fs::set_permissions(abs, fs::Permissions::from_mode(desired)) {
+                let _ = fs::remove_dir(abs);
+                return Err(e);
+            }
+            meta = match fs::symlink_metadata(abs) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = fs::remove_dir(abs);
+                    return Err(e);
+                }
+            };
+        }
+    }
+    Ok(meta)
+}
+
+pub(crate) fn remove_lower_entry(
+    abs: &Path,
+    is_dir: bool,
+    backing: Option<&dyn BackingIo>,
+) -> std::result::Result<(), VfsErrno> {
+    if is_dir {
+        fs::remove_dir(abs).map_err(|e| io_errno(&e))
+    } else if let Some(b) = backing {
+        b.remove_file(abs).map_err(|e| epoch_err_errno(&e))
+    } else {
+        fs::remove_file(abs).map_err(|e| io_errno(&e))
+    }
+}
+
+/// Updates permissions on a non-symlink path, rejecting symlinks with `EOPNOTSUPP`.
+pub fn set_non_symlink_permissions(abs: &Path, mode: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(abs)?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        #[cfg(not(unix))]
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(abs, fs::Permissions::from_mode(mode & 0o7777))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly((mode & 0o200) == 0);
+        fs::set_permissions(abs, perms)
+    }
+}
+
+pub(crate) fn check_chown_noop(
+    cur_uid: u32,
+    cur_gid: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> std::result::Result<(), VfsErrno> {
+    if uid.is_some_and(|u| u != cur_uid) || gid.is_some_and(|g| g != cur_gid) {
+        Err(errno::EPERM)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_fd_utimens(
+    file: &File,
+    atime: PendingFileTime,
+    mtime: PendingFileTime,
+) -> std::result::Result<(), VfsErrno> {
+    apply_file_times(file, atime, mtime).map_err(|e| io_errno(&e))
+}
+
+pub(crate) fn apply_path_utimens(
+    abs: &Path,
+    atime: PendingFileTime,
+    mtime: PendingFileTime,
+) -> std::result::Result<(), VfsErrno> {
+    if atime.is_omit() && mtime.is_omit() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(abs.as_os_str().as_bytes()).map_err(|_| errno::EINVAL)?;
+        let times = [atime.to_libc_timespec(), mtime.to_libc_timespec()];
+        // SAFETY: `c_path` is a valid NUL-terminated C string and `times` has 2 initialized elements.
+        let rc = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(errno::EIO));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(abs).map_err(|e| io_errno(&e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .open(abs)
+            .map_err(|e| io_errno(&e))?;
+        apply_file_times(&file, atime, mtime).map_err(|e| io_errno(&e))
+    }
+}
+
+pub(crate) fn apply_handle_setattr(
+    file: &File,
+    mode: Option<u32>,
+    size: Option<u64>,
+    atime: PendingFileTime,
+    mtime: PendingFileTime,
+) -> std::result::Result<(), VfsErrno> {
+    if let Some(m) = mode {
+        set_file_permissions_io(file, m).map_err(|e| io_errno(&e))?;
+    }
+    if let Some(new_size) = size {
+        file.set_len(new_size).map_err(|e| io_errno(&e))?;
+    }
+    apply_fd_utimens(file, atime, mtime)
+}
+
+pub(crate) fn apply_path_setattr(
+    abs: &Path,
+    mode: Option<u32>,
+    size: Option<u64>,
+    atime: PendingFileTime,
+    mtime: PendingFileTime,
+    backing: Option<&dyn BackingIo>,
+) -> std::result::Result<(), VfsErrno> {
+    if let Some(m) = mode {
+        if let Some(b) = backing {
+            b.set_mode(abs, m).map_err(|e| epoch_err_errno(&e))?;
+        } else {
+            set_non_symlink_permissions(abs, m).map_err(|e| io_errno(&e))?;
+        }
+    }
+    if let Some(new_size) = size {
+        OpenOptions::new()
+            .write(true)
+            .open(abs)
+            .and_then(|f| f.set_len(new_size))
+            .map_err(|e| io_errno(&e))?;
+    }
+    apply_path_utimens(abs, atime, mtime)
+}
+
+pub(crate) fn read_up_to_at(
+    file: &File,
+    offset: u64,
+    size: u32,
+) -> std::result::Result<Vec<u8>, VfsErrno> {
+    let mut buf = vec![0u8; size as usize];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file_read_at(file, &mut buf[total..], offset + total as u64) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_errno(&e)),
+        }
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
+pub(crate) fn write_all_at(
+    file: &File,
+    offset: u64,
+    data: &[u8],
+) -> std::result::Result<u32, VfsErrno> {
+    let mut written = 0usize;
+    while written < data.len() {
+        match file_write_at(file, &data[written..], offset + written as u64) {
+            Ok(0) => return Err(errno::EIO),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_errno(&e)),
+        }
+    }
+    Ok(written as u32)
+}
+
+pub(crate) fn validate_rename_flags(
+    flags: u32,
+    old_tracked: bool,
+    new_tracked: bool,
+) -> std::result::Result<bool, VfsErrno> {
+    if flags == 0 {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let valid_mask = libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE | libc::RENAME_WHITEOUT;
+        if (flags & !valid_mask) != 0 {
+            return Err(errno::EINVAL);
+        }
+        let exchange = (flags & libc::RENAME_EXCHANGE) != 0;
+        if exchange && old_tracked != new_tracked {
+            return Err(errno::EXDEV);
+        }
+        Ok(exchange)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (old_tracked, new_tracked);
+        Err(errno::EINVAL)
+    }
+}
+
+pub(crate) fn execute_lower_rename(
+    old_abs: &Path,
+    new_abs: &Path,
+    flags: u32,
+    backing: Option<&dyn BackingIo>,
+) -> std::result::Result<bool, VfsErrno> {
+    if flags == 0 {
+        if let Some(b) = backing {
+            b.rename(old_abs, new_abs)
+                .map_err(|e| epoch_err_errno(&e))?;
+        } else {
+            fs::rename(old_abs, new_abs).map_err(|e| io_errno(&e))?;
+        }
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let valid_mask = libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE | libc::RENAME_WHITEOUT;
+        if (flags & !valid_mask) != 0 {
+            return Err(errno::EINVAL);
+        }
+        let old_c = CString::new(old_abs.as_os_str().as_bytes()).map_err(|_| errno::EINVAL)?;
+        let new_c = CString::new(new_abs.as_os_str().as_bytes()).map_err(|_| errno::EINVAL)?;
+        // SAFETY: `old_c` and `new_c` are valid NUL-terminated C strings.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                old_c.as_ptr(),
+                libc::AT_FDCWD,
+                new_c.as_ptr(),
+                flags,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(errno::EIO));
+        }
+        Ok((flags & libc::RENAME_EXCHANGE) != 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(errno::EINVAL)
+    }
+}
+
+/// Captures tracked [`FileState`] from `abs`, falling back to `engine.lookup_tree_hash` on `EACCES`.
+pub fn capture_tracked_state(
+    abs: &Path,
+    rel_path: &RelPath,
+    cas: &CasStore,
+    engine: &EngineState,
+    branch_id: &BranchId,
+) -> io::Result<FileState> {
+    capture_state_inner(abs, Some(cas), Some((engine, branch_id, rel_path)))
+}
+
+/// Captures [`FileState`] from `abs` with optional CAS content hashing.
+pub fn capture_state_from_path(abs: &Path, cas: Option<&CasStore>) -> io::Result<FileState> {
+    capture_state_inner(abs, cas, None)
+}
+
+fn capture_state_inner(
+    abs: &Path,
+    cas: Option<&CasStore>,
+    tree_lookup: Option<(&EngineState, &BranchId, &RelPath)>,
+) -> io::Result<FileState> {
+    let meta = match fs::symlink_metadata(abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileState::default()),
+        Err(e) => return Err(e),
+    };
+    let mode = metadata_mode(&meta);
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(abs)?;
+        let bytes = target.as_os_str().as_encoded_bytes();
+        Ok(FileState {
+            exists: true,
+            kind: Some(FileKind::Symlink),
+            size: bytes.len() as u64,
+            mode,
+            content_hash: Some(ContentHash::of(bytes)),
+        })
+    } else if ft.is_dir() {
+        Ok(FileState {
+            exists: true,
+            kind: Some(FileKind::Dir),
+            size: 0,
+            mode,
+            content_hash: None,
+        })
+    } else if ft.is_file() {
+        let (size, content_hash) = if let Some(cas) = cas {
+            if meta.len() == 0 {
+                let outcome = cas.put_bytes(b"").map_err(epoch_error_to_io)?;
+                (outcome.size, Some(outcome.hash))
+            } else {
+                match cas.put_file(abs) {
+                    Ok(outcome) => (outcome.size, Some(outcome.hash)),
+                    Err(EpochError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        let hash = tree_lookup.and_then(|(engine, branch_id, rel_path)| {
+                            engine.lookup_tree_hash(branch_id, rel_path, meta.len())
+                        });
+                        (meta.len(), hash)
+                    }
+                    Err(err) => return Err(epoch_error_to_io(err)),
+                }
+            }
+        } else {
+            (meta.len(), None)
+        };
+        Ok(FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size,
+            mode,
+            content_hash,
+        })
+    } else {
+        Ok(FileState {
+            exists: true,
+            kind: None,
+            size: meta.len(),
+            mode,
+            content_hash: None,
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_fsync_helper_linked() {
+    let _ = fsync_parent_dir_io;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_errno_maps_expected_kinds() {
+        assert_eq!(
+            io_errno(&io::Error::from_raw_os_error(errno::ENOTEMPTY)),
+            errno::ENOTEMPTY
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::InvalidInput, "bad")),
+            errno::EINVAL
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::AlreadyExists, "dup")),
+            errno::EEXIST
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::NotFound, "miss")),
+            errno::ENOENT
+        );
+        assert_eq!(
+            io_errno(&io::Error::new(io::ErrorKind::PermissionDenied, "perm")),
+            errno::EACCES
+        );
+        assert_eq!(io_errno(&io::Error::other("other")), errno::EIO);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_non_symlink_permissions_rejects_symlinks_with_eopnotsupp() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("external.txt");
+        fs::write(&target, b"keep").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = set_non_symlink_permissions(&link, 0o777).expect_err("symlink chmod must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn local_backing_io_exercises_all_trait_methods() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backing = LocalBackingIo;
+
+        // 1. mkdir_all + metadata on directory and missing path
+        let missing = dir.path().join("nope.txt");
+        assert!(!backing.metadata(&missing).unwrap().exists);
+
+        let nested_dir = dir.path().join("a/b/c");
+        backing.mkdir_all(&nested_dir, 0o750).unwrap();
+        let dir_state = backing.metadata(&nested_dir).unwrap();
+        assert!(dir_state.exists);
+        assert_eq!(dir_state.kind, Some(FileKind::Dir));
+        #[cfg(unix)]
+        assert_eq!(dir_state.mode, 0o750);
+
+        // 2. write_atomic + read_file + set_mode + metadata
+        let file_a = nested_dir.join("hello.txt");
+        backing.write_atomic(&file_a, b"atomic-v1", 0o640).unwrap();
+        assert_eq!(backing.read_file(&file_a).unwrap(), b"atomic-v1");
+        backing.set_mode(&file_a, 0o600).unwrap();
+        let state_a = backing.metadata(&file_a).unwrap();
+        assert!(state_a.exists);
+        assert_eq!(state_a.kind, Some(FileKind::File));
+        assert_eq!(state_a.size, 9);
+        #[cfg(unix)]
+        assert_eq!(state_a.mode, 0o600);
+
+        // 3. promote_staged preserves distinct inodes + rename
+        let staged = dir.path().join("tmp.stage");
+        backing
+            .write_atomic(&staged, b"promoted-v2", 0o644)
+            .unwrap();
+        backing.promote_staged(&staged, &file_a).unwrap();
+        assert_eq!(backing.read_file(&file_a).unwrap(), b"promoted-v2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                fs::metadata(&staged).unwrap().ino(),
+                fs::metadata(&file_a).unwrap().ino()
+            );
+        }
+        let file_b = nested_dir.join("renamed.txt");
+        backing.rename(&file_a, &file_b).unwrap();
+        assert!(!file_a.exists());
+        assert_eq!(backing.read_file(&file_b).unwrap(), b"promoted-v2");
+
+        // 4. symlink + read_link + metadata + symlink chmod rejection + remove_file
+        #[cfg(unix)]
+        {
+            let link = nested_dir.join("rel.lnk");
+            backing.symlink(Path::new("renamed.txt"), &link).unwrap();
+            assert_eq!(
+                backing.read_link(&link).unwrap(),
+                PathBuf::from("renamed.txt")
+            );
+            let link_state = backing.metadata(&link).unwrap();
+            assert_eq!(link_state.kind, Some(FileKind::Symlink));
+            assert!(backing.set_mode(&link, 0o777).is_err());
+            backing.remove_file(&link).unwrap();
+            assert!(!link.exists());
+        }
+
+        // remove_file rejects directories and removes regular files cleanly
+        assert!(backing.remove_file(&nested_dir).is_err());
+        backing.remove_file(&file_b).unwrap();
+        assert!(!backing.metadata(&file_b).unwrap().exists);
+    }
+}
