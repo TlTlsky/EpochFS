@@ -13,12 +13,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{ActorId, EpochError, Result, SessionId, TrustLevel};
-use epochfs_core::platform::AttributionProbe;
+use epochfs_core::platform::{AttributionProbe, VfsSessionHost, ViewMountSpec};
 use epochfs_core::runtime::validate_ws_id;
 pub use epochfs_core::runtime::{
     ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo, unescape_mountinfo_path,
@@ -98,6 +99,123 @@ pub fn query_daemon_views(state_dir: &Path) -> Option<Vec<ActiveViewInfo>> {
     match send_daemon_request(state_dir, &DaemonRequest::ListViews).ok()? {
         DaemonResponse::Views { views } => Some(views),
         _ => None,
+    }
+}
+
+fn reject_control_chars(label: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        return Err(EpochError::InvalidArgument(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    if value.trim().is_empty() {
+        return Err(EpochError::InvalidArgument(format!(
+            "{label} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+/// Linux [`VfsSessionHost`] adapter managing per-session workspace mount views over
+/// `<state_dir>/daemon.sock` with direct `fusermount3 -u` fallback (§4.4.1, §5.1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxVfsHost {
+    state_dir: PathBuf,
+}
+
+impl LinuxVfsHost {
+    /// Creates a [`LinuxVfsHost`] bound to `state_dir`.
+    #[must_use]
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+        }
+    }
+
+    /// Returns the workspace `state_dir` managed by this host.
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+}
+
+impl VfsSessionHost for LinuxVfsHost {
+    fn mount(&self, spec: &ViewMountSpec) -> Result<()> {
+        reject_control_chars("view_id", &spec.view_id)?;
+        reject_control_chars("actor_id", spec.default_actor.as_str())?;
+        reject_control_chars("session_id", spec.default_session.as_str())?;
+        if spec.mount_point.as_os_str().is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "mount_point must not be empty".to_string(),
+            ));
+        }
+        let mountpoint = if spec.mount_point.is_relative() {
+            std::env::current_dir()
+                .map_err(|e| EpochError::InvalidArgument(format!("cannot read current dir: {e}")))?
+                .join(&spec.mount_point)
+        } else {
+            spec.mount_point.clone()
+        };
+        let req = DaemonRequest::CreateView {
+            view_id: Some(spec.view_id.clone()),
+            mountpoint,
+            actor_id: spec.default_actor.clone(),
+            session_id: spec.default_session.clone(),
+        };
+        match send_daemon_request(&self.state_dir, &req)? {
+            DaemonResponse::ViewCreated { .. } => Ok(()),
+            DaemonResponse::Error { message } => Err(EpochError::InvalidArgument(message)),
+            other => Err(EpochError::Platform(format!(
+                "unexpected daemon response to CreateView: {other:?}"
+            ))),
+        }
+    }
+
+    fn unmount(&self, mount_point: &Path) -> Result<()> {
+        if mount_point.as_os_str().is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "mount_point must not be empty".to_string(),
+            ));
+        }
+        if fs::symlink_metadata(daemon_socket_path(&self.state_dir)).is_ok() {
+            let abs = if mount_point.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(mount_point))
+                    .unwrap_or_else(|_| mount_point.to_path_buf())
+            } else {
+                mount_point.to_path_buf()
+            };
+            let target = match fs::canonicalize(&abs) {
+                Ok(canon) => canon.to_string_lossy().into_owned(),
+                Err(_) => abs.to_string_lossy().into_owned(),
+            };
+            match send_daemon_request(&self.state_dir, &DaemonRequest::RemoveView { target }) {
+                Ok(DaemonResponse::ViewRemoved { .. }) => return Ok(()),
+                Ok(DaemonResponse::Error { message }) => {
+                    if message.contains("cannot remove primary view")
+                        || message.ends_with("not found")
+                    {
+                        return unmount(mount_point);
+                    }
+                    return Err(EpochError::Platform(message));
+                }
+                Ok(other) => {
+                    return Err(EpochError::Platform(format!(
+                        "unexpected daemon response to RemoveView: {other:?}"
+                    )));
+                }
+                Err(EpochError::Io(ref io_err))
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return unmount(mount_point);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unmount(mount_point)
     }
 }
 
@@ -283,16 +401,8 @@ pub fn build_multiview_probe(
     let primary_is_isolated = primary_isolated.is_some();
     let (primary_kind, default_actor, default_session) = match primary_isolated {
         Some((actor, session)) => {
-            if actor.as_str().trim().is_empty() {
-                return Err(EpochError::InvalidArgument(
-                    "primary isolated actor_id must not be empty".to_string(),
-                ));
-            }
-            if session.as_str().trim().is_empty() {
-                return Err(EpochError::InvalidArgument(
-                    "primary isolated session_id must not be empty".to_string(),
-                ));
-            }
+            reject_control_chars("primary isolated actor_id", actor.as_str())?;
+            reject_control_chars("primary isolated session_id", session.as_str())?;
             (ViewKind::IsolatedSession, actor, session)
         }
         None => (
@@ -315,6 +425,12 @@ pub fn build_multiview_probe(
     let probe_unreg = Arc::clone(&probe);
     let callbacks = MultiViewCallbacks {
         on_register_view: Box::new(move |info| {
+            if reject_control_chars("view_id", &info.view_id).is_err()
+                || reject_control_chars("actor_id", info.actor_id.as_str()).is_err()
+                || reject_control_chars("session_id", info.session_id.as_str()).is_err()
+            {
+                return;
+            }
             let kind = if info.is_primary {
                 if primary_is_isolated
                     || probe_reg
@@ -476,21 +592,28 @@ impl DaemonControlState {
         actor_id: ActorId,
         session_id: SessionId,
     ) -> DaemonResponse {
-        if actor_id.as_str().trim().is_empty() {
+        if let Err(err) = reject_control_chars("actor_id", actor_id.as_str()) {
             return DaemonResponse::Error {
-                message: "actor_id must not be empty".to_string(),
+                message: err.to_string(),
             };
         }
-        if session_id.as_str().trim().is_empty() {
+        if let Err(err) = reject_control_chars("session_id", session_id.as_str()) {
             return DaemonResponse::Error {
-                message: "session_id must not be empty".to_string(),
+                message: err.to_string(),
+            };
+        }
+        if let Some(ref raw_view_id) = view_id
+            && let Err(err) = reject_control_chars("view_id", raw_view_id)
+        {
+            return DaemonResponse::Error {
+                message: err.to_string(),
             };
         }
 
         let resolved_view_id = view_id.unwrap_or_else(|| session_id.as_str().to_string());
-        if resolved_view_id.trim().is_empty() || resolved_view_id.contains('\0') {
+        if let Err(err) = reject_control_chars("view_id", &resolved_view_id) {
             return DaemonResponse::Error {
-                message: format!("invalid view_id '{resolved_view_id}'"),
+                message: err.to_string(),
             };
         }
         if resolved_view_id == "primary" {
@@ -804,32 +927,41 @@ impl DaemonControlState {
         for entry in remaining.into_iter().rev() {
             let view_id = entry.info.view_id;
             let mountpoint = entry.info.mountpoint;
-            let mut session_opt = entry.session;
 
-            let sec_alive = session_opt
-                .as_ref()
-                .is_some_and(|sec| !sec.join_handle.is_finished());
-            if sec_alive
-                && self.is_mountpoint_currently_mounted(&mountpoint)
-                && run_fusermount("-u", &mountpoint).is_err()
-            {
-                let _ = run_fusermount("-uz", &mountpoint);
-                if let Some(ref mut sec) = session_opt {
-                    let _ = sec.unmounter.unmount();
-                }
-            }
-
-            match session_opt {
-                Some(sec) => {
-                    for _ in 0..40 {
-                        if sec.join_handle.is_finished() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+            match entry.session {
+                Some(mut sec) => {
                     if sec.join_handle.is_finished() {
                         let _ = sec.join_handle.join();
                         (self.callbacks.on_unregister_view)(&view_id);
+                    } else if self.is_mountpoint_currently_mounted(&mountpoint) {
+                        if run_fusermount("-u", &mountpoint).is_ok() {
+                            let _ = sec.join_handle.join();
+                            (self.callbacks.on_unregister_view)(&view_id);
+                        } else {
+                            let _ = run_fusermount("-uz", &mountpoint);
+                            let _ = sec.unmounter.unmount();
+                            for _ in 0..500 {
+                                if sec.join_handle.is_finished() {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            if sec.join_handle.is_finished() {
+                                let _ = sec.join_handle.join();
+                                (self.callbacks.on_unregister_view)(&view_id);
+                            }
+                        }
+                    } else {
+                        for _ in 0..500 {
+                            if sec.join_handle.is_finished() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        if sec.join_handle.is_finished() {
+                            let _ = sec.join_handle.join();
+                            (self.callbacks.on_unregister_view)(&view_id);
+                        }
                     }
                 }
                 None => {
@@ -837,7 +969,42 @@ impl DaemonControlState {
                 }
             }
         }
+
+        let _ = self.shared.engine().flush_all();
     }
+}
+
+fn spawn_unmount_signal_waiter(
+    sigset: SigSet,
+    stop: Arc<AtomicBool>,
+    mnt: PathBuf,
+) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("epochfs-sigwait".to_string())
+        .spawn(move || {
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 100_000_000,
+            };
+            while !stop.load(Ordering::Acquire) {
+                // SAFETY: `sigset` is an initialized `libc::sigset_t`, `info` may be null per
+                // `sigtimedwait(2)`, and `timeout` is a valid 100ms `timespec`.
+                let sig =
+                    unsafe { libc::sigtimedwait(sigset.as_ref(), std::ptr::null_mut(), &timeout) };
+                if sig == libc::SIGINT || sig == libc::SIGTERM {
+                    let _ = unmount(&mnt);
+                    break;
+                }
+                if sig < 0 {
+                    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if errno == libc::EAGAIN || errno == libc::EINTR {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn unmount signal waiter thread")
 }
 
 /// Mounts the primary write-intercepted view at `mnt` and serves multi-view lifecycle requests
@@ -953,16 +1120,14 @@ pub fn run_mount_multiview(
         }
     };
 
-    let mut unmounter = session.unmount_callable();
-    std::thread::spawn(move || {
-        if sigset.wait().is_ok() {
-            let _ = unmounter.unmount();
-        }
-    });
+    let sig_stop = Arc::new(AtomicBool::new(false));
+    let sig_handle = spawn_unmount_signal_waiter(sigset, Arc::clone(&sig_stop), canon_mnt.clone());
 
     if let Some(rf) = ready_file
         && let Err(err) = write_ready_file(rf, &canon_mnt)
     {
+        sig_stop.store(true, Ordering::Release);
+        let _ = sig_handle.join();
         daemon_stop.store(true, Ordering::Release);
         let _ = connect_unix_socket(&state_dir, DAEMON_SOCK_NAME);
         let _ = listener_handle.join();
@@ -976,6 +1141,9 @@ pub fn run_mount_multiview(
     }
 
     let run_res = session.run();
+
+    sig_stop.store(true, Ordering::Release);
+    let _ = sig_handle.join();
 
     // 1. Stop daemon.sock listener and delete <state_dir>/daemon.sock.
     daemon_stop.store(true, Ordering::Release);
@@ -1212,22 +1380,23 @@ where
         }
     };
 
-    let mut unmounter = session.unmount_callable();
-    std::thread::spawn(move || {
-        if sigset.wait().is_ok() {
-            let _ = unmounter.unmount();
-        }
-    });
+    let sig_mnt = fs::canonicalize(mnt).unwrap_or_else(|_| mnt.to_path_buf());
+    let sig_stop = Arc::new(AtomicBool::new(false));
+    let sig_handle = spawn_unmount_signal_waiter(sigset, Arc::clone(&sig_stop), sig_mnt);
 
     if let Some(rf) = ready_file
         && let Err(err) = write_ready_file(rf, mnt)
     {
+        sig_stop.store(true, Ordering::Release);
+        let _ = sig_handle.join();
         session.unmount();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
         return Err(err);
     }
 
     let run_res = session.run();
+    sig_stop.store(true, Ordering::Release);
+    let _ = sig_handle.join();
     if let Some(rf) = ready_file {
         let _ = fs::remove_file(rf);
     }
@@ -2031,5 +2200,420 @@ mod tests {
 
         unmount(&shared_sec_mnt).unwrap();
         daemon_b.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn reject_control_chars_enforced_in_build_multiview_probe_and_create_view() {
+        use crate::fuse_fs::DefaultProcProbe;
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::model::BranchId;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let lower = dir.path().join("lower");
+        let primary_mnt = dir.path().join("mnt_primary");
+        let rt_dir = dir.path().join("runtime");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&primary_mnt).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let ctrl_samples = [
+            "\n", "\r", "\t", "\0", "bad\nid", "bad\rid", "bad\tid", "bad\0id",
+        ];
+
+        // 1. Direct helper checks (empty, whitespace-only, and control chars).
+        assert!(matches!(
+            reject_control_chars("actor_id", ""),
+            Err(EpochError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            reject_control_chars("actor_id", "   "),
+            Err(EpochError::InvalidArgument(_))
+        ));
+        for bad in ctrl_samples {
+            assert!(
+                matches!(
+                    reject_control_chars("id", bad),
+                    Err(EpochError::InvalidArgument(_))
+                ),
+                "reject_control_chars must reject {bad:?}"
+            );
+        }
+
+        // 2. `build_multiview_probe` rejects control chars in `actor_id`, `session_id`, and `view_id`.
+        for bad in ctrl_samples {
+            let err_actor = build_multiview_probe(
+                &primary_mnt,
+                Some(rt_dir.clone()),
+                Some((ActorId::new(bad), SessionId::new("valid-session"))),
+            )
+            .expect_err("build_multiview_probe must reject control char in actor_id");
+            assert!(matches!(err_actor, EpochError::InvalidArgument(_)));
+
+            let err_sess = build_multiview_probe(
+                &primary_mnt,
+                Some(rt_dir.clone()),
+                Some((ActorId::new("agent:antigravity"), SessionId::new(bad))),
+            )
+            .expect_err("build_multiview_probe must reject control char in session_id");
+            assert!(matches!(err_sess, EpochError::InvalidArgument(_)));
+        }
+
+        let (probe, callbacks) =
+            build_multiview_probe(&primary_mnt, Some(rt_dir.clone()), None).unwrap();
+        for (idx, bad) in ctrl_samples.into_iter().enumerate() {
+            (callbacks.on_register_view)(&ActiveViewInfo {
+                view_id: bad.to_string(),
+                mountpoint: dir.path().join(format!("bad_v_{idx}")),
+                is_primary: false,
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("valid-session"),
+                trust_level: TrustLevel::L3,
+            });
+            assert!(
+                probe.get_view(bad).is_none(),
+                "on_register_view must ignore view_id containing control chars: {bad:?}"
+            );
+
+            let v_actor = format!("bad-actor-{idx}");
+            (callbacks.on_register_view)(&ActiveViewInfo {
+                view_id: v_actor.clone(),
+                mountpoint: dir.path().join(format!("bad_a_{idx}")),
+                is_primary: false,
+                actor_id: ActorId::new(bad),
+                session_id: SessionId::new("valid-session"),
+                trust_level: TrustLevel::L3,
+            });
+            assert!(probe.get_view(&v_actor).is_none());
+
+            let v_sess = format!("bad-sess-{idx}");
+            (callbacks.on_register_view)(&ActiveViewInfo {
+                view_id: v_sess.clone(),
+                mountpoint: dir.path().join(format!("bad_s_{idx}")),
+                is_primary: false,
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new(bad),
+                trust_level: TrustLevel::L3,
+            });
+            assert!(probe.get_view(&v_sess).is_none());
+        }
+
+        // 3. `DaemonRequest::CreateView` rejects `\n`, `\r`, `\t`, and `\0` in `actor_id`, `session_id`, and `view_id`.
+        let canon_lower = fs::canonicalize(&lower).unwrap();
+        let canon_state = fs::canonicalize(&state_dir).unwrap();
+        let (journal, _) = Journal::open(&canon_state).unwrap();
+        let cas = CasStore::open(&canon_state, CasConfig::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            canon_lower.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: canon_state.clone(),
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_millis(50),
+            },
+            Arc::new(DefaultProcProbe),
+        )
+        .unwrap();
+
+        let control = DaemonControlState {
+            ws_id: "ws-ctrl".to_string(),
+            canon_lower,
+            state_dir: canon_state,
+            branch: "main".to_string(),
+            shared: Arc::clone(&shared),
+            callbacks: MultiViewCallbacks::default(),
+            views: Mutex::new(Vec::new()),
+        };
+
+        for (idx, bad) in ctrl_samples.into_iter().enumerate() {
+            let mnt_target = dir.path().join(format!("mnt_ctrl_{idx}"));
+
+            let resp_actor = control.handle_request(DaemonRequest::CreateView {
+                view_id: Some("valid-view".to_string()),
+                mountpoint: mnt_target.clone(),
+                actor_id: ActorId::new(bad),
+                session_id: SessionId::new("valid-session"),
+            });
+            assert!(
+                matches!(resp_actor, DaemonResponse::Error { .. }),
+                "CreateView must reject actor_id {bad:?}, got {resp_actor:?}"
+            );
+
+            let resp_sess = control.handle_request(DaemonRequest::CreateView {
+                view_id: Some("valid-view".to_string()),
+                mountpoint: mnt_target.clone(),
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new(bad),
+            });
+            assert!(
+                matches!(resp_sess, DaemonResponse::Error { .. }),
+                "CreateView must reject session_id {bad:?}, got {resp_sess:?}"
+            );
+
+            let resp_view = control.handle_request(DaemonRequest::CreateView {
+                view_id: Some(bad.to_string()),
+                mountpoint: mnt_target.clone(),
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("valid-session"),
+            });
+            assert!(
+                matches!(resp_view, DaemonResponse::Error { .. }),
+                "CreateView must reject view_id {bad:?}, got {resp_view:?}"
+            );
+            assert!(
+                !mnt_target.exists(),
+                "rejected CreateView must not create mountpoint directory"
+            );
+        }
+
+        shared.shutdown();
+    }
+
+    #[test]
+    fn spawn_unmount_signal_waiter_stops_and_joins_cleanly_without_signal() {
+        use std::time::Instant;
+
+        let mut sigset = SigSet::empty();
+        sigset.add(Signal::SIGINT);
+        sigset.add(Signal::SIGTERM);
+        let mut old_mask = SigSet::empty();
+        pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&sigset), Some(&mut old_mask)).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle =
+            spawn_unmount_signal_waiter(sigset, Arc::clone(&stop), PathBuf::from("/nonexistent"));
+
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !handle.is_finished(),
+            "waiter should keep polling on EAGAIN timeout while stop is false"
+        );
+
+        let join_start = Instant::now();
+        stop.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("signal waiter thread must join cleanly");
+        assert!(
+            join_start.elapsed() < Duration::from_secs(1),
+            "signal waiter must exit promptly after stop=true"
+        );
+
+        pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None).unwrap();
+    }
+
+    #[test]
+    fn linux_vfs_host_lifecycle_and_busy_secondary_teardown_flush() {
+        use std::time::Instant;
+
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::coalesce::PathRouter;
+        use epochfs_core::model::BranchId;
+        use epochfs_core::version::HistoryFilter;
+        use epochfs_core::wal_meta::MetaDb;
+
+        let fuse_ok = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok()
+            && Command::new("fusermount3")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !fuse_ok {
+            eprintln!("skipping LinuxVfsHost live daemon test: FUSE unavailable");
+            return;
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let lower = root.path().join("lower");
+        let primary_mnt = root.path().join("mnt_primary");
+        let state_dir = root.path().join("state");
+        let rt_dir = root.path().join("runtime");
+        let ready_file = root.path().join("ready");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&primary_mnt).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+            .unwrap();
+
+        let (base_probe, base_cb) =
+            build_multiview_probe(&primary_mnt, Some(rt_dir), None).unwrap();
+        let unregistered_views: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let unreg_log = Arc::clone(&unregistered_views);
+        let orig_unreg = base_cb.on_unregister_view;
+        let callbacks = MultiViewCallbacks {
+            on_register_view: base_cb.on_register_view,
+            on_unregister_view: Box::new(move |vid| {
+                unreg_log.lock().unwrap().push(vid.to_string());
+                orig_unreg(vid);
+            }),
+        };
+
+        let lower_bg = lower.clone();
+        let mnt_bg = primary_mnt.clone();
+        let state_bg = state_dir.clone();
+        let ready_bg = ready_file.clone();
+        let probe_bg: Arc<dyn AttributionProbe> = base_probe;
+        let daemon_thread = thread::spawn(move || {
+            run_mount_multiview(
+                &lower_bg,
+                &mnt_bg,
+                "ws-vfshost",
+                Some(&ready_bg),
+                journal,
+                cas,
+                InterceptConfig {
+                    state_dir: state_bg,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: Duration::from_secs(10),
+                },
+                probe_bg,
+                callbacks,
+            )
+        });
+
+        let start = Instant::now();
+        while !ready_file.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let host = LinuxVfsHost::new(&state_dir);
+        assert_eq!(host.state_dir(), state_dir.as_path());
+
+        // Control chars and reserved "primary" view_id are rejected as InvalidArgument.
+        for bad_spec in [
+            ViewMountSpec {
+                view_id: "bad\nview".into(),
+                lower_dir: lower.clone(),
+                mount_point: root.path().join("bad1"),
+                default_actor: ActorId::new("agent:antigravity"),
+                default_session: SessionId::new("s1"),
+            },
+            ViewMountSpec {
+                view_id: "primary".into(),
+                lower_dir: lower.clone(),
+                mount_point: root.path().join("bad2"),
+                default_actor: ActorId::new("agent:antigravity"),
+                default_session: SessionId::new("s2"),
+            },
+        ] {
+            let err = host.mount(&bad_spec).unwrap_err();
+            assert!(
+                matches!(err, EpochError::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+        }
+
+        // Mount secondary view 1 via VfsSessionHost::mount, query via query_daemon_views, write, and unmount via VfsSessionHost::unmount.
+        let sec1_mnt = root.path().join("vfs_sec_1");
+        host.mount(&ViewMountSpec {
+            view_id: "vfs-sec-1".into(),
+            lower_dir: lower.clone(),
+            mount_point: sec1_mnt.clone(),
+            default_actor: ActorId::new("agent:antigravity"),
+            default_session: SessionId::new("sess-vfs-1"),
+        })
+        .unwrap();
+
+        let active = query_daemon_views(&state_dir).expect("daemon reachable");
+        assert_eq!(active.len(), 2);
+        let v1 = active.iter().find(|v| v.view_id == "vfs-sec-1").unwrap();
+        assert!(!v1.is_primary);
+        assert_eq!(v1.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(v1.session_id.as_str(), "sess-vfs-1");
+        assert_eq!(v1.trust_level, TrustLevel::L3);
+
+        fs::write(sec1_mnt.join("from_vfs_host.txt"), b"via-vfs-host").unwrap();
+        assert_eq!(
+            fs::read(primary_mnt.join("from_vfs_host.txt")).unwrap(),
+            b"via-vfs-host"
+        );
+
+        // Busy secondary view rejects VfsSessionHost::unmount without detaching from daemon.
+        {
+            let _held = fs::File::open(sec1_mnt.join("from_vfs_host.txt")).unwrap();
+            assert!(host.unmount(&sec1_mnt).is_err());
+            assert_eq!(query_daemon_views(&state_dir).unwrap().len(), 2);
+        }
+
+        // Once idle, VfsSessionHost::unmount removes the secondary view cleanly via daemon.sock.
+        host.unmount(&sec1_mnt).unwrap();
+        let after_remove = query_daemon_views(&state_dir).unwrap();
+        assert_eq!(after_remove.len(), 1);
+        assert_eq!(after_remove[0].view_id, "primary");
+        assert!(!is_mountpoint_mounted(&sec1_mnt));
+
+        // Mount secondary view 2 and hold a staged writable FD open for 300ms (>200ms) across
+        // primary unmount via `host.unmount(&primary_mnt)` (which exercises RemoveView -> primary fallback -> unmount)
+        // AND exercises `teardown_all_secondary_views` busy fallback (5s poll) + `engine().flush_all()`!
+        let sec2_mnt = root.path().join("vfs_sec_2");
+        host.mount(&ViewMountSpec {
+            view_id: "vfs-sec-2".into(),
+            lower_dir: lower.clone(),
+            mount_point: sec2_mnt.clone(),
+            default_actor: ActorId::new("agent:claude-code"),
+            default_session: SessionId::new("sess-vfs-2"),
+        })
+        .unwrap();
+
+        let mut open_staged = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(sec2_mnt.join("delayed_release.txt"))
+            .unwrap();
+        open_staged.write_all(b"flushed-on-teardown").unwrap();
+
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(open_staged);
+        });
+
+        // Unmount primary via `VfsSessionHost::unmount` (falls back from primary RemoveView error to `unmount`).
+        host.unmount(&primary_mnt).unwrap();
+        closer.join().unwrap();
+        daemon_thread.join().unwrap().unwrap();
+
+        assert!(!is_mountpoint_mounted(&primary_mnt));
+        assert!(!is_mountpoint_mounted(&sec2_mnt));
+        let unreg = unregistered_views.lock().unwrap().clone();
+        assert!(unreg.contains(&"vfs-sec-1".to_string()), "{unreg:?}");
+        assert!(
+            unreg.contains(&"vfs-sec-2".to_string()),
+            "teardown_all_secondary_views must join delayed-close secondary view within 5s and invoke on_unregister_view: {unreg:?}"
+        );
+
+        // Both buffered writes (including `delayed_release.txt` promoted during secondary release() in teardown)
+        // must be committed to MetaDb with L3 attribution!
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                limit: 50,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        for (rel, actor, session) in [
+            ("from_vfs_host.txt", "agent:antigravity", "sess-vfs-1"),
+            ("delayed_release.txt", "agent:claude-code", "sess-vfs-2"),
+        ] {
+            let ev = events
+                .iter()
+                .find(|e| e.rel_path.as_str() == rel)
+                .unwrap_or_else(|| panic!("missing flushed event for {rel}: {events:?}"));
+            assert_eq!(ev.actor_id.as_str(), actor);
+            assert_eq!(ev.session_id.as_str(), session);
+            assert_eq!(ev.trust_level, TrustLevel::L3);
+        }
     }
 }
