@@ -24,6 +24,7 @@ export XDG_STATE_HOME="$WORKDIR/state"
 export EPOCHFS_RUNTIME_DIR="$WORKDIR/state/epochfs/runtime"
 
 MOUNT_PID=""
+BUSY_HOLDER_PID=""
 
 is_mounted() {
     local target="$1"
@@ -49,10 +50,14 @@ wait_for_ready() {
 
 cleanup() {
     set +e
+    if [[ -n "$BUSY_HOLDER_PID" ]] && kill -0 "$BUSY_HOLDER_PID" 2>/dev/null; then
+        kill -KILL "$BUSY_HOLDER_PID" 2>/dev/null || true
+        wait "$BUSY_HOLDER_PID" 2>/dev/null || true
+    fi
     if [[ -n "$MOUNT_PID" ]] && kill -0 "$MOUNT_PID" 2>/dev/null; then
         kill -TERM "$MOUNT_PID" 2>/dev/null || true
     fi
-    for mp in "$WS_AGY_A" "$WS_AGY_B" "$MNT" "$WORKDIR/mnt2"; do
+    for mp in "$WS_AGY_A" "$WS_AGY_B" "$MNT" "$WORKDIR/mnt2" "$WORKDIR/custom_view_a" "$WORKDIR/custom_mnt"; do
         if [[ -e "$mp" ]] && is_mounted "$mp"; then
             fusermount3 -uz "$mp" 2>/dev/null || true
         fi
@@ -270,8 +275,61 @@ assert "trust=L3(MountView)" in hist_text, hist_text
 assert "trust=L2(ProcLineage)" in hist_text, hist_text
 PYEOF
 
-# Remove ws_agy_a explicitly; leave ws_agy_b active to verify cascade unmount when primary unmounts!
-"$BIN" view remove --workspace "$WS_ID" --dir "$WS_AGY_A" --json
+# Hold an open file handle inside ws_agy_a: `epochfs view remove` must immediately return a
+# non-zero busy error without blocking `epochfs view list`, then succeed once closed!
+HOLDER_READY="$WORKDIR/holder_ready"
+rm -f "$HOLDER_READY"
+python3 - "$WS_AGY_A/multi_a.txt" "$HOLDER_READY" <<'PYEOF' &
+import pathlib, signal, sys, time
+stop = False
+def on_term(_sig, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, on_term)
+fh = open(sys.argv[1], "rb")
+pathlib.Path(sys.argv[2]).write_text("ready\n", encoding="utf-8")
+while not stop:
+    time.sleep(0.02)
+fh.close()
+PYEOF
+BUSY_HOLDER_PID=$!
+for _ in $(seq 1 100); do
+    if [[ -s "$HOLDER_READY" ]]; then
+        break
+    fi
+    sleep 0.02
+done
+if [[ ! -s "$HOLDER_READY" ]]; then
+    echo "error: timed out waiting for open-handle holder on $WS_AGY_A" >&2
+    exit 1
+fi
+
+set +e
+timeout 5 "$BIN" view remove --workspace "$WS_ID" --dir "$WS_AGY_A" --json >"$WORKDIR/busy_remove.out" 2>&1
+BUSY_REMOVE_RC=$?
+set -e
+if [[ "$BUSY_REMOVE_RC" -eq 0 || "$BUSY_REMOVE_RC" -eq 124 ]]; then
+    echo "error: expected immediate non-zero busy error from view remove, got exit=$BUSY_REMOVE_RC: $(cat "$WORKDIR/busy_remove.out")" >&2
+    exit 1
+fi
+echo "busy view remove rejected immediately (exit=$BUSY_REMOVE_RC): $(cat "$WORKDIR/busy_remove.out")"
+is_mounted "$WS_AGY_A"
+
+BUSY_VIEWS_JSON="$(timeout 5 "$BIN" view list --workspace "$WS_ID" --json)"
+python3 - "$BUSY_VIEWS_JSON" "$WS_AGY_A" <<'PYEOF'
+import json, os, sys
+views = json.loads(sys.argv[1])
+ws_a = os.path.realpath(sys.argv[2])
+assert len(views) == 3, f"expected all 3 views still active while busy, got {views}"
+assert any(v["mountpoint"] == ws_a and v["session_id"] == "agy-s1" for v in views), views
+PYEOF
+
+kill -TERM "$BUSY_HOLDER_PID"
+wait "$BUSY_HOLDER_PID"
+BUSY_HOLDER_PID=""
+
+# Remove ws_agy_a explicitly (using client-relative --dir); leave ws_agy_b active to verify cascade unmount when primary unmounts!
+(cd "$WORKDIR" && "$BIN" view remove --workspace "$WS_ID" --dir "./ws_agy_a" --json)
 if is_mounted "$WS_AGY_A"; then
     echo "error: $WS_AGY_A still mounted after epochfs view remove" >&2
     exit 1
@@ -343,6 +401,60 @@ PYEOF
 
 if "$BIN" init --lower "$LOWER" --state-dir "$LOWER/.bad_state" >"$WORKDIR/bad_init.out" 2>&1; then
     echo "error: init --state-dir inside lower unexpectedly succeeded" >&2
+    exit 1
+fi
+
+echo "=== 8. §5.10.2 external --state-dir reverse lookup (--lower / --workspace alias / --mount) ==="
+CUSTOM_LOWER="$WORKDIR/custom_lower"
+CUSTOM_STATE="$WORKDIR/custom_demo"
+CUSTOM_MNT="$WORKDIR/custom_mnt"
+CUSTOM_VIEW_A="$WORKDIR/custom_view_a"
+CUSTOM_READY="$WORKDIR/custom_ready"
+mkdir -p "$CUSTOM_LOWER" "$CUSTOM_MNT"
+printf "demo seed\n" > "$CUSTOM_LOWER/seed.txt"
+
+"$BIN" init --lower "$CUSTOM_LOWER" --state-dir "$CUSTOM_STATE"
+"$BIN" mount --lower "$CUSTOM_LOWER" --mountpoint "$CUSTOM_MNT" --ready-file "$CUSTOM_READY" --coalesce-ms 100 &
+MOUNT_PID=$!
+wait_for_ready "$CUSTOM_READY" "$MOUNT_PID"
+
+"$BIN" view create --workspace custom_demo --actor agent:antigravity --session custom-s1 --dir "$CUSTOM_VIEW_A" --json
+is_mounted "$CUSTOM_VIEW_A"
+
+python3 - "$CUSTOM_VIEW_A/from_view.txt" <<'PYEOF'
+import os, sys
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write("hello-from-custom-demo\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+PYEOF
+[[ "$(cat "$CUSTOM_MNT/from_view.txt")" == "hello-from-custom-demo" ]]
+
+CUSTOM_STATUS_JSON="$("$BIN" status --mount "$CUSTOM_MNT" --json)"
+CUSTOM_HIST_JSON="$("$BIN" history --mount "$CUSTOM_MNT" --path from_view.txt --json)"
+python3 - "$CUSTOM_STATUS_JSON" "$CUSTOM_HIST_JSON" "$CUSTOM_STATE" "$CUSTOM_MNT" "$CUSTOM_VIEW_A" <<'PYEOF'
+import json, os, sys
+st = json.loads(sys.argv[1])
+evs = json.loads(sys.argv[2])
+exp_state = os.path.realpath(sys.argv[3])
+exp_mnt = os.path.realpath(sys.argv[4])
+exp_view = os.path.realpath(sys.argv[5])
+
+assert os.path.realpath(st["state_dir"]) == exp_state, (st["state_dir"], exp_state)
+assert st["locked"] is True, st
+assert exp_mnt in st["mounts"] and exp_view in st["mounts"], st["mounts"]
+assert st["attribution_boundary"]["isolated_views_count"] == 1, st["attribution_boundary"]
+assert len(evs) >= 1, evs
+ev = evs[0]
+assert ev["actor_id"] == "agent:antigravity" and ev["session_id"] == "custom-s1", ev
+assert ev["trust_level"] == "L3" and ev["evidence"] == "MountView", ev
+PYEOF
+
+"$BIN" unmount --mountpoint "$CUSTOM_MNT"
+wait "$MOUNT_PID"
+MOUNT_PID=""
+if is_mounted "$CUSTOM_MNT" || is_mounted "$CUSTOM_VIEW_A"; then
+    echo "error: custom_demo mounts still present after unmount" >&2
     exit 1
 fi
 
