@@ -964,10 +964,17 @@ impl DaemonControlState {
             }
         };
         let mut unmounter = session.unmount_callable();
+        #[cfg(test)]
+        let exited_mnt = canon_view_mnt.clone();
         let join_handle = match std::thread::Builder::new()
             .name(format!("epochfs-view-{resolved_view_id}"))
-            .spawn(move || session.run())
-        {
+            .spawn(move || {
+                let res = session.run();
+                drop(session);
+                #[cfg(test)]
+                record_test_secondary_exit(&exited_mnt);
+                res
+            }) {
             Ok(jh) => jh,
             Err(e) => {
                 let _ = unmounter.unmount();
@@ -1547,6 +1554,28 @@ fn active_fuse_mountpoints_from_mountinfo(filter_ws_id: Option<&str>) -> Option<
 
 fn is_mountpoint_currently_mounted(mountpoint: &Path, filter_ws_id: Option<&str>) -> bool {
     active_fuse_mountpoints_from_mountinfo(filter_ws_id).is_some_and(|set| set.contains(mountpoint))
+}
+
+#[cfg(test)]
+static TEST_SECONDARY_EXITS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn record_test_secondary_exit(mountpoint: &Path) {
+    let mut guard = TEST_SECONDARY_EXITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard.entry(mountpoint.to_path_buf()).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn test_secondary_exit_count(mountpoint: &Path) -> usize {
+    TEST_SECONDARY_EXITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(mountpoint)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2381,8 +2410,38 @@ mod tests {
             DaemonResponse::ViewCreated { .. }
         ));
 
-        // Externally unmount ws-alpha's secondary view, then mount ws-beta on the SAME directory!
+        struct CleanupMountGuard {
+            mounts: Vec<PathBuf>,
+        }
+        impl Drop for CleanupMountGuard {
+            fn drop(&mut self) {
+                for m in self.mounts.iter().rev() {
+                    if is_mountpoint_mounted(m) {
+                        let _ = run_fusermount("-uz", m);
+                    }
+                }
+            }
+        }
+        let canon_sec = fs::canonicalize(&shared_sec_mnt).unwrap();
+        let canon_mnt_a = fs::canonicalize(&mnt_a).unwrap();
+        let _cleanup_guard = CleanupMountGuard {
+            mounts: vec![canon_mnt_a, canon_sec.clone()],
+        };
+
+        let sec_exits_before = test_secondary_exit_count(&canon_sec);
+        // Externally unmount ws-alpha's secondary view, then wait for `sec-a`'s session thread to
+        // finish `fuser::Mount::drop` (which in fuser 0.15.1 calls `fusermount3 -u` by path due to
+        // an inverted POLLERR check) before mounting `ws-beta` on the exact same directory.
         unmount(&shared_sec_mnt).unwrap();
+        let wait_sec = Instant::now();
+        while test_secondary_exit_count(&canon_sec) == sec_exits_before {
+            assert!(
+                wait_sec.elapsed() < Duration::from_secs(5),
+                "timed out waiting for externally unmounted secondary view thread to exit"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
         let lower_b_bg = lower_b.clone();
         let sec_b_bg = shared_sec_mnt.clone();
         let ready_b_bg = ready_b.clone();
@@ -2393,7 +2452,6 @@ mod tests {
             assert!(start_b.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(15));
         }
-        let canon_sec = fs::canonicalize(&shared_sec_mnt).unwrap();
         assert!(is_mountpoint_currently_mounted(&canon_sec, Some("ws-beta")));
         assert!(!is_mountpoint_currently_mounted(
             &canon_sec,
