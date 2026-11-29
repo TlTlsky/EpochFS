@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -9,9 +11,9 @@ use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
 #[cfg(any(target_os = "linux", test))]
 use epochfs_core::ensure_private_dir;
-use epochfs_core::model::TrustLevel;
 #[cfg(any(target_os = "linux", test))]
-use epochfs_core::model::{BranchId, EpochError};
+use epochfs_core::model::EpochError;
+use epochfs_core::model::{ActorId, BranchId, RelPath, SessionId, TrustLevel};
 #[cfg(not(target_os = "linux"))]
 use epochfs_core::runtime::ActiveViewInfo;
 #[cfg(any(target_os = "linux", test))]
@@ -27,7 +29,9 @@ use epochfs_core::workspace::{
 };
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
-    ActiveViewInfo, query_daemon_views, validate_lower_dir, validate_state_dir_placement,
+    ActiveViewInfo, DaemonRequest, DaemonResponse, daemon_socket_for_branch,
+    discover_mounted_branch_for_mountpoint, query_daemon_views, send_branch_daemon_request,
+    validate_lower_dir, validate_state_dir_placement,
 };
 use serde_json::{Value, json};
 
@@ -277,6 +281,201 @@ pub fn resolve_workspace(locator: &WorkspaceLocator) -> Result<(PathBuf, Value)>
     };
     let meta = load_workspace_json(&state_dir)?;
     Ok((state_dir, meta))
+}
+
+pub fn validate_identity_flag(flag: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("{flag} must not be empty");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("{flag} must not contain control characters");
+    }
+    Ok(())
+}
+
+pub fn validate_identity_pair(
+    actor: Option<String>,
+    session: Option<String>,
+) -> Result<Option<(ActorId, SessionId)>> {
+    match (actor, session) {
+        (Some(a), Some(s)) => {
+            validate_identity_flag("--actor", &a)?;
+            validate_identity_flag("--session", &s)?;
+            Ok(Some((ActorId::new(a), SessionId::new(s))))
+        }
+        (None, None) => Ok(None),
+        _ => bail!("--actor and --session must be provided together"),
+    }
+}
+
+pub fn parse_rel_paths(raw_paths: &[String]) -> Result<Vec<RelPath>> {
+    let mut parsed = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let rel = if raw == "." {
+            RelPath::root()
+        } else {
+            RelPath::new(raw)?
+        };
+        parsed.push(rel);
+    }
+    Ok(parsed)
+}
+
+pub fn meta_lower_dir(meta: &Value) -> Result<PathBuf> {
+    let lower = meta
+        .get("lower_dir")
+        .and_then(Value::as_str)
+        .context("workspace.json missing lower_dir")?;
+    Ok(PathBuf::from(lower))
+}
+
+pub fn branch_work_dir(state_dir: &Path, meta: &Value, branch: &str) -> Result<PathBuf> {
+    validate_ws_name(branch)?;
+    if branch == "main" {
+        meta_lower_dir(meta)
+    } else {
+        Ok(state_dir.join("forks").join(branch))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn detect_mounted_branch(state_dir: &Path, mnt: &Path) -> Option<String> {
+    let target = normalize_mountpoint_arg(mnt).ok()?;
+    discover_mounted_branch_for_mountpoint(state_dir, &target)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_mounted_branch(_state_dir: &Path, _mnt: &Path) -> Option<String> {
+    None
+}
+
+pub fn resolve_target_branch(
+    state_dir: &Path,
+    locator: &WorkspaceLocator,
+    branch: Option<String>,
+) -> Result<String> {
+    if let Some(b) = branch {
+        validate_ws_name(&b)?;
+        return Ok(b);
+    }
+    if let Some(ref mnt) = locator.mount
+        && let Some(detected) = detect_mounted_branch(state_dir, mnt)
+    {
+        return Ok(detected);
+    }
+    Ok("main".to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub enum BranchDaemonCall {
+    Responded(DaemonResponse),
+    Unreachable,
+}
+
+#[cfg(target_os = "linux")]
+pub fn try_send_branch_daemon_request(
+    state_dir: &Path,
+    branch: &str,
+    req: &DaemonRequest,
+) -> Result<BranchDaemonCall> {
+    validate_ws_name(branch)?;
+    let sock = daemon_socket_for_branch(state_dir, branch);
+    if fs::symlink_metadata(&sock).is_err() {
+        return Ok(BranchDaemonCall::Unreachable);
+    }
+    match send_branch_daemon_request(state_dir, branch, req) {
+        Ok(resp) => Ok(BranchDaemonCall::Responded(resp)),
+        Err(EpochError::Io(ref io_err))
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(BranchDaemonCall::Unreachable)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn try_flush_branch_daemon(state_dir: &Path, branch: &str) -> Result<()> {
+    match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::Flush)? {
+        BranchDaemonCall::Responded(DaemonResponse::Flushed) | BranchDaemonCall::Unreachable => {
+            Ok(())
+        }
+        BranchDaemonCall::Responded(DaemonResponse::Error { message }) => {
+            bail!("daemon flush failed on branch '{branch}': {message}")
+        }
+        BranchDaemonCall::Responded(other) => {
+            bail!("unexpected daemon response to Flush: {other:?}")
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_flush_branch_daemon(_state_dir: &Path, branch: &str) -> Result<()> {
+    validate_ws_name(branch)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn try_flush_all_reachable_daemons(state_dir: &Path) -> Result<()> {
+    try_flush_branch_daemon(state_dir, "main")?;
+    let forks_dir = state_dir.join("forks");
+    let Ok(meta) = fs::symlink_metadata(&forks_dir) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let mut branches = Vec::new();
+    for entry in fs::read_dir(&forks_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && name != "main"
+            && validate_ws_name(name).is_ok()
+        {
+            branches.push(name.to_owned());
+        }
+    }
+    branches.sort();
+    for branch in branches {
+        try_flush_branch_daemon(state_dir, &branch)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_flush_all_reachable_daemons(_state_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+pub fn open_offline_branch_journal(state_dir: &Path, branch_id: &BranchId) -> Result<Journal> {
+    match Journal::open_for_branch(state_dir, branch_id) {
+        Ok((journal, _)) => Ok(journal),
+        Err(EpochError::Conflict(msg)) => {
+            #[cfg(target_os = "linux")]
+            let sock_hint = format!(
+                " at '{}'",
+                daemon_socket_for_branch(state_dir, branch_id.as_str()).display()
+            );
+            #[cfg(not(target_os = "linux"))]
+            let sock_hint = String::new();
+            Err(EpochError::Conflict(format!(
+                "branch '{}' lock is held without a reachable daemon socket{sock_hint}: {msg}",
+                branch_id
+            ))
+            .into())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -925,5 +1124,56 @@ mod tests {
 
         let mounts = find_mounts_for_ws_in(mountinfo, "demo");
         assert_eq!(mounts, vec!["/home/titi/ws", "/home/titi/ws agy a"]);
+    }
+
+    #[test]
+    fn day5_cli_helpers_validate_paths_identities_and_branch_locks() {
+        let parsed = parse_rel_paths(&[".".into(), "src/lib.rs".into()]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![RelPath::root(), RelPath::new("src/lib.rs").unwrap()]
+        );
+        assert!(parse_rel_paths(&["../escape".into()]).is_err());
+
+        assert!(validate_identity_pair(None, None).unwrap().is_none());
+        let pair = validate_identity_pair(Some("agent:codex".into()), Some("s1".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pair.0.as_str(), "agent:codex");
+        assert_eq!(pair.1.as_str(), "s1");
+        assert!(validate_identity_pair(Some("agent:codex".into()), None).is_err());
+        assert!(validate_identity_pair(Some("   ".into()), Some("s1".into())).is_err());
+        assert!(validate_identity_pair(Some("a\nb".into()), Some("s1".into())).is_err());
+
+        let dir = TestDir::new("day5_helpers");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&lower).unwrap();
+        write_workspace_json(&state, "demo", &lower).unwrap();
+        let meta = load_workspace_json(&state).unwrap();
+
+        assert_eq!(branch_work_dir(&state, &meta, "main").unwrap(), lower);
+        assert_eq!(
+            branch_work_dir(&state, &meta, "branch-a").unwrap(),
+            state.join("forks/branch-a")
+        );
+        assert!(branch_work_dir(&state, &meta, "../bad").is_err());
+
+        // Reachable flush on unmounted workspace is a clean no-op.
+        try_flush_branch_daemon(&state, "main").unwrap();
+        try_flush_all_reachable_daemons(&state).unwrap();
+
+        // Holding a branch lock without a reachable socket must fail offline open with Conflict.
+        let branch = BranchId::new("branch-a");
+        let _held = Journal::open_for_branch(&state, &branch).unwrap();
+        let Err(err) = open_offline_branch_journal(&state, &branch) else {
+            panic!("expected lock conflict error");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("branch-a"), "{msg}");
+        assert!(
+            msg.contains("lock is held without a reachable daemon socket"),
+            "{msg}"
+        );
     }
 }

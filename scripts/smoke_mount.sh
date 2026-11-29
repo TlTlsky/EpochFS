@@ -24,7 +24,13 @@ export XDG_STATE_HOME="$WORKDIR/state"
 export EPOCHFS_RUNTIME_DIR="$WORKDIR/state/epochfs/runtime"
 
 MOUNT_PID=""
+BRANCH_A_PID=""
+BRANCH_B_PID=""
 BUSY_HOLDER_PID=""
+DAY5_FD_HOLDER_PID=""
+DAY5_MNT="$WORKDIR/day5_mnt"
+DAY5_MNT_A="$WORKDIR/day5_mnt_a"
+DAY5_MNT_B="$WORKDIR/day5_mnt_b"
 
 is_mounted() {
     local target="$1"
@@ -50,21 +56,36 @@ wait_for_ready() {
 
 cleanup() {
     set +e
-    if [[ -n "$BUSY_HOLDER_PID" ]] && kill -0 "$BUSY_HOLDER_PID" 2>/dev/null; then
-        kill -KILL "$BUSY_HOLDER_PID" 2>/dev/null || true
-        wait "$BUSY_HOLDER_PID" 2>/dev/null || true
-    fi
-    if [[ -n "$MOUNT_PID" ]] && kill -0 "$MOUNT_PID" 2>/dev/null; then
-        kill -TERM "$MOUNT_PID" 2>/dev/null || true
-    fi
-    for mp in "$WS_AGY_A" "$WS_AGY_B" "$MNT" "$WORKDIR/mnt2" "$WORKDIR/custom_view_a" "$WORKDIR/custom_mnt"; do
+    for holder_pid in "$BUSY_HOLDER_PID" "$DAY5_FD_HOLDER_PID"; do
+        if [[ -n "$holder_pid" ]] && kill -0 "$holder_pid" 2>/dev/null; then
+            kill -KILL "$holder_pid" 2>/dev/null || true
+            wait "$holder_pid" 2>/dev/null || true
+        fi
+    done
+    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$MOUNT_PID"; do
+        if [[ -n "$mpid" ]] && kill -0 "$mpid" 2>/dev/null; then
+            kill -TERM "$mpid" 2>/dev/null || true
+        fi
+    done
+    for mp in \
+        "$WS_AGY_A" \
+        "$WS_AGY_B" \
+        "$MNT" \
+        "$WORKDIR/mnt2" \
+        "$WORKDIR/custom_view_a" \
+        "$WORKDIR/custom_mnt" \
+        "$DAY5_MNT_A" \
+        "$DAY5_MNT_B" \
+        "$DAY5_MNT"; do
         if [[ -e "$mp" ]] && is_mounted "$mp"; then
             fusermount3 -uz "$mp" 2>/dev/null || true
         fi
     done
-    if [[ -n "$MOUNT_PID" ]]; then
-        wait "$MOUNT_PID" 2>/dev/null || true
-    fi
+    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$MOUNT_PID"; do
+        if [[ -n "$mpid" ]]; then
+            wait "$mpid" 2>/dev/null || true
+        fi
+    done
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -457,6 +478,231 @@ if is_mounted "$CUSTOM_MNT" || is_mounted "$CUSTOM_VIEW_A"; then
     echo "error: custom_demo mounts still present after unmount" >&2
     exit 1
 fi
+
+echo "=== 9. Day 5 checkpoint, diff, restore/rollback, and multi-branch fork E2E ==="
+DAY5_LOWER="$WORKDIR/day5_lower"
+DAY5_READY="$WORKDIR/day5_ready"
+DAY5_READY_A="$WORKDIR/day5_ready_a"
+DAY5_READY_B="$WORKDIR/day5_ready_b"
+mkdir -p "$DAY5_LOWER/target/debug" "$DAY5_MNT" "$DAY5_MNT_A" "$DAY5_MNT_B"
+
+printf "baseline line 1\nbaseline line 2\n" > "$DAY5_LOWER/tracked.txt"
+printf "delete me\n" > "$DAY5_LOWER/to_delete.txt"
+ln -s "tracked.txt" "$DAY5_LOWER/sym.lnk"
+printf "initial-bypass" > "$DAY5_LOWER/target/debug/artifact.o"
+
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$DAY5_LOWER" init -q
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$DAY5_LOWER" -c user.name=smoke -c user.email=smoke@local add tracked.txt to_delete.txt sym.lnk
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$DAY5_LOWER" -c user.name=smoke -c user.email=smoke@local commit -qm baseline
+
+"$BIN" init --lower "$DAY5_LOWER" --name day5-smoke
+"$BIN" mount --lower "$DAY5_LOWER" --mountpoint "$DAY5_MNT" --ready-file "$DAY5_READY" --coalesce-ms 100 &
+MOUNT_PID=$!
+wait_for_ready "$DAY5_READY" "$MOUNT_PID"
+
+# 9.1 Create checkpoint and verify list & inspect
+CP_CREATE_JSON="$("$BIN" checkpoint create --mount "$DAY5_MNT" cp-init --note "baseline" --json)"
+CP_LIST_JSON="$("$BIN" checkpoint list --mount "$DAY5_MNT" --json)"
+CP_INSPECT_JSON="$("$BIN" checkpoint inspect --mount "$DAY5_MNT" cp-init --json)"
+python3 - "$CP_CREATE_JSON" "$CP_LIST_JSON" "$CP_INSPECT_JSON" <<'PYEOF'
+import json, sys
+created = json.loads(sys.argv[1])
+listed = json.loads(sys.argv[2])
+inspected = json.loads(sys.argv[3])
+assert created["name"] == "cp-init", created
+assert created["branch_id"] == "main", created
+assert created["note"] == "baseline", created
+assert created["in_flight_handles"] == [], created
+assert any(c["name"] == "cp-init" and c["note"] == "baseline" for c in listed), listed
+assert inspected == created, (inspected, created)
+PYEOF
+
+# 9.2 Modify tracked files, delete, add, replace symlink, touch .git and target/
+printf "modified line 1\nbaseline line 2\nadded line 3\n" > "$DAY5_MNT/tracked.txt"
+rm "$DAY5_MNT/to_delete.txt"
+printf "brand new\n" > "$DAY5_MNT/added.txt"
+rm "$DAY5_MNT/sym.lnk"
+ln -s "added.txt" "$DAY5_MNT/sym.lnk"
+printf "modified-bypass" > "$DAY5_MNT/target/debug/artifact.o"
+printf "extra-bypass" > "$DAY5_MNT/target/debug/extra.o"
+
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$DAY5_MNT" -c user.name=smoke -c user.email=smoke@local add tracked.txt added.txt
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$DAY5_MNT" -c user.name=smoke -c user.email=smoke@local commit -qm second-commit
+
+DIFF_TEXT="$("$BIN" diff --mount "$DAY5_MNT" @cp:cp-init)"
+DIFF_JSON="$("$BIN" diff --mount "$DAY5_MNT" @cp:cp-init --json)"
+printf "%s\n" "$DIFF_TEXT"
+python3 - "$DIFF_TEXT" "$DIFF_JSON" <<'PYEOF'
+import json, sys
+diff_text = sys.argv[1]
+diff_json = json.loads(sys.argv[2])
+assert "diff --git a/tracked.txt b/tracked.txt" in diff_text, diff_text
+assert "-baseline line 1" in diff_text and "+modified line 1" in diff_text, diff_text
+assert "diff --git a/to_delete.txt b/to_delete.txt" in diff_text, diff_text
+assert "diff --git a/added.txt b/added.txt" in diff_text, diff_text
+assert "+symlink -> added.txt" in diff_text, diff_text
+assert diff_json["summary"]["files_added"] >= 1, diff_json
+assert diff_json["summary"]["files_deleted"] >= 1, diff_json
+assert diff_json["summary"]["files_modified"] >= 2, diff_json
+PYEOF
+
+# 9.3 Open writable FD inside MNT -> restore without --force refuses with zero changes -> close -> restore
+DAY5_FD_READY="$WORKDIR/day5_fd_ready"
+rm -f "$DAY5_FD_READY"
+python3 - "$DAY5_MNT/tracked.txt" "$DAY5_FD_READY" <<'PYEOF' &
+import pathlib, signal, sys, time
+stop = False
+def on_term(_sig, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, on_term)
+fh = open(sys.argv[1], "r+b")
+fh.seek(0)
+fh.write(b"dirty-in-flight\n")
+fh.flush()
+pathlib.Path(sys.argv[2]).write_text("ready\n", encoding="utf-8")
+while not stop:
+    time.sleep(0.02)
+fh.close()
+PYEOF
+DAY5_FD_HOLDER_PID=$!
+for _ in $(seq 1 100); do
+    if [[ -s "$DAY5_FD_READY" ]]; then
+        break
+    fi
+    sleep 0.02
+done
+if [[ ! -s "$DAY5_FD_READY" ]]; then
+    echo "error: timed out waiting for day5 writable FD holder" >&2
+    exit 1
+fi
+
+set +e
+"$BIN" restore --mount "$DAY5_MNT" cp-init >"$WORKDIR/day5_restore_busy.out" 2>&1
+RESTORE_BUSY_RC=$?
+set -e
+if [[ "$RESTORE_BUSY_RC" -eq 0 ]]; then
+    echo "error: restore without --force unexpectedly succeeded while writable FD open" >&2
+    exit 1
+fi
+echo "restore safely refused while open writable FD held (exit=$RESTORE_BUSY_RC): $(cat "$WORKDIR/day5_restore_busy.out")"
+[[ -e "$DAY5_MNT/added.txt" ]]
+[[ ! -e "$DAY5_MNT/to_delete.txt" ]]
+[[ "$(readlink "$DAY5_MNT/sym.lnk")" == "added.txt" ]]
+
+kill -TERM "$DAY5_FD_HOLDER_PID"
+wait "$DAY5_FD_HOLDER_PID"
+DAY5_FD_HOLDER_PID=""
+
+# Capture pre-restore seq after flushing the closed writable FD's writes.
+PRE_RESTORE_HIST="$("$BIN" history --mount "$DAY5_MNT" --limit 5 --json)"
+PRE_RESTORE_SEQ="$(python3 - "$PRE_RESTORE_HIST" <<'PYEOF'
+import json, sys
+events = json.loads(sys.argv[1])
+assert events, "expected pre-restore events"
+print(max(e["seq"] for e in events))
+PYEOF
+)"
+PRE_RESTORE_TRACKED="$(cat "$DAY5_MNT/tracked.txt")"
+
+RESTORE_OUTPUT="$("$BIN" restore --mount "$DAY5_MNT" cp-init)"
+printf "%s\n" "$RESTORE_OUTPUT"
+
+[[ "$(cat "$DAY5_MNT/tracked.txt")" == $'baseline line 1\nbaseline line 2' ]]
+[[ "$(cat "$DAY5_MNT/to_delete.txt")" == "delete me" ]]
+[[ ! -e "$DAY5_MNT/added.txt" ]]
+[[ "$(readlink "$DAY5_MNT/sym.lnk")" == "tracked.txt" ]]
+[[ "$(cat "$DAY5_MNT/target/debug/artifact.o")" == "modified-bypass" ]]
+[[ "$(cat "$DAY5_MNT/target/debug/extra.o")" == "extra-bypass" ]]
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$DAY5_MNT" fsck --full --strict
+[[ "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$DAY5_MNT" rev-list --count HEAD)" == "2" ]]
+
+RESTORE_HIST_JSON="$("$BIN" history --mount "$DAY5_MNT" --op Restore --json)"
+python3 - "$RESTORE_HIST_JSON" <<'PYEOF'
+import json, sys
+events = json.loads(sys.argv[1])
+assert len(events) == 1, events
+ev = events[0]
+assert ev["op"] == "Restore", ev
+assert ev["actor_id"] == "system:epochfs", ev
+PYEOF
+EMPTY_DIFF="$("$BIN" diff --mount "$DAY5_MNT" @cp:cp-init)"
+[[ -z "$EMPTY_DIFF" ]]
+
+# 9.4 Undo a restore via @seq:<pre_restore_seq> and rollback back to cp-init
+"$BIN" restore --mount "$DAY5_MNT" "@seq:$PRE_RESTORE_SEQ" --json
+[[ "$(cat "$DAY5_MNT/tracked.txt")" == "$PRE_RESTORE_TRACKED" ]]
+[[ "$(cat "$DAY5_MNT/added.txt")" == "brand new" ]]
+[[ ! -e "$DAY5_MNT/to_delete.txt" ]]
+[[ "$(readlink "$DAY5_MNT/sym.lnk")" == "added.txt" ]]
+
+"$BIN" rollback --mount "$DAY5_MNT" cp-init --json
+[[ "$(cat "$DAY5_MNT/tracked.txt")" == $'baseline line 1\nbaseline line 2' ]]
+[[ "$(cat "$DAY5_MNT/to_delete.txt")" == "delete me" ]]
+[[ ! -e "$DAY5_MNT/added.txt" ]]
+[[ "$(readlink "$DAY5_MNT/sym.lnk")" == "tracked.txt" ]]
+
+# 9.5 Fork branch-a and branch-b and mount simultaneously alongside main
+"$BIN" fork --mount "$DAY5_MNT" cp-init --name branch-a --json
+"$BIN" fork --mount "$DAY5_MNT" cp-init --name branch-b --json
+
+"$BIN" mount --workspace day5-smoke --branch branch-a --mountpoint "$DAY5_MNT_A" --ready-file "$DAY5_READY_A" --coalesce-ms 100 &
+BRANCH_A_PID=$!
+wait_for_ready "$DAY5_READY_A" "$BRANCH_A_PID"
+
+"$BIN" mount --workspace day5-smoke --branch branch-b --mountpoint "$DAY5_MNT_B" --ready-file "$DAY5_READY_B" --coalesce-ms 100 &
+BRANCH_B_PID=$!
+wait_for_ready "$DAY5_READY_B" "$BRANCH_B_PID"
+
+printf "from-main\n" > "$DAY5_MNT/divergent.txt"
+printf "from-branch-a\n" > "$DAY5_MNT_A/divergent.txt"
+printf "from-branch-b\n" > "$DAY5_MNT_B/divergent.txt"
+
+[[ "$(cat "$DAY5_MNT/divergent.txt")" == "from-main" ]]
+[[ "$(cat "$DAY5_MNT_A/divergent.txt")" == "from-branch-a" ]]
+[[ "$(cat "$DAY5_MNT_B/divergent.txt")" == "from-branch-b" ]]
+
+BRANCH_DIFF="$("$BIN" diff --workspace day5-smoke branch-a@head branch-b@head)"
+printf "%s\n" "$BRANCH_DIFF"
+BRANCHES_JSON="$("$BIN" branches --workspace day5-smoke --json)"
+BRANCH_A_HIST="$("$BIN" history --mount "$DAY5_MNT_A" --path divergent.txt --json)"
+python3 - "$BRANCH_DIFF" "$BRANCHES_JSON" "$BRANCH_A_HIST" <<'PYEOF'
+import json, sys
+diff_text = sys.argv[1]
+branches = json.loads(sys.argv[2])
+hist_a = json.loads(sys.argv[3])
+assert "-from-branch-a" in diff_text and "+from-branch-b" in diff_text, diff_text
+by_id = {b["branch_id"]: b for b in branches}
+assert {"main", "branch-a", "branch-b"}.issubset(by_id.keys()), branches
+assert by_id["branch-a"]["parent_branch"] == "main", by_id["branch-a"]
+assert by_id["branch-b"]["parent_branch"] == "main", by_id["branch-b"]
+assert len(hist_a) >= 1 and hist_a[0]["branch_id"] == "branch-a", hist_a
+PYEOF
+
+"$BIN" unmount --mountpoint "$DAY5_MNT_A"
+wait "$BRANCH_A_PID"
+BRANCH_A_PID=""
+
+"$BIN" unmount --mountpoint "$DAY5_MNT_B"
+wait "$BRANCH_B_PID"
+BRANCH_B_PID=""
+
+"$BIN" unmount --mountpoint "$DAY5_MNT"
+wait "$MOUNT_PID"
+MOUNT_PID=""
+
+for mp in "$DAY5_MNT" "$DAY5_MNT_A" "$DAY5_MNT_B"; do
+    if is_mounted "$mp"; then
+        echo "error: $mp still present in /proc/mounts after unmount" >&2
+        exit 1
+    fi
+done
 
 if grep -Fq "$WORKDIR" /proc/mounts; then
     echo "error: leftover mount under $WORKDIR in /proc/mounts" >&2

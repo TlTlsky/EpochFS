@@ -1,6 +1,8 @@
 //! Day 3–5 (§7.1): Terminal timeline rendering, JSONL export, and summary formatting.
 
-use epochfs_core::model::{ContentHash, FileState, WorkspaceEvent};
+use epochfs_core::model::{
+    BranchRecord, CheckpointRecord, ContentHash, FileState, RestoreReport, WorkspaceEvent,
+};
 use epochfs_core::version::WorkspaceStats;
 
 fn short_hash(state: &FileState) -> String {
@@ -80,6 +82,104 @@ pub fn print_stats(stats: &WorkspaceStats, bypass_rules: &[String]) {
         stats.cas_dedup_ratio,
         bypass_rules.join(", ")
     );
+}
+
+pub fn print_checkpoint_record(cp: &CheckpointRecord, show_handles: bool) {
+    println!(
+        "cp_id: {}\nname: {}\nbranch: {}\nseq: {}\ntree_root: {}\nnote: {}\ncreated_ns: {}\nin_flight_handles: {}",
+        cp.cp_id,
+        cp.name,
+        cp.branch_id,
+        cp.seq,
+        cp.tree_root,
+        cp.note.as_deref().unwrap_or("(none)"),
+        cp.created_ns,
+        cp.in_flight_handles.len(),
+    );
+    if show_handles && !cp.in_flight_handles.is_empty() {
+        for h in &cp.in_flight_handles {
+            println!(
+                "  - pid={} actor={}/{} path={} dirty={}",
+                h.pid, h.actor_id, h.session_id, h.rel_path, h.dirty
+            );
+        }
+    }
+}
+
+pub fn print_checkpoint_list(checkpoints: &[CheckpointRecord]) {
+    if checkpoints.is_empty() {
+        println!("no checkpoints found");
+        return;
+    }
+    for cp in checkpoints {
+        let note = cp
+            .note
+            .as_deref()
+            .map(|n| format!(" note={n:?}"))
+            .unwrap_or_default();
+        println!(
+            "#{} {} branch={} seq={} root={} in_flight={}{}",
+            cp.cp_id,
+            cp.name,
+            cp.branch_id,
+            cp.seq,
+            short_digest(&cp.tree_root),
+            cp.in_flight_handles.len(),
+            note,
+        );
+    }
+}
+
+pub fn print_restore_report(report: &RestoreReport, force: bool) {
+    println!(
+        "branch: {}\ntarget_rev: {} (seq={})\naudit_seq: {}\nrestored_files: {}\ndeleted_files: {}",
+        report.branch_id,
+        report.target_rev,
+        report.target_seq,
+        report.audit_seq,
+        report.restored_files,
+        report.deleted_files,
+    );
+    if force || report.detached_handles > 0 {
+        println!("detached_handles: {}", report.detached_handles);
+    }
+    println!(
+        "note: .git/ protected (skipped={}), bypass paths preserved (skipped={})",
+        report.skipped_git, report.skipped_bypass,
+    );
+}
+
+pub fn print_branch_record(b: &BranchRecord) {
+    let parent = match (&b.parent_branch, b.parent_seq) {
+        (Some(pb), Some(pseq)) => format!("{pb}@seq:{pseq}"),
+        (Some(pb), None) => pb.to_string(),
+        _ => "(root)".to_string(),
+    };
+    println!(
+        "branch: {}\nparent: {}\nfork_event_seq: {}\nhead_tree_root: {}\ncreated_ns: {}",
+        b.branch_id, parent, b.fork_event_seq, b.head_tree_root, b.created_ns,
+    );
+}
+
+pub fn print_branches(branches: &[BranchRecord]) {
+    if branches.is_empty() {
+        println!("no branches found");
+        return;
+    }
+    for b in branches {
+        let parent = match (&b.parent_branch, b.parent_seq) {
+            (Some(pb), Some(pseq)) => format!("{pb}@seq:{pseq}"),
+            (Some(pb), None) => pb.to_string(),
+            _ => "-".to_string(),
+        };
+        println!(
+            "{} parent={} fork_seq={} root={}",
+            b.branch_id,
+            parent,
+            b.fork_event_seq,
+            short_digest(&b.head_tree_root),
+        );
+    }
 }
 
 #[cfg(test)]

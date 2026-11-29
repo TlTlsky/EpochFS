@@ -8,37 +8,28 @@ use epochfs_core::cas::{CasConfig, CasStore};
 #[cfg(target_os = "linux")]
 use epochfs_core::coalesce::PathRouter;
 #[cfg(target_os = "linux")]
-use epochfs_core::model::{ActorId, BranchId, SessionId};
+use epochfs_core::model::{BranchId, EpochError};
 #[cfg(target_os = "linux")]
-use epochfs_core::wal_meta::Journal;
+use epochfs_core::wal_meta::{Journal, MetaDb};
 #[cfg(target_os = "linux")]
 use epochfs_linux::fuse_fs::InterceptConfig;
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
     build_multiview_probe, run_mount_multiview, unmount, validate_lower_dir, validate_mount_paths,
-    validate_state_dir_placement,
+    validate_state_dir_placement_for_branch,
 };
 
 #[cfg(target_os = "linux")]
 use crate::cmd_workspace::{
-    discover_state_dir, load_workspace_json, register_workspace, verify_workspace_lower,
+    discover_state_dir, load_workspace_json, meta_lower_dir, register_workspace,
+    resolve_state_dir_by_ws_id, validate_identity_pair, validate_ws_name, verify_workspace_lower,
 };
-
-#[cfg(target_os = "linux")]
-fn validate_identity_flag(flag: &str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        bail!("{flag} must not be empty");
-    }
-    if value.chars().any(char::is_control) {
-        bail!("{flag} must not contain control characters");
-    }
-    Ok(())
-}
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount(
-    lower: PathBuf,
+    lower: Option<PathBuf>,
+    workspace: Option<String>,
     mountpoint: PathBuf,
     state_dir: Option<PathBuf>,
     ready_file: Option<PathBuf>,
@@ -47,38 +38,83 @@ pub fn run_mount(
     actor: Option<String>,
     session: Option<String>,
 ) -> Result<()> {
-    if branch.trim().is_empty() {
-        bail!("--branch must not be empty");
-    }
-    let primary_isolated = match (actor, session) {
-        (Some(a), Some(s)) => {
-            validate_identity_flag("--actor", &a)?;
-            validate_identity_flag("--session", &s)?;
-            Some((ActorId::new(a), SessionId::new(s)))
+    validate_ws_name(&branch)?;
+    let primary_isolated = validate_identity_pair(actor, session)?;
+
+    let (canon_main_lower, state_dir, explicit_state_dir, ws_id) = match (lower, workspace) {
+        (Some(l), None) => {
+            let canon_lower = validate_lower_dir(&l)?;
+            let explicit = state_dir.is_some();
+            let sd = match state_dir {
+                Some(dir) => dir,
+                None => discover_state_dir(&canon_lower)?,
+            };
+            let meta = load_workspace_json(&sd)?;
+            let ws_id = verify_workspace_lower(&meta, &canon_lower)?;
+            (canon_lower, sd, explicit, ws_id)
         }
-        (None, None) => None,
-        _ => bail!("--actor and --session must be provided together"),
+        (None, Some(ws)) => {
+            if state_dir.is_some() {
+                bail!("--state-dir cannot be combined with --workspace");
+            }
+            let sd = resolve_state_dir_by_ws_id(&ws)?;
+            let meta = load_workspace_json(&sd)?;
+            let ws_id = meta
+                .get("ws_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("workspace.json missing ws_id"))?
+                .to_string();
+            validate_ws_name(&ws_id)?;
+            let main_lower = meta_lower_dir(&meta)?;
+            let canon_lower = validate_lower_dir(&main_lower)?;
+            (canon_lower, sd, false, ws_id)
+        }
+        _ => bail!("specify exactly one of --lower or --workspace"),
     };
 
-    let canon_lower = validate_lower_dir(&lower)?;
-    let explicit_state_dir = state_dir.is_some();
-    let state_dir = match state_dir {
-        Some(dir) => dir,
-        None => discover_state_dir(&canon_lower)?,
+    let branch_id = BranchId::new(&branch);
+    let branch_lower = if branch == "main" {
+        canon_main_lower.clone()
+    } else {
+        let db = match MetaDb::open_read_only(state_dir.join("meta.db")) {
+            Ok(db) => db,
+            Err(EpochError::NotFound(_)) => {
+                bail!("branch '{branch}' does not exist; run `epochfs fork` first");
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if db.get_branch(&branch_id)?.is_none() {
+            bail!("branch '{branch}' does not exist; run `epochfs fork` first");
+        }
+        let fork_dir = state_dir.join("forks").join(&branch);
+        if !fork_dir.is_dir() {
+            bail!(
+                "forked branch directory '{}' is missing; run `epochfs fork` first",
+                fork_dir.display()
+            );
+        }
+        fork_dir
     };
-    let (canon_lower, canon_mnt) = validate_mount_paths(&canon_lower, &mountpoint)?;
-    let state_dir = validate_state_dir_placement(&state_dir, &canon_lower, Some(&canon_mnt))?;
-    let meta = load_workspace_json(&state_dir)?;
-    let ws_id = verify_workspace_lower(&meta, &canon_lower)?;
 
-    let (mut journal, report) = Journal::open(&state_dir)?;
+    let (canon_branch_lower, canon_mnt) = validate_mount_paths(&branch_lower, &mountpoint)?;
+    let state_dir = validate_state_dir_placement_for_branch(
+        &state_dir,
+        &canon_branch_lower,
+        Some(&canon_mnt),
+        &branch,
+    )?;
+
+    let (mut journal, report) = Journal::open_for_branch(&state_dir, &branch_id)?;
     let cas = CasStore::open(&state_dir, CasConfig::default())?;
-    let router = PathRouter::load(&canon_lower)?;
-    let branch_id = BranchId::new(branch);
-    let seeded = journal.ensure_baseline_seeded(&canon_lower, &cas, &router, &branch_id)?;
+    let router = PathRouter::load(&canon_branch_lower)?;
+    let seeded = if branch == "main" {
+        journal.ensure_baseline_seeded(&canon_branch_lower, &cas, &router, &branch_id)?
+    } else {
+        0
+    };
     let aliases =
         epochfs_core::workspace::derive_state_dir_aliases(&state_dir, explicit_state_dir, None);
-    register_workspace(&ws_id, &canon_lower, &state_dir, &aliases)?;
+    register_workspace(&ws_id, &canon_main_lower, &state_dir, &aliases)?;
 
     let (probe, callbacks) = build_multiview_probe(&canon_mnt, None, primary_isolated)?;
 
@@ -101,7 +137,7 @@ pub fn run_mount(
         coalesce_window: Duration::from_millis(coalesce_ms),
     };
     run_mount_multiview(
-        &canon_lower,
+        &canon_branch_lower,
         &canon_mnt,
         &ws_id,
         ready_file.as_deref(),
@@ -117,7 +153,8 @@ pub fn run_mount(
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount(
-    lower: PathBuf,
+    lower: Option<PathBuf>,
+    workspace: Option<String>,
     mountpoint: PathBuf,
     state_dir: Option<PathBuf>,
     ready_file: Option<PathBuf>,
@@ -128,6 +165,7 @@ pub fn run_mount(
 ) -> Result<()> {
     let _ = (
         lower,
+        workspace,
         mountpoint,
         state_dir,
         ready_file,

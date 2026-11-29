@@ -1,4 +1,4 @@
-//! Day 4 (§5.1.1, §5.10): `epochfs view create|list|remove` CLI subcommands.
+//! Day 4–5 (§5.1.1, §5.10): `epochfs view create|list|remove` CLI subcommands.
 
 #[cfg(any(target_os = "linux", test))]
 use std::fs;
@@ -16,14 +16,18 @@ use clap::{ArgGroup, Subcommand};
 use epochfs_core::model::{ActorId, EpochError, SessionId};
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
-    DaemonRequest, DaemonResponse, daemon_socket_path, send_daemon_request,
+    ActiveViewInfo, DaemonRequest, DaemonResponse, daemon_socket_for_branch, query_daemon_views,
+    send_branch_daemon_request,
 };
 #[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 
 use crate::cmd_workspace::WorkspaceLocator;
 #[cfg(target_os = "linux")]
-use crate::cmd_workspace::{resolve_workspace, view_mode_label, view_to_json};
+use crate::cmd_workspace::{
+    detect_mounted_branch, resolve_target_branch, resolve_workspace, validate_identity_flag,
+    validate_ws_name, view_mode_label, view_to_json,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum ViewCommand {
@@ -31,6 +35,8 @@ pub enum ViewCommand {
     Create {
         #[command(flatten)]
         locator: WorkspaceLocator,
+        #[arg(long)]
+        branch: Option<String>,
         #[arg(long)]
         actor: String,
         #[arg(long)]
@@ -47,6 +53,8 @@ pub enum ViewCommand {
         #[command(flatten)]
         locator: WorkspaceLocator,
         #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Remove an isolated secondary mount view by directory or view ID
@@ -59,6 +67,8 @@ pub enum ViewCommand {
     Remove {
         #[command(flatten)]
         locator: WorkspaceLocator,
+        #[arg(long)]
+        branch: Option<String>,
         #[arg(long, visible_alias = "mountpoint")]
         dir: Option<PathBuf>,
         #[arg(long)]
@@ -69,26 +79,20 @@ pub enum ViewCommand {
 }
 
 #[cfg(target_os = "linux")]
-fn validate_non_empty_no_ctrl(flag: &str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        bail!("{flag} must not be empty");
-    }
-    if value.chars().any(char::is_control) {
-        bail!("{flag} must not contain control characters");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn send_view_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
-    let sock = daemon_socket_path(state_dir);
+fn send_view_branch_daemon_request(
+    state_dir: &Path,
+    branch: &str,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse> {
+    validate_ws_name(branch)?;
+    let sock = daemon_socket_for_branch(state_dir, branch);
     if fs::symlink_metadata(&sock).is_err() {
         bail!(
-            "workspace is not currently mounted (missing '{}'); start 'epochfs mount' first",
+            "workspace branch '{branch}' is not currently mounted (missing '{}'); start 'epochfs mount' first",
             sock.display()
         );
     }
-    send_daemon_request(state_dir, req).map_err(|err| match err {
+    send_branch_daemon_request(state_dir, branch, req).map_err(|err| match err {
         EpochError::Io(ref io_err)
             if matches!(
                 io_err.kind(),
@@ -96,7 +100,7 @@ fn send_view_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<Dae
             ) =>
         {
             anyhow::anyhow!(
-                "workspace is not currently mounted ({io_err}); start 'epochfs mount' first"
+                "workspace branch '{branch}' is not currently mounted ({io_err}); start 'epochfs mount' first"
             )
         }
         other => anyhow::Error::new(other),
@@ -124,23 +128,49 @@ fn resolve_remove_dir_target(dir: PathBuf) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn print_views_output(views: &[ActiveViewInfo], json_out: bool) -> Result<()> {
+    if json_out {
+        let items: Vec<Value> = views.iter().map(view_to_json).collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if views.is_empty() {
+        println!("no active views");
+    } else {
+        for v in views {
+            println!(
+                "{} is_primary={} mode={} actor={} session={} trust={:?} mountpoint={}",
+                v.view_id,
+                v.is_primary,
+                view_mode_label(v),
+                v.actor_id,
+                v.session_id,
+                v.trust_level,
+                v.mountpoint.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub fn run_view(cmd: ViewCommand) -> Result<()> {
     match cmd {
         ViewCommand::Create {
             locator,
+            branch,
             actor,
             session,
             dir,
             view_id,
             json: json_out,
         } => {
-            validate_non_empty_no_ctrl("--actor", &actor)?;
-            validate_non_empty_no_ctrl("--session", &session)?;
+            validate_identity_flag("--actor", &actor)?;
+            validate_identity_flag("--session", &session)?;
             if let Some(ref id) = view_id {
-                validate_non_empty_no_ctrl("--view-id", id)?;
+                validate_identity_flag("--view-id", id)?;
             }
 
             let (state_dir, _meta) = resolve_workspace(&locator)?;
+            let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
             let mountpoint = absolutize_client_path(dir)?;
             let req = DaemonRequest::CreateView {
                 view_id,
@@ -149,13 +179,14 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                 session_id: SessionId::new(session),
             };
 
-            match send_view_daemon_request(&state_dir, &req)? {
+            match send_view_branch_daemon_request(&state_dir, &target_branch, &req)? {
                 DaemonResponse::ViewCreated { view } => {
                     if json_out {
                         println!("{}", serde_json::to_string_pretty(&view_to_json(&view))?);
                     } else {
                         println!(
-                            "view_id: {}\nis_primary: {}\nmode: {}\nactor_id: {}\nsession_id: {}\ntrust_level: {:?}\nmountpoint: {}",
+                            "branch: {}\nview_id: {}\nis_primary: {}\nmode: {}\nactor_id: {}\nsession_id: {}\ntrust_level: {:?}\nmountpoint: {}",
+                            target_branch,
                             view.view_id,
                             view.is_primary,
                             view_mode_label(&view),
@@ -173,53 +204,74 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
         }
         ViewCommand::List {
             locator,
+            branch,
             json: json_out,
         } => {
             let (state_dir, _meta) = resolve_workspace(&locator)?;
-            match send_view_daemon_request(&state_dir, &DaemonRequest::ListViews)? {
-                DaemonResponse::Views { views } => {
-                    if json_out {
-                        let items: Vec<Value> = views.iter().map(view_to_json).collect();
-                        println!("{}", serde_json::to_string_pretty(&items)?);
-                    } else if views.is_empty() {
-                        println!("no active views");
-                    } else {
-                        for v in &views {
-                            println!(
-                                "{} is_primary={} mode={} actor={} session={} trust={:?} mountpoint={}",
-                                v.view_id,
-                                v.is_primary,
-                                view_mode_label(v),
-                                v.actor_id,
-                                v.session_id,
-                                v.trust_level,
-                                v.mountpoint.display()
-                            );
-                        }
-                    }
-                    Ok(())
+            if branch.is_none() && locator.mount.is_none() {
+                if let Some(views) = query_daemon_views(&state_dir) {
+                    return print_views_output(&views, json_out);
                 }
+                match send_view_branch_daemon_request(
+                    &state_dir,
+                    "main",
+                    &DaemonRequest::ListViews,
+                )? {
+                    DaemonResponse::Views { views } => return print_views_output(&views, json_out),
+                    DaemonResponse::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+
+            let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
+            match send_view_branch_daemon_request(
+                &state_dir,
+                &target_branch,
+                &DaemonRequest::ListViews,
+            )? {
+                DaemonResponse::Views { views } => print_views_output(&views, json_out),
                 DaemonResponse::Error { message } => bail!("{message}"),
                 other => bail!("unexpected daemon response: {other:?}"),
             }
         }
         ViewCommand::Remove {
             locator,
+            branch,
             dir,
             view_id,
             json: json_out,
         } => {
             let (state_dir, _meta) = resolve_workspace(&locator)?;
+            let target_branch = match branch {
+                Some(b) => {
+                    validate_ws_name(&b)?;
+                    b
+                }
+                None => {
+                    if let Some(ref mnt) = locator.mount {
+                        detect_mounted_branch(&state_dir, mnt).unwrap_or_else(|| "main".to_string())
+                    } else if let Some(ref d) = dir {
+                        detect_mounted_branch(&state_dir, d).unwrap_or_else(|| "main".to_string())
+                    } else {
+                        "main".to_string()
+                    }
+                }
+            };
+
             let target = match (dir, view_id) {
                 (Some(d), None) => resolve_remove_dir_target(d)?,
                 (None, Some(id)) => {
-                    validate_non_empty_no_ctrl("--view-id", &id)?;
+                    validate_identity_flag("--view-id", &id)?;
                     id
                 }
                 _ => bail!("specify exactly one of --dir or --view-id"),
             };
 
-            match send_view_daemon_request(&state_dir, &DaemonRequest::RemoveView { target })? {
+            match send_view_branch_daemon_request(
+                &state_dir,
+                &target_branch,
+                &DaemonRequest::RemoveView { target },
+            )? {
                 DaemonResponse::ViewRemoved {
                     view_id,
                     mountpoint,
@@ -265,9 +317,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let err = send_view_daemon_request(&dir, &DaemonRequest::ListViews).unwrap_err();
+        let err =
+            send_view_branch_daemon_request(&dir, "main", &DaemonRequest::ListViews).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("workspace is not currently mounted"), "{msg}");
+        assert!(msg.contains("not currently mounted"), "{msg}");
         assert!(msg.contains("epochfs mount"), "{msg}");
 
         let _ = fs::remove_dir_all(&dir);
