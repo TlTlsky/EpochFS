@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::coalesce::{DraftEvent, WriteCoalescer};
 use crate::model::{
-    ActorId, BranchId, ContentHash, EpochError, RelPath, Result, SessionId, ToolContext,
-    TrustLevel, WorkspaceEvent,
+    ActorId, BranchId, ContentHash, EpochError, EvidenceSource, RelPath, Result, SessionId,
+    ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::AttributedIdentity;
 use crate::wal_meta::Journal;
@@ -58,6 +58,9 @@ impl InodeTableInner {
     }
 
     fn is_live_in_tree(&self, ino: u64) -> bool {
+        if ino == ROOT_INODE_ID {
+            return true;
+        }
         self.ino_to_rel
             .get(&ino)
             .is_some_and(|rel| self.rel_to_ino.get(rel) == Some(&ino))
@@ -113,11 +116,40 @@ impl SharedInodeTable {
         }
     }
 
-    /// Resolves the current workspace-relative path for `ino` (including pinned unlinked orphans).
+    /// Resolves the current workspace-relative path for `ino` (including pinned unlinked orphans
+    /// retained for diagnostic inspection).
     #[must_use]
     pub fn get_rel(&self, ino: u64) -> Option<PathBuf> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.ino_to_rel.get(&ino).cloned()
+    }
+
+    /// Returns `true` iff `ino` is [`ROOT_INODE_ID`] or is currently bound to a live path in the
+    /// workspace directory tree (`ino_to_rel[ino] == rel` and `rel_to_ino[rel] == ino`).
+    ///
+    /// Returns `false` immediately across all VFS views as soon as any view unlinks `ino` or
+    /// overwrites it via `rename`, even while open handles or kernel `nlookup` pins remain held.
+    #[must_use]
+    pub fn is_live(&self, ino: u64) -> bool {
+        if ino == ROOT_INODE_ID {
+            return true;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_live_in_tree(ino)
+    }
+
+    /// Resolves the live workspace-relative path for `ino`, returning `None` if `ino` has been
+    /// unlinked or overwritten by `rename` in any view.
+    ///
+    /// Normal renames and `RENAME_EXCHANGE` swaps keep `ino` live at its updated path.
+    #[must_use]
+    pub fn get_live_rel(&self, ino: u64) -> Option<PathBuf> {
+        if ino == ROOT_INODE_ID {
+            return Some(PathBuf::new());
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rel = guard.ino_to_rel.get(&ino)?;
+        (guard.rel_to_ino.get(rel) == Some(&ino)).then(|| rel.clone())
     }
 
     /// Resolves the live logical inode number currently bound to `rel` in the directory tree.
@@ -416,6 +448,13 @@ impl EngineState {
         Ok(())
     }
 
+    /// Returns `true` if the write coalescer currently buffers a tracked write for `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.coalescer.has_pending_write(branch_id, rel_path)
+    }
+
     /// Flushes any buffered write on `(branch_id, rel_path)` when accessed by another `(actor_id, session_id)`.
     pub fn on_external_access(
         &self,
@@ -533,10 +572,51 @@ pub struct CachedPidEntry {
     pub cached_at: Instant,
 }
 
+impl CachedPidEntry {
+    /// Attaches an optional live-resolved `(TrustLevel, EvidenceSource)` pair to this entry.
+    #[must_use]
+    pub fn with_resolved_trust(
+        self,
+        resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    ) -> CachedPidResolution {
+        CachedPidResolution {
+            starttime: self.starttime,
+            tool: self.tool,
+            actor_session: self.actor_session,
+            resolved_trust,
+            cached_at: self.cached_at,
+        }
+    }
+}
+
+/// Extended cached PID attribution entry carrying `resolved_trust` so repeated syscalls from a
+/// live `(pid, starttime, exe_basename)` process return the original `(TrustLevel, EvidenceSource)`
+/// directly, while post-exit (`ENOENT`) lookups still degrade to `(TrustLevel::L1, EvidenceSource::PidCache)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPidResolution {
+    pub starttime: u64,
+    pub tool: ToolContext,
+    pub actor_session: Option<(ActorId, SessionId)>,
+    pub resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    pub cached_at: Instant,
+}
+
+impl From<CachedPidResolution> for CachedPidEntry {
+    fn from(res: CachedPidResolution) -> Self {
+        Self {
+            starttime: res.starttime,
+            tool: res.tool,
+            actor_session: res.actor_session,
+            cached_at: res.cached_at,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LruNode {
     pid: u32,
     entry: CachedPidEntry,
+    resolved_trust: Option<(TrustLevel, EvidenceSource)>,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -600,6 +680,11 @@ impl PidLruCache {
 
     /// Looks up `pid` at `now`, evicting and returning `None` if its TTL has expired.
     pub fn get(&mut self, pid: u32, now: Instant) -> Option<CachedPidEntry> {
+        self.get_with_trust(pid, now).map(CachedPidEntry::from)
+    }
+
+    /// Looks up `pid` at `now` including any cached live `resolved_trust`, evicting if expired.
+    pub fn get_with_trust(&mut self, pid: u32, now: Instant) -> Option<CachedPidResolution> {
         let idx = *self.index.get(&pid)?;
         let expired = {
             let node = self.nodes[idx].as_ref()?;
@@ -610,7 +695,9 @@ impl PidLruCache {
             return None;
         }
         self.move_to_front(idx);
-        self.nodes[idx].as_ref().map(|n| n.entry.clone())
+        self.nodes[idx]
+            .as_ref()
+            .map(|n| n.entry.clone().with_resolved_trust(n.resolved_trust))
     }
 
     /// Looks up `(pid, expected_starttime)` at `now`, evicting the entry and returning `None` if
@@ -621,12 +708,24 @@ impl PidLruCache {
         expected_starttime: u64,
         now: Instant,
     ) -> Option<CachedPidEntry> {
-        let entry = self.get(pid, now)?;
-        if entry.starttime != expected_starttime {
+        self.get_if_starttime_with_trust(pid, expected_starttime, now)
+            .map(CachedPidEntry::from)
+    }
+
+    /// Looks up `(pid, expected_starttime)` at `now` including `resolved_trust`, evicting and
+    /// returning `None` if expired or if `entry.starttime != expected_starttime`.
+    pub fn get_if_starttime_with_trust(
+        &mut self,
+        pid: u32,
+        expected_starttime: u64,
+        now: Instant,
+    ) -> Option<CachedPidResolution> {
+        let res = self.get_with_trust(pid, now)?;
+        if res.starttime != expected_starttime {
             self.remove(pid);
             return None;
         }
-        Some(entry)
+        Some(res)
     }
 
     /// Removes `pid` from the cache if present.
@@ -635,11 +734,31 @@ impl PidLruCache {
         self.remove_idx(idx)
     }
 
-    /// Inserts or updates `pid` at the MRU head, evicting the LRU tail if at capacity.
+    /// Clears all entries from the cache.
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    /// Inserts or updates `pid` at the MRU head (with `resolved_trust = None`), evicting the LRU tail if at capacity.
     pub fn put(&mut self, pid: u32, entry: CachedPidEntry) {
+        self.put_with_trust(pid, entry, None);
+    }
+
+    /// Inserts or updates `pid` at the MRU head with an optional live `resolved_trust`, evicting the LRU tail if at capacity.
+    pub fn put_with_trust(
+        &mut self,
+        pid: u32,
+        entry: CachedPidEntry,
+        resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    ) {
         if let Some(&idx) = self.index.get(&pid) {
             if let Some(node) = self.nodes[idx].as_mut() {
                 node.entry = entry;
+                node.resolved_trust = resolved_trust;
             }
             self.move_to_front(idx);
             return;
@@ -654,6 +773,7 @@ impl PidLruCache {
         let node = LruNode {
             pid,
             entry,
+            resolved_trust,
             prev: None,
             next: self.head,
         };
@@ -734,6 +854,26 @@ impl PidLruCache {
 // ---------------------------------------------------------------------------
 // 4. Shared session, multi-view, and daemon control protocol structures
 // ---------------------------------------------------------------------------
+
+/// Validates a workspace identifier or alias (`ws_id` / `--name`).
+///
+/// Must be `1..=128` ASCII characters matching `[A-Za-z0-9._-]` and not `"."` or `".."`.
+/// Rejects commas, backslashes, slashes, colons, whitespace, and control characters so
+/// `fsname=epochfs:<ws_id>` FUSE mount options and `/proc/self/mountinfo` parsing remain unambiguous.
+pub fn validate_ws_id(id: &str) -> Result<()> {
+    if !(1..=128).contains(&id.len())
+        || id == "."
+        || id == ".."
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(EpochError::InvalidArgument(format!(
+            "invalid workspace name '{id}': must be 1..=128 ASCII [A-Za-z0-9._-] characters and not '.' or '..'"
+        )));
+    }
+    Ok(())
+}
 
 /// Returns `true` iff `token` is strictly 16..=64 lowercase ASCII hexadecimal characters (`[0-9a-f]`).
 #[must_use]
@@ -1425,5 +1565,191 @@ mod tests {
             ]
         );
         assert!(parse_epochfs_mountinfo(mountinfo, Some("missing")).is_empty());
+    }
+
+    #[test]
+    fn shared_inode_table_is_live_and_get_live_rel_across_multiview_unlink_rename_and_exchange() {
+        let table = SharedInodeTable::new();
+        assert!(table.is_live(ROOT_INODE_ID));
+        assert_eq!(table.get_live_rel(ROOT_INODE_ID), Some(PathBuf::new()));
+        assert!(!table.is_live(9999));
+        assert_eq!(table.get_live_rel(9999), None);
+
+        // View A and View B both pin `shared.rs`.
+        let ino_a = table.get_or_alloc(PathBuf::from("shared.rs"));
+        table.pin(ino_a);
+        table.pin(ino_a);
+        assert!(table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), Some(PathBuf::from("shared.rs")));
+
+        // Normal rename keeps `ino_a` live at its updated path.
+        assert!(
+            table
+                .rename(Path::new("shared.rs"), Path::new("renamed.rs"), false)
+                .is_empty()
+        );
+        assert!(table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), Some(PathBuf::from("renamed.rs")));
+
+        // `RENAME_EXCHANGE` keeps both inodes live at their swapped paths.
+        let ino_b = table.get_or_alloc(PathBuf::from("other.rs"));
+        table.pin(ino_b);
+        assert!(
+            table
+                .rename(Path::new("renamed.rs"), Path::new("other.rs"), true)
+                .is_empty()
+        );
+        assert!(table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), Some(PathBuf::from("other.rs")));
+        assert!(table.is_live(ino_b));
+        assert_eq!(table.get_live_rel(ino_b), Some(PathBuf::from("renamed.rs")));
+
+        // View A unlinks `other.rs` while View B still holds pins:
+        // `get_rel` retains diagnostic path, while `is_live` / `get_live_rel` become false/None immediately!
+        assert_eq!(table.remove_path(Path::new("other.rs")), Some(ino_a));
+        assert!(!table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), None);
+        assert_eq!(table.get_rel(ino_a), Some(PathBuf::from("other.rs")));
+
+        // Recreating `other.rs` allocates a new inode; `ino_a` STILL stays non-live!
+        let ino_c = table.get_or_alloc(PathBuf::from("other.rs"));
+        assert_ne!(ino_c, ino_a);
+        assert!(table.is_live(ino_c));
+        assert_eq!(table.get_live_rel(ino_c), Some(PathBuf::from("other.rs")));
+        assert!(!table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), None);
+
+        // Rename overwrite (`renamed.rs` -> `other.rs`) orphans `ino_c` even while pinned!
+        table.pin(ino_c);
+        let overwritten = table.rename(Path::new("renamed.rs"), Path::new("other.rs"), false);
+        assert_eq!(overwritten, vec![ino_c]);
+        assert!(!table.is_live(ino_c));
+        assert_eq!(table.get_live_rel(ino_c), None);
+        assert_eq!(table.get_rel(ino_c), Some(PathBuf::from("other.rs")));
+        assert!(table.is_live(ino_b));
+        assert_eq!(table.get_live_rel(ino_b), Some(PathBuf::from("other.rs")));
+
+        table.unpin(ino_a);
+        table.unpin(ino_a);
+        table.unpin(ino_b);
+        table.unpin(ino_c);
+        assert_eq!(table.get_rel(ino_a), None);
+        assert_eq!(table.get_rel(ino_c), None);
+    }
+
+    #[test]
+    fn validate_ws_id_enforces_charset_bounds_and_rejects_mount_option_breakers() {
+        for valid in [
+            "a",
+            "demo",
+            "ws-1.0_rc2",
+            "0123456789abcdef",
+            &"x".repeat(128),
+        ] {
+            assert!(validate_ws_id(valid).is_ok(), "expected valid: {valid:?}");
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            &"x".repeat(129),
+            "ws,suid",
+            "ws with space",
+            "ws\ttab",
+            "ws\nnewline",
+            r"ws\backslash",
+            "ws/slash",
+            "../escape",
+            "epochfs:nested",
+            "ws\0nul",
+            "工作区",
+        ] {
+            assert!(
+                validate_ws_id(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_state_and_coalescer_has_pending_write_distinguish_write_vs_bypass() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(5));
+        let main = BranchId::new("main");
+        let rel = RelPath::new("src/main.rs").unwrap();
+        let bypass_rel = RelPath::new("target").unwrap();
+
+        assert!(!engine.has_pending_write(&main, &rel));
+        engine
+            .record_bypass_event(
+                main.clone(),
+                bypass_rel.clone(),
+                AttributedIdentity {
+                    actor_id: ActorId::new("user:local"),
+                    session_id: SessionId::new("local"),
+                    tool: sample_tool(10),
+                    trust_level: TrustLevel::L1,
+                    evidence: EvidenceSource::UntrackedUid,
+                },
+                1_700_000_000_000_000_000,
+                "**/target/**",
+            )
+            .unwrap();
+        assert!(!engine.has_pending_write(&main, &bypass_rel));
+
+        engine
+            .submit_write(sample_draft(
+                "src/main.rs",
+                "agent:agy",
+                "s1",
+                OpKind::Write,
+                b"fn main() {}",
+                2,
+            ))
+            .unwrap();
+        assert!(engine.has_pending_write(&main, &rel));
+        assert!(!engine.has_pending_write(&BranchId::new("other"), &rel));
+
+        engine.flush_all().unwrap();
+        assert!(!engine.has_pending_write(&main, &rel));
+    }
+
+    #[test]
+    fn pid_lru_cache_preserves_resolved_trust_and_clears() {
+        let mut cache = PidLruCache::new(4, Duration::from_secs(5));
+        let now = Instant::now();
+        cache.put_with_trust(
+            77,
+            CachedPidEntry {
+                starttime: 555,
+                tool: sample_tool(77),
+                actor_session: Some((ActorId::new("agent:codex"), SessionId::new("c1"))),
+                cached_at: now,
+            },
+            Some((TrustLevel::L3, EvidenceSource::CgroupScope)),
+        );
+
+        let hit = cache.get_if_starttime_with_trust(77, 555, now).unwrap();
+        assert_eq!(
+            hit.resolved_trust,
+            Some((TrustLevel::L3, EvidenceSource::CgroupScope))
+        );
+        assert_eq!(cache.get_if_starttime_with_trust(77, 556, now), None);
+        assert!(cache.is_empty());
+
+        cache.put(
+            88,
+            CachedPidEntry {
+                starttime: 111,
+                tool: sample_tool(88),
+                actor_session: None,
+                cached_at: now,
+            },
+        );
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 }
