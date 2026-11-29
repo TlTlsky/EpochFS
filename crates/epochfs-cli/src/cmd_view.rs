@@ -1,18 +1,29 @@
 //! Day 4 (§5.1.1, §5.10): `epochfs view create|list|remove` CLI subcommands.
 
+#[cfg(any(target_os = "linux", test))]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+#[cfg(any(target_os = "linux", test))]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use clap::{ArgGroup, Subcommand};
+#[cfg(target_os = "linux")]
 use epochfs_core::model::{ActorId, EpochError, SessionId};
+#[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
     DaemonRequest, DaemonResponse, daemon_socket_path, send_daemon_request,
 };
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 
-use crate::cmd_workspace::{WorkspaceLocator, resolve_workspace, view_mode_label, view_to_json};
+use crate::cmd_workspace::WorkspaceLocator;
+#[cfg(target_os = "linux")]
+use crate::cmd_workspace::{resolve_workspace, view_mode_label, view_to_json};
 
 #[derive(Debug, Subcommand)]
 pub enum ViewCommand {
@@ -57,6 +68,7 @@ pub enum ViewCommand {
     },
 }
 
+#[cfg(target_os = "linux")]
 fn validate_non_empty_no_ctrl(flag: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("{flag} must not be empty");
@@ -67,6 +79,7 @@ fn validate_non_empty_no_ctrl(flag: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn send_view_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
     let sock = daemon_socket_path(state_dir);
     if fs::symlink_metadata(&sock).is_err() {
@@ -90,6 +103,7 @@ fn send_view_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<Dae
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn absolutize_client_path(path: PathBuf) -> Result<PathBuf> {
     if path.is_relative() {
         Ok(std::env::current_dir()
@@ -100,6 +114,16 @@ fn absolutize_client_path(path: PathBuf) -> Result<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn resolve_remove_dir_target(dir: PathBuf) -> Result<String> {
+    let d = absolutize_client_path(dir)?;
+    match fs::canonicalize(&d) {
+        Ok(canon) => Ok(canon.to_string_lossy().into_owned()),
+        Err(_) => Ok(d.to_string_lossy().into_owned()),
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn run_view(cmd: ViewCommand) -> Result<()> {
     match cmd {
         ViewCommand::Create {
@@ -187,10 +211,7 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
         } => {
             let (state_dir, _meta) = resolve_workspace(&locator)?;
             let target = match (dir, view_id) {
-                (Some(d), None) => match fs::canonicalize(&d) {
-                    Ok(canon) => canon.to_string_lossy().into_owned(),
-                    Err(_) => d.to_string_lossy().into_owned(),
-                },
+                (Some(d), None) => resolve_remove_dir_target(d)?,
                 (None, Some(id)) => {
                     validate_non_empty_no_ctrl("--view-id", &id)?;
                     id
@@ -226,10 +247,17 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn run_view(cmd: ViewCommand) -> Result<()> {
+    let _ = cmd;
+    bail!("per-session mount views (`epochfs view`) are only supported on Linux")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn send_view_daemon_request_reports_unmounted_workspace_clearly() {
         let dir =
@@ -243,5 +271,14 @@ mod tests {
         assert!(msg.contains("epochfs mount"), "{msg}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_remove_dir_target_absolutizes_relative_unmounted_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel = PathBuf::from(format!("./nonexistent_view_{}", std::process::id()));
+        let resolved = resolve_remove_dir_target(rel.clone()).unwrap();
+        assert!(Path::new(&resolved).is_absolute(), "{resolved}");
+        assert_eq!(PathBuf::from(resolved), cwd.join(rel));
     }
 }
