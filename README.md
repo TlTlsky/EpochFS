@@ -29,11 +29,24 @@ epochfs run --no-cgroup --actor agent:claude --session task-2 -- python3 -c "ope
 
 # Inspect workspace status, attribution boundaries, history, and stats (--lower / --state-dir / --workspace / --mount)
 epochfs status --mount ~/ws --json
-epochfs history --mount ~/ws --limit 20
+epochfs history --mount ~/ws --limit 20 --op Restore --since-seq 1
 epochfs stats --workspace demo --json
+
+# Checkpoints, diffs, restore/rollback, and multi-branch time travel (Day 5)
+epochfs checkpoint create --mount ~/ws cp-init --note "baseline"
+epochfs checkpoint list --workspace demo
+epochfs checkpoint inspect --mount ~/ws cp-init --json
+epochfs diff --mount ~/ws @cp:cp-init
+epochfs restore --mount ~/ws cp-init          # or --force to detach open writable handles; supports --paths a,b
+epochfs rollback --mount ~/ws cp-init
+epochfs fork --mount ~/ws cp-init --name branch-a
+epochfs branches --workspace demo --json
+epochfs mount --workspace demo --branch branch-a --mountpoint ~/ws_branch_a &
+epochfs diff --workspace demo main@head branch-a@head
 
 # Remove an individual secondary view or unmount primary (automatically cascades remaining secondary views)
 epochfs view remove --workspace demo --dir ~/ws_agy_a
+epochfs unmount --mountpoint ~/ws_branch_a
 epochfs unmount --mountpoint ~/ws
 ```
 
@@ -44,7 +57,7 @@ epochfs unmount --mountpoint ~/ws
 epochfs history --lower ~/ws_lower --path patched.txt
 ```
 
-Run the end-to-end mount + write-interception + multi-view attribution + Git smoke test:
+Run the end-to-end mount + write-interception + multi-view attribution + Git + Day 5 time-travel/multi-branch smoke test:
 
 ```bash
 bash scripts/smoke_mount.sh
