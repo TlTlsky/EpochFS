@@ -589,7 +589,7 @@ impl ByteSource {
     }
 }
 
-/// Computes a strictly read-only unified diff between `from_rev` and `to_rev`.
+/// Computes a strictly read-only unified diff between `from_rev` and `to_rev` using 3 context lines.
 ///
 /// Scanning `@work` hashes files in memory without mutating `cas/` or `meta.db`.
 pub fn diff_revisions(
@@ -599,6 +599,29 @@ pub fn diff_revisions(
     from_rev: &str,
     to_rev: &str,
     paths: &[RelPath],
+) -> Result<DiffResult> {
+    diff_revisions_with_context(
+        state_dir,
+        lower_dir,
+        current_branch,
+        from_rev,
+        to_rev,
+        paths,
+        DIFF_CONTEXT_LINES,
+    )
+}
+
+/// Computes a strictly read-only unified diff between `from_rev` and `to_rev` with configurable `context_lines`.
+///
+/// Scanning `@work` hashes files in memory without mutating `cas/` or `meta.db`.
+pub fn diff_revisions_with_context(
+    state_dir: &Path,
+    lower_dir: &Path,
+    current_branch: &BranchId,
+    from_rev: &str,
+    to_rev: &str,
+    paths: &[RelPath],
+    context_lines: usize,
 ) -> Result<DiffResult> {
     let from_spec = RevisionSpec::parse(from_rev)?;
     let to_spec = RevisionSpec::parse(to_rev)?;
@@ -680,7 +703,9 @@ pub fn diff_revisions(
                     Some(build_added_diff(r, &right_src)?)
                 }
             }
-            Pair::Both(l, r) => build_both_diff(l, r, &left_src, &right_src, &mut summary)?,
+            Pair::Both(l, r) => {
+                build_both_diff(l, r, &left_src, &right_src, context_lines, &mut summary)?
+            }
         };
 
         if let Some(fd) = maybe_diff {
@@ -779,7 +804,10 @@ fn resolve_db_revision(
     }
 }
 
-fn branch_work_dir(state_dir: &Path, main_lower_dir: &Path, branch_id: &BranchId) -> PathBuf {
+/// Resolves the working directory path for `branch_id` (`main_lower_dir` for `"main"`,
+/// `<state_dir>/forks/<branch>` otherwise).
+#[must_use]
+pub fn branch_work_dir(state_dir: &Path, main_lower_dir: &Path, branch_id: &BranchId) -> PathBuf {
     if branch_id.as_str() == "main" {
         main_lower_dir.to_path_buf()
     } else {
@@ -1056,6 +1084,7 @@ fn build_both_diff(
     r: &TreeEntry,
     left_src: &ByteSource,
     right_src: &ByteSource,
+    context_lines: usize,
     summary: &mut DiffSummary,
 ) -> Result<Option<FileDiff>> {
     let p = l.rel_path.as_str();
@@ -1174,7 +1203,7 @@ fn build_both_diff(
                 let _ = writeln!(patch, "--- a/{p}");
                 let _ = writeln!(patch, "+++ b/{p}");
                 let ops = myers_diff_lines(&old_lines, &new_lines);
-                format_unified_hunks(&ops, &mut patch);
+                format_unified_hunks(&ops, context_lines, &mut patch);
                 false
             }
         }
@@ -1255,7 +1284,6 @@ fn myers_ses<'a>(a: &[&'a str], b: &[&'a str], max_d: usize) -> Option<Vec<LineE
 
     for d in 0..=limit {
         let d_isize = d as isize;
-        let mut snap = Vec::with_capacity(2 * d + 1);
         for k in (-d_isize..=d_isize).step_by(2) {
             let idx = (k + offset) as usize;
             let mut x = if k == -d_isize
@@ -1276,8 +1304,7 @@ fn myers_ses<'a>(a: &[&'a str], b: &[&'a str], max_d: usize) -> Option<Vec<LineE
                 return Some(backtrack_myers(a, b, &trace, offset));
             }
         }
-        snap.extend_from_slice(&v);
-        trace.push(snap);
+        trace.push(v.clone());
     }
     None
 }
@@ -1330,7 +1357,7 @@ fn backtrack_myers<'a>(
     rev_ops
 }
 
-fn format_unified_hunks(ops: &[LineEdit<'_>], out: &mut String) {
+fn format_unified_hunks(ops: &[LineEdit<'_>], context_lines: usize, out: &mut String) {
     let mut change_indices = Vec::new();
     for (idx, op) in ops.iter().enumerate() {
         if !matches!(op, LineEdit::Equal(_)) {
@@ -1352,8 +1379,8 @@ fn format_unified_hunks(ops: &[LineEdit<'_>], out: &mut String) {
 
     let mut groups: Vec<(usize, usize)> = Vec::new();
     for idx in change_indices {
-        let start = idx.saturating_sub(DIFF_CONTEXT_LINES);
-        let end = (idx + DIFF_CONTEXT_LINES + 1).min(ops.len());
+        let start = idx.saturating_sub(context_lines);
+        let end = (idx + context_lines + 1).min(ops.len());
         if let Some(last) = groups.last_mut()
             && start <= last.1
         {
@@ -1763,9 +1790,6 @@ pub fn fork_branch(
     let mut guard = ForkTempDirGuard::new(tmp_fork_dir.clone());
 
     materialize_tree(&tmp_fork_dir, &cas, &router, &entries, &[])?;
-    fs::rename(&tmp_fork_dir, &final_fork_dir)?;
-    guard.disarm();
-    fsutil::fsync_dir(&forks_dir)?;
 
     let fork_ev = WorkspaceEvent {
         seq: 0,
@@ -1801,11 +1825,8 @@ pub fn fork_branch(
         },
     };
 
-    if let Err(err) = journal.commit(vec![fork_ev]) {
-        let _ = make_tree_writable_best_effort(&final_fork_dir);
-        let _ = fs::remove_dir_all(&final_fork_dir);
-        return Err(err);
-    }
+    journal.commit_fork_with_dir(&tmp_fork_dir, &final_fork_dir, fork_ev)?;
+    guard.disarm();
 
     journal
         .db()

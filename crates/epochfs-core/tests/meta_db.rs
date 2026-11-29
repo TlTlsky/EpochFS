@@ -654,3 +654,66 @@ fn crate_root_ensure_private_dir_works() {
     assert!(ensure_private_dir(&nested, 0o700).unwrap());
     assert!(!ensure_private_dir(&nested, 0o700).unwrap());
 }
+
+#[test]
+fn materialize_pending_skips_tx_already_materialized_by_external_writer() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    journal
+        .db()
+        .conn()
+        .busy_timeout(Duration::from_millis(50))
+        .unwrap();
+
+    let r1 = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Create,
+            RelPath::new("a.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(r1.materialized);
+
+    // Hold SQLite writer lock so tx 2 queues in `journal.pending`.
+    let locker = Connection::open(state_dir.join("meta.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let r2 = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Write,
+            RelPath::new("b.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(!r2.materialized);
+    assert_eq!(journal.pending_txs(), 1);
+    locker.execute_batch("COMMIT;").unwrap();
+    drop(locker);
+
+    // Simulate another writer (e.g., open_shared_writer) materializing tx 2 externally.
+    let (ext_journal, ext_report) = Journal::open_shared_writer(&state_dir).unwrap();
+    assert_eq!(ext_report.replayed_txs, 1);
+    assert!(ext_journal.db().tx_exists(r2.tx_id).unwrap());
+    drop(ext_journal);
+
+    // `materialize_pending` must skip the already-materialized tx without failing on duplicate seq/tx_id.
+    assert_eq!(journal.materialize_pending().unwrap(), 0);
+    assert_eq!(journal.pending_txs(), 0);
+
+    let r3 = journal
+        .commit(vec![make_event(
+            0,
+            0,
+            OpKind::Create,
+            RelPath::new("c.txt").unwrap(),
+            None,
+        )])
+        .unwrap();
+    assert!(r3.materialized);
+    assert_eq!(r3.seqs, vec![3]);
+    assert_eq!(journal.db().event_count().unwrap(), 3);
+}
