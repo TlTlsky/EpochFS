@@ -2,9 +2,10 @@
 //! `<state_base_dir>/registry.json` discovery shared across `epochfs-cli` and `epochfs-mcp` (§5.10).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -290,6 +291,82 @@ fn write_atomic_json_to_tmp(
     res
 }
 
+/// Returns `true` iff `a` and `b` are equal or one is a path ancestor of the other.
+#[must_use]
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Canonicalizes `path` even when one or more leaf components do not yet exist on disk,
+/// canonicalizing the deepest existing ancestor via [`fs::symlink_metadata`] + [`fs::canonicalize`]
+/// and appending normalized remaining segments.
+pub fn canonicalize_maybe_missing(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(EpochError::InvalidArgument(
+            "path must not be empty".to_string(),
+        ));
+    }
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| EpochError::InvalidArgument(format!("cannot read current dir: {e}")))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut cur = abs.as_path();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canon_ancestor = loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                break fs::canonicalize(cur).map_err(|e| {
+                    EpochError::InvalidArgument(format!("invalid path '{}': {e}", path.display()))
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match cur.components().next_back() {
+                    Some(Component::Normal(seg)) => suffix.push(seg.to_os_string()),
+                    Some(Component::ParentDir) => suffix.push(OsString::from("..")),
+                    Some(Component::CurDir) => {}
+                    _ => {
+                        return Err(EpochError::InvalidArgument(format!(
+                            "invalid path '{}': no existing ancestor",
+                            path.display()
+                        )));
+                    }
+                }
+                cur = cur.parent().ok_or_else(|| {
+                    EpochError::InvalidArgument(format!(
+                        "invalid path '{}': no existing ancestor",
+                        path.display()
+                    ))
+                })?;
+            }
+            Err(e) => {
+                return Err(EpochError::InvalidArgument(format!(
+                    "invalid path '{}': {e}",
+                    path.display()
+                )));
+            }
+        }
+    };
+
+    let mut out = canon_ancestor;
+    for comp in suffix.iter().rev() {
+        if comp == ".." {
+            out.pop();
+            if fs::symlink_metadata(&out).is_ok()
+                && let Ok(c) = fs::canonicalize(&out)
+            {
+                out = c;
+            }
+        } else if comp != "." {
+            out.push(comp);
+        }
+    }
+    Ok(out)
+}
+
 fn canonicalize_existing_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -390,8 +467,50 @@ pub fn load_registry_entries_in(base_dir: &Path) -> Vec<RegistryEntry> {
     parse_registry_entries(&val)
 }
 
+fn acquire_registry_lock(base_dir: &Path) -> Result<fs::File> {
+    let lock_path = base_dir.join("registry.lock");
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    fsutil::open_nofollow(&mut opts);
+    let file = opts.open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(EpochError::Storage(format!(
+            "refusing non-regular lock file at '{}'",
+            lock_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(EpochError::Io(err));
+        }
+        if (meta.permissions().mode() & 0o7777) != 0o600 {
+            fsutil::set_file_mode(&file, 0o600)?;
+        }
+    }
+    Ok(file)
+}
+
 /// Idempotently registers or updates `(ws_id, canon_lower, canon_state_dir, aliases)` in
-/// `<base_dir>/registry.json` (`0700` dir, `0600` file, atomic `.tmp` + `fsync` + `rename`).
+/// `<base_dir>/registry.json` (`0700` dir, `0600` file, serialized via `<base_dir>/registry.lock`
+/// + atomic `.tmp` + `fsync` + `rename`).
 pub fn register_workspace_in(
     base_dir: &Path,
     ws_id: &str,
@@ -404,6 +523,7 @@ pub fn register_workspace_in(
         validate_ws_id(alias)?;
     }
     fsutil::ensure_private_dir(base_dir, 0o700)?;
+    let registry_lock = acquire_registry_lock(base_dir)?;
     let canon_state = canonicalize_existing_or_self(canon_state_dir);
     let canon_lower = canonicalize_existing_or_self(canon_lower);
 
@@ -474,7 +594,9 @@ pub fn register_workspace_in(
         .as_nanos()
         .saturating_add(u128::from(TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
     let tmp = base_dir.join(format!(".registry.json.tmp.{}.{ns}", std::process::id()));
-    write_atomic_json_to_tmp(base_dir, "registry.json", &tmp, &payload)
+    let res = write_atomic_json_to_tmp(base_dir, "registry.json", &tmp, &payload);
+    drop(registry_lock);
+    res
 }
 
 /// Idempotently registers or updates `(ws_id, canon_lower, canon_state_dir, aliases)` in
@@ -550,7 +672,7 @@ pub fn discover_state_dir(canon_lower: &Path) -> Result<PathBuf> {
 /// Resolves a workspace `state_dir` by `ws_id` or alias under `base_dir`.
 ///
 /// Priority:
-/// 1. Direct `<base_dir>/workspaces/<query>` (provided `stored_ws_id == query` when `require_exact_ws_id` is `true`),
+/// 1. Direct `<base_dir>/workspaces/<query>` when its `workspace.json` has `ws_id == query`,
 /// 2. Exact `ws_id == query` across `<base_dir>/workspaces/*` and `<base_dir>/registry.json`,
 /// 3. Registry `aliases` containing `query` (only when `require_exact_ws_id == false`).
 pub fn resolve_state_dir_by_ws_id_in(
@@ -561,9 +683,7 @@ pub fn resolve_state_dir_by_ws_id_in(
     validate_ws_id(query)?;
     let workspaces_root = base_dir.join("workspaces");
     let direct = workspaces_root.join(query);
-    if let Some(stored_ws_id) = read_workspace_ws_id(&direct)
-        && (!require_exact_ws_id || stored_ws_id == query)
-    {
+    if read_workspace_ws_id(&direct).as_deref() == Some(query) {
         return Ok(direct);
     }
 
@@ -830,5 +950,167 @@ mod tests {
         assert!(load_workspace_json(&state_dir).is_err());
         assert!(write_workspace_json(&state_dir, "ws-sec", &canon_lower).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"{\"keep\":true}");
+    }
+
+    #[test]
+    fn concurrent_8_thread_register_workspace_in_preserves_all_entries_without_clobbering() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = TempDir::new().unwrap();
+        let base_dir = dir.path().join("state/epochfs");
+        let barrier = Arc::new(Barrier::new(8));
+
+        let mut handles = Vec::with_capacity(8);
+        for i in 0..8usize {
+            let base = base_dir.clone();
+            let bar = Arc::clone(&barrier);
+            let root = dir.path().to_path_buf();
+            handles.push(thread::spawn(move || {
+                let lower = root.join(format!("lower_{i}"));
+                let state = root.join(format!("custom_state_{i}"));
+                fs::create_dir_all(&lower).unwrap();
+                let canon_lower = fs::canonicalize(&lower).unwrap();
+                let ws_id = format!("ws-concurrent-{i}");
+                write_workspace_json(&state, &ws_id, &canon_lower).unwrap();
+                let canon_state = fs::canonicalize(&state).unwrap();
+                let aliases = vec![format!("alias-{i}")];
+
+                bar.wait();
+                register_workspace_in(&base, &ws_id, &canon_lower, &canon_state, &aliases).unwrap();
+                // Second refresh with empty aliases must also preserve the existing alias under contention.
+                register_workspace_in(&base, &ws_id, &canon_lower, &canon_state, &[]).unwrap();
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let entries = load_registry_entries_in(&base_dir);
+        assert_eq!(entries.len(), 8, "expected all 8 entries, got: {entries:?}");
+        for i in 0..8usize {
+            let expected_ws = format!("ws-concurrent-{i}");
+            let expected_alias = format!("alias-{i}");
+            let rec = entries
+                .iter()
+                .find(|e| e.ws_id == expected_ws)
+                .unwrap_or_else(|| panic!("missing registry entry for {expected_ws}"));
+            assert_eq!(rec.aliases, vec![expected_alias]);
+        }
+
+        #[cfg(unix)]
+        {
+            let lock_mode = fs::symlink_metadata(base_dir.join("registry.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(lock_mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn exact_ws_id_in_registry_wins_over_workspaces_folder_with_different_or_missing_ws_id() {
+        let dir = TempDir::new().unwrap();
+        let base_dir = dir.path().join("state/epochfs");
+        let lower_shadow = dir.path().join("lower_shadow");
+        let lower_real = dir.path().join("lower_real");
+        fs::create_dir_all(&lower_shadow).unwrap();
+        fs::create_dir_all(&lower_real).unwrap();
+        let canon_shadow = fs::canonicalize(&lower_shadow).unwrap();
+        let canon_real = fs::canonicalize(&lower_real).unwrap();
+
+        // `<base_dir>/workspaces/target-ws` exists on disk, but its `workspace.json` has `ws_id = "legacy-other"`.
+        let shadow_direct = base_dir.join("workspaces/target-ws");
+        write_workspace_json(&shadow_direct, "legacy-other", &canon_shadow).unwrap();
+        let canon_shadow_state = fs::canonicalize(&shadow_direct).unwrap();
+        register_workspace_in(
+            &base_dir,
+            "legacy-other",
+            &canon_shadow,
+            &canon_shadow_state,
+            &["target-ws".to_string()],
+        )
+        .unwrap();
+
+        // While no workspace has `ws_id == "target-ws"`, alias lookup (`require_exact_ws_id = false`)
+        // resolves to `shadow_direct`, while exact lookup (`require_exact_ws_id = true`) rejects it.
+        assert_eq!(
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&base_dir, "target-ws", false).unwrap())
+                .unwrap(),
+            canon_shadow_state
+        );
+        assert!(resolve_state_dir_by_ws_id_in(&base_dir, "target-ws", true).is_err());
+
+        // Now register an external workspace with exact `ws_id = "target-ws"` in `registry.json`:
+        // exact `ws_id` MUST win over `workspaces/target-ws`!
+        let real_state = dir.path().join("external/real_target_state");
+        write_workspace_json(&real_state, "target-ws", &canon_real).unwrap();
+        let canon_real_state = fs::canonicalize(&real_state).unwrap();
+        register_workspace_in(&base_dir, "target-ws", &canon_real, &canon_real_state, &[]).unwrap();
+
+        assert_eq!(
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&base_dir, "target-ws", false).unwrap())
+                .unwrap(),
+            canon_real_state
+        );
+        assert_eq!(
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&base_dir, "target-ws", true).unwrap())
+                .unwrap(),
+            canon_real_state
+        );
+
+        // Uninitialized empty directory `workspaces/uninit-ws` also must not shadow exact `ws_id` in `registry.json`.
+        fs::create_dir_all(base_dir.join("workspaces/uninit-ws")).unwrap();
+        let ext_uninit = dir.path().join("external/uninit_real");
+        write_workspace_json(&ext_uninit, "uninit-ws", &canon_real).unwrap();
+        let canon_ext_uninit = fs::canonicalize(&ext_uninit).unwrap();
+        register_workspace_in(&base_dir, "uninit-ws", &canon_real, &canon_ext_uninit, &[]).unwrap();
+
+        assert_eq!(
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&base_dir, "uninit-ws", false).unwrap())
+                .unwrap(),
+            canon_ext_uninit
+        );
+    }
+
+    #[test]
+    fn canonicalize_maybe_missing_and_paths_overlap_handle_missing_leafs_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let real_base = dir.path().join("real_base");
+        fs::create_dir_all(&real_base).unwrap();
+        let canon_base = fs::canonicalize(&real_base).unwrap();
+
+        assert!(canonicalize_maybe_missing(Path::new("")).is_err());
+
+        // Multi-segment non-existent suffix + `.` and `..` normalization.
+        let nested_missing = real_base.join("missing_a/./discard_me/../missing_b/leaf");
+        assert_eq!(
+            canonicalize_maybe_missing(&nested_missing).unwrap(),
+            canon_base.join("missing_a/missing_b/leaf")
+        );
+
+        // `paths_overlap` checks ancestor/equal boundaries without false prefix matches.
+        assert!(paths_overlap(&canon_base, &canon_base));
+        assert!(paths_overlap(&canon_base, &canon_base.join("sub/dir")));
+        assert!(paths_overlap(&canon_base.join("sub/dir"), &canon_base));
+        assert!(!paths_overlap(
+            Path::new("/tmp/epochfs_ws"),
+            Path::new("/tmp/epochfs_ws_sibling")
+        ));
+        assert!(!paths_overlap(
+            Path::new("/tmp/alpha"),
+            Path::new("/tmp/beta")
+        ));
+
+        #[cfg(unix)]
+        {
+            let sym_link = dir.path().join("sym_to_real");
+            symlink(&real_base, &sym_link).unwrap();
+            let via_sym = canonicalize_maybe_missing(&sym_link.join("future_state/db")).unwrap();
+            assert_eq!(via_sym, canon_base.join("future_state/db"));
+            assert!(paths_overlap(&via_sym, &canon_base));
+        }
     }
 }

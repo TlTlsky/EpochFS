@@ -37,8 +37,14 @@ pub const MAX_LINEAGE_DEPTH: usize = 64;
 /// Maximum bytes read from a session record or process metadata file (`64 KiB`).
 pub const MAX_PROC_FILE_BYTES: u64 = 64 * 1024;
 
+/// Maximum bytes scanned from `/proc/<pid>/environ` when searching for `EPOCHFS_SESSION_TOKEN` (`2 MiB`).
+const MAX_ENVIRON_SCAN_BYTES: usize = 2 * 1024 * 1024;
+
 /// Short-lived directory scan cache TTL (`250ms`) eliminating per-`open()` JSON directory rescans.
 pub const SESSION_SCAN_CACHE_TTL: Duration = Duration::from_millis(250);
+
+/// Git-style racy-`mtime` safety window (`25ms`) guarding against coarse filesystem clock ticks.
+const RACY_MTIME_WINDOW: Duration = Duration::from_millis(25);
 
 const ENV_SESSION_TOKEN_PREFIX: &[u8] = b"EPOCHFS_SESSION_TOKEN=";
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -346,7 +352,8 @@ impl SessionRegistry {
         self.register(&rec)
     }
 
-    /// Loads a persisted `ControlledSessionRecord` by `token`, refusing invalid tokens and symlinks.
+    /// Loads a persisted `ControlledSessionRecord` by `token`, refusing invalid tokens, symlinks,
+    /// foreign-UID paths, and group/world-accessible directories or files.
     ///
     /// If `rec` was newly written externally within the same filesystem `mtime` tick (absent from
     /// or newer than the in-memory scan cache), invalidates the scan cache so the next scan refreshes.
@@ -356,16 +363,33 @@ impl SessionRegistry {
             return None;
         }
         let rt_meta = fs::symlink_metadata(&self.runtime_dir).ok()?;
-        if rt_meta.file_type().is_symlink() || !rt_meta.is_dir() {
+        if rt_meta.file_type().is_symlink()
+            || !rt_meta.is_dir()
+            || !has_secure_owner_and_mode(&rt_meta)
+        {
+            self.clear_scan_cache_quiet();
             return None;
         }
         let sessions_dir = self.sessions_dir();
         let dir_meta = fs::symlink_metadata(&sessions_dir).ok()?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        if dir_meta.file_type().is_symlink()
+            || !dir_meta.is_dir()
+            || !has_secure_owner_and_mode(&dir_meta)
+        {
+            self.clear_scan_cache_quiet();
             return None;
         }
         let path = self.record_path(token);
-        let rec = read_session_file_nofollow(&path)?;
+        let Some(rec) = read_session_file_nofollow(&path) else {
+            let mut cache_guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ref cached) = *cache_guard
+                && cached.records.iter().any(|r| r.token == token)
+            {
+                *cache_guard = None;
+                self.mutation_gen.fetch_add(1, Ordering::Release);
+            }
+            return None;
+        };
         if rec.token != token {
             return None;
         }
@@ -429,15 +453,18 @@ impl SessionRegistry {
     }
 
     /// Returns all active sessions plus ended sessions still within the 30-second grace window,
-    /// served from the `250ms` + `sessions_dir` `mtime` cache when valid and otherwise rescanning
-    /// `<runtime_dir>/sessions` while opportunistically garbage-collecting expired records.
+    /// served from the `250ms` + non-racy `sessions_dir` `mtime` cache when valid and otherwise
+    /// rescanning `<runtime_dir>/sessions` while opportunistically garbage-collecting expired records.
     #[must_use]
     pub fn active_or_recent_sessions(&self) -> Vec<ControlledSessionRecord> {
         let Ok(rt_meta) = fs::symlink_metadata(&self.runtime_dir) else {
             self.clear_scan_cache_quiet();
             return Vec::new();
         };
-        if rt_meta.file_type().is_symlink() || !rt_meta.is_dir() {
+        if rt_meta.file_type().is_symlink()
+            || !rt_meta.is_dir()
+            || !has_secure_owner_and_mode(&rt_meta)
+        {
             self.clear_scan_cache_quiet();
             return Vec::new();
         }
@@ -446,12 +473,20 @@ impl SessionRegistry {
             self.clear_scan_cache_quiet();
             return Vec::new();
         };
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        if dir_meta.file_type().is_symlink()
+            || !dir_meta.is_dir()
+            || !has_secure_owner_and_mode(&dir_meta)
+        {
             self.clear_scan_cache_quiet();
             return Vec::new();
         }
 
         let cur_mtime = dir_meta.modified().ok();
+        let mtime_non_racy = cur_mtime.is_some_and(|m| {
+            SystemTime::now()
+                .duration_since(m)
+                .is_ok_and(|age| age >= RACY_MTIME_WINDOW)
+        });
         let now_inst = Instant::now();
         let now_ns = now_unix_ns();
 
@@ -459,7 +494,7 @@ impl SessionRegistry {
             let cache_guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ref cached) = *cache_guard
                 && now_inst.saturating_duration_since(cached.scanned_at) <= SESSION_SCAN_CACHE_TTL
-                && cur_mtime.is_some()
+                && mtime_non_racy
                 && cached.dir_mtime == cur_mtime
             {
                 return cached
@@ -542,6 +577,21 @@ impl SessionRegistry {
     }
 }
 
+fn has_secure_owner_and_mode(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `libc::geteuid` has no preconditions and is thread-safe.
+        let euid = unsafe { libc::geteuid() };
+        meta.uid() == euid && (meta.mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
 fn remove_file_if_regular(path: &Path) {
     if fsutil::is_regular_file(path).unwrap_or(false) {
         let _ = fs::remove_file(path);
@@ -557,7 +607,7 @@ fn read_session_file_nofollow(path: &Path) -> Option<ControlledSessionRecord> {
     fsutil::open_nofollow(&mut opts);
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_PROC_FILE_BYTES {
+    if !meta.is_file() || meta.len() > MAX_PROC_FILE_BYTES || !has_secure_owner_and_mode(&meta) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -740,11 +790,17 @@ pub fn parse_cmdline_bytes(buf: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Streams a NUL-separated environment byte stream (bounded to 64 KiB) and extracts ONLY
+fn scrub_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+/// Streams a NUL-separated environment byte stream (bounded to 2 MiB) and extracts ONLY
 /// `EPOCHFS_SESSION_TOKEN=<hex>`.
 ///
 /// Privacy invariant (§5.9): non-matching environment variables are skipped byte-by-byte in place
-/// and are never copied into any `String`, `Vec`, log, or error payload.
+/// and are never copied into any `String`, `Vec`, log, or error payload; stack buffers are
+/// zero-scrubbed via [`std::hint::black_box`] before returning on every path.
 pub fn scan_whitelisted_session_token<R: Read>(reader: R) -> Option<String> {
     #[derive(Clone, Copy)]
     enum ScanState {
@@ -753,75 +809,84 @@ pub fn scan_whitelisted_session_token<R: Read>(reader: R) -> Option<String> {
         SkipEntry,
     }
 
-    let mut bounded = reader.take(MAX_PROC_FILE_BYTES);
+    let mut bounded = reader.take(MAX_ENVIRON_SCAN_BYTES as u64);
     let mut chunk = [0u8; 4096];
     let mut token_buf = [0u8; 64];
-    let mut state = ScanState::MatchPrefix(0);
-    let mut matched_token: Option<String> = None;
 
-    loop {
-        let n = match bounded.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                chunk.fill(0);
-                return None;
-            }
-        };
+    let matched_token = (|| -> Option<String> {
+        let mut state = ScanState::MatchPrefix(0);
+        let mut matched: Option<String> = None;
+        let mut total_read = 0usize;
 
-        for &b in &chunk[..n] {
-            if b == 0 {
-                if let ScanState::ReadToken { len, valid: true } = state
-                    && (16..=64).contains(&len)
-                    && let Ok(s) = std::str::from_utf8(&token_buf[..len])
-                {
-                    matched_token = Some(s.to_string());
+        loop {
+            let n = match bounded.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            total_read = total_read.saturating_add(n);
+
+            for &b in &chunk[..n] {
+                if b == 0 {
+                    if let ScanState::ReadToken { len, valid: true } = state
+                        && (16..=64).contains(&len)
+                        && let Ok(s) = std::str::from_utf8(&token_buf[..len])
+                    {
+                        matched = Some(s.to_string());
+                    }
+                    scrub_bytes(&mut token_buf);
+                    state = ScanState::MatchPrefix(0);
+                    continue;
                 }
-                state = ScanState::MatchPrefix(0);
-                continue;
-            }
 
-            state = match state {
-                ScanState::MatchPrefix(idx) => {
-                    if b == ENV_SESSION_TOKEN_PREFIX[idx] {
-                        let next_idx = idx + 1;
-                        if next_idx == ENV_SESSION_TOKEN_PREFIX.len() {
+                state = match state {
+                    ScanState::MatchPrefix(idx) => {
+                        if b == ENV_SESSION_TOKEN_PREFIX[idx] {
+                            let next_idx = idx + 1;
+                            if next_idx == ENV_SESSION_TOKEN_PREFIX.len() {
+                                ScanState::ReadToken {
+                                    len: 0,
+                                    valid: true,
+                                }
+                            } else {
+                                ScanState::MatchPrefix(next_idx)
+                            }
+                        } else {
+                            ScanState::SkipEntry
+                        }
+                    }
+                    ScanState::ReadToken { len, valid } => {
+                        if valid && len < token_buf.len() && matches!(b, b'0'..=b'9' | b'a'..=b'f')
+                        {
+                            token_buf[len] = b;
                             ScanState::ReadToken {
-                                len: 0,
+                                len: len + 1,
                                 valid: true,
                             }
                         } else {
-                            ScanState::MatchPrefix(next_idx)
+                            scrub_bytes(&mut token_buf);
+                            ScanState::ReadToken { len, valid: false }
                         }
-                    } else {
-                        ScanState::SkipEntry
                     }
-                }
-                ScanState::ReadToken { len, valid } => {
-                    if valid && len < token_buf.len() && matches!(b, b'0'..=b'9' | b'a'..=b'f') {
-                        token_buf[len] = b;
-                        ScanState::ReadToken {
-                            len: len + 1,
-                            valid: true,
-                        }
-                    } else {
-                        ScanState::ReadToken { len, valid: false }
-                    }
-                }
-                ScanState::SkipEntry => ScanState::SkipEntry,
-            };
+                    ScanState::SkipEntry => ScanState::SkipEntry,
+                };
+            }
         }
-    }
 
-    if let ScanState::ReadToken { len, valid: true } = state
-        && (16..=64).contains(&len)
-        && let Ok(s) = std::str::from_utf8(&token_buf[..len])
-    {
-        matched_token = Some(s.to_string());
-    }
+        if total_read < MAX_ENVIRON_SCAN_BYTES
+            && let ScanState::ReadToken { len, valid: true } = state
+            && (16..=64).contains(&len)
+            && let Ok(s) = std::str::from_utf8(&token_buf[..len])
+        {
+            matched = Some(s.to_string());
+        }
 
-    chunk.fill(0);
+        matched
+    })();
+
+    scrub_bytes(&mut chunk);
+    scrub_bytes(&mut token_buf);
     matched_token
 }
 
@@ -834,6 +899,110 @@ pub fn unknown_tool(pid: u32) -> ToolContext {
         ppid: 0,
         exe_basename: "unknown".to_string(),
     }
+}
+
+/// Fallback [`AttributedIdentity`] (`user:local`, `local`, `unknown` tool, `L1`, `UntrackedUid`)
+/// returned when `AttributionProbe::resolve` fails or no view/process context is available.
+#[must_use]
+pub fn fallback_identity(pid: u32) -> AttributedIdentity {
+    AttributedIdentity {
+        actor_id: ActorId::new("user:local"),
+        session_id: SessionId::new("local"),
+        tool: unknown_tool(pid),
+        trust_level: TrustLevel::L1,
+        evidence: EvidenceSource::UntrackedUid,
+    }
+}
+
+/// Resolves caller identity via `probe`, falling back to [`fallback_identity`] on probe error.
+#[must_use]
+pub fn resolve_with_probe(
+    probe: &dyn AttributionProbe,
+    view_id: &str,
+    pid: u32,
+    uid: u32,
+) -> AttributedIdentity {
+    probe
+        .resolve(view_id, pid, uid)
+        .unwrap_or_else(|_| fallback_identity(pid))
+}
+
+/// Resolves caller identity for VFS handle operations (`write`/`flush`/`fsync`/`release`),
+/// combining live `probe` resolution with the opener's `open_identity` captured at `open()`/`create()`.
+///
+/// - On `IsolatedSession` views (`EvidenceSource::MountView`): preserves `MountView` (`TrustLevel::L3`,
+///   view `actor_id` & `session_id`) and backfills `ident.tool` from `open_identity` only when the
+///   current caller tool is unusable (`pid == 0`, exited `unknown`, `pid == 2`, `ppid == 2`, or `kworker/*`).
+/// - On `Shared` views: falls back to `EvidenceSource::OpenHandle` when `pid == 0` (if `open_identity`
+///   is present) or when live probing returns `EvidenceSource::UntrackedUid` and `open_identity`
+///   has tracked evidence (`!= EvidenceSource::UntrackedUid`).
+#[must_use]
+pub fn resolve_with_probe_and_handle(
+    probe: &dyn AttributionProbe,
+    view_id: &str,
+    pid: u32,
+    uid: u32,
+    open_identity: Option<&AttributedIdentity>,
+) -> AttributedIdentity {
+    if pid == 0 {
+        match probe.resolve(view_id, 0, uid) {
+            Ok(mut ident) if ident.evidence == EvidenceSource::MountView => {
+                ident.trust_level = TrustLevel::L3;
+                if let Some(open_id) = open_identity
+                    && open_id.tool.tool_name != "unknown"
+                {
+                    ident.tool = open_id.tool.clone();
+                }
+                return ident;
+            }
+            Ok(ident) => {
+                if let Some(open_id) = open_identity {
+                    return AttributedIdentity {
+                        evidence: EvidenceSource::OpenHandle,
+                        ..open_id.clone()
+                    };
+                }
+                return ident;
+            }
+            Err(_) => {
+                if let Some(open_id) = open_identity {
+                    return AttributedIdentity {
+                        evidence: EvidenceSource::OpenHandle,
+                        ..open_id.clone()
+                    };
+                }
+                return fallback_identity(0);
+            }
+        }
+    }
+
+    let mut ident = resolve_with_probe(probe, view_id, pid, uid);
+    if ident.evidence == EvidenceSource::MountView {
+        ident.trust_level = TrustLevel::L3;
+        let caller_tool_unusable = ident.tool.tool_name == "unknown"
+            || ident.tool.pid == 2
+            || ident.tool.ppid == 2
+            || ident.tool.tool_name.starts_with("kworker/");
+        if caller_tool_unusable
+            && let Some(open_id) = open_identity
+            && open_id.tool.tool_name != "unknown"
+        {
+            ident.tool = open_id.tool.clone();
+        }
+        return ident;
+    }
+
+    if ident.evidence == EvidenceSource::UntrackedUid
+        && let Some(open_id) = open_identity
+        && open_id.evidence != EvidenceSource::UntrackedUid
+    {
+        return AttributedIdentity {
+            evidence: EvidenceSource::OpenHandle,
+            ..open_id.clone()
+        };
+    }
+
+    ident
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,11 +1925,9 @@ mod tests {
             created_ns: now + 1,
             ..rec1.clone()
         };
-        fs::write(
-            reg.sessions_dir().join(format!("{tok2}.json")),
-            serde_json::to_vec_pretty(&rec2).unwrap(),
-        )
-        .unwrap();
+        SessionRegistry::new(reg.runtime_dir().to_path_buf())
+            .register(&rec2)
+            .unwrap();
         assert_eq!(reg.load_by_token(&tok2), Some(rec2));
         assert_eq!(reg.active_or_recent_sessions().len(), 2);
 
@@ -1839,5 +2006,484 @@ mod tests {
                 .exists()
         );
         assert!(!reg.sessions_dir().join(format!("{tok_dead}.json")).exists());
+    }
+
+    struct FailingProbe;
+
+    impl AttributionProbe for FailingProbe {
+        fn resolve(&self, _view_id: &str, _pid: u32, _uid: u32) -> Result<AttributedIdentity> {
+            Err(EpochError::Platform("probe failed".to_string()))
+        }
+    }
+
+    #[test]
+    fn resolve_with_probe_and_handle_isolated_mount_view_and_shared_open_handle_matrix() {
+        // 0) `fallback_identity` and `resolve_with_probe` error fallback.
+        let fb = fallback_identity(42);
+        assert_eq!(fb.actor_id.as_str(), "user:local");
+        assert_eq!(fb.session_id.as_str(), "local");
+        assert_eq!(fb.tool.tool_name, "unknown");
+        assert_eq!(fb.tool.exe_basename, "unknown");
+        assert_eq!(fb.tool.pid, 42);
+        assert_eq!(fb.tool.ppid, 0);
+        assert_eq!(fb.trust_level, TrustLevel::L1);
+        assert_eq!(fb.evidence, EvidenceSource::UntrackedUid);
+        assert_eq!(resolve_with_probe(&FailingProbe, "any", 42, 1000), fb);
+
+        let dir = TempDir::new().unwrap();
+        // Zero TTL forces exited PIDs to behave as post-TTL `unknown` immediately without sleeping.
+        let resolver = CoreAttributionResolver::with_ttl(
+            dir.path().join("rt"),
+            MockInspector::default(),
+            Duration::ZERO,
+        );
+        resolver.register_view(ViewRegistration {
+            view_id: "iso-s1".to_string(),
+            mount_point: PathBuf::from("/mnt/iso_s1"),
+            kind: ViewKind::IsolatedSession,
+            default_actor: ActorId::new("agent:codex"),
+            default_session: SessionId::new("codex-iso-1"),
+        });
+        resolver.register_view(ViewRegistration {
+            view_id: "primary".to_string(),
+            mount_point: PathBuf::from("/mnt/primary"),
+            kind: ViewKind::PrimaryShared,
+            default_actor: ActorId::new("user:local"),
+            default_session: SessionId::new("human-main"),
+        });
+
+        let tok = generate_session_token();
+        let scope = format!("epochfs-run-{tok}.scope");
+        resolver
+            .registry()
+            .register(&ControlledSessionRecord {
+                token: tok,
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("shared-run-1"),
+                root_pid: 4000,
+                root_starttime: 100,
+                cgroup_scope: Some(scope.clone()),
+                created_ns: now_unix_ns(),
+                ended_ns: None,
+            })
+            .unwrap();
+
+        // Opener on `IsolatedSession`: live `pytest` (PID 6001).
+        resolver.inspector().insert(
+            6001,
+            MockProc {
+                comm: Some("pytest".to_string()),
+                ppid: 6000,
+                starttime: 201,
+                exe_path: Some(PathBuf::from("/usr/bin/pytest")),
+                cmdline: vec!["pytest".to_string(), "-q".to_string()],
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        let iso_open = resolve_with_probe(&resolver, "iso-s1", 6001, 1000);
+        assert_eq!(iso_open.actor_id.as_str(), "agent:codex");
+        assert_eq!(iso_open.session_id.as_str(), "codex-iso-1");
+        assert_eq!(iso_open.tool.tool_name, "pytest");
+        assert_eq!(iso_open.trust_level, TrustLevel::L3);
+        assert_eq!(iso_open.evidence, EvidenceSource::MountView);
+
+        // 1a) `IsolatedSession` (`MountView`) with `pid == 0`: preserves `L3` + `MountView` + view
+        // actor/session, and backfills opener's `pytest` tool!
+        let iso_pid0 = resolve_with_probe_and_handle(&resolver, "iso-s1", 0, 1000, Some(&iso_open));
+        assert_eq!(iso_pid0.actor_id.as_str(), "agent:codex");
+        assert_eq!(iso_pid0.session_id.as_str(), "codex-iso-1");
+        assert_eq!(iso_pid0.tool, iso_open.tool);
+        assert_eq!(iso_pid0.trust_level, TrustLevel::L3);
+        assert_eq!(iso_pid0.evidence, EvidenceSource::MountView);
+
+        // If `open_identity` has `unknown` tool or is `None`, `MountView` still preserves `L3`.
+        let unknown_open = AttributedIdentity {
+            tool: unknown_tool(0),
+            ..iso_open.clone()
+        };
+        let iso_pid0_unk =
+            resolve_with_probe_and_handle(&resolver, "iso-s1", 0, 1000, Some(&unknown_open));
+        assert_eq!(iso_pid0_unk.evidence, EvidenceSource::MountView);
+        assert_eq!(iso_pid0_unk.trust_level, TrustLevel::L3);
+        assert_eq!(iso_pid0_unk.tool.tool_name, "unknown");
+        let iso_pid0_none = resolve_with_probe_and_handle(&resolver, "iso-s1", 0, 1000, None);
+        assert_eq!(iso_pid0_none.evidence, EvidenceSource::MountView);
+        assert_eq!(iso_pid0_none.trust_level, TrustLevel::L3);
+
+        // 1b) `IsolatedSession` (`MountView`) with post-TTL exited `pid` (`tool_name == "unknown"`):
+        // backfills `iso_open.tool` while preserving `MountView` + `L3`.
+        resolver.inspector().remove(6001);
+        let iso_exited =
+            resolve_with_probe_and_handle(&resolver, "iso-s1", 6001, 1000, Some(&iso_open));
+        assert_eq!(iso_exited.actor_id.as_str(), "agent:codex");
+        assert_eq!(iso_exited.session_id.as_str(), "codex-iso-1");
+        assert_eq!(iso_exited.tool, iso_open.tool);
+        assert_eq!(iso_exited.trust_level, TrustLevel::L3);
+        assert_eq!(iso_exited.evidence, EvidenceSource::MountView);
+
+        // 1c) `IsolatedSession` (`MountView`) with live `kworker/u16:2` (`ppid == 2`) and `kthreadd` (`pid == 2`):
+        // backfills `iso_open.tool` while preserving `MountView` + `L3`.
+        resolver.inspector().insert(
+            78,
+            MockProc {
+                comm: Some("kworker/u16:2".to_string()),
+                ppid: 2,
+                starttime: 5,
+                exe_path: None,
+                cmdline: Vec::new(),
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        let iso_kworker =
+            resolve_with_probe_and_handle(&resolver, "iso-s1", 78, 0, Some(&iso_open));
+        assert_eq!(iso_kworker.tool, iso_open.tool);
+        assert_eq!(iso_kworker.trust_level, TrustLevel::L3);
+        assert_eq!(iso_kworker.evidence, EvidenceSource::MountView);
+
+        resolver.inspector().insert(
+            2,
+            MockProc {
+                comm: Some("kthreadd".to_string()),
+                ppid: 0,
+                starttime: 1,
+                exe_path: None,
+                cmdline: Vec::new(),
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        let iso_pid2 = resolve_with_probe_and_handle(&resolver, "iso-s1", 2, 0, Some(&iso_open));
+        assert_eq!(iso_pid2.tool, iso_open.tool);
+        assert_eq!(iso_pid2.trust_level, TrustLevel::L3);
+        assert_eq!(iso_pid2.evidence, EvidenceSource::MountView);
+
+        // 1d) `IsolatedSession` (`MountView`) with a live normal child tool (`git`, PID 6002):
+        // live child's own tool MUST NOT be overwritten by `iso_open.tool`!
+        resolver.inspector().insert(
+            6002,
+            MockProc {
+                comm: Some("git".to_string()),
+                ppid: 6001,
+                starttime: 210,
+                exe_path: Some(PathBuf::from("/usr/bin/git")),
+                cmdline: vec!["git".to_string(), "apply".to_string()],
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        let iso_child =
+            resolve_with_probe_and_handle(&resolver, "iso-s1", 6002, 1000, Some(&iso_open));
+        assert_eq!(iso_child.actor_id.as_str(), "agent:codex");
+        assert_eq!(iso_child.session_id.as_str(), "codex-iso-1");
+        assert_eq!(iso_child.tool.tool_name, "git");
+        assert_eq!(iso_child.tool.pid, 6002);
+        assert_eq!(iso_child.trust_level, TrustLevel::L3);
+        assert_eq!(iso_child.evidence, EvidenceSource::MountView);
+
+        // 2) `Shared` (`PrimaryShared`) view fallback to `EvidenceSource::OpenHandle`:
+        resolver.inspector().insert(
+            4010,
+            MockProc {
+                comm: Some("cargo".to_string()),
+                ppid: 4000,
+                starttime: 300,
+                exe_path: Some(PathBuf::from("/usr/bin/cargo")),
+                cmdline: vec!["cargo".to_string(), "build".to_string()],
+                cgroup_scope: Some(scope),
+                session_token: None,
+            },
+        );
+        let shared_open = resolve_with_probe(&resolver, "primary", 4010, 1000);
+        assert_eq!(shared_open.evidence, EvidenceSource::CgroupScope);
+        assert_eq!(shared_open.trust_level, TrustLevel::L3);
+
+        // `pid == 0` on `Shared` view -> `OpenHandle` preserving opener's session, tool, and trust.
+        let shared_pid0 =
+            resolve_with_probe_and_handle(&resolver, "primary", 0, 1000, Some(&shared_open));
+        assert_eq!(shared_pid0.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(shared_pid0.session_id.as_str(), "shared-run-1");
+        assert_eq!(shared_pid0.tool.tool_name, "cargo");
+        assert_eq!(shared_pid0.trust_level, TrustLevel::L3);
+        assert_eq!(shared_pid0.evidence, EvidenceSource::OpenHandle);
+
+        // Post-TTL exited `pid` (`UntrackedUid`) on `Shared` view -> `OpenHandle`.
+        resolver.inspector().remove(4010);
+        let shared_exited =
+            resolve_with_probe_and_handle(&resolver, "primary", 4010, 1000, Some(&shared_open));
+        assert_eq!(shared_exited.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(shared_exited.session_id.as_str(), "shared-run-1");
+        assert_eq!(shared_exited.tool.tool_name, "cargo");
+        assert_eq!(shared_exited.trust_level, TrustLevel::L3);
+        assert_eq!(shared_exited.evidence, EvidenceSource::OpenHandle);
+
+        // Untracked `open_identity` on `Shared` view does NOT promote `pid != 0` to `OpenHandle`.
+        let untracked_open = resolve_with_probe(&resolver, "primary", 6002, 1000);
+        assert_eq!(untracked_open.evidence, EvidenceSource::UntrackedUid);
+        let shared_untracked =
+            resolve_with_probe_and_handle(&resolver, "primary", 99999, 1000, Some(&untracked_open));
+        assert_eq!(shared_untracked.evidence, EvidenceSource::UntrackedUid);
+    }
+
+    #[cfg(unix)]
+    fn set_dir_mtime(dir: &Path, mtime: SystemTime) {
+        let f = fs::File::open(dir).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_registry_racy_mtime_guard_rescans_same_tick_and_caches_quiescent_dir() {
+        let dir = TempDir::new().unwrap();
+        let rt_dir = dir.path().join("runtime");
+        let writer = SessionRegistry::new(rt_dir.clone());
+        let reader = SessionRegistry::new(rt_dir);
+        let now_ns = now_unix_ns();
+
+        let tok1 = generate_session_token();
+        let tok2 = generate_session_token();
+        let rec1 = ControlledSessionRecord {
+            token: tok1.clone(),
+            actor_id: ActorId::new("agent:codex"),
+            session_id: SessionId::new("racy-1"),
+            root_pid: 101,
+            root_starttime: 11,
+            cgroup_scope: None,
+            created_ns: now_ns,
+            ended_ns: None,
+        };
+        let rec2 = ControlledSessionRecord {
+            token: tok2.clone(),
+            session_id: SessionId::new("racy-2"),
+            created_ns: now_ns + 1,
+            ..rec1.clone()
+        };
+
+        // 1) Racy same-`mtime` window (`mtime == now`, age < 25ms):
+        // Register `tok1`, scan via `reader`, then externally register `tok2` while freezing
+        // `sessions_dir` `mtime` to the exact same `now` timestamp. `reader` MUST immediately
+        // return BOTH `tok1` and `tok2` without waiting 250ms!
+        writer.register(&rec1).unwrap();
+        let sessions_dir = reader.sessions_dir();
+        let tok2_path = sessions_dir.join(format!("{tok2}.json"));
+
+        let mut verified_racy = false;
+        for _ in 0..8 {
+            let _ = fs::remove_file(&tok2_path);
+            reader.invalidate_cache();
+
+            let frozen_now = SystemTime::now();
+            set_dir_mtime(&sessions_dir, frozen_now);
+            let exact_mtime = fs::symlink_metadata(&sessions_dir)
+                .unwrap()
+                .modified()
+                .unwrap();
+
+            let first = reader.active_or_recent_sessions();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].token, tok1);
+
+            writer.register(&rec2).unwrap();
+            set_dir_mtime(&sessions_dir, exact_mtime);
+            assert_eq!(
+                fs::symlink_metadata(&sessions_dir)
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                exact_mtime
+            );
+
+            // Guard against rare VM scheduler stalls >= 25ms mid-iteration.
+            if SystemTime::now()
+                .duration_since(exact_mtime)
+                .is_ok_and(|age| age >= RACY_MTIME_WINDOW)
+            {
+                continue;
+            }
+
+            let second = reader.active_or_recent_sessions();
+            let got_tokens: Vec<&str> = second.iter().map(|r| r.token.as_str()).collect();
+            assert_eq!(second.len(), 2, "expected both tokens, got: {got_tokens:?}");
+            assert!(got_tokens.contains(&tok1.as_str()));
+            assert!(got_tokens.contains(&tok2.as_str()));
+            verified_racy = true;
+            break;
+        }
+        assert!(
+            verified_racy,
+            "failed to complete racy-mtime assertion within window"
+        );
+
+        // 2) Quiescent `mtime` backdated by 1s (`age >= 25ms`):
+        // Populate `reader`'s 250ms cache with `sessions_dir` `mtime = now - 1s`, then write `tok3`
+        // while keeping `sessions_dir` `mtime` frozen at `now - 1s` -> 250ms cache MUST hit!
+        let tok3 = generate_session_token();
+        let rec3 = ControlledSessionRecord {
+            token: tok3.clone(),
+            session_id: SessionId::new("quiescent-3"),
+            created_ns: now_ns + 2,
+            ..rec1
+        };
+        let tok3_path = sessions_dir.join(format!("{tok3}.json"));
+
+        let mut verified_cache_hit = false;
+        for _ in 0..8 {
+            let _ = fs::remove_file(&tok3_path);
+            reader.invalidate_cache();
+
+            let backdated = SystemTime::now() - Duration::from_secs(1);
+            set_dir_mtime(&sessions_dir, backdated);
+            let exact_backdated = fs::symlink_metadata(&sessions_dir)
+                .unwrap()
+                .modified()
+                .unwrap();
+
+            let scan_started = Instant::now();
+            let warm = reader.active_or_recent_sessions();
+            assert_eq!(warm.len(), 2);
+
+            writer.register(&rec3).unwrap();
+            set_dir_mtime(&sessions_dir, exact_backdated);
+
+            if scan_started.elapsed() > SESSION_SCAN_CACHE_TTL / 2 {
+                continue;
+            }
+
+            let cached_hit = reader.active_or_recent_sessions();
+            assert_eq!(
+                cached_hit.len(),
+                2,
+                "expected 250ms scan cache hit when sessions_dir mtime is 1s old and unchanged"
+            );
+            verified_cache_hit = true;
+            break;
+        }
+        assert!(
+            verified_cache_hit,
+            "failed to verify 250ms cache hit within TTL"
+        );
+
+        // Advancing `mtime` invalidates the quiescent cache entry and surfaces `tok3`.
+        set_dir_mtime(
+            &sessions_dir,
+            SystemTime::now() - Duration::from_millis(500),
+        );
+        assert_eq!(reader.active_or_recent_sessions().len(), 3);
+    }
+
+    #[test]
+    fn scan_whitelisted_session_token_handles_over_100kib_environ_and_scrubs_paths() {
+        let mut payload = Vec::with_capacity(160 * 1024);
+        for idx in 0..1600usize {
+            payload.extend_from_slice(
+                format!(
+                    "DUMMY_SECRET_ENV_{idx:04}=super_secret_payload_value_{idx:04}_{}\0",
+                    "x".repeat(48)
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(
+            payload.len() > 128 * 1024,
+            "expected >100 KiB prefix, got {} bytes",
+            payload.len()
+        );
+
+        let tok64 = format!("{}{}", generate_session_token(), generate_session_token());
+        assert_eq!(tok64.len(), 64);
+        payload.extend_from_slice(format!("EPOCHFS_SESSION_TOKEN={tok64}\0").as_bytes());
+        payload.extend_from_slice(b"TRAILING_VAR=done\0");
+
+        assert_eq!(
+            scan_whitelisted_session_token(payload.as_slice()),
+            Some(tok64)
+        );
+
+        // Overlong (>64 hex) and too-short (<16 hex) tokens are rejected cleanly.
+        let tok65 = "a".repeat(65);
+        assert_eq!(
+            scan_whitelisted_session_token(format!("EPOCHFS_SESSION_TOKEN={tok65}\0").as_bytes()),
+            None
+        );
+        assert_eq!(
+            scan_whitelisted_session_token(&b"EPOCHFS_SESSION_TOKEN=0123456789abcde\0"[..]),
+            None
+        );
+
+        // Read error path returns `None` cleanly after scrubbing stack buffers.
+        struct ErrorReader;
+        impl Read for ErrorReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let prefix = b"EPOCHFS_SESSION_TOKEN=0123456789abcdef";
+                let n = prefix.len().min(buf.len());
+                buf[..n].copy_from_slice(&prefix[..n]);
+                Err(io::Error::other("simulated proc environ read error"))
+            }
+        }
+        assert_eq!(scan_whitelisted_session_token(ErrorReader), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_registry_rejects_insecure_modes_on_files_and_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let rt_dir = dir.path().join("runtime");
+        let reg = SessionRegistry::new(rt_dir.clone());
+        let now_ns = now_unix_ns();
+
+        let tok1 = generate_session_token();
+        let tok2 = generate_session_token();
+        let rec1 = ControlledSessionRecord {
+            token: tok1.clone(),
+            actor_id: ActorId::new("agent:agy"),
+            session_id: SessionId::new("sec-1"),
+            root_pid: 301,
+            root_starttime: 31,
+            cgroup_scope: None,
+            created_ns: now_ns,
+            ended_ns: None,
+        };
+        let rec2 = ControlledSessionRecord {
+            token: tok2.clone(),
+            session_id: SessionId::new("sec-2"),
+            created_ns: now_ns + 1,
+            ..rec1.clone()
+        };
+        reg.register(&rec1).unwrap();
+        reg.register(&rec2).unwrap();
+
+        // 1) Session file changed to `0644` -> rejected by `load_by_token` and ignored by `active_or_recent_sessions`.
+        let file1 = reg.sessions_dir().join(format!("{tok1}.json"));
+        fs::set_permissions(&file1, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(reg.load_by_token(&tok1), None);
+        let active = reg.active_or_recent_sessions();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].token, tok2);
+
+        // Restore `file1` to `0600` -> accepted again once cache refreshes.
+        fs::set_permissions(&file1, fs::Permissions::from_mode(0o600)).unwrap();
+        reg.invalidate_cache();
+        assert_eq!(reg.load_by_token(&tok1), Some(rec1));
+        assert_eq!(reg.active_or_recent_sessions().len(), 2);
+
+        // 2) `sessions_dir` changed to `0755` -> rejected by both `load_by_token` and `active_or_recent_sessions`.
+        let sessions_dir = reg.sessions_dir();
+        fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(reg.load_by_token(&tok2), None);
+        assert!(reg.active_or_recent_sessions().is_empty());
+        fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 3) `runtime_dir` changed to `0750` -> rejected by both `load_by_token` and `active_or_recent_sessions`.
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(reg.load_by_token(&tok2), None);
+        assert!(reg.active_or_recent_sessions().is_empty());
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(reg.load_by_token(&tok2), Some(rec2));
+        assert_eq!(reg.active_or_recent_sessions().len(), 2);
     }
 }
