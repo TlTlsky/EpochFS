@@ -8,6 +8,7 @@ pub mod git_bridge;
 pub mod model;
 pub mod platform;
 pub mod readset;
+pub mod runtime;
 pub mod security_gc;
 pub mod version;
 pub mod wal_meta;
