@@ -1,77 +1,37 @@
-use std::collections::BTreeMap;
 use std::fs;
-#[cfg(any(target_os = "linux", test))]
-use std::fs::OpenOptions;
-#[cfg(any(target_os = "linux", test))]
-use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", test))]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(target_os = "linux", test))]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-#[cfg(any(target_os = "linux", test))]
-use epochfs_core::ensure_private_dir;
-use epochfs_core::model::{ContentHash, TrustLevel};
-#[cfg(any(target_os = "linux", test))]
-use epochfs_core::runtime::parse_epochfs_mountinfo;
-use epochfs_core::wal_meta::{Journal, JournalStatus};
-use serde_json::{Value, json};
-
 #[cfg(any(target_os = "linux", test))]
 use epochfs_core::cas::{CasConfig, CasStore};
 #[cfg(any(target_os = "linux", test))]
 use epochfs_core::coalesce::PathRouter;
 #[cfg(any(target_os = "linux", test))]
-use epochfs_core::model::BranchId;
-
+use epochfs_core::ensure_private_dir;
+use epochfs_core::model::TrustLevel;
+#[cfg(any(target_os = "linux", test))]
+use epochfs_core::model::{BranchId, EpochError};
 #[cfg(not(target_os = "linux"))]
 use epochfs_core::runtime::ActiveViewInfo;
+#[cfg(any(target_os = "linux", test))]
+use epochfs_core::runtime::parse_epochfs_mountinfo;
+use epochfs_core::wal_meta::{Journal, JournalStatus};
+use epochfs_core::workspace as ws_core;
+#[cfg(target_os = "linux")]
+use epochfs_core::workspace::state_base_dir;
+#[cfg(any(target_os = "linux", test))]
+use epochfs_core::workspace::{
+    default_state_dir_in, default_ws_id, derive_state_dir_aliases, discover_state_dir_in,
+    register_workspace_in, resolve_init_ws_id, verify_reinit_ws_name, write_workspace_json,
+};
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
     ActiveViewInfo, query_daemon_views, validate_lower_dir, validate_state_dir_placement,
 };
-
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW_FLAG: i32 = 0o100000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const O_NOFOLLOW_FLAG: i32 = 0o400000;
-
-#[cfg(target_os = "linux")]
-const O_CLOEXEC_FLAG: i32 = 0o2000000;
-
-#[cfg(any(target_os = "linux", test))]
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+use serde_json::{Value, json};
 
 pub const SHARED_MOUNT_PID_NOTE: &str = "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.";
-
-/// Entry stored in `<state_base_dir>/epochfs/registry.json` for reverse workspace discovery (§5.10.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RegistryEntry {
-    ws_id: String,
-    lower_dir: String,
-    state_dir: String,
-    aliases: Vec<String>,
-}
 
 /// Unified four-way mutually exclusive workspace locator (§5.10).
 #[derive(Debug, Clone, Default, Args)]
@@ -94,374 +54,48 @@ pub struct WorkspaceLocator {
     pub mount: Option<PathBuf>,
 }
 
-pub fn default_ws_id(canon_lower: &Path) -> String {
-    #[cfg(unix)]
-    let bytes = {
-        use std::os::unix::ffi::OsStrExt;
-        canon_lower.as_os_str().as_bytes()
-    };
-    #[cfg(not(unix))]
-    let bytes = canon_lower.as_os_str().as_encoded_bytes();
-    let hash = ContentHash::of(bytes);
-    hash.to_hex()[..16].to_string()
+/// Validates a workspace name or alias (`1..=128` ASCII `[A-Za-z0-9._-]`, not `.` or `..`).
+pub fn validate_ws_name(name: &str) -> Result<()> {
+    Ok(ws_core::validate_ws_name(name)?)
 }
 
-fn state_base_dir() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(v) => PathBuf::from(v),
-        None => {
-            let home = std::env::var_os("HOME").context("HOME is not set")?;
-            PathBuf::from(home).join(".local/state")
-        }
-    };
-    Ok(base)
+/// Loads and parses `<state_dir>/workspace.json`, refusing symlinks and non-regular files.
+pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
+    Ok(ws_core::load_workspace_json(state_dir)?)
 }
 
-fn epochfs_state_root() -> Result<PathBuf> {
-    Ok(state_base_dir()?.join("epochfs"))
-}
-
-fn canonicalize_existing_or_self(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn candidate_matches_lower(candidate: &Path, canon_lower: &Path) -> bool {
-    let meta_path = candidate.join("workspace.json");
-    if !meta_path.is_file() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(&meta_path) else {
-        return false;
-    };
-    let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    let Some(stored) = meta.get("lower_dir").and_then(Value::as_str) else {
-        return false;
-    };
-    let stored_path = Path::new(stored);
-    stored_path == canon_lower || fs::canonicalize(stored_path).is_ok_and(|p| p == canon_lower)
-}
-
-fn read_workspace_ws_id(state_dir: &Path) -> Option<String> {
-    let meta_path = state_dir.join("workspace.json");
-    if !meta_path.is_file() {
-        return None;
-    }
-    let raw = fs::read_to_string(&meta_path).ok()?;
-    let meta: Value = serde_json::from_str(&raw).ok()?;
-    meta.get("ws_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn parse_registry_entries(val: &Value) -> Vec<RegistryEntry> {
-    let items = if let Some(arr) = val.as_array() {
-        arr
-    } else if let Some(arr) = val.get("workspaces").and_then(Value::as_array) {
-        arr
-    } else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(ws_id) = item.get("ws_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(lower_dir) = item.get("lower_dir").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(state_dir) = item.get("state_dir").and_then(Value::as_str) else {
-            continue;
-        };
-        if ws_id.is_empty() || lower_dir.is_empty() || state_dir.is_empty() {
-            continue;
-        }
-        let aliases = item
-            .get("aliases")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| validate_ws_name(s).is_ok())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(RegistryEntry {
-            ws_id: ws_id.to_string(),
-            lower_dir: lower_dir.to_string(),
-            state_dir: state_dir.to_string(),
-            aliases,
-        });
-    }
-    out
-}
-
-fn load_registry_entries_in(epochfs_root: &Path) -> Vec<RegistryEntry> {
-    let reg_path = epochfs_root.join("registry.json");
-    let Ok(meta) = fs::symlink_metadata(&reg_path) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Vec::new();
-    }
-    let Ok(raw) = fs::read_to_string(&reg_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    parse_registry_entries(&val)
-}
-
+/// Verifies `meta["lower_dir"] == canon_lower` and returns the validated `ws_id`.
 #[cfg(any(target_os = "linux", test))]
-fn upsert_workspace_registry_in(
-    epochfs_root: &Path,
-    ws_id: &str,
-    canon_lower: &Path,
-    state_dir: &Path,
-    extra_aliases: &[String],
-) -> Result<()> {
-    ensure_private_dir(epochfs_root, 0o700)?;
-    let canon_state = canonicalize_existing_or_self(state_dir);
-    let canon_lower = canonicalize_existing_or_self(canon_lower);
-
-    let existing_entries = load_registry_entries_in(epochfs_root);
-    let mut kept: Vec<RegistryEntry> = Vec::with_capacity(existing_entries.len() + 1);
-    let mut seen_states: BTreeMap<PathBuf, usize> = BTreeMap::new();
-    let mut merged_aliases: Vec<String> = Vec::new();
-    let mut target_slot: Option<usize> = None;
-
-    for entry in existing_entries {
-        let entry_state_path = Path::new(&entry.state_dir);
-        let entry_canon = canonicalize_existing_or_self(entry_state_path);
-        if entry_canon == canon_state {
-            if entry.ws_id == ws_id {
-                for alias in entry.aliases {
-                    if validate_ws_name(&alias).is_ok() && !merged_aliases.contains(&alias) {
-                        merged_aliases.push(alias);
-                    }
-                }
-            }
-            if target_slot.is_none() {
-                let idx = kept.len();
-                kept.push(RegistryEntry {
-                    ws_id: String::new(),
-                    lower_dir: String::new(),
-                    state_dir: String::new(),
-                    aliases: Vec::new(),
-                });
-                target_slot = Some(idx);
-            }
-            continue;
-        }
-        if !entry_state_path.join("workspace.json").is_file() {
-            continue;
-        }
-        if seen_states.contains_key(&entry_canon) {
-            continue;
-        }
-        seen_states.insert(entry_canon, kept.len());
-        kept.push(entry);
-    }
-
-    for alias in extra_aliases {
-        if validate_ws_name(alias).is_ok() && !merged_aliases.contains(alias) {
-            merged_aliases.push(alias.clone());
-        }
-    }
-
-    let updated = RegistryEntry {
-        ws_id: ws_id.to_string(),
-        lower_dir: canon_lower.to_string_lossy().into_owned(),
-        state_dir: canon_state.to_string_lossy().into_owned(),
-        aliases: merged_aliases,
-    };
-    match target_slot {
-        Some(idx) => kept[idx] = updated,
-        None => kept.push(updated),
-    }
-
-    let payload = json!({
-        "format": 1,
-        "workspaces": kept
-            .iter()
-            .map(|e| json!({
-                "ws_id": e.ws_id,
-                "lower_dir": e.lower_dir,
-                "state_dir": e.state_dir,
-                "aliases": e.aliases,
-            }))
-            .collect::<Vec<Value>>(),
-    });
-
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .saturating_add(u128::from(TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
-    let tmp = epochfs_root.join(format!(".registry.json.tmp.{}.{ns}", std::process::id()));
-    write_atomic_json_to_tmp(epochfs_root, "registry.json", &tmp, &payload)
+pub fn verify_workspace_lower(meta: &Value, canon_lower: &Path) -> Result<String> {
+    Ok(ws_core::verify_workspace_lower(meta, canon_lower)?)
 }
 
-/// Idempotently registers or updates `(ws_id, canon_lower, state_dir, extra_aliases)` in
-/// `<state_base_dir>/epochfs/registry.json`.
+/// Idempotently registers or updates `(ws_id, canon_lower, state_dir, aliases)` in
+/// `<state_base_dir>/registry.json`.
 #[cfg(target_os = "linux")]
 pub fn register_workspace(
     ws_id: &str,
     canon_lower: &Path,
     state_dir: &Path,
-    extra_aliases: &[String],
+    aliases: &[String],
 ) -> Result<()> {
-    let root = epochfs_state_root()?;
-    upsert_workspace_registry_in(&root, ws_id, canon_lower, state_dir, extra_aliases)
+    Ok(ws_core::register_workspace(
+        ws_id,
+        canon_lower,
+        state_dir,
+        aliases,
+    )?)
 }
 
+/// Discovers the unique `state_dir` associated with `canon_lower`.
 pub fn discover_state_dir(canon_lower: &Path) -> Result<PathBuf> {
-    discover_state_dir_at(&epochfs_state_root()?, canon_lower)
+    Ok(ws_core::discover_state_dir(canon_lower)?)
 }
 
-fn discover_state_dir_at(epochfs_root: &Path, canon_lower: &Path) -> Result<PathBuf> {
-    let workspaces_root = epochfs_root.join("workspaces");
-    let mut deduped: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    let mut consider = |candidate: PathBuf| {
-        if candidate_matches_lower(&candidate, canon_lower) {
-            let canon_key = canonicalize_existing_or_self(&candidate);
-            deduped.entry(canon_key).or_insert(candidate);
-        }
-    };
-
-    consider(workspaces_root.join(default_ws_id(canon_lower)));
-
-    if workspaces_root.is_dir() {
-        for entry in fs::read_dir(&workspaces_root)? {
-            let entry = entry?;
-            consider(entry.path());
-        }
-    }
-
-    for rec in load_registry_entries_in(epochfs_root) {
-        let rec_lower = Path::new(&rec.lower_dir);
-        if rec_lower == canon_lower || fs::canonicalize(rec_lower).is_ok_and(|p| p == canon_lower) {
-            consider(PathBuf::from(rec.state_dir));
-        }
-    }
-
-    let mut matches: Vec<PathBuf> = deduped.into_values().collect();
-    matches.sort();
-    match matches.len() {
-        1 => Ok(matches.into_iter().next().expect("one match")),
-        0 => bail!(
-            "no workspace found for '{}'; run `epochfs init --lower {}` or pass --state-dir",
-            canon_lower.display(),
-            canon_lower.display()
-        ),
-        _ => {
-            let dirs: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
-            bail!(
-                "multiple workspaces found for '{}': {}; specify --state-dir",
-                canon_lower.display(),
-                dirs.join(", ")
-            )
-        }
-    }
-}
-
+/// Resolves a workspace `state_dir` by `ws_id` or alias.
 pub fn resolve_state_dir_by_ws_id(ws_id_or_alias: &str) -> Result<PathBuf> {
-    resolve_state_dir_by_ws_id_at(&epochfs_state_root()?, ws_id_or_alias, false)
-}
-
-fn resolve_state_dir_by_ws_id_at(
-    epochfs_root: &Path,
-    ws_id_or_alias: &str,
-    require_exact_ws_id: bool,
-) -> Result<PathBuf> {
     validate_ws_name(ws_id_or_alias)?;
-    let workspaces_root = epochfs_root.join("workspaces");
-    let direct = workspaces_root.join(ws_id_or_alias);
-    if let Some(stored_ws_id) = read_workspace_ws_id(&direct)
-        && (!require_exact_ws_id || stored_ws_id == ws_id_or_alias)
-    {
-        return Ok(direct);
-    }
-
-    let mut ws_id_matches: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    let mut consider_ws_id = |candidate: PathBuf| {
-        if read_workspace_ws_id(&candidate).as_deref() == Some(ws_id_or_alias) {
-            let canon_key = canonicalize_existing_or_self(&candidate);
-            ws_id_matches.entry(canon_key).or_insert(candidate);
-        }
-    };
-
-    if workspaces_root.is_dir() {
-        for entry in fs::read_dir(&workspaces_root)? {
-            let entry = entry?;
-            let candidate = entry.path();
-            if candidate != direct {
-                consider_ws_id(candidate);
-            }
-        }
-    }
-
-    let registry_entries = load_registry_entries_in(epochfs_root);
-    for rec in &registry_entries {
-        if rec.ws_id == ws_id_or_alias {
-            consider_ws_id(PathBuf::from(&rec.state_dir));
-        }
-    }
-
-    if !ws_id_matches.is_empty() {
-        let mut matches: Vec<PathBuf> = ws_id_matches.into_values().collect();
-        matches.sort();
-        return match matches.len() {
-            1 => Ok(matches.into_iter().next().expect("one match")),
-            _ => {
-                let dirs: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
-                bail!(
-                    "multiple state directories found for workspace '{ws_id_or_alias}': {}; specify --state-dir",
-                    dirs.join(", ")
-                )
-            }
-        };
-    }
-
-    if !require_exact_ws_id {
-        let mut alias_matches: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-        for rec in &registry_entries {
-            if rec.aliases.iter().any(|a| a == ws_id_or_alias) {
-                let candidate = PathBuf::from(&rec.state_dir);
-                if let Some(stored_ws_id) = read_workspace_ws_id(&candidate)
-                    && stored_ws_id == rec.ws_id
-                {
-                    let canon_key = canonicalize_existing_or_self(&candidate);
-                    alias_matches.entry(canon_key).or_insert(candidate);
-                }
-            }
-        }
-        if !alias_matches.is_empty() {
-            let mut matches: Vec<PathBuf> = alias_matches.into_values().collect();
-            matches.sort();
-            return match matches.len() {
-                1 => Ok(matches.into_iter().next().expect("one match")),
-                _ => {
-                    let dirs: Vec<String> =
-                        matches.iter().map(|p| p.display().to_string()).collect();
-                    bail!(
-                        "multiple state directories found for workspace '{ws_id_or_alias}': {}; specify --state-dir",
-                        dirs.join(", ")
-                    )
-                }
-            };
-        }
-    }
-
-    bail!(
-        "workspace '{}' not found at '{}'; run `epochfs init --name {ws_id_or_alias} --lower <PATH>` or pass --state-dir",
-        ws_id_or_alias,
-        direct.display()
-    )
+    Ok(ws_core::resolve_state_dir_by_ws_id(ws_id_or_alias, false)?)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -507,7 +141,7 @@ fn resolve_state_dir_by_mount(mnt: &Path) -> Result<PathBuf> {
             canon_mnt.display()
         )
     })?;
-    resolve_state_dir_by_ws_id_at(&epochfs_state_root()?, &ws_id, true)
+    Ok(ws_core::resolve_state_dir_by_ws_id(&ws_id, true)?)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -516,182 +150,47 @@ fn resolve_state_dir_by_mount(mnt: &Path) -> Result<PathBuf> {
     bail!("locating workspace by active mount (`--mount`) is only supported on Linux")
 }
 
-pub fn validate_ws_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        bail!("invalid workspace name '{name}'");
-    }
-    Ok(())
-}
-
-pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
-    let meta_path = state_dir.join("workspace.json");
-    let raw = fs::read_to_string(&meta_path).with_context(|| {
-        format!(
-            "workspace metadata not found at '{}'; run `epochfs init` first",
-            meta_path.display()
-        )
-    })?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("invalid workspace.json at '{}'", meta_path.display()))
-}
-
 #[cfg(any(target_os = "linux", test))]
-pub fn verify_workspace_lower(meta: &Value, canon_lower: &Path) -> Result<String> {
-    let stored_lower = meta
-        .get("lower_dir")
-        .and_then(Value::as_str)
-        .context("workspace.json missing lower_dir")?;
-    if Path::new(stored_lower) != canon_lower {
-        bail!(
-            "workspace lower_dir mismatch: expected '{}', found '{}' (re-run `epochfs init` with matching --state-dir)",
-            canon_lower.display(),
-            stored_lower
-        );
-    }
-    meta.get("ws_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .context("workspace.json missing ws_id")
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn sync_dir_nofollow(dir: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG)
-            .open(dir)
-            .with_context(|| format!("failed to open dir '{}' for fsync", dir.display()))?;
-        f.sync_all()
-            .with_context(|| format!("failed to fsync dir '{}'", dir.display()))?;
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let f = OpenOptions::new()
-            .read(true)
-            .open(dir)
-            .with_context(|| format!("failed to open dir '{}' for fsync", dir.display()))?;
-        f.sync_all()
-            .with_context(|| format!("failed to fsync dir '{}'", dir.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn write_atomic_json_to_tmp(
-    parent_dir: &Path,
-    dest_name: &str,
-    tmp_path: &Path,
-    payload: &Value,
-) -> Result<()> {
-    let path = parent_dir.join(dest_name);
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
-    {
-        bail!(
-            "refusing to overwrite symlink or directory at '{}'",
-            path.display()
-        );
-    }
-
-    let body = serde_json::to_vec_pretty(payload)?;
-
-    let res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG);
-        }
-        let mut f = opts
-            .open(tmp_path)
-            .with_context(|| format!("failed to create '{}'", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(&body)?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        drop(f);
-
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && (meta.file_type().is_symlink() || meta.is_dir())
-        {
-            bail!(
-                "refusing to overwrite symlink or directory at '{}'",
-                path.display()
-            );
-        }
-
-        fs::rename(tmp_path, &path)?;
-        sync_dir_nofollow(parent_dir)?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(tmp_path);
-    }
-    res
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn write_workspace_json_to_tmp(
-    state_dir: &Path,
-    tmp_path: &Path,
-    ws_id: &str,
+fn resolve_init_state_dir_in(
+    base_dir: &Path,
     canon_lower: &Path,
-) -> Result<()> {
-    let created_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64;
-    let payload = json!({
-        "format": 1,
-        "ws_id": ws_id,
-        "lower_dir": canon_lower.to_string_lossy(),
-        "created_ns": created_ns,
-    });
-    write_atomic_json_to_tmp(state_dir, "workspace.json", tmp_path, &payload)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn write_workspace_json(state_dir: &Path, ws_id: &str, canon_lower: &Path) -> Result<()> {
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = state_dir.join(format!(".workspace.json.tmp.{}.{seq}", std::process::id()));
-    write_workspace_json_to_tmp(state_dir, &tmp, ws_id, canon_lower)
+    state_dir: Option<PathBuf>,
+    requested_name: Option<&str>,
+) -> Result<(PathBuf, bool)> {
+    if let Some(name) = requested_name {
+        validate_ws_name(name)?;
+    }
+    match state_dir {
+        Some(dir) => Ok((dir, true)),
+        None => match discover_state_dir_in(base_dir, canon_lower) {
+            Ok(existing_dir) => {
+                let meta = load_workspace_json(&existing_dir)?;
+                let existing_ws_id = verify_workspace_lower(&meta, canon_lower)?;
+                verify_reinit_ws_name(&existing_ws_id, requested_name)?;
+                Ok((existing_dir, false))
+            }
+            Err(EpochError::NotFound(_)) => {
+                let target_ws_id = match requested_name {
+                    Some(name) => name.to_string(),
+                    None => default_ws_id(canon_lower),
+                };
+                Ok((default_state_dir_in(base_dir, &target_ws_id)?, false))
+            }
+            Err(err) => Err(err.into()),
+        },
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn init_workspace_in(
-    epochfs_root: &Path,
+    base_dir: &Path,
     canon_lower: &Path,
     state_dir: &Path,
     explicit_state_dir: bool,
-    name: Option<String>,
+    requested_name: Option<&str>,
 ) -> Result<(String, usize)> {
-    let name_was_none = name.is_none();
-    let ws_id = name.unwrap_or_else(|| default_ws_id(canon_lower));
-
-    let meta_path = state_dir.join("workspace.json");
-    let existing = if meta_path.exists() {
-        let meta = load_workspace_json(state_dir)?;
-        let existing_id = verify_workspace_lower(&meta, canon_lower)?;
-        Some(existing_id)
-    } else {
-        None
-    };
+    let (final_ws_id, already_initialized) =
+        resolve_init_ws_id(state_dir, canon_lower, requested_name)?;
 
     let (mut journal, report) = Journal::open(state_dir)?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
@@ -702,23 +201,12 @@ fn init_workspace_in(
     let seeded =
         journal.ensure_baseline_seeded(canon_lower, &cas, &router, &BranchId::new("main"))?;
 
-    let final_ws_id = match existing {
-        Some(id) => id,
-        None => {
-            write_workspace_json(state_dir, &ws_id, canon_lower)?;
-            ws_id
-        }
-    };
-
-    let mut aliases = Vec::new();
-    if explicit_state_dir
-        && name_was_none
-        && let Some(leaf) = state_dir.file_name().and_then(|s| s.to_str())
-        && validate_ws_name(leaf).is_ok()
-    {
-        aliases.push(leaf.to_string());
+    if !already_initialized {
+        write_workspace_json(state_dir, &final_ws_id, canon_lower)?;
     }
-    upsert_workspace_registry_in(epochfs_root, &final_ws_id, canon_lower, state_dir, &aliases)?;
+
+    let aliases = derive_state_dir_aliases(state_dir, explicit_state_dir, requested_name);
+    register_workspace_in(base_dir, &final_ws_id, canon_lower, state_dir, &aliases)?;
 
     if report.replayed_txs > 0 || report.torn_tail_repaired {
         eprintln!(
@@ -730,26 +218,33 @@ fn init_workspace_in(
 }
 
 #[cfg(target_os = "linux")]
-pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
+fn run_init_in(
+    base_dir: &Path,
+    lower: PathBuf,
+    state_dir: Option<PathBuf>,
+    name: Option<String>,
+) -> Result<(String, PathBuf, usize)> {
     if let Some(ref n) = name {
         validate_ws_name(n)?;
     }
     let canon_lower = validate_lower_dir(&lower)?;
-    let explicit_state_dir = state_dir.is_some();
-    let epochfs_root = epochfs_state_root()?;
-    let target_ws_id = name.clone().unwrap_or_else(|| default_ws_id(&canon_lower));
-    let state_dir = match state_dir {
-        Some(dir) => dir,
-        None => epochfs_root.join("workspaces").join(&target_ws_id),
-    };
+    let (state_dir, explicit_state_dir) =
+        resolve_init_state_dir_in(base_dir, &canon_lower, state_dir, name.as_deref())?;
     let state_dir = validate_state_dir_placement(&state_dir, &canon_lower, None)?;
     let (final_ws_id, seeded) = init_workspace_in(
-        &epochfs_root,
+        base_dir,
         &canon_lower,
         &state_dir,
         explicit_state_dir,
-        name,
+        name.as_deref(),
     )?;
+    Ok((final_ws_id, state_dir, seeded))
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
+    let base_dir = state_base_dir()?;
+    let (final_ws_id, state_dir, seeded) = run_init_in(&base_dir, lower, state_dir, name)?;
     println!(
         "ws_id: {final_ws_id}\nstate_dir: {}\nseeded_entries: {seeded}",
         state_dir.display()
@@ -847,6 +342,7 @@ pub fn run_status(locator: WorkspaceLocator, json_out: bool) -> Result<()> {
         .and_then(Value::as_str)
         .context("workspace.json missing ws_id")?
         .to_string();
+    validate_ws_name(&ws_id)?;
     let lower_dir = meta
         .get("lower_dir")
         .and_then(Value::as_str)
@@ -937,14 +433,19 @@ pub fn run_status(locator: WorkspaceLocator, json_out: bool) -> Result<()> {
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use epochfs_core::workspace::resolve_state_dir_by_ws_id_in;
 
     use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn new(name: &str) -> Self {
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
                 .join(format!("epochfs_cli_{name}_{}_{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
@@ -960,12 +461,11 @@ mod tests {
     }
 
     fn write_meta(ws_dir: &Path, ws_id: &str, lower: &Path) {
-        fs::create_dir_all(ws_dir).unwrap();
         write_workspace_json(ws_dir, ws_id, lower).unwrap();
     }
 
     #[test]
-    fn discover_state_dir_at_handles_zero_one_and_many() {
+    fn discover_state_dir_in_handles_zero_one_and_many() {
         let dir = TestDir::new("discover");
         let epochfs_root = dir.0.join("epochfs");
         let ws_root = epochfs_root.join("workspaces");
@@ -974,25 +474,25 @@ mod tests {
         fs::create_dir_all(&lower).unwrap();
         let canon_lower = fs::canonicalize(&lower).unwrap();
 
-        let err_none = discover_state_dir_at(&epochfs_root, &canon_lower).unwrap_err();
+        let err_none = discover_state_dir_in(&epochfs_root, &canon_lower).unwrap_err();
         assert!(err_none.to_string().contains("epochfs init"));
 
         let first = ws_root.join("named-a");
         write_meta(&first, "named-a", &canon_lower);
         assert_eq!(
-            discover_state_dir_at(&epochfs_root, &canon_lower).unwrap(),
+            discover_state_dir_in(&epochfs_root, &canon_lower).unwrap(),
             first
         );
 
         let second = ws_root.join("named-b");
         write_meta(&second, "named-b", &canon_lower);
-        let err_many = discover_state_dir_at(&epochfs_root, &canon_lower).unwrap_err();
+        let err_many = discover_state_dir_in(&epochfs_root, &canon_lower).unwrap_err();
         let msg = err_many.to_string();
         assert!(msg.contains("named-a") && msg.contains("named-b"));
     }
 
     #[test]
-    fn resolve_state_dir_by_ws_id_at_supports_direct_and_scanned_entries() {
+    fn resolve_state_dir_by_ws_id_in_supports_direct_and_scanned_entries() {
         let dir = TestDir::new("ws_id_lookup");
         let epochfs_root = dir.0.join("epochfs");
         let ws_root = epochfs_root.join("workspaces");
@@ -1002,26 +502,223 @@ mod tests {
         fs::create_dir_all(&lower_a).unwrap();
         fs::create_dir_all(&lower_b).unwrap();
 
-        assert!(resolve_state_dir_by_ws_id_at(&epochfs_root, "demo", false).is_err());
-        assert!(resolve_state_dir_by_ws_id_at(&epochfs_root, "../escape", false).is_err());
+        assert!(resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", false).is_err());
+        assert!(resolve_state_dir_by_ws_id_in(&epochfs_root, "../escape", false).is_err());
 
         let direct = ws_root.join("demo");
         write_meta(&direct, "demo", &lower_a);
         assert_eq!(
-            resolve_state_dir_by_ws_id_at(&epochfs_root, "demo", false).unwrap(),
+            resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", false).unwrap(),
             direct
         );
 
         let custom_folder = ws_root.join("folder-x");
         write_meta(&custom_folder, "custom-ws", &lower_b);
         assert_eq!(
-            resolve_state_dir_by_ws_id_at(&epochfs_root, "custom-ws", false).unwrap(),
+            resolve_state_dir_by_ws_id_in(&epochfs_root, "custom-ws", false).unwrap(),
             custom_folder
         );
 
         let dup_folder = ws_root.join("folder-y");
         write_meta(&dup_folder, "custom-ws", &lower_b);
-        assert!(resolve_state_dir_by_ws_id_at(&epochfs_root, "custom-ws", false).is_err());
+        assert!(resolve_state_dir_by_ws_id_in(&epochfs_root, "custom-ws", false).is_err());
+    }
+
+    #[test]
+    fn validate_ws_name_and_locator_reject_unsafe_workspace_names() {
+        let dir = TestDir::new("ws_name_validation");
+        let base_dir = dir.0.join("epochfs");
+        let lower = dir.0.join("lower");
+        let state_dir = dir.0.join("state");
+        fs::create_dir_all(&lower).unwrap();
+        let canon_lower = fs::canonicalize(&lower).unwrap();
+
+        for valid in ["demo", "my-ws_01.v2", "smoke-named-ws"] {
+            validate_ws_name(valid).unwrap_or_else(|e| panic!("expected '{valid}' valid: {e}"));
+        }
+
+        let overlong = "a".repeat(129);
+        for bad in [
+            "my,ws",
+            "my ws",
+            "a\\b",
+            "",
+            ".",
+            "..",
+            "a/b",
+            "../escape",
+            "ws:bad",
+            "ws\0bad",
+            "ws\tbad",
+            overlong.as_str(),
+        ] {
+            assert!(
+                validate_ws_name(bad).is_err(),
+                "expected validate_ws_name to reject '{bad:?}'"
+            );
+            assert!(
+                resolve_state_dir_by_ws_id(bad).is_err(),
+                "expected resolve_state_dir_by_ws_id to reject '{bad:?}'"
+            );
+            let locator = WorkspaceLocator {
+                workspace: Some(bad.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                resolve_workspace(&locator).is_err(),
+                "expected resolve_workspace(--workspace) to reject '{bad:?}'"
+            );
+            assert!(
+                resolve_init_state_dir_in(&base_dir, &canon_lower, None, Some(bad)).is_err(),
+                "expected resolve_init_state_dir_in to reject '{bad:?}'"
+            );
+            assert!(
+                init_workspace_in(&base_dir, &canon_lower, &state_dir, true, Some(bad)).is_err(),
+                "expected init_workspace_in to reject '{bad:?}'"
+            );
+        }
+    }
+
+    #[test]
+    fn reinit_rejects_conflicting_name_and_allows_matching_or_omitted_name() {
+        let dir = TestDir::new("reinit_name_guard");
+        let base_dir = dir.0.join("state/epochfs");
+
+        // 1. Explicit `--state-dir` re-initialization checks.
+        let lower_explicit = dir.0.join("lower_explicit");
+        let explicit_state = dir.0.join("explicit_state");
+        fs::create_dir_all(&lower_explicit).unwrap();
+        fs::write(lower_explicit.join("a.txt"), b"hello").unwrap();
+        let canon_lower_explicit = fs::canonicalize(&lower_explicit).unwrap();
+
+        let (ws_id, seeded) = init_workspace_in(
+            &base_dir,
+            &canon_lower_explicit,
+            &explicit_state,
+            true,
+            Some("alpha-ws"),
+        )
+        .unwrap();
+        assert_eq!(ws_id, "alpha-ws");
+        assert_eq!(seeded, 1);
+
+        // Same `--name` and omitted `--name` both succeed idempotently.
+        let (same_ws_id, reseeded) = init_workspace_in(
+            &base_dir,
+            &canon_lower_explicit,
+            &explicit_state,
+            true,
+            Some("alpha-ws"),
+        )
+        .unwrap();
+        assert_eq!(same_ws_id, "alpha-ws");
+        assert_eq!(reseeded, 0);
+
+        let (omitted_ws_id, _) = init_workspace_in(
+            &base_dir,
+            &canon_lower_explicit,
+            &explicit_state,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(omitted_ws_id, "alpha-ws");
+
+        // Different `--name` on already-initialized directory fails clearly and preserves metadata.
+        let err = init_workspace_in(
+            &base_dir,
+            &canon_lower_explicit,
+            &explicit_state,
+            true,
+            Some("beta-ws"),
+        )
+        .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("alpha-ws"), "{err_msg}");
+        assert!(err_msg.contains("beta-ws"), "{err_msg}");
+        let meta = load_workspace_json(&explicit_state).unwrap();
+        assert_eq!(meta.get("ws_id").and_then(Value::as_str), Some("alpha-ws"));
+
+        // 2. Default `--lower` mode (without `--state-dir`) via `resolve_init_state_dir_in`.
+        let lower_default = dir.0.join("lower_default");
+        fs::create_dir_all(&lower_default).unwrap();
+        let canon_lower_default = fs::canonicalize(&lower_default).unwrap();
+
+        let (target_dir, explicit) =
+            resolve_init_state_dir_in(&base_dir, &canon_lower_default, None, Some("orig-ws"))
+                .unwrap();
+        assert!(!explicit);
+        assert_eq!(
+            init_workspace_in(
+                &base_dir,
+                &canon_lower_default,
+                &target_dir,
+                explicit,
+                Some("orig-ws")
+            )
+            .unwrap()
+            .0,
+            "orig-ws"
+        );
+
+        // Same `--name` and omitted `--name` resolve to the existing directory and pass idempotently.
+        let (re_dir_same, _) =
+            resolve_init_state_dir_in(&base_dir, &canon_lower_default, None, Some("orig-ws"))
+                .unwrap();
+        assert_eq!(
+            fs::canonicalize(&re_dir_same).unwrap(),
+            fs::canonicalize(&target_dir).unwrap()
+        );
+        assert_eq!(
+            init_workspace_in(
+                &base_dir,
+                &canon_lower_default,
+                &re_dir_same,
+                false,
+                Some("orig-ws")
+            )
+            .unwrap()
+            .0,
+            "orig-ws"
+        );
+
+        let (re_dir_none, _) =
+            resolve_init_state_dir_in(&base_dir, &canon_lower_default, None, None).unwrap();
+        assert_eq!(
+            fs::canonicalize(&re_dir_none).unwrap(),
+            fs::canonicalize(&target_dir).unwrap()
+        );
+        assert_eq!(
+            init_workspace_in(&base_dir, &canon_lower_default, &re_dir_none, false, None)
+                .unwrap()
+                .0,
+            "orig-ws"
+        );
+
+        // Conflicting `--name` without `--state-dir` returns an error instead of creating a duplicate workspace.
+        let conflict_err =
+            resolve_init_state_dir_in(&base_dir, &canon_lower_default, None, Some("other-ws"))
+                .unwrap_err();
+        assert!(conflict_err.to_string().contains("orig-ws"));
+        assert!(conflict_err.to_string().contains("other-ws"));
+        assert!(!base_dir.join("workspaces/other-ws").exists());
+
+        #[cfg(target_os = "linux")]
+        {
+            let lower_e2e = dir.0.join("lower_run_init");
+            fs::create_dir_all(&lower_e2e).unwrap();
+            let (ws1, sd1, _) =
+                run_init_in(&base_dir, lower_e2e.clone(), None, Some("cli-ws".into())).unwrap();
+            assert_eq!(ws1, "cli-ws");
+            let (ws2, sd2, _) =
+                run_init_in(&base_dir, lower_e2e.clone(), None, Some("cli-ws".into())).unwrap();
+            assert_eq!(ws2, "cli-ws");
+            assert_eq!(sd1, sd2);
+            assert!(
+                run_init_in(&base_dir, lower_e2e, None, Some("mismatch-ws".into())).is_err(),
+                "run_init_in must reject conflicting --name on re-init"
+            );
+        }
     }
 
     #[test]
@@ -1059,29 +756,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(custom_ws_id, reinit_ws_id);
-        // Mount-style registry refresh (no extra_aliases) preserves existing "demo" alias.
-        upsert_workspace_registry_in(
+
+        // Mount-style registry refresh (no explicit --state-dir) preserves existing "demo" alias.
+        let mount_auto_aliases = derive_state_dir_aliases(&canon_custom_state, false, None);
+        assert!(mount_auto_aliases.is_empty());
+        register_workspace_in(
             &epochfs_root,
             &custom_ws_id,
             &canon_lower_custom,
             &canon_custom_state,
-            &[],
+            &mount_auto_aliases,
         )
         .unwrap();
 
+        // Mount with explicit `--state-dir` into a fresh registry also derives leaf alias ("mount_leaf").
+        let fresh_root = dir.0.join("fresh_state/epochfs");
+        let mount_leaf_state = dir.0.join("ext/mount_leaf");
+        let lower_mount_ext = dir.0.join("lower_mount_ext");
+        fs::create_dir_all(&lower_mount_ext).unwrap();
+        let canon_lower_mount_ext = fs::canonicalize(&lower_mount_ext).unwrap();
+        let ext_ws_id = default_ws_id(&canon_lower_mount_ext);
+        write_workspace_json(&mount_leaf_state, &ext_ws_id, &canon_lower_mount_ext).unwrap();
+        let mount_explicit_aliases = derive_state_dir_aliases(&mount_leaf_state, true, None);
+        assert_eq!(mount_explicit_aliases, vec!["mount_leaf".to_string()]);
+        register_workspace_in(
+            &fresh_root,
+            &ext_ws_id,
+            &canon_lower_mount_ext,
+            &mount_leaf_state,
+            &mount_explicit_aliases,
+        )
+        .unwrap();
         assert_eq!(
-            fs::canonicalize(discover_state_dir_at(&epochfs_root, &canon_lower_custom).unwrap())
+            fs::canonicalize(
+                resolve_state_dir_by_ws_id_in(&fresh_root, "mount_leaf", false).unwrap()
+            )
+            .unwrap(),
+            fs::canonicalize(&mount_leaf_state).unwrap()
+        );
+
+        assert_eq!(
+            fs::canonicalize(discover_state_dir_in(&epochfs_root, &canon_lower_custom).unwrap())
                 .unwrap(),
             canon_custom_state
         );
         assert_eq!(
-            fs::canonicalize(resolve_state_dir_by_ws_id_at(&epochfs_root, "demo", false).unwrap())
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", false).unwrap())
                 .unwrap(),
             canon_custom_state
         );
         assert_eq!(
             fs::canonicalize(
-                resolve_state_dir_by_ws_id_at(&epochfs_root, &custom_ws_id, false).unwrap()
+                resolve_state_dir_by_ws_id_in(&epochfs_root, &custom_ws_id, false).unwrap()
             )
             .unwrap(),
             canon_custom_state
@@ -1089,28 +815,28 @@ mod tests {
         // --mount lookup requires exact ws_id match (matches real ws_id, rejects alias-only).
         assert_eq!(
             fs::canonicalize(
-                resolve_state_dir_by_ws_id_at(&epochfs_root, &custom_ws_id, true).unwrap()
+                resolve_state_dir_by_ws_id_in(&epochfs_root, &custom_ws_id, true).unwrap()
             )
             .unwrap(),
             canon_custom_state
         );
-        assert!(resolve_state_dir_by_ws_id_at(&epochfs_root, "demo", true).is_err());
+        assert!(resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", true).is_err());
 
         // 2. Default state_dir under workspaces/<default_ws_id> also written to registry.json
         // must deduplicate cleanly and NOT trigger a multiple-workspaces error.
         let def_ws_id = default_ws_id(&canon_lower_default);
-        let def_state = epochfs_root.join("workspaces").join(&def_ws_id);
+        let def_state = default_state_dir_in(&epochfs_root, &def_ws_id).unwrap();
         init_workspace_in(&epochfs_root, &canon_lower_default, &def_state, false, None).unwrap();
         let canon_def_state = fs::canonicalize(&def_state).unwrap();
 
         assert_eq!(
-            fs::canonicalize(discover_state_dir_at(&epochfs_root, &canon_lower_default).unwrap())
+            fs::canonicalize(discover_state_dir_in(&epochfs_root, &canon_lower_default).unwrap())
                 .unwrap(),
             canon_def_state
         );
         assert_eq!(
             fs::canonicalize(
-                resolve_state_dir_by_ws_id_at(&epochfs_root, &def_ws_id, false).unwrap()
+                resolve_state_dir_by_ws_id_in(&epochfs_root, &def_ws_id, false).unwrap()
             )
             .unwrap(),
             canon_def_state
@@ -1126,17 +852,17 @@ mod tests {
             &canon_lower_named,
             &explicit_named_state,
             true,
-            Some("demo".to_string()),
+            Some("demo"),
         )
         .unwrap();
         let canon_explicit_named = fs::canonicalize(&explicit_named_state).unwrap();
         assert_eq!(
-            fs::canonicalize(resolve_state_dir_by_ws_id_at(&epochfs_root, "demo", false).unwrap())
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", false).unwrap())
                 .unwrap(),
             canon_explicit_named
         );
         assert_eq!(
-            fs::canonicalize(resolve_state_dir_by_ws_id_at(&epochfs_root, "demo", true).unwrap())
+            fs::canonicalize(resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", true).unwrap())
                 .unwrap(),
             canon_explicit_named
         );
@@ -1155,6 +881,20 @@ mod tests {
                 & 0o777;
             assert_eq!(root_mode, 0o700);
             assert_eq!(reg_mode, 0o600);
+
+            // Symlinked workspace.json is refused by CLI load_workspace_json / resolve_workspace.
+            let sym_state = dir.0.join("sym_state");
+            fs::create_dir_all(&sym_state).unwrap();
+            let victim = dir.0.join("victim.json");
+            fs::write(&victim, b"{\"ws_id\":\"v\",\"lower_dir\":\"/tmp\"}").unwrap();
+            symlink(&victim, sym_state.join("workspace.json")).unwrap();
+            assert!(
+                resolve_workspace(&WorkspaceLocator {
+                    state_dir: Some(sym_state),
+                    ..Default::default()
+                })
+                .is_err()
+            );
         }
     }
 
@@ -1185,47 +925,5 @@ mod tests {
 
         let mounts = find_mounts_for_ws_in(mountinfo, "demo");
         assert_eq!(mounts, vec!["/home/titi/ws", "/home/titi/ws agy a"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_workspace_json_enforces_create_new_and_nofollow() {
-        let dir = TestDir::new("ws_json_hardening");
-        let state_dir = dir.0.join("state");
-        let lower = dir.0.join("lower");
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&lower).unwrap();
-
-        write_workspace_json(&state_dir, "ws-secure", &lower).unwrap();
-        let meta_path = state_dir.join("workspace.json");
-        let perm = fs::symlink_metadata(&meta_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(perm, 0o600);
-
-        // Pre-existing regular file at tmp_path must fail due to create_new(true).
-        let victim = dir.0.join("victim.txt");
-        fs::write(&victim, b"keep-me").unwrap();
-        let collided_tmp = state_dir.join(".collided.tmp");
-        fs::write(&collided_tmp, b"already-here").unwrap();
-        assert!(
-            write_workspace_json_to_tmp(&state_dir, &collided_tmp, "ws-secure", &lower).is_err()
-        );
-
-        // Symlink at tmp_path must fail due to create_new(true) + O_NOFOLLOW without touching victim.
-        let symlink_tmp = state_dir.join(".symlink.tmp");
-        symlink(&victim, &symlink_tmp).unwrap();
-        assert!(
-            write_workspace_json_to_tmp(&state_dir, &symlink_tmp, "ws-secure", &lower).is_err()
-        );
-        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
-
-        // Symlink at destination workspace.json must also be refused.
-        fs::remove_file(&meta_path).unwrap();
-        symlink(&victim, &meta_path).unwrap();
-        assert!(write_workspace_json(&state_dir, "ws-secure", &lower).is_err());
-        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
     }
 }
