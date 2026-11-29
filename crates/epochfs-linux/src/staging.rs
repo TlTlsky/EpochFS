@@ -26,11 +26,12 @@ pub fn is_internal_promote_name(name: &str) -> bool {
     name.starts_with(PROMOTE_PREFIX)
 }
 
-/// Manages `<state_dir>/staging/` and generates unique promotion sequence numbers.
+/// Manages `<state_dir>/staging/` and generates unique file-handle and promotion IDs.
 #[derive(Debug)]
 pub struct StagingManager {
     staging_dir: PathBuf,
     promote_seq: AtomicU64,
+    next_fh: AtomicU64,
 }
 
 impl StagingManager {
@@ -42,7 +43,14 @@ impl StagingManager {
         Ok(Self {
             staging_dir,
             promote_seq: AtomicU64::new(1),
+            next_fh: AtomicU64::new(1),
         })
+    }
+
+    /// Allocates a globally unique file-handle ID across all views sharing this `StagingManager`.
+    #[must_use]
+    pub fn alloc_fh(&self) -> u64 {
+        self.next_fh.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns the `<state_dir>/staging` directory path.
@@ -692,5 +700,43 @@ mod tests {
             0o000
         );
         assert_eq!(cas.get(&ext_out.hash).unwrap(), b"\0\0\0\0\0");
+    }
+
+    #[test]
+    fn alloc_fh_is_globally_unique_and_starts_at_one() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = Arc::new(StagingManager::open(dir.path()).unwrap());
+        assert_eq!(mgr.alloc_fh(), 1);
+        assert_eq!(mgr.alloc_fh(), 2);
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let m = Arc::clone(&mgr);
+                thread::spawn(move || {
+                    let mut ids = Vec::with_capacity(64);
+                    for _ in 0..64 {
+                        let fh = m.alloc_fh();
+                        let mut st = m.create_empty(fh, false, 0o600).unwrap();
+                        st.write_at(0, format!("fh={fh}").as_bytes()).unwrap();
+                        assert_eq!(st.read_at(0, 32).unwrap(), format!("fh={fh}").as_bytes());
+                        st.discard().unwrap();
+                        ids.push(fh);
+                    }
+                    ids
+                })
+            })
+            .collect();
+
+        let mut seen = HashSet::from([1u64, 2u64]);
+        for t in threads {
+            for fh in t.join().unwrap() {
+                assert!(seen.insert(fh), "duplicate fh allocated: {fh}");
+            }
+        }
+        assert_eq!(seen.len(), 2 + 8 * 64);
     }
 }
