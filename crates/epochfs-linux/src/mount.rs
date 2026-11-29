@@ -68,9 +68,19 @@ pub fn daemon_socket_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DAEMON_SOCK_NAME)
 }
 
-/// Sends a single-line JSON [`DaemonRequest`] to `<state_dir>/daemon.sock` and awaits a [`DaemonResponse`].
-pub fn send_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
-    let mut stream = connect_unix_socket(state_dir, DAEMON_SOCK_NAME)?;
+/// Returns the control socket path for `branch`: `<state_dir>/daemon.sock` for `"main"`,
+/// or `<state_dir>/forks/<branch>/daemon.sock` for forked branches.
+#[must_use]
+pub fn daemon_socket_for_branch(state_dir: &Path, branch: &str) -> PathBuf {
+    if branch == "main" {
+        daemon_socket_path(state_dir)
+    } else {
+        state_dir.join("forks").join(branch).join(DAEMON_SOCK_NAME)
+    }
+}
+
+fn send_daemon_request_at_dir(sock_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
+    let mut stream = connect_unix_socket(sock_dir, DAEMON_SOCK_NAME)?;
     verify_peer_uid(&stream)?;
     let _ = stream.set_read_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
@@ -92,16 +102,109 @@ pub fn send_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<Daem
     Ok(resp)
 }
 
-/// Queries active workspace views from `<state_dir>/daemon.sock`, returning `None` if no daemon is reachable.
+/// Sends a single-line JSON [`DaemonRequest`] to `<state_dir>/daemon.sock` and awaits a [`DaemonResponse`].
+pub fn send_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
+    send_branch_daemon_request(state_dir, "main", req)
+}
+
+/// Sends a single-line JSON [`DaemonRequest`] to the control socket for `branch` and awaits a [`DaemonResponse`].
+pub fn send_branch_daemon_request(
+    state_dir: &Path,
+    branch: &str,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse> {
+    validate_ws_id(branch)?;
+    let sock_path = daemon_socket_for_branch(state_dir, branch);
+    let sock_dir = sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(state_dir);
+    send_daemon_request_at_dir(sock_dir, req)
+}
+
+fn collect_branch_socket_dirs(state_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut sockets = Vec::new();
+    if fs::symlink_metadata(daemon_socket_path(state_dir)).is_ok() {
+        sockets.push(("main".to_string(), state_dir.to_path_buf()));
+    }
+
+    let forks_dir = state_dir.join("forks");
+    if let Ok(meta) = fs::symlink_metadata(&forks_dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && let Ok(entries) = fs::read_dir(&forks_dir)
+    {
+        let mut forked = Vec::new();
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+                continue;
+            }
+            let Some(branch_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if branch_name == "main" || validate_ws_id(&branch_name).is_err() {
+                continue;
+            }
+            if fs::symlink_metadata(entry_path.join(DAEMON_SOCK_NAME)).is_ok() {
+                forked.push((branch_name, entry_path));
+            }
+        }
+        forked.sort_by(|a, b| a.0.cmp(&b.0));
+        sockets.extend(forked);
+    }
+
+    sockets
+}
+
+/// Queries active workspace views across `"main"` (`<state_dir>/daemon.sock`) and any active
+/// `<state_dir>/forks/*/daemon.sock` daemons, skipping unreachable/stale sockets cleanly.
+/// Returns `None` if no daemon is reachable.
 #[must_use]
 pub fn query_daemon_views(state_dir: &Path) -> Option<Vec<ActiveViewInfo>> {
-    if fs::symlink_metadata(daemon_socket_path(state_dir)).is_err() {
-        return None;
+    let mut all_views = Vec::new();
+    let mut any_reachable = false;
+    for (_branch, sock_dir) in collect_branch_socket_dirs(state_dir) {
+        if let Ok(DaemonResponse::Views { views }) =
+            send_daemon_request_at_dir(&sock_dir, &DaemonRequest::ListViews)
+        {
+            any_reachable = true;
+            all_views.extend(views);
+        }
     }
-    match send_daemon_request(state_dir, &DaemonRequest::ListViews).ok()? {
-        DaemonResponse::Views { views } => Some(views),
-        _ => None,
+    any_reachable.then_some(all_views)
+}
+
+/// Discovers which mounted branch daemon serves `canon_mnt` by checking `"main"`'s `daemon.sock`
+/// and `<state_dir>/forks/*/daemon.sock` via `ListViews` and `Ping`.
+#[must_use]
+pub fn discover_mounted_branch_for_mountpoint(
+    state_dir: &Path,
+    canon_mnt: &Path,
+) -> Option<String> {
+    let target_mnt = fs::canonicalize(canon_mnt).unwrap_or_else(|_| canon_mnt.to_path_buf());
+    for (_branch, sock_dir) in collect_branch_socket_dirs(state_dir) {
+        let Ok(DaemonResponse::Views { views }) =
+            send_daemon_request_at_dir(&sock_dir, &DaemonRequest::ListViews)
+        else {
+            continue;
+        };
+        if !views
+            .iter()
+            .any(|v| v.mountpoint == target_mnt || v.mountpoint == canon_mnt)
+        {
+            continue;
+        }
+        if let Ok(DaemonResponse::Pong { branch, .. }) =
+            send_daemon_request_at_dir(&sock_dir, &DaemonRequest::Ping)
+        {
+            return Some(branch);
+        }
     }
+    None
 }
 
 fn reject_control_chars(label: &str, value: &str) -> Result<()> {
@@ -119,25 +222,43 @@ fn reject_control_chars(label: &str, value: &str) -> Result<()> {
 }
 
 /// Linux [`VfsSessionHost`] adapter managing per-session workspace mount views over
-/// `<state_dir>/daemon.sock` with direct `fusermount3 -u` fallback (§4.4.1, §5.1.1).
+/// per-branch `daemon.sock` (`<state_dir>/daemon.sock` or `<state_dir>/forks/<branch>/daemon.sock`)
+/// with direct `fusermount3 -u` fallback (§4.4.1, §5.1.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxVfsHost {
     state_dir: PathBuf,
+    branch: String,
 }
 
 impl LinuxVfsHost {
-    /// Creates a [`LinuxVfsHost`] bound to `state_dir`.
+    /// Creates a [`LinuxVfsHost`] bound to `state_dir` on the `"main"` branch.
     #[must_use]
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
+            branch: "main".to_string(),
         }
+    }
+
+    /// Creates a [`LinuxVfsHost`] bound to `state_dir` and a specific `branch`.
+    pub fn for_branch(state_dir: impl Into<PathBuf>, branch: &str) -> Result<Self> {
+        validate_ws_id(branch)?;
+        Ok(Self {
+            state_dir: state_dir.into(),
+            branch: branch.to_string(),
+        })
     }
 
     /// Returns the workspace `state_dir` managed by this host.
     #[must_use]
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Returns the branch name targeted by this host.
+    #[must_use]
+    pub fn branch(&self) -> &str {
+        &self.branch
     }
 }
 
@@ -164,7 +285,7 @@ impl VfsSessionHost for LinuxVfsHost {
             actor_id: spec.default_actor.clone(),
             session_id: spec.default_session.clone(),
         };
-        match send_daemon_request(&self.state_dir, &req)? {
+        match send_branch_daemon_request(&self.state_dir, &self.branch, &req)? {
             DaemonResponse::ViewCreated { .. } => Ok(()),
             DaemonResponse::Error { message } => Err(EpochError::InvalidArgument(message)),
             other => Err(EpochError::Platform(format!(
@@ -179,19 +300,33 @@ impl VfsSessionHost for LinuxVfsHost {
                 "mount_point must not be empty".to_string(),
             ));
         }
-        if fs::symlink_metadata(daemon_socket_path(&self.state_dir)).is_ok() {
-            let abs = if mount_point.is_relative() {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(mount_point))
-                    .unwrap_or_else(|_| mount_point.to_path_buf())
-            } else {
-                mount_point.to_path_buf()
-            };
-            let target = match fs::canonicalize(&abs) {
-                Ok(canon) => canon.to_string_lossy().into_owned(),
-                Err(_) => abs.to_string_lossy().into_owned(),
-            };
-            match send_daemon_request(&self.state_dir, &DaemonRequest::RemoveView { target }) {
+        let abs = if mount_point.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(mount_point))
+                .unwrap_or_else(|_| mount_point.to_path_buf())
+        } else {
+            mount_point.to_path_buf()
+        };
+        let canon_or_abs = fs::canonicalize(&abs).unwrap_or(abs);
+        let target_branch = if self.branch != "main" {
+            fs::symlink_metadata(daemon_socket_for_branch(&self.state_dir, &self.branch))
+                .ok()
+                .map(|_| self.branch.clone())
+        } else {
+            discover_mounted_branch_for_mountpoint(&self.state_dir, &canon_or_abs).or_else(|| {
+                fs::symlink_metadata(daemon_socket_path(&self.state_dir))
+                    .ok()
+                    .map(|_| "main".to_string())
+            })
+        };
+
+        if let Some(branch) = target_branch {
+            let target = canon_or_abs.to_string_lossy().into_owned();
+            match send_branch_daemon_request(
+                &self.state_dir,
+                &branch,
+                &DaemonRequest::RemoveView { target },
+            ) {
                 Ok(DaemonResponse::ViewRemoved { .. }) => return Ok(()),
                 Ok(DaemonResponse::Error { message }) => {
                     if message.contains("cannot remove primary view")
@@ -284,11 +419,29 @@ pub fn validate_state_dir_placement(
     lower: &Path,
     mnt: Option<&Path>,
 ) -> Result<PathBuf> {
+    validate_state_dir_placement_for_branch(state_dir, lower, mnt, "main")
+}
+
+/// Branch-aware variant of [`validate_state_dir_placement`].
+///
+/// For `"main"`, rejects any overlap between `state_dir` and `lower` or `mnt`.
+/// For a forked branch (`branch != "main"`), permits `lower` to be the branch's own
+/// materialized fork directory `<state_dir>/forks/<branch>` while still rejecting any
+/// other overlap with `lower` or any overlap with `mnt`.
+pub fn validate_state_dir_placement_for_branch(
+    state_dir: &Path,
+    lower: &Path,
+    mnt: Option<&Path>,
+    branch: &str,
+) -> Result<PathBuf> {
+    validate_ws_id(branch)?;
     let canon_state = canonicalize_maybe_missing(state_dir)?;
     let canon_lower = fs::canonicalize(lower).map_err(|e| {
         EpochError::InvalidArgument(format!("invalid lower dir '{}': {e}", lower.display()))
     })?;
-    if paths_overlap(&canon_state, &canon_lower) {
+    let allow_fork_lower =
+        branch != "main" && canon_lower == canon_state.join("forks").join(branch);
+    if !allow_fork_lower && paths_overlap(&canon_state, &canon_lower) {
         return Err(EpochError::InvalidArgument(format!(
             "state dir '{}' must not equal, be inside, or contain lower dir '{}'",
             canon_state.display(),
@@ -746,9 +899,12 @@ impl DaemonControlState {
             }
         };
 
-        if let Err(e) =
-            validate_state_dir_placement(&self.state_dir, &self.canon_lower, Some(&canon_view_mnt))
-        {
+        if let Err(e) = validate_state_dir_placement_for_branch(
+            &self.state_dir,
+            &self.canon_lower,
+            Some(&canon_view_mnt),
+            &self.branch,
+        ) {
             cleanup_created(created_dir, &canon_view_mnt);
             return DaemonResponse::Error {
                 message: e.to_string(),
@@ -1039,7 +1195,8 @@ fn spawn_unmount_signal_waiter(
 }
 
 /// Mounts the primary write-intercepted view at `mnt` and serves multi-view lifecycle requests
-/// over `<state_dir>/daemon.sock` until the primary mount exits.
+/// over the branch's `daemon.sock` (`<state_dir>/daemon.sock` for `"main"`,
+/// `<state_dir>/forks/<branch>/daemon.sock` otherwise) until the primary mount exits.
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount_multiview(
     lower: &Path,
@@ -1053,11 +1210,39 @@ pub fn run_mount_multiview(
     callbacks: MultiViewCallbacks,
 ) -> Result<()> {
     validate_ws_id(ws_id)?;
-    let (canon_lower, canon_mnt) = validate_mount_paths(lower, mnt)?;
-    let state_dir = validate_state_dir_placement(&cfg.state_dir, &canon_lower, Some(&canon_mnt))?;
-    ensure_private_dir(&state_dir, 0o700)?;
-    cfg.state_dir = state_dir.clone();
     let branch_name = cfg.branch_id.as_str().to_string();
+    validate_ws_id(&branch_name)?;
+    let (canon_lower, canon_mnt) = validate_mount_paths(lower, mnt)?;
+    let state_dir = validate_state_dir_placement_for_branch(
+        &cfg.state_dir,
+        &canon_lower,
+        Some(&canon_mnt),
+        &branch_name,
+    )?;
+    ensure_private_dir(&state_dir, 0o700)?;
+    cfg.state_dir = if branch_name == "main" {
+        state_dir.clone()
+    } else {
+        // Scope per-branch staging directories under `<state_dir>/staging/forks/<branch>`
+        // so concurrent branch daemons never collide on `<fh>.stage` IDs or wipe each other's
+        // live staged files during `StagingManager::open`.
+        let branch_staging_root = state_dir.join("staging").join("forks").join(&branch_name);
+        ensure_private_dir(&branch_staging_root, 0o700)?;
+        branch_staging_root
+    };
+
+    let sock_path = daemon_socket_for_branch(&state_dir, &branch_name);
+    let sock_parent_dir = sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&state_dir)
+        .to_path_buf();
+    if branch_name != "main" {
+        ensure_private_dir(&state_dir.join("forks"), 0o700)?;
+        if fs::symlink_metadata(&sock_parent_dir).is_err() {
+            ensure_private_dir(&sock_parent_dir, 0o700)?;
+        }
+    }
 
     let mut sigset = SigSet::empty();
     sigset.add(Signal::SIGINT);
@@ -1100,7 +1285,6 @@ pub fn run_mount_multiview(
         }
     };
 
-    let sock_path = daemon_socket_path(&state_dir);
     if let Err(err) = remove_stale_socket_if_exists(&sock_path) {
         session.unmount();
         shared.shutdown();
@@ -1108,7 +1292,7 @@ pub fn run_mount_multiview(
         return Err(err);
     }
 
-    let listener = match bind_unix_socket(&state_dir, DAEMON_SOCK_NAME, &sock_path) {
+    let listener = match bind_unix_socket(&sock_parent_dir, DAEMON_SOCK_NAME, &sock_path) {
         Ok(l) => l,
         Err(err) => {
             session.unmount();
@@ -1160,7 +1344,7 @@ pub fn run_mount_multiview(
         sig_stop.store(true, Ordering::Release);
         let _ = sig_handle.join();
         daemon_stop.store(true, Ordering::Release);
-        let _ = connect_unix_socket(&state_dir, DAEMON_SOCK_NAME);
+        let _ = connect_unix_socket(&sock_parent_dir, DAEMON_SOCK_NAME);
         let _ = listener_handle.join();
         let _ = fs::remove_file(&sock_path);
         daemon_state.teardown_all_secondary_views();
@@ -1176,9 +1360,9 @@ pub fn run_mount_multiview(
     sig_stop.store(true, Ordering::Release);
     let _ = sig_handle.join();
 
-    // 1. Stop daemon.sock listener and delete <state_dir>/daemon.sock.
+    // 1. Stop daemon.sock listener and delete the branch control socket.
     daemon_stop.store(true, Ordering::Release);
-    let _ = connect_unix_socket(&state_dir, DAEMON_SOCK_NAME);
+    let _ = connect_unix_socket(&sock_parent_dir, DAEMON_SOCK_NAME);
     let _ = listener_handle.join();
     let _ = fs::remove_file(&sock_path);
 
@@ -2646,5 +2830,268 @@ mod tests {
             assert_eq!(ev.session_id.as_str(), session);
             assert_eq!(ev.trust_level, TrustLevel::L3);
         }
+    }
+
+    #[test]
+    fn daemon_socket_for_branch_and_placement_validation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let state_dir = root.join("state");
+        let fork_a = state_dir.join("forks/branch-a");
+        let fork_b = state_dir.join("forks/branch-b");
+        let other_lower = root.join("other_lower");
+        let mnt = root.join("mnt");
+        let mnt_inside_state = state_dir.join("mnt_bad");
+        fs::create_dir_all(&fork_a).unwrap();
+        fs::create_dir_all(&fork_b).unwrap();
+        fs::create_dir_all(&other_lower).unwrap();
+        fs::create_dir_all(&mnt).unwrap();
+        fs::create_dir_all(&mnt_inside_state).unwrap();
+
+        assert_eq!(
+            daemon_socket_for_branch(&state_dir, "main"),
+            daemon_socket_path(&state_dir)
+        );
+        assert_eq!(
+            daemon_socket_for_branch(&state_dir, "branch-a"),
+            state_dir.join("forks/branch-a/daemon.sock")
+        );
+        let long_branch = "b".repeat(128);
+        assert_eq!(
+            daemon_socket_for_branch(&state_dir, &long_branch),
+            state_dir
+                .join("forks")
+                .join(&long_branch)
+                .join("daemon.sock")
+        );
+
+        for bad_branch in ["", ".", "..", "../evil", "a/b", "bad branch"] {
+            let err = send_branch_daemon_request(&state_dir, bad_branch, &DaemonRequest::Ping)
+                .unwrap_err();
+            assert!(
+                matches!(err, EpochError::InvalidArgument(_)),
+                "expected InvalidArgument for '{bad_branch}', got {err:?}"
+            );
+            assert!(matches!(
+                LinuxVfsHost::for_branch(&state_dir, bad_branch).unwrap_err(),
+                EpochError::InvalidArgument(_)
+            ));
+        }
+
+        // Main rejects fork_a as lower_dir; branch-a allows its own fork_a dir; branch-a rejects fork_b or subdir of fork_a.
+        assert!(validate_state_dir_placement(&state_dir, &fork_a, Some(&mnt)).is_err());
+        assert_eq!(
+            validate_state_dir_placement_for_branch(&state_dir, &fork_a, Some(&mnt), "branch-a")
+                .unwrap(),
+            state_dir
+        );
+        assert!(
+            validate_state_dir_placement_for_branch(&state_dir, &fork_b, Some(&mnt), "branch-a")
+                .is_err()
+        );
+        let fork_a_sub = fork_a.join("sub");
+        fs::create_dir_all(&fork_a_sub).unwrap();
+        assert!(
+            validate_state_dir_placement_for_branch(
+                &state_dir,
+                &fork_a_sub,
+                Some(&mnt),
+                "branch-a"
+            )
+            .is_err()
+        );
+        // Mountpoint inside state_dir is always rejected even for branch-a.
+        assert!(
+            validate_state_dir_placement_for_branch(
+                &state_dir,
+                &fork_a,
+                Some(&mnt_inside_state),
+                "branch-a"
+            )
+            .is_err()
+        );
+        // External lower_dir works for any valid branch.
+        assert_eq!(
+            validate_state_dir_placement_for_branch(
+                &state_dir,
+                &other_lower,
+                Some(&mnt),
+                "branch-a"
+            )
+            .unwrap(),
+            state_dir
+        );
+
+        let host_default = LinuxVfsHost::new(&state_dir);
+        assert_eq!(host_default.branch(), "main");
+        let host_branch = LinuxVfsHost::for_branch(&state_dir, "branch-a").unwrap();
+        assert_eq!(host_branch.branch(), "branch-a");
+    }
+
+    #[test]
+    fn daemon_control_state_propagates_errors_and_guards_fork_create_view() {
+        use crate::fuse_fs::DefaultProcProbe;
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::coalesce::PathRouter;
+        use epochfs_core::model::BranchId;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let lower_main = root.join("lower_main");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&lower_main).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(lower_main.join("seed.txt"), b"v1").unwrap();
+
+        let (mut journal_main, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_main).unwrap();
+        journal_main
+            .ensure_baseline_seeded(&lower_main, &cas, &router, &BranchId::new("main"))
+            .unwrap();
+        drop(journal_main);
+
+        // Fork `branch-a` so `<state_dir>/forks/branch-a` is a real materialized fork lower dir.
+        epochfs_core::version::fork_branch(
+            &state_dir,
+            &lower_main,
+            &BranchId::new("main"),
+            &epochfs_core::version::ForkOptions {
+                new_branch: "branch-a".to_string(),
+                source_rev: "@head".to_string(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+
+        let fork_lower = state_dir.join("forks/branch-a");
+        let (journal_a, _) =
+            Journal::open_for_branch(&state_dir, &BranchId::new("branch-a")).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            fork_lower.clone(),
+            journal_a,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: BranchId::new("branch-a"),
+                coalesce_window: Duration::from_millis(50),
+            },
+            Arc::new(DefaultProcProbe),
+        )
+        .unwrap();
+
+        let control = DaemonControlState {
+            ws_id: "ws-fork-ctrl".to_string(),
+            canon_lower: fork_lower,
+            state_dir: state_dir.clone(),
+            branch: "branch-a".to_string(),
+            shared: Arc::clone(&shared),
+            callbacks: MultiViewCallbacks::default(),
+            views: Mutex::new(Vec::new()),
+        };
+
+        // Flush succeeds cleanly.
+        assert_eq!(
+            control.handle_request(DaemonRequest::Flush),
+            DaemonResponse::Flushed
+        );
+
+        // CheckpointCreate rejects invalid name (InvalidArgument) and duplicate name (Conflict).
+        match control.handle_request(DaemonRequest::CheckpointCreate {
+            name: "".to_string(),
+            note: None,
+            actor_id: None,
+            session_id: None,
+        }) {
+            DaemonResponse::Error { message } => {
+                assert!(
+                    message.contains("invalid argument") || message.contains("empty"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Error for empty checkpoint name, got {other:?}"),
+        }
+
+        assert!(matches!(
+            control.handle_request(DaemonRequest::CheckpointCreate {
+                name: "cp-fork-1".to_string(),
+                note: None,
+                actor_id: None,
+                session_id: None,
+            }),
+            DaemonResponse::CheckpointCreated { .. }
+        ));
+        match control.handle_request(DaemonRequest::CheckpointCreate {
+            name: "cp-fork-1".to_string(),
+            note: None,
+            actor_id: None,
+            session_id: None,
+        }) {
+            DaemonResponse::Error { message } => {
+                assert!(
+                    message.contains("conflict"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Conflict Error for duplicate checkpoint, got {other:?}"),
+        }
+
+        // Restore rejects unknown checkpoint (NotFound) and `@work` (InvalidArgument).
+        match control.handle_request(DaemonRequest::Restore {
+            rev: "does-not-exist".to_string(),
+            paths: Vec::new(),
+            force: false,
+            is_rollback: false,
+            actor_id: None,
+            session_id: None,
+        }) {
+            DaemonResponse::Error { message } => {
+                assert!(
+                    message.contains("not found"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected NotFound Error, got {other:?}"),
+        }
+        match control.handle_request(DaemonRequest::Restore {
+            rev: "@work".to_string(),
+            paths: Vec::new(),
+            force: false,
+            is_rollback: false,
+            actor_id: None,
+            session_id: None,
+        }) {
+            DaemonResponse::Error { message } => {
+                assert!(
+                    message.contains("invalid argument"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected InvalidArgument Error, got {other:?}"),
+        }
+
+        // CreateView on forked branch must STILL reject placing a view mountpoint inside `state_dir`.
+        let bad_view_in_state = state_dir.join("bad_view");
+        match control.handle_request(DaemonRequest::CreateView {
+            view_id: Some("bad-in-state".to_string()),
+            mountpoint: bad_view_in_state.clone(),
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("s-bad"),
+        }) {
+            DaemonResponse::Error { message } => {
+                assert!(
+                    message.contains("state dir") || message.contains("overlap"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Error for mountpoint inside state_dir, got {other:?}"),
+        }
+        assert!(!bad_view_in_state.exists());
+
+        shared.shutdown();
     }
 }
