@@ -3,6 +3,7 @@
 mod cmd_history;
 mod cmd_mount;
 mod cmd_stats;
+mod cmd_view;
 mod cmd_workspace;
 mod launcher;
 mod output;
@@ -11,6 +12,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+use crate::cmd_workspace::WorkspaceLocator;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,7 +37,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Mount a controlled workspace view via /dev/fuse (Day 2-3)
+    /// Mount a controlled workspace view via /dev/fuse (Day 2-4)
     Mount {
         #[arg(long)]
         lower: PathBuf,
@@ -48,6 +51,10 @@ enum Command {
         coalesce_ms: u64,
         #[arg(long, default_value = "main")]
         branch: String,
+        #[arg(long, requires = "session")]
+        actor: Option<String>,
+        #[arg(long, requires = "actor")]
+        session: Option<String>,
     },
     /// Unmount a controlled workspace view (Day 2)
     Unmount {
@@ -55,32 +62,39 @@ enum Command {
         mountpoint: PathBuf,
     },
     /// Manage per-session isolated mount views (Day 4)
-    View,
+    View {
+        #[command(subcommand)]
+        action: cmd_view::ViewCommand,
+    },
     /// Launch a controlled session with cgroup/subreaper attribution (Day 4)
-    Run,
-    /// Show workspace status, mounts, and attribution boundaries (Day 2)
-    Status {
+    Run {
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        no_cgroup: bool,
         #[arg(
-            long,
-            conflicts_with = "state_dir",
-            required_unless_present = "state_dir"
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true
         )]
-        lower: Option<PathBuf>,
-        #[arg(long, conflicts_with = "lower", required_unless_present = "lower")]
-        state_dir: Option<PathBuf>,
+        command: Vec<String>,
+    },
+    /// Show workspace status, mounts, and attribution boundaries (Day 2-4)
+    Status {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
         #[arg(long)]
         json: bool,
     },
-    /// Query workspace event history (Day 3)
+    /// Query workspace event history (Day 3-4)
     History {
-        #[arg(
-            long,
-            conflicts_with = "state_dir",
-            required_unless_present = "state_dir"
-        )]
-        lower: Option<PathBuf>,
-        #[arg(long, conflicts_with = "lower", required_unless_present = "lower")]
-        state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        locator: WorkspaceLocator,
         #[arg(long)]
         branch: Option<String>,
         #[arg(long)]
@@ -94,16 +108,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show workspace attribution and storage statistics (Day 3)
+    /// Show workspace attribution and storage statistics (Day 3-4)
     Stats {
-        #[arg(
-            long,
-            conflicts_with = "state_dir",
-            required_unless_present = "state_dir"
-        )]
-        lower: Option<PathBuf>,
-        #[arg(long, conflicts_with = "lower", required_unless_present = "lower")]
-        state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        locator: WorkspaceLocator,
         #[arg(long, default_value = "main")]
         branch: String,
         #[arg(long)]
@@ -142,7 +150,7 @@ impl Command {
                 2
             }
             Self::History { .. } | Self::Stats { .. } => 3,
-            Self::View | Self::Run => 4,
+            Self::View { .. } | Self::Run { .. } => 4,
             Self::Diff | Self::Checkpoint | Self::Restore | Self::Rollback | Self::Fork => 5,
             Self::Conflicts => 6,
             Self::Fsck => 7,
@@ -167,6 +175,8 @@ fn main() -> ExitCode {
             ready_file,
             coalesce_ms,
             branch,
+            actor,
+            session,
         } => cmd_mount::run_mount(
             lower,
             mountpoint,
@@ -174,29 +184,36 @@ fn main() -> ExitCode {
             ready_file,
             coalesce_ms,
             branch,
+            actor,
+            session,
         ),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
-        Command::Status {
-            lower,
-            state_dir,
-            json,
-        } => cmd_workspace::run_status(lower, state_dir, json),
+        Command::View { action } => cmd_view::run_view(action),
+        Command::Run {
+            actor,
+            session,
+            cwd,
+            no_cgroup,
+            command,
+        } => match launcher::run_session(actor, session, cwd, no_cgroup, command) {
+            Ok(code) => return ExitCode::from(code.clamp(0, 255) as u8),
+            Err(err) => Err(err),
+        },
+        Command::Status { locator, json } => cmd_workspace::run_status(locator, json),
         Command::History {
-            lower,
-            state_dir,
+            locator,
             branch,
             path,
             actor,
             session,
             limit,
             json,
-        } => cmd_history::run_history(lower, state_dir, branch, path, actor, session, limit, json),
+        } => cmd_history::run_history(locator, branch, path, actor, session, limit, json),
         Command::Stats {
-            lower,
-            state_dir,
+            locator,
             branch,
             json,
-        } => cmd_stats::run_stats(lower, state_dir, branch, json),
+        } => cmd_stats::run_stats(locator, branch, json),
         other => {
             eprintln!("not implemented yet (Day {})", other.planned_day());
             return ExitCode::from(2);
@@ -207,4 +224,220 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_locator_enforces_four_way_mutual_exclusion() {
+        for sub in ["status", "history", "stats"] {
+            assert!(Cli::try_parse_from(["epochfs", sub]).is_err());
+            assert!(Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l"]).is_ok());
+            assert!(Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s"]).is_ok());
+            assert!(Cli::try_parse_from(["epochfs", sub, "--workspace", "demo"]).is_ok());
+            assert!(Cli::try_parse_from(["epochfs", sub, "--mount", "/tmp/m"]).is_ok());
+            assert!(
+                Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l", "--workspace", "demo"])
+                    .is_err()
+            );
+            assert!(
+                Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s", "--mount", "/tmp/m"])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn mount_requires_actor_and_session_pair() {
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m",
+                "--actor",
+                "agent:antigravity",
+                "--session",
+                "agy-s1"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m",
+                "--actor",
+                "agent:antigravity"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m",
+                "--session",
+                "agy-s1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn view_subcommands_parse_locators_and_aliases() {
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "view",
+                "create",
+                "--workspace",
+                "demo",
+                "--actor",
+                "agent:antigravity",
+                "--session",
+                "agy-s1",
+                "--dir",
+                "/tmp/ws_a",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "view",
+                "create",
+                "--lower",
+                "/tmp/l",
+                "--actor",
+                "agent:antigravity",
+                "--session",
+                "agy-s2",
+                "--mountpoint",
+                "/tmp/ws_b",
+                "--view-id",
+                "custom-b"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["epochfs", "view", "list", "--mount", "/tmp/ws", "--json"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "view",
+                "remove",
+                "--workspace",
+                "demo",
+                "--dir",
+                "/tmp/ws_a"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "view",
+                "remove",
+                "--workspace",
+                "demo",
+                "--view-id",
+                "agy-s1"
+            ])
+            .is_ok()
+        );
+        // Must reject missing or both remove targets.
+        assert!(Cli::try_parse_from(["epochfs", "view", "remove", "--workspace", "demo"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "view",
+                "remove",
+                "--workspace",
+                "demo",
+                "--dir",
+                "/tmp/ws_a",
+                "--view-id",
+                "agy-s1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn run_subcommand_parses_trailing_hyphenated_args() {
+        let parsed = Cli::try_parse_from([
+            "epochfs",
+            "run",
+            "--no-cgroup",
+            "--actor",
+            "agent:codex",
+            "--session",
+            "smoke-cg",
+            "--cwd",
+            "/tmp",
+            "--",
+            "./static_patcher",
+            "/tmp/mnt/f.txt",
+            "payload",
+            "--chunks",
+            "2",
+            "--fsync",
+        ])
+        .expect("run command should parse");
+
+        match parsed.command {
+            Command::Run {
+                actor,
+                session,
+                cwd,
+                no_cgroup,
+                command,
+            } => {
+                assert_eq!(actor, "agent:codex");
+                assert_eq!(session, "smoke-cg");
+                assert_eq!(cwd, Some(PathBuf::from("/tmp")));
+                assert!(no_cgroup);
+                assert_eq!(
+                    command,
+                    vec![
+                        "./static_patcher",
+                        "/tmp/mnt/f.txt",
+                        "payload",
+                        "--chunks",
+                        "2",
+                        "--fsync"
+                    ]
+                );
+            }
+            other => panic!("expected Command::Run, got {other:?}"),
+        }
+
+        // Missing command must fail.
+        assert!(Cli::try_parse_from(["epochfs", "run", "--actor", "a", "--session", "s"]).is_err());
+    }
 }

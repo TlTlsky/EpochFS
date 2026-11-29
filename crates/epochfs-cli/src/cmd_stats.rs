@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use epochfs_core::coalesce::PathRouter;
@@ -6,16 +6,11 @@ use epochfs_core::model::BranchId;
 use epochfs_core::version::collect_workspace_stats;
 use serde_json::Value;
 
-use crate::cmd_workspace::resolve_workspace;
+use crate::cmd_workspace::{WorkspaceLocator, resolve_workspace};
 use crate::output::print_stats;
 
-pub fn run_stats(
-    lower: Option<PathBuf>,
-    state_dir: Option<PathBuf>,
-    branch: String,
-    json_out: bool,
-) -> Result<()> {
-    let (state_dir, meta) = resolve_workspace(lower, state_dir)?;
+pub fn run_stats(locator: WorkspaceLocator, branch: String, json_out: bool) -> Result<()> {
+    let (state_dir, meta) = resolve_workspace(&locator)?;
     let lower_dir = meta
         .get("lower_dir")
         .and_then(Value::as_str)

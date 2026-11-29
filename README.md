@@ -11,15 +11,29 @@ A user-space, zero-intrusion, Git-coexisting versioned workspace and verifiable 
   ```
 - **Preflight & Build**: Run `bash scripts/build.sh --check-only` to verify `ext4`, `/dev/fuse`, `fusermount3`, and toolchain prerequisites, or `bash scripts/build.sh` for a full release build (`libfuse3-dev` / `pkg-config` are not required because `fuser` uses its pure-Rust protocol stack).
 
-## Quick Usage (Day 3 Write Interception, History & Stats)
+## Quick Usage (Day 3–4 Multi-View Attribution, Launcher, History & Stats)
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-epochfs init --lower ~/ws_lower
+epochfs init --lower ~/ws_lower --name demo
 epochfs mount --lower ~/ws_lower --mountpoint ~/ws --coalesce-ms 200 --branch main &
-epochfs status --lower ~/ws_lower --json
-epochfs history --lower ~/ws_lower --limit 20
-epochfs stats --lower ~/ws_lower --json
+
+# Create L3 per-session isolated mount views (solves shared-PID daemon agents like Antigravity language_server)
+epochfs view create --workspace demo --actor agent:antigravity --session agy-s1 --dir ~/ws_agy_a
+epochfs view create --workspace demo --actor agent:antigravity --session agy-s2 --dir ~/ws_agy_b
+epochfs view list --workspace demo --json
+
+# Launch standalone CLI agent/tool processes with cgroup scope (L3) or subreaper lineage (L2)
+epochfs run --actor agent:codex --session task-1 -- cargo test --manifest-path ~/ws/Cargo.toml
+epochfs run --no-cgroup --actor agent:claude --session task-2 -- python3 -c "open('/home/titi/ws/note.txt','w').write('ok\n')"
+
+# Inspect workspace status, attribution boundaries, history, and stats (--lower / --state-dir / --workspace / --mount)
+epochfs status --mount ~/ws --json
+epochfs history --mount ~/ws --limit 20
+epochfs stats --workspace demo --json
+
+# Remove an individual secondary view or unmount primary (automatically cascades remaining secondary views)
+epochfs view remove --workspace demo --dir ~/ws_agy_a
 epochfs unmount --mountpoint ~/ws
 ```
 
@@ -30,7 +44,7 @@ epochfs unmount --mountpoint ~/ws
 epochfs history --lower ~/ws_lower --path patched.txt
 ```
 
-Run the end-to-end mount + write-interception + Git smoke test:
+Run the end-to-end mount + write-interception + multi-view attribution + Git smoke test:
 
 ```bash
 bash scripts/smoke_mount.sh
@@ -47,7 +61,7 @@ The Day 2 FUSE pass-through adapter has the following intentional limits:
 
 - `crates/epochfs-core`: Platform-independent domain model, platform traits, CAS, WAL/SQLite metadata, write coalescing, versioning, concurrency policies, ReadSet/claims, GC/privacy, and Git bridge.
 - `crates/epochfs-linux`: Linux adapter using pure-Rust `fuser` (`/dev/fuse`), `fusermount3`, cgroup v2 / subreaper / `/proc` attribution.
-- `crates/epochfs-cli`: `epochfs` CLI binary and controlled session launcher (`epochfs run`).
+- `crates/epochfs-cli`: `epochfs` CLI binary, per-session multi-view controller (`epochfs view`), and controlled session launcher (`epochfs run`).
 - `crates/epochfs-mcp`: Stdio JSON-RPC MCP server binary (`epochfs-mcp`) for coding agent integration.
 - `crates/epochfs-win` *(optional Day-11 work, not yet created)*: Planned Windows 11 WinFsp + Job Object adapter implementing the `epochfs-core` platform traits.
 
