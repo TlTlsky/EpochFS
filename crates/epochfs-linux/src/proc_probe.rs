@@ -17,12 +17,11 @@ use epochfs_core::model::{
     ActorId, EpochError, EvidenceSource, Result as CoreResult, SessionId, ToolContext, TrustLevel,
 };
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe, LaunchSpec, LauncherRuntime};
-
-/// Capacity of the bounded short-lived PID attribution LRU cache (§5.1.1).
-pub const PID_CACHE_CAPACITY: usize = 4096;
-
-/// Default time-to-live for cached PID attribution entries (§5.1.1).
-pub const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+pub use epochfs_core::runtime::{
+    CachedPidEntry, ControlledSessionRecord, DEFAULT_PID_CACHE_CAPACITY as PID_CACHE_CAPACITY,
+    DEFAULT_PID_CACHE_TTL as PID_CACHE_TTL, PidLruCache, ViewKind, ViewRegistration,
+    is_valid_session_token as is_valid_token,
+};
 
 const ENDED_GRACE_WINDOW_NS: i64 = 30_000_000_000;
 const ENDED_GC_THRESHOLD_NS: i64 = 60_000_000_000;
@@ -170,15 +169,6 @@ pub fn default_runtime_dir() -> CoreResult<PathBuf> {
     ))
 }
 
-/// Returns `true` iff `token` is strictly 16–64 lowercase hexadecimal ASCII characters `[0-9a-f]`.
-#[must_use]
-pub fn is_valid_token(token: &str) -> bool {
-    (16..=64).contains(&token.len())
-        && token
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn validate_token(token: &str) -> CoreResult<()> {
     if is_valid_token(token) {
         Ok(())
@@ -233,19 +223,6 @@ pub fn generate_token() -> String {
         out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
     }
     out
-}
-
-/// Persisted metadata for a controlled session launched via `epochfs run` (§5.1.1, §5.10).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlledSessionRecord {
-    pub token: String,
-    pub actor_id: ActorId,
-    pub session_id: SessionId,
-    pub root_pid: u32,
-    pub root_starttime: u64,
-    pub cgroup_scope: Option<String>,
-    pub created_ns: i64,
-    pub ended_ns: Option<i64>,
 }
 
 /// Filesystem-backed registry of controlled sessions stored at `<runtime_dir>/sessions/<token>.json`.
@@ -311,12 +288,7 @@ impl SessionRegistry {
     /// Atomically persists `rec` to `<runtime_dir>/sessions/<token>.json` (`0700` dir, `0600` file,
     /// `O_NOFOLLOW`, `.tmp.<pid> -> sync_all -> rename`).
     pub fn register(&self, rec: &ControlledSessionRecord) -> CoreResult<()> {
-        validate_token(&rec.token)?;
-        if rec.actor_id.as_str().is_empty() || rec.session_id.as_str().is_empty() {
-            return Err(EpochError::InvalidArgument(
-                "actor_id and session_id must not be empty".to_string(),
-            ));
-        }
+        rec.validate()?;
 
         let sessions_dir = self.ensure_sessions_dir()?;
         let dst_path = sessions_dir.join(format!("{}.json", rec.token));
@@ -342,7 +314,8 @@ impl SessionRegistry {
             format!(".{}.json.tmp.{pid}.{seq}", rec.token)
         };
         let tmp_path = sessions_dir.join(tmp_name);
-        let payload = encode_session_record_json(rec);
+        let mut payload = serde_json::to_vec_pretty(rec)?;
+        payload.push(b'\n');
 
         let write_res = (|| -> CoreResult<()> {
             let mut f = OpenOptions::new()
@@ -352,7 +325,7 @@ impl SessionRegistry {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&tmp_path)?;
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
-            f.write_all(payload.as_bytes())?;
+            f.write_all(&payload)?;
             f.sync_all()?;
             drop(f);
 
@@ -548,9 +521,11 @@ fn read_session_file_nofollow(path: &Path) -> Option<ControlledSessionRecord> {
     if !meta.is_file() || meta.len() > MAX_PROC_FILE_BYTES {
         return None;
     }
-    let mut raw = String::new();
-    f.take(MAX_PROC_FILE_BYTES).read_to_string(&mut raw).ok()?;
-    decode_session_record_json(&raw)
+    let mut bytes = Vec::new();
+    f.take(MAX_PROC_FILE_BYTES).read_to_end(&mut bytes).ok()?;
+    let rec = serde_json::from_slice::<ControlledSessionRecord>(&bytes).ok()?;
+    rec.validate().ok()?;
+    Some(rec)
 }
 
 fn is_pid_alive_in_proc(proc_root: &Path, pid: u32, expected_starttime: u64) -> bool {
@@ -569,184 +544,6 @@ fn is_pid_alive_in_proc(proc_root: &Path, pid: u32, expected_starttime: u64) -> 
     fs::symlink_metadata(&proc_dir)
         .map(|m| m.is_dir())
         .unwrap_or(false)
-}
-
-/// Mount view isolation mode (§5.1.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ViewKind {
-    /// Primary shared workspace mountpoint (resolves via cgroup -> lineage -> token -> fallback).
-    PrimaryShared,
-    /// Per-session dedicated mount view (`L3` + `MountView` structural isolation).
-    IsolatedSession,
-}
-
-/// Dynamic registration entry for a mounted workspace VFS view.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewRegistration {
-    pub view_id: String,
-    pub mount_point: PathBuf,
-    pub kind: ViewKind,
-    pub default_actor: ActorId,
-    pub default_session: SessionId,
-}
-
-/// Cached caller attribution entry stored in [`LinuxAttributionProbe`]'s bounded 5-second LRU.
-#[derive(Debug, Clone)]
-pub struct CachedPidEntry {
-    pub starttime: u64,
-    pub tool: ToolContext,
-    pub actor_session: Option<(ActorId, SessionId)>,
-    pub cached_at: Instant,
-}
-
-#[derive(Debug)]
-struct LruNode {
-    pid: u32,
-    entry: CachedPidEntry,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-#[derive(Debug)]
-struct PidLruCache {
-    capacity: usize,
-    ttl: Duration,
-    index: HashMap<u32, usize>,
-    nodes: Vec<Option<LruNode>>,
-    free: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-}
-
-impl PidLruCache {
-    fn new(capacity: usize, ttl: Duration) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            ttl,
-            index: HashMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: None,
-            tail: None,
-        }
-    }
-
-    fn get(&mut self, pid: u32, now: Instant) -> Option<CachedPidEntry> {
-        let idx = *self.index.get(&pid)?;
-        let expired = {
-            let node = self.nodes[idx].as_ref()?;
-            now.saturating_duration_since(node.entry.cached_at) > self.ttl
-        };
-        if expired {
-            self.remove_idx(idx);
-            return None;
-        }
-        self.move_to_front(idx);
-        self.nodes[idx].as_ref().map(|n| n.entry.clone())
-    }
-
-    fn remove(&mut self, pid: u32) {
-        if let Some(&idx) = self.index.get(&pid) {
-            self.remove_idx(idx);
-        }
-    }
-
-    fn put(&mut self, pid: u32, entry: CachedPidEntry) {
-        if let Some(&idx) = self.index.get(&pid) {
-            if let Some(node) = self.nodes[idx].as_mut() {
-                node.entry = entry;
-            }
-            self.move_to_front(idx);
-            return;
-        }
-
-        if self.index.len() >= self.capacity
-            && let Some(tail_idx) = self.tail
-        {
-            self.remove_idx(tail_idx);
-        }
-
-        let node = LruNode {
-            pid,
-            entry,
-            prev: None,
-            next: self.head,
-        };
-        let idx = if let Some(free_idx) = self.free.pop() {
-            self.nodes[free_idx] = Some(node);
-            free_idx
-        } else {
-            let new_idx = self.nodes.len();
-            self.nodes.push(Some(node));
-            new_idx
-        };
-
-        if let Some(old_head) = self.head
-            && let Some(h) = self.nodes[old_head].as_mut()
-        {
-            h.prev = Some(idx);
-        }
-        self.head = Some(idx);
-        if self.tail.is_none() {
-            self.tail = Some(idx);
-        }
-        self.index.insert(pid, idx);
-    }
-
-    fn move_to_front(&mut self, idx: usize) {
-        if self.head == Some(idx) {
-            return;
-        }
-        self.unlink(idx);
-        if let Some(node) = self.nodes[idx].as_mut() {
-            node.prev = None;
-            node.next = self.head;
-        }
-        if let Some(old_head) = self.head
-            && let Some(h) = self.nodes[old_head].as_mut()
-        {
-            h.prev = Some(idx);
-        }
-        self.head = Some(idx);
-        if self.tail.is_none() {
-            self.tail = Some(idx);
-        }
-    }
-
-    fn unlink(&mut self, idx: usize) {
-        let Some(node) = self.nodes[idx].as_ref() else {
-            return;
-        };
-        let prev = node.prev;
-        let next = node.next;
-        if let Some(p) = prev {
-            if let Some(pn) = self.nodes[p].as_mut() {
-                pn.next = next;
-            }
-        } else {
-            self.head = next;
-        }
-        if let Some(n) = next {
-            if let Some(nn) = self.nodes[n].as_mut() {
-                nn.prev = prev;
-            }
-        } else {
-            self.tail = prev;
-        }
-    }
-
-    fn remove_idx(&mut self, idx: usize) {
-        self.unlink(idx);
-        if let Some(removed) = self.nodes[idx].take() {
-            self.index.remove(&removed.pid);
-            self.free.push(idx);
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.index.len()
-    }
 }
 
 /// Layered Linux `/proc` + mount-view + cgroup + subreaper attribution resolver (§5.1.1).
@@ -1260,18 +1057,69 @@ fn read_cmdline_args(cmdline_path: &Path) -> Vec<String> {
         .collect()
 }
 
+fn path_basename_is_pytest(arg: &str) -> bool {
+    Path::new(arg).file_name().and_then(|n| n.to_str()) == Some("pytest")
+}
+
 fn cmdline_invokes_pytest(args: &[String]) -> bool {
-    if args
-        .iter()
-        .any(|arg| Path::new(arg).file_name().and_then(|n| n.to_str()) == Some("pytest"))
-    {
+    let Some(arg0) = args.first() else {
+        return false;
+    };
+    if path_basename_is_pytest(arg0) {
         return true;
     }
-    args.windows(2).any(|pair| {
-        pair[0] == "-m"
-            && (pair[1] == "pytest"
-                || Path::new(&pair[1]).file_name().and_then(|n| n.to_str()) == Some("pytest"))
-    })
+
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "-m" {
+            return args.get(idx + 1).is_some_and(|m| m == "pytest");
+        }
+        if arg == "-c" || arg == "-" {
+            return false;
+        }
+        if arg == "--" {
+            return args
+                .get(idx + 1)
+                .is_some_and(|s| path_basename_is_pytest(s));
+        }
+        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            idx += 1;
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-') {
+            let mut step = 1usize;
+            for (byte_pos, ch) in cluster.char_indices() {
+                let tail = &cluster[byte_pos + ch.len_utf8()..];
+                match ch {
+                    'm' => {
+                        return if tail.is_empty() {
+                            args.get(idx + 1).is_some_and(|m| m == "pytest")
+                        } else {
+                            tail == "pytest"
+                        };
+                    }
+                    'c' => return false,
+                    'W' | 'X' => {
+                        if tail.is_empty() {
+                            step = 2;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += step;
+            continue;
+        }
+        // First non-`-` positional script path argument: inspect ONLY its basename and stop!
+        return path_basename_is_pytest(arg);
+    }
+    false
 }
 
 fn extract_cgroup_v2_scope_unit(raw: &str) -> Option<&str> {
@@ -1429,18 +1277,23 @@ fn unregister_active_launcher_pid(pid: u32) {
 }
 
 extern "C" fn forward_signal_to_child(sig: libc::c_int) {
-    let pid = FOREGROUND_CHILD_PID.load(Ordering::SeqCst);
-    if pid > 0 {
-        // SAFETY: `libc::kill` and atomic load are async-signal-safe per POSIX.
+    let child_pid = FOREGROUND_CHILD_PID.load(Ordering::SeqCst);
+    if child_pid > 0 {
+        // SAFETY: `libc::getpgid`, `libc::getpgrp`, `libc::kill`, and atomic loads perform no
+        // heap allocation or locking and are safe inside a signal handler. When `sig == SIGINT`,
+        // skip manual forwarding if `child_pid` shares this process's foreground process group
+        // so terminal-generated `SIGINT` is not delivered twice; `SIGTERM`/`SIGHUP` always forward.
         unsafe {
-            let _ = libc::kill(pid, sig);
+            if sig != libc::SIGINT || libc::getpgid(child_pid) != libc::getpgrp() {
+                let _ = libc::kill(child_pid, sig);
+            }
         }
     }
 }
 
 fn install_signal_forwarder_once() {
     SIGNAL_FORWARDER_INIT.call_once(|| {
-        for sig in [libc::SIGINT, libc::SIGTERM] {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: Querying existing disposition and installing an async-signal-safe handler
             // only when currently `SIG_DFL` preserves custom handlers installed by embedders.
             unsafe {
@@ -1516,6 +1369,11 @@ fn validate_launch_identifier(name: &str, value: &str) -> CoreResult<()> {
 }
 
 /// Controlled session launcher implementing `epochfs run` (`cgroup` scope + `subreaper` + token).
+///
+/// # Process-Wide Subreaper Note
+/// Invoking [`LinuxSessionLauncher::run_with_options`] sets `prctl(PR_SET_CHILD_SUBREAPER, 1)`,
+/// which on Linux is a **process-wide** attribute (affecting all threads of the calling process
+/// for its remaining lifetime so orphaned descendants reparent to this process rather than PID 1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinuxSessionLauncher;
 
@@ -1528,6 +1386,9 @@ impl LinuxSessionLauncher {
 
     /// Runs `opts.spec` inside a controlled attribution session and returns its exact exit code
     /// (`128 + signal` when terminated by a signal).
+    ///
+    /// Note that `PR_SET_CHILD_SUBREAPER` enabled by this launcher is a process-wide attribute on
+    /// Linux rather than a per-thread or per-invocation setting.
     pub fn run_with_options(&self, opts: &LaunchOptions) -> CoreResult<i32> {
         let spec = &opts.spec;
         validate_launch_identifier("actor_id", spec.actor_id.as_str())?;
@@ -1668,367 +1529,6 @@ impl LauncherRuntime for LinuxSessionLauncher {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal RFC 8259 JSON encoder/decoder for `ControlledSessionRecord`
-// ---------------------------------------------------------------------------
-
-fn write_json_escaped_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let b = c as u8;
-                out.push_str("\\u00");
-                out.push(HEX_LOWER[(b >> 4) as usize] as char);
-                out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn encode_session_record_json(rec: &ControlledSessionRecord) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(256);
-    out.push_str("{\n  \"token\": ");
-    write_json_escaped_str(&mut out, &rec.token);
-    out.push_str(",\n  \"actor_id\": ");
-    write_json_escaped_str(&mut out, rec.actor_id.as_str());
-    out.push_str(",\n  \"session_id\": ");
-    write_json_escaped_str(&mut out, rec.session_id.as_str());
-    let _ = write!(
-        out,
-        ",\n  \"root_pid\": {},\n  \"root_starttime\": {},\n  \"cgroup_scope\": ",
-        rec.root_pid, rec.root_starttime
-    );
-    match &rec.cgroup_scope {
-        Some(scope) => write_json_escaped_str(&mut out, scope),
-        None => out.push_str("null"),
-    }
-    let _ = write!(
-        out,
-        ",\n  \"created_ns\": {},\n  \"ended_ns\": ",
-        rec.created_ns
-    );
-    match rec.ended_ns {
-        Some(ns) => {
-            let _ = write!(out, "{ns}");
-        }
-        None => out.push_str("null"),
-    }
-    out.push_str("\n}\n");
-    out
-}
-
-fn decode_session_record_json(raw: &str) -> Option<ControlledSessionRecord> {
-    let mut p = JsonCursor::new(raw);
-    p.skip_ws();
-    p.consume_byte(b'{')?;
-    p.skip_ws();
-
-    let mut token: Option<String> = None;
-    let mut actor_id: Option<String> = None;
-    let mut session_id: Option<String> = None;
-    let mut root_pid: Option<u32> = None;
-    let mut root_starttime: Option<u64> = None;
-    let mut cgroup_scope: Option<String> = None;
-    let mut created_ns: Option<i64> = None;
-    let mut ended_ns: Option<i64> = None;
-
-    if p.peek() == Some(b'}') {
-        p.pos += 1;
-    } else {
-        loop {
-            p.skip_ws();
-            let key = p.parse_string()?;
-            p.skip_ws();
-            p.consume_byte(b':')?;
-            p.skip_ws();
-
-            match key.as_str() {
-                "token" => token = Some(p.parse_string()?),
-                "actor_id" => actor_id = Some(p.parse_string()?),
-                "session_id" => session_id = Some(p.parse_string()?),
-                "root_pid" => root_pid = Some(p.parse_u64()?.try_into().ok()?),
-                "root_starttime" => root_starttime = Some(p.parse_u64()?),
-                "cgroup_scope" => cgroup_scope = p.parse_opt_string()?,
-                "created_ns" => created_ns = Some(p.parse_i64()?),
-                "ended_ns" => ended_ns = p.parse_opt_i64()?,
-                _ => p.skip_value()?,
-            }
-
-            p.skip_ws();
-            match p.peek()? {
-                b',' => {
-                    p.pos += 1;
-                }
-                b'}' => {
-                    p.pos += 1;
-                    break;
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return None;
-    }
-
-    let tok = token?;
-    if !is_valid_token(&tok) {
-        return None;
-    }
-    let actor = actor_id?;
-    let session = session_id?;
-    if actor.is_empty() || session.is_empty() {
-        return None;
-    }
-
-    Some(ControlledSessionRecord {
-        token: tok,
-        actor_id: ActorId::new(actor),
-        session_id: SessionId::new(session),
-        root_pid: root_pid?,
-        root_starttime: root_starttime?,
-        cgroup_scope,
-        created_ns: created_ns?,
-        ended_ns,
-    })
-}
-
-struct JsonCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonCursor<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn consume_byte(&mut self, expected: u8) -> Option<()> {
-        if self.peek() == Some(expected) {
-            self.pos += 1;
-            Some(())
-        } else {
-            None
-        }
-    }
-
-    fn consume_literal(&mut self, lit: &[u8]) -> Option<()> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Some(())
-        } else {
-            None
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Option<u16> {
-        let slice = self.bytes.get(self.pos..self.pos + 4)?;
-        let mut val = 0u16;
-        for &b in slice {
-            let digit = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a' + 10),
-                b'A'..=b'F' => u16::from(b - b'A' + 10),
-                _ => return None,
-            };
-            val = (val << 4) | digit;
-        }
-        self.pos += 4;
-        Some(val)
-    }
-
-    fn parse_string(&mut self) -> Option<String> {
-        self.consume_byte(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Some(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.bytes.get(self.pos)?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let u = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&u) {
-                            self.consume_literal(b"\\u")?;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return None;
-                            }
-                            let cp = 0x10000
-                                + (((u32::from(u) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            out.push(char::from_u32(cp)?);
-                        } else {
-                            out.push(char::from_u32(u32::from(u))?);
-                        }
-                    }
-                    _ => return None,
-                }
-            } else if b < 0x20 {
-                return None;
-            } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-                let ch = rest.chars().next()?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        None
-    }
-
-    fn parse_opt_string(&mut self) -> Option<Option<String>> {
-        if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
-            self.pos += 4;
-            Some(None)
-        } else {
-            Some(Some(self.parse_string()?))
-        }
-    }
-
-    fn read_int_token(&mut self) -> Option<&'a str> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let digit_start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
-        }
-        if self.pos == digit_start {
-            return None;
-        }
-        std::str::from_utf8(&self.bytes[start..self.pos]).ok()
-    }
-
-    fn parse_u64(&mut self) -> Option<u64> {
-        self.read_int_token()?.parse::<u64>().ok()
-    }
-
-    fn parse_i64(&mut self) -> Option<i64> {
-        self.read_int_token()?.parse::<i64>().ok()
-    }
-
-    fn parse_opt_i64(&mut self) -> Option<Option<i64>> {
-        if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
-            self.pos += 4;
-            Some(None)
-        } else {
-            Some(Some(self.parse_i64()?))
-        }
-    }
-
-    fn skip_value(&mut self) -> Option<()> {
-        self.skip_ws();
-        match self.peek()? {
-            b'"' => {
-                let _ = self.parse_string()?;
-                Some(())
-            }
-            b'{' => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Some(());
-                }
-                loop {
-                    self.skip_ws();
-                    let _ = self.parse_string()?;
-                    self.skip_ws();
-                    self.consume_byte(b':')?;
-                    self.skip_value()?;
-                    self.skip_ws();
-                    match self.peek()? {
-                        b',' => self.pos += 1,
-                        b'}' => {
-                            self.pos += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            b'[' => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Some(());
-                }
-                loop {
-                    self.skip_value()?;
-                    self.skip_ws();
-                    match self.peek()? {
-                        b',' => self.pos += 1,
-                        b']' => {
-                            self.pos += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            b't' => self.consume_literal(b"true"),
-            b'f' => self.consume_literal(b"false"),
-            b'n' => self.consume_literal(b"null"),
-            b'-' | b'0'..=b'9' => {
-                while let Some(b) = self.peek() {
-                    if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(())
-            }
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2105,6 +1605,76 @@ mod tests {
     }
 
     #[test]
+    fn cmdline_pytest_scanner_respects_python_option_boundaries() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert!(cmdline_invokes_pytest(&to_args(&["pytest", "-q"])));
+        assert!(cmdline_invokes_pytest(&to_args(&[
+            "/usr/bin/pytest",
+            "tests/"
+        ])));
+        assert!(cmdline_invokes_pytest(&to_args(&[
+            "python3", "-B", "-m", "pytest", "-q"
+        ])));
+        assert!(cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "-W",
+            "ignore",
+            "-X",
+            "dev",
+            "--check-hash-based-pycs",
+            "default",
+            "/usr/bin/pytest",
+            "tests/",
+        ])));
+        assert!(cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "--",
+            "/usr/bin/pytest",
+            "-q"
+        ])));
+
+        // Must NOT misclassify script arguments or non-pytest `-m`/`-c` invocations!
+        assert!(!cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "scripts/bench_eval.py",
+            "--suite",
+            "pytest",
+        ])));
+        assert!(!cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "scripts/bench_eval.py",
+            "-m",
+            "pytest",
+        ])));
+        assert!(!cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "-c",
+            "import pytest",
+            "pytest",
+        ])));
+        assert!(!cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "-m",
+            "http.server",
+            "pytest",
+        ])));
+        assert!(!cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "-W",
+            "pytest",
+            "scripts/bench_eval.py",
+        ])));
+        assert!(!cmdline_invokes_pytest(&to_args(&[
+            "python3",
+            "--",
+            "scripts/bench_eval.py",
+            "pytest",
+        ])));
+    }
+
+    #[test]
     fn pid_lru_cache_enforces_capacity_and_lru_order() {
         let mut cache = PidLruCache::new(3, Duration::from_secs(5));
         let now = Instant::now();
@@ -2139,7 +1709,9 @@ mod tests {
     }
 
     #[test]
-    fn json_codec_roundtrips_escaped_and_reordered_fields() {
+    fn session_record_serde_roundtrip_and_token_mismatch_rejection() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let reg = SessionRegistry::new(dir.path().join("rt"));
         let rec = ControlledSessionRecord {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             actor_id: ActorId::new("agent:antigravity/\"quote\"\\slash"),
@@ -2150,10 +1722,11 @@ mod tests {
             created_ns: 1_700_000_000_000_000_000,
             ended_ns: Some(1_700_000_005_000_000_000),
         };
-        let encoded = encode_session_record_json(&rec);
-        let decoded = decode_session_record_json(&encoded).expect("roundtrip decode");
-        assert_eq!(decoded, rec);
+        reg.register(&rec).unwrap();
+        assert_eq!(reg.load_by_token(&rec.token), Some(rec.clone()));
 
+        // Reordered fields with extra ignored attributes deserialize and validate via serde_json.
+        let other_tok = "abcdef0123456789";
         let reordered = r#"{
             "ended_ns": null,
             "extra_ignored": [1, true, {"nested": "ok"}],
@@ -2165,10 +1738,24 @@ mod tests {
             "actor_id": "user:local",
             "token": "abcdef0123456789"
         }"#;
-        let parsed = decode_session_record_json(reordered).expect("reordered decode");
-        assert_eq!(parsed.token, "abcdef0123456789");
+        fs::write(
+            reg.sessions_dir().join(format!("{other_tok}.json")),
+            reordered,
+        )
+        .unwrap();
+        let parsed = reg.load_by_token(other_tok).expect("reordered decode");
+        assert_eq!(parsed.token, other_tok);
         assert_eq!(parsed.session_id.as_str(), "s-1");
         assert_eq!(parsed.cgroup_scope, None);
         assert_eq!(parsed.ended_ns, None);
+
+        // Mismatched `rec.token != requested_token` must be rejected!
+        let mismatch_tok = "1111222233334444";
+        fs::write(
+            reg.sessions_dir().join(format!("{mismatch_tok}.json")),
+            reordered,
+        )
+        .unwrap();
+        assert!(reg.load_by_token(mismatch_tok).is_none());
     }
 }

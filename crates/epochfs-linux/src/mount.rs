@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,11 +19,13 @@ use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{ActorId, EpochError, Result, SessionId, TrustLevel};
 use epochfs_core::platform::AttributionProbe;
+pub use epochfs_core::runtime::{
+    ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo, unescape_mountinfo_path,
+};
 use epochfs_core::wal_meta::Journal;
-use fuser::{BackgroundSession, Session};
+use fuser::{Session, SessionUnmounter};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
-use serde::{Deserialize, Serialize};
 
 use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
@@ -34,57 +36,6 @@ const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_DAEMON_FRAME_BYTES: u64 = 64 * 1024;
 const UNIX_PATH_DIRECT_MAX: usize = 96;
-
-/// Metadata describing an active primary or secondary FUSE workspace view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveViewInfo {
-    pub view_id: String,
-    pub mountpoint: PathBuf,
-    pub is_primary: bool,
-    pub actor_id: ActorId,
-    pub session_id: SessionId,
-    pub trust_level: TrustLevel,
-}
-
-/// Control request sent over `<state_dir>/daemon.sock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DaemonRequest {
-    Ping,
-    ListViews,
-    CreateView {
-        view_id: Option<String>,
-        mountpoint: PathBuf,
-        actor_id: ActorId,
-        session_id: SessionId,
-    },
-    RemoveView {
-        target: String,
-    },
-}
-
-/// Control response returned over `<state_dir>/daemon.sock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DaemonResponse {
-    Pong {
-        pid: u32,
-        ws_id: String,
-        lower_dir: PathBuf,
-        branch: String,
-    },
-    Views {
-        views: Vec<ActiveViewInfo>,
-    },
-    ViewCreated {
-        view: ActiveViewInfo,
-    },
-    ViewRemoved {
-        view_id: String,
-        mountpoint: PathBuf,
-    },
-    Error {
-        message: String,
-    },
-}
 
 /// Lifecycle hooks invoked when secondary views are registered or unregistered.
 pub struct MultiViewCallbacks {
@@ -408,9 +359,14 @@ pub fn run_mount_intercepted(
     )
 }
 
+struct SecondaryViewSession {
+    unmounter: SessionUnmounter,
+    join_handle: std::thread::JoinHandle<io::Result<()>>,
+}
+
 struct ManagedView {
     info: ActiveViewInfo,
-    session: Option<BackgroundSession>,
+    session: Option<SecondaryViewSession>,
 }
 
 struct DaemonControlState {
@@ -424,29 +380,57 @@ struct DaemonControlState {
 }
 
 impl DaemonControlState {
+    fn wait_briefly_for_unmounted_exit(&self, target_view_id: Option<&str>) {
+        for _ in 0..25 {
+            let Some(mounted_set) = active_fuse_mountpoints_from_mountinfo() else {
+                break;
+            };
+            let any_stopping = {
+                let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+                guard.iter().any(|v| {
+                    !v.info.is_primary
+                        && target_view_id.is_none_or(|id| v.info.view_id == id)
+                        && !mounted_set.contains(&v.info.mountpoint)
+                        && v.session
+                            .as_ref()
+                            .is_some_and(|s| !s.join_handle.is_finished())
+                })
+            };
+            if !any_stopping {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn prune_externally_unmounted_views(&self) {
+        self.wait_briefly_for_unmounted_exit(None);
         let Some(mounted_set) = active_fuse_mountpoints_from_mountinfo() else {
             return;
         };
-        let mut stale_sessions = Vec::new();
+        let mut stale_entries = Vec::new();
         {
             let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
             let mut idx = 0;
             while idx < guard.len() {
-                if !guard[idx].info.is_primary && !mounted_set.contains(&guard[idx].info.mountpoint)
-                {
-                    let removed = guard.remove(idx);
-                    (self.callbacks.on_unregister_view)(&removed.info.view_id);
-                    if let Some(bg) = removed.session {
-                        stale_sessions.push(bg);
-                    }
+                let can_reclaim = !guard[idx].info.is_primary
+                    && !mounted_set.contains(&guard[idx].info.mountpoint)
+                    && guard[idx]
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.join_handle.is_finished());
+                if can_reclaim {
+                    stale_entries.push(guard.remove(idx));
                 } else {
                     idx += 1;
                 }
             }
         }
-        for bg in stale_sessions {
-            bg.join();
+        for entry in stale_entries {
+            if let Some(sec) = entry.session {
+                let _ = sec.join_handle.join();
+            }
+            (self.callbacks.on_unregister_view)(&entry.info.view_id);
         }
     }
 
@@ -643,27 +627,49 @@ impl DaemonControlState {
         (self.callbacks.on_register_view)(&view_info);
 
         let fs_view = EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id);
-        match fuser::spawn_mount2(fs_view, &canon_view_mnt, &mount_options(&self.ws_id)) {
-            Ok(bg_session) => {
-                let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
-                guard.push(ManagedView {
-                    info: view_info.clone(),
-                    session: Some(bg_session),
-                });
-                DaemonResponse::ViewCreated { view: view_info }
-            }
+        let mut session = match Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
+        {
+            Ok(s) => s,
             Err(e) => {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
                 cleanup_created(created_dir, &canon_view_mnt);
-                DaemonResponse::Error {
+                return DaemonResponse::Error {
                     message: format!(
                         "failed to mount view '{}' at '{}': {e}",
                         resolved_view_id,
                         canon_view_mnt.display()
                     ),
-                }
+                };
             }
-        }
+        };
+        let mut unmounter = session.unmount_callable();
+        let join_handle = match std::thread::Builder::new()
+            .name(format!("epochfs-view-{resolved_view_id}"))
+            .spawn(move || session.run())
+        {
+            Ok(jh) => jh,
+            Err(e) => {
+                let _ = unmounter.unmount();
+                (self.callbacks.on_unregister_view)(&resolved_view_id);
+                cleanup_created(created_dir, &canon_view_mnt);
+                return DaemonResponse::Error {
+                    message: format!(
+                        "failed to spawn view thread for '{}': {e}",
+                        resolved_view_id
+                    ),
+                };
+            }
+        };
+
+        let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(ManagedView {
+            info: view_info.clone(),
+            session: Some(SecondaryViewSession {
+                unmounter,
+                join_handle,
+            }),
+        });
+        DaemonResponse::ViewCreated { view: view_info }
     }
 
     fn handle_remove_view(&self, target: &str) -> DaemonResponse {
@@ -676,8 +682,8 @@ impl DaemonControlState {
         let target_path = Path::new(trimmed);
         let norm_target = normalize_mountpoint_lookup_path(target_path);
 
-        let removed = {
-            let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let candidate = {
+            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
             let pos = guard.iter().position(|v| {
                 v.info.view_id == trimmed
                     || v.info.mountpoint == target_path
@@ -695,31 +701,77 @@ impl DaemonControlState {
                     };
                 }
                 Some(idx) => {
-                    let entry = guard.remove(idx);
-                    (self.callbacks.on_unregister_view)(&entry.info.view_id);
-                    Some(entry)
+                    let v = &guard[idx];
+                    let is_finished = v
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.join_handle.is_finished());
+                    Some((
+                        v.info.view_id.clone(),
+                        v.info.mountpoint.clone(),
+                        is_finished,
+                    ))
                 }
             }
         };
 
-        let Some(entry) = removed else {
+        let Some((view_id, mountpoint, mut is_finished)) = candidate else {
             self.prune_externally_unmounted_views();
             return DaemonResponse::Error {
                 message: format!("view '{trimmed}' not found"),
             };
         };
 
-        if let Some(bg) = entry.session {
-            bg.join();
+        if is_mountpoint_mounted(&mountpoint) {
+            if let Err(err) = run_fusermount("-u", &mountpoint) {
+                return DaemonResponse::Error {
+                    message: format!(
+                        "cannot remove busy view '{}' at '{}': {err}",
+                        view_id,
+                        mountpoint.display()
+                    ),
+                };
+            }
+        } else if !is_finished {
+            self.wait_briefly_for_unmounted_exit(Some(&view_id));
+            is_finished = {
+                let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .find(|v| v.info.view_id == view_id)
+                    .and_then(|v| v.session.as_ref())
+                    .is_none_or(|s| s.join_handle.is_finished())
+            };
+            if !is_finished {
+                return DaemonResponse::Error {
+                    message: format!(
+                        "cannot remove view '{}' at '{}': mount was detached externally while open file handles remain active",
+                        view_id,
+                        mountpoint.display()
+                    ),
+                };
+            }
         }
-        if is_mountpoint_mounted(&entry.info.mountpoint) {
-            let _ = run_fusermount("-uz", &entry.info.mountpoint);
+
+        let removed = {
+            let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .position(|v| v.info.view_id == view_id)
+                .map(|idx| guard.remove(idx))
+        };
+
+        if let Some(entry) = removed {
+            if let Some(sec) = entry.session {
+                let _ = sec.join_handle.join();
+            }
+            (self.callbacks.on_unregister_view)(&entry.info.view_id);
         }
         self.prune_externally_unmounted_views();
 
         DaemonResponse::ViewRemoved {
-            view_id: entry.info.view_id,
-            mountpoint: entry.info.mountpoint,
+            view_id,
+            mountpoint,
         }
     }
 
@@ -739,12 +791,33 @@ impl DaemonControlState {
         };
 
         for entry in remaining.into_iter().rev() {
-            (self.callbacks.on_unregister_view)(&entry.info.view_id);
-            if let Some(bg) = entry.session {
-                bg.join();
+            let view_id = entry.info.view_id;
+            let mountpoint = entry.info.mountpoint;
+            let mut session_opt = entry.session;
+
+            if is_mountpoint_mounted(&mountpoint) && run_fusermount("-u", &mountpoint).is_err() {
+                let _ = run_fusermount("-uz", &mountpoint);
+                if let Some(ref mut sec) = session_opt {
+                    let _ = sec.unmounter.unmount();
+                }
             }
-            if is_mountpoint_mounted(&entry.info.mountpoint) {
-                let _ = run_fusermount("-uz", &entry.info.mountpoint);
+
+            match session_opt {
+                Some(sec) => {
+                    for _ in 0..40 {
+                        if sec.join_handle.is_finished() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if sec.join_handle.is_finished() {
+                        let _ = sec.join_handle.join();
+                        (self.callbacks.on_unregister_view)(&view_id);
+                    }
+                }
+                None => {
+                    (self.callbacks.on_unregister_view)(&view_id);
+                }
             }
         }
     }
@@ -1061,46 +1134,14 @@ fn connect_unix_socket(state_dir: &Path, sock_name: &str) -> Result<UnixStream> 
     Ok(stream)
 }
 
-fn unescape_mountinfo_path(raw: &str) -> PathBuf {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && (b'0'..=b'3').contains(&bytes[i + 1])
-            && (b'0'..=b'7').contains(&bytes[i + 2])
-            && (b'0'..=b'7').contains(&bytes[i + 3])
-        {
-            let val =
-                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    PathBuf::from(OsString::from_vec(out))
-}
-
 fn active_fuse_mountpoints_from_mountinfo() -> Option<HashSet<PathBuf>> {
     let raw = fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mut set = HashSet::new();
-    for line in raw.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
-            continue;
-        };
-        let mut pre_fields = pre.split_whitespace();
-        let Some(mountpoint_field) = pre_fields.nth(4) else {
-            continue;
-        };
-        let fstype = post.split_whitespace().next().unwrap_or("");
-        if fstype.starts_with("fuse") {
-            set.insert(unescape_mountinfo_path(mountpoint_field));
-        }
-    }
-    Some(set)
+    Some(
+        parse_epochfs_mountinfo(&raw, None)
+            .into_iter()
+            .map(|(_, mp)| PathBuf::from(mp))
+            .collect(),
+    )
 }
 
 fn is_mountpoint_mounted(mountpoint: &Path) -> bool {

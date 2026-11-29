@@ -3,10 +3,8 @@
 //! caller attribution (`MountView`, `CgroupScope`, `ProcLineage`, `UntrackedUid`).
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,8 +22,8 @@ use epochfs_core::version::HistoryFilter;
 use epochfs_core::wal_meta::{Journal, MetaDb};
 use epochfs_linux::fuse_fs::InterceptConfig;
 use epochfs_linux::mount::{
-    DaemonRequest, DaemonResponse, build_multiview_probe, daemon_socket_path, query_daemon_views,
-    run_mount_multiview, send_daemon_request, unmount,
+    DaemonRequest, DaemonResponse, build_multiview_probe, daemon_socket_path,
+    parse_epochfs_mountinfo, query_daemon_views, run_mount_multiview, send_daemon_request, unmount,
 };
 use epochfs_linux::proc_probe::{
     LaunchOptions, LinuxAttributionProbe, LinuxSessionLauncher, parse_proc_stat,
@@ -51,47 +49,13 @@ fn fuse_available() -> bool {
     fuse_ok && fusermount_ok
 }
 
-fn unescape_mountinfo_path(raw: &str) -> PathBuf {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && (b'0'..=b'3').contains(&bytes[i + 1])
-            && (b'0'..=b'7').contains(&bytes[i + 2])
-            && (b'0'..=b'7').contains(&bytes[i + 3])
-        {
-            let val =
-                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    PathBuf::from(OsString::from_vec(out))
-}
-
 fn is_fuse_mounted(mountpoint: &Path) -> bool {
     let Ok(raw) = fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
-    let mut set = HashSet::new();
-    for line in raw.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
-            continue;
-        };
-        let Some(mp_field) = pre.split_whitespace().nth(4) else {
-            continue;
-        };
-        let fstype = post.split_whitespace().next().unwrap_or("");
-        if fstype.starts_with("fuse") {
-            set.insert(unescape_mountinfo_path(mp_field));
-        }
-    }
-    set.contains(mountpoint)
+    parse_epochfs_mountinfo(&raw, None)
+        .into_iter()
+        .any(|(_, mp)| Path::new(&mp) == mountpoint)
 }
 
 /// Checks whether `pid` has an Antigravity `language_server` process in its `/proc` PPID chain
@@ -420,6 +384,11 @@ print(os.getpid())
         assert_eq!(self_events[1].trust_level, TrustLevel::L3);
         assert_eq!(self_events[0].evidence, EvidenceSource::MountView);
         assert_eq!(self_events[1].evidence, EvidenceSource::MountView);
+        assert!(self_events[0].inode_id.0 >= 2);
+        assert_eq!(
+            self_events[0].inode_id, self_events[1].inode_id,
+            "modifications to self_shared.rs across views must share the exact same logical InodeId"
+        );
 
         let mut shared_writes: Vec<_> = live_db
             .query_history(&HistoryFilter {
@@ -438,12 +407,18 @@ print(os.getpid())
             "interleaved cross-view writes on shared.rs must flush immediately without merging: {shared_writes:?}"
         );
 
+        let shared_ino = shared_writes[0].inode_id;
+        assert!(shared_ino.0 >= 2);
         let expected_shared = [
             ("agy-s1", &b"// v1 from agy-s1\n"[..]),
             ("agy-s2", &b"// v2 from agy-s2\n"[..]),
             ("agy-s1", &b"// v3 from agy-s1\n"[..]),
         ];
         for (ev, (expected_sess, expected_bytes)) in shared_writes.iter().zip(expected_shared) {
+            assert_eq!(
+                ev.inode_id, shared_ino,
+                "mnt_agy_a and mnt_agy_b modifying shared.rs must record identical logical InodeId"
+            );
             assert_eq!(ev.tool.pid, writer_pid);
             assert_eq!(ev.actor_id.as_str(), "agent:antigravity");
             assert_eq!(ev.session_id.as_str(), expected_sess);
@@ -483,6 +458,44 @@ print(os.getpid())
         assert_eq!(
             note_ev.after_state.content_hash,
             Some(ContentHash::of(b"# local human note\n"))
+        );
+
+        // Distinct files created across separate views (`a.txt` vs `b.txt`) must never collide on `inode_id`!
+        {
+            let mut fa = File::create(mnt_agy_a.join("a.txt")).unwrap();
+            fa.write_all(b"distinct-a\n").unwrap();
+            fa.sync_all().unwrap();
+            let mut fb = File::create(mnt_agy_b.join("b.txt")).unwrap();
+            fb.write_all(b"distinct-b\n").unwrap();
+            fb.sync_all().unwrap();
+        }
+        let ev_a = live_db
+            .query_history(&HistoryFilter {
+                path: Some(RelPath::new("a.txt").unwrap()),
+                limit: 5,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        let ev_b = live_db
+            .query_history(&HistoryFilter {
+                path: Some(RelPath::new("b.txt").unwrap()),
+                limit: 5,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        assert!(!ev_a.is_empty() && !ev_b.is_empty());
+        let distinct_inodes = [
+            shared_ino,
+            self_events[0].inode_id,
+            note_ev.inode_id,
+            ev_a[0].inode_id,
+            ev_b[0].inode_id,
+        ];
+        let unique_inodes: HashSet<_> = distinct_inodes.iter().copied().collect();
+        assert_eq!(
+            unique_inodes.len(),
+            distinct_inodes.len(),
+            "distinct workspace files across views must receive strictly distinct logical InodeIds: {distinct_inodes:?}"
         );
     }
 
@@ -1059,4 +1072,127 @@ fn test5_dynamic_view_lifecycle_remove_view_and_zero_leak_cleanup() {
     assert_eq!(b_events[0].session_id.as_str(), "agy-s2");
     assert_eq!(b_events[0].trust_level, TrustLevel::L3);
     assert_eq!(b_events[0].evidence, EvidenceSource::MountView);
+}
+
+#[test]
+fn test6_busy_secondary_view_remove_rejects_without_deadlock_preserves_l3_and_removes_after_close()
+{
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!(
+            "skipping test6_busy_secondary_view_remove_rejects_without_deadlock_preserves_l3_and_removes_after_close: FUSE unavailable"
+        );
+        return;
+    }
+
+    let mut env = MultiviewTestEnv::start(
+        "mv-t6",
+        Duration::from_millis(50),
+        &[("held.txt", b"initial\n")],
+    );
+
+    let mnt_agy_a = env.create_isolated_view("agy-a", "mnt_agy_a", "agent:antigravity", "agy-s1");
+
+    // Hold an open file handle inside `mnt_agy_a` so `fusermount3 -u` reports busy.
+    let held_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mnt_agy_a.join("held.txt"))
+        .expect("open held.txt inside mnt_agy_a");
+
+    // 1) Sending `RemoveView` while busy must return `DaemonResponse::Error` immediately without blocking!
+    let t_rm = Instant::now();
+    match send_daemon_request(
+        &env.state_dir,
+        &DaemonRequest::RemoveView {
+            target: mnt_agy_a.display().to_string(),
+        },
+    )
+    .expect("send RemoveView on busy view")
+    {
+        DaemonResponse::Error { message } => {
+            assert!(
+                message.contains("agy-a") || message.contains("busy"),
+                "expected busy error message, got: {message}"
+            );
+        }
+        other => panic!("expected DaemonResponse::Error on busy RemoveView, got {other:?}"),
+    }
+    assert!(
+        t_rm.elapsed() < Duration::from_secs(2),
+        "busy RemoveView must not block daemon.sock (took {:?})",
+        t_rm.elapsed()
+    );
+
+    // 2) `Ping` and `ListViews` must respond in milliseconds with `agy-a` still mounted and registered!
+    let t_ping = Instant::now();
+    assert!(matches!(
+        send_daemon_request(&env.state_dir, &DaemonRequest::Ping).unwrap(),
+        DaemonResponse::Pong { .. }
+    ));
+    let views = query_daemon_views(&env.state_dir).expect("ListViews reachable");
+    assert!(
+        t_ping.elapsed() < Duration::from_millis(500),
+        "Ping + ListViews must respond quickly (took {:?})",
+        t_ping.elapsed()
+    );
+    assert!(is_fuse_mounted(&mnt_agy_a));
+    assert!(views.iter().any(|v| v.view_id == "agy-a"));
+    assert!(
+        env.probe.get_view("agy-a").is_some(),
+        "busy RemoveView must NOT unregister L3 MountView attribution prematurely"
+    );
+
+    // 3) Writing a new file via `mnt_agy_a` after the rejected `RemoveView` must still record `L3(MountView)` `agy-s1`!
+    {
+        let mut f_new = File::create(mnt_agy_a.join("still_l3.rs")).unwrap();
+        f_new.write_all(b"pub const OK: bool = true;\n").unwrap();
+        f_new.sync_all().unwrap();
+    }
+    {
+        let live_db = MetaDb::open_read_only(env.state_dir.join("meta.db")).unwrap();
+        let events = live_db
+            .query_history(&HistoryFilter {
+                path: Some(RelPath::new("still_l3.rs").unwrap()),
+                limit: 10,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        assert!(
+            !events.is_empty(),
+            "expected flushed event on still_l3.rs while mounted"
+        );
+        for ev in &events {
+            assert_eq!(ev.actor_id.as_str(), "agent:antigravity");
+            assert_eq!(ev.session_id.as_str(), "agy-s1");
+            assert_eq!(ev.trust_level, TrustLevel::L3);
+            assert_eq!(ev.evidence, EvidenceSource::MountView);
+        }
+    }
+
+    // 4) Close the open handle, then `RemoveView` must succeed and unregister `agy-a` cleanly!
+    drop(held_file);
+
+    match send_daemon_request(
+        &env.state_dir,
+        &DaemonRequest::RemoveView {
+            target: "agy-a".to_string(),
+        },
+    )
+    .expect("send RemoveView after closing handle")
+    {
+        DaemonResponse::ViewRemoved {
+            view_id,
+            mountpoint,
+        } => {
+            assert_eq!(view_id, "agy-a");
+            assert_eq!(mountpoint, mnt_agy_a);
+        }
+        other => panic!("expected ViewRemoved after closing handle, got {other:?}"),
+    }
+    assert!(!is_fuse_mounted(&mnt_agy_a));
+    assert!(env.probe.get_view("agy-a").is_none());
+
+    env.shutdown();
+    assert!(!is_fuse_mounted(&env.mnt_main));
 }
