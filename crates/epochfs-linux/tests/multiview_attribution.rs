@@ -704,18 +704,10 @@ new file mode 100644\n\
                 EvidenceSource::CgroupScope,
                 "expected CgroupScope evidence on {rel}: {ev:?}"
             );
-            if expected_tool_prefix == "python3" {
-                assert!(
-                    ev.tool.tool_name.starts_with("python3"),
-                    "expected python3* tool_name on {rel}, got {}",
-                    ev.tool.tool_name
-                );
-            } else {
-                assert_eq!(
-                    ev.tool.tool_name, expected_tool_prefix,
-                    "unexpected tool_name on {rel}: {ev:?}"
-                );
-            }
+            assert_eq!(
+                ev.tool.tool_name, expected_tool_prefix,
+                "unexpected tool_name on {rel}: {ev:?}"
+            );
         }
     }
 }
@@ -800,11 +792,7 @@ fn test3_launcher_no_cgroup_subreaper_proc_lineage_l2_and_single_nonzero_exit() 
         assert_eq!(ev.session_id.as_str(), "claude-sub-s1");
         assert_eq!(ev.trust_level, TrustLevel::L2);
         assert_eq!(ev.evidence, EvidenceSource::ProcLineage);
-        assert!(
-            ev.tool.tool_name.starts_with("python3"),
-            "expected python3* tool_name, got {}",
-            ev.tool.tool_name
-        );
+        assert_eq!(ev.tool.tool_name, "python3");
     }
 
     let nz_events = db
@@ -914,9 +902,9 @@ fn test4_shared_mount_language_server_honest_l2_degradation_boundary() {
     );
     assert_eq!(sub_ev.trust_level, TrustLevel::L2);
     assert_eq!(sub_ev.evidence, EvidenceSource::ProcLineage);
-    assert!(
-        sub_ev.tool.tool_name == "python3" || sub_ev.tool.tool_name.starts_with("python3."),
-        "expected python3 tool_name on sub.txt, got {}",
+    assert_eq!(
+        sub_ev.tool.tool_name, "python3",
+        "expected normalized python3 tool_name on sub.txt, got {}",
         sub_ev.tool.tool_name
     );
     assert_eq!(
@@ -1195,4 +1183,174 @@ fn test6_busy_secondary_view_remove_rejects_without_deadlock_preserves_l3_and_re
 
     env.shutdown();
     assert!(!is_fuse_mounted(&env.mnt_main));
+}
+
+#[test]
+fn test7_cross_view_unlink_and_atomic_rename_never_resurrect_or_overwrite_with_orphaned_handles() {
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!(
+            "skipping test7_cross_view_unlink_and_atomic_rename_never_resurrect_or_overwrite_with_orphaned_handles: FUSE unavailable"
+        );
+        return;
+    }
+
+    let mut env = MultiviewTestEnv::start(
+        "mv-t7",
+        Duration::from_millis(50),
+        &[
+            ("victim.txt", b"baseline-victim\n"),
+            ("atomic.txt", b"baseline-atomic\n"),
+        ],
+    );
+
+    let mnt_agy_a = env.create_isolated_view("agy-a", "mnt_agy_a", "agent:antigravity", "agy-s1");
+    let mnt_agy_b = env.create_isolated_view("agy-b", "mnt_agy_b", "agent:antigravity", "agy-s2");
+
+    // -----------------------------------------------------------------------
+    // Scenario 1: Cross-view `unlink` while View A holds an unsealed dirty write handle!
+    // -----------------------------------------------------------------------
+    let mut victim_handle_a = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mnt_agy_a.join("victim.txt"))
+        .expect("open victim.txt in View A");
+    victim_handle_a
+        .write_all(b"resurrected-stale-from-view-a\n")
+        .expect("write dirty data in View A before unlink");
+
+    // View B (`agy-s2`) unlinks `victim.txt` while View A's dirty handle is still open.
+    fs::remove_file(mnt_agy_b.join("victim.txt")).expect("unlink victim.txt in View B");
+    assert!(!mnt_agy_b.join("victim.txt").exists());
+    assert!(!env.lower.join("victim.txt").exists());
+
+    // View A now closes its orphaned dirty handle -> MUST NOT promote stage or resurrect `victim.txt`!
+    drop(victim_handle_a);
+
+    assert!(
+        !mnt_agy_a.join("victim.txt").exists(),
+        "victim.txt must remain deleted in View A after closing orphaned dirty handle"
+    );
+    assert!(
+        !mnt_agy_b.join("victim.txt").exists(),
+        "victim.txt must remain deleted in View B"
+    );
+    assert!(
+        !env.mnt_main.join("victim.txt").exists(),
+        "victim.txt must remain deleted in primary view"
+    );
+    assert!(
+        !env.lower.join("victim.txt").exists(),
+        "victim.txt must remain deleted in lower_dir"
+    );
+
+    // -----------------------------------------------------------------------
+    // Scenario 2: Cross-view `write .tmp -> rename` atomic replacement while View A holds
+    // an unsealed dirty write handle (plus an orphaned read-only handle)!
+    // -----------------------------------------------------------------------
+    let ro_old_a = File::open(mnt_agy_a.join("atomic.txt")).expect("open RO handle in View A");
+    let mut atomic_handle_a = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mnt_agy_a.join("atomic.txt"))
+        .expect("open RW handle on atomic.txt in View A");
+    atomic_handle_a
+        .write_all(b"stale-a")
+        .expect("stage stale-a in View A without closing");
+
+    // View B (`agy-s2`) atomically writes `atomic.tmp` = `"fresh-b"` and renames it over `atomic.txt`.
+    {
+        let mut tmp_b = File::create(mnt_agy_b.join("atomic.tmp")).unwrap();
+        tmp_b.write_all(b"fresh-b").unwrap();
+        tmp_b.sync_all().unwrap();
+    }
+    fs::set_permissions(
+        mnt_agy_b.join("atomic.tmp"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::rename(mnt_agy_b.join("atomic.tmp"), mnt_agy_b.join("atomic.txt"))
+        .expect("atomic rename in View B");
+
+    // `fchmod` on View A's orphaned RO handle must NOT corrupt `fresh-b`'s mode or emit a Chmod event on `atomic.txt`!
+    ro_old_a
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .expect("fchmod on unlinked RO handle");
+    drop(ro_old_a);
+
+    // View A now closes its orphaned dirty writable handle -> MUST NOT overwrite `"fresh-b"` with `"stale-a"`!
+    drop(atomic_handle_a);
+
+    assert_eq!(fs::read(mnt_agy_a.join("atomic.txt")).unwrap(), b"fresh-b");
+    assert_eq!(fs::read(mnt_agy_b.join("atomic.txt")).unwrap(), b"fresh-b");
+    assert_eq!(
+        fs::read(env.mnt_main.join("atomic.txt")).unwrap(),
+        b"fresh-b"
+    );
+    assert_eq!(fs::read(env.lower.join("atomic.txt")).unwrap(), b"fresh-b");
+    assert_eq!(
+        fs::symlink_metadata(env.lower.join("atomic.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "fchmod on orphaned RO handle must not touch newly replaced atomic.txt"
+    );
+
+    env.shutdown();
+
+    let db = MetaDb::open_read_only(env.state_dir.join("meta.db")).unwrap();
+    let main_branch = BranchId::new("main");
+
+    // 1) `victim.txt` must be absent from `tree_entries` and its latest event must be View B's `Unlink`.
+    assert!(
+        db.get_tree_entry(&main_branch, &RelPath::new("victim.txt").unwrap())
+            .unwrap()
+            .is_none(),
+        "victim.txt must not exist in tree_entries"
+    );
+    let victim_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("victim.txt").unwrap()),
+            limit: 20,
+            ..HistoryFilter::default()
+        })
+        .unwrap();
+    assert!(!victim_events.is_empty());
+    assert_eq!(victim_events[0].op, OpKind::Unlink);
+    assert_eq!(victim_events[0].session_id.as_str(), "agy-s2");
+
+    // 2) `atomic.txt` in `tree_entries` must strictly match `"fresh-b"` (`0o644`), and its latest event
+    // must be View B's `Rename` (`agy-s2`), never overwritten by View A!
+    let atomic_entry = db
+        .get_tree_entry(&main_branch, &RelPath::new("atomic.txt").unwrap())
+        .unwrap()
+        .expect("atomic.txt must exist in tree_entries");
+    assert_eq!(atomic_entry.size, 7);
+    assert_eq!(atomic_entry.mode, 0o644);
+    assert_eq!(atomic_entry.content_hash, Some(ContentHash::of(b"fresh-b")));
+
+    let atomic_events = db
+        .query_history(&HistoryFilter {
+            path: Some(RelPath::new("atomic.txt").unwrap()),
+            limit: 20,
+            ..HistoryFilter::default()
+        })
+        .unwrap();
+    assert!(!atomic_events.is_empty());
+    assert_eq!(
+        atomic_events[0].op,
+        OpKind::Rename,
+        "latest event on atomic.txt must be View B's Rename, got {atomic_events:?}"
+    );
+    assert_eq!(atomic_events[0].session_id.as_str(), "agy-s2");
+    assert_eq!(
+        atomic_events[0].after_state.content_hash,
+        Some(ContentHash::of(b"fresh-b"))
+    );
+    assert!(
+        !atomic_events.iter().any(|e| e.op == OpKind::Chmod),
+        "orphaned RO handle fchmod must not record a Chmod event on atomic.txt: {atomic_events:?}"
+    );
 }

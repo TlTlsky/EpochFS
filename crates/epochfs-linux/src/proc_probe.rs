@@ -1,18 +1,24 @@
-//! Day 3–4 (§5.1, §5.9, §5.10, §7.1): Linux `/proc` caller attribution probe, controlled
-//! session registry, 5-second bounded PID LRU cache, and `epochfs run` session launcher.
+//! Day 3–4 (§5.1, §5.9, §5.10, §7.1): Thin Linux `/proc` process inspector and controlled
+//! `epochfs run` session launcher backed by [`epochfs_core::attribution`].
 
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::time::Duration;
 
-use epochfs_core::ensure_private_dir;
+use epochfs_core::attribution::{
+    CoreAttributionResolver, MAX_PROC_FILE_BYTES, ProcessBasicInfo, ProcessInspector,
+    exe_basename_from_path, extract_cgroup_v2_scope_unit, parse_cmdline_bytes,
+    scan_whitelisted_session_token, strip_deleted_suffix,
+};
+pub use epochfs_core::attribution::{
+    SessionRegistry, default_runtime_dir, generate_session_token as generate_token, now_unix_ns,
+};
 use epochfs_core::model::{
     ActorId, EpochError, EvidenceSource, Result as CoreResult, SessionId, ToolContext, TrustLevel,
 };
@@ -23,28 +29,10 @@ pub use epochfs_core::runtime::{
     is_valid_session_token as is_valid_token,
 };
 
-const ENDED_GRACE_WINDOW_NS: i64 = 30_000_000_000;
-const ENDED_GC_THRESHOLD_NS: i64 = 60_000_000_000;
-const STALE_UNENDED_GC_NS: i64 = 24 * 3600 * 1_000_000_000;
-const MAX_LINEAGE_DEPTH: usize = 64;
-const MAX_PROC_FILE_BYTES: u64 = 64 * 1024;
-const ENV_SESSION_TOKEN_PREFIX: &[u8] = b"EPOCHFS_SESSION_TOKEN=";
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-static FOREGROUND_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+static FOREGROUND_CHILD_PIDS: LazyLock<Mutex<HashSet<i32>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static ACTIVE_LAUNCHER_RUNS: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_FORWARDER_INIT: Once = Once::new();
-static ACTIVE_LAUNCHER_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
-
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-/// Returns the current UTC wall-clock timestamp in nanoseconds since `UNIX_EPOCH`.
-#[must_use]
-pub fn now_unix_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
 
 /// Parsed fields from `/proc/<pid>/stat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,20 +71,6 @@ pub fn parse_proc_stat(raw: &str) -> Option<ProcStatInfo> {
     })
 }
 
-fn strip_deleted_suffix(raw: &str) -> &str {
-    raw.strip_suffix(" (deleted)").unwrap_or(raw)
-}
-
-fn exe_basename_from_path(exe_path: &Path) -> Option<String> {
-    let name = exe_path.file_name()?.to_string_lossy();
-    let cleaned = strip_deleted_suffix(&name);
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned.to_string())
-    }
-}
-
 /// Probes `/proc/<pid>/stat` and `/proc/<pid>/exe` to attribute a caller process.
 ///
 /// Day 3 baseline returns `("user:local", "local", ToolContext, TrustLevel::L1, EvidenceSource::UntrackedUid)`.
@@ -105,27 +79,19 @@ pub fn probe_caller(
     pid: u32,
     _uid: u32,
 ) -> (ActorId, SessionId, ToolContext, TrustLevel, EvidenceSource) {
-    let mut ppid = 0u32;
-    let mut comm: Option<String> = None;
-    let mut exe_basename: Option<String> = None;
-
-    if pid != 0 {
-        if let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some(parsed) = parse_proc_stat(&raw)
-        {
-            ppid = parsed.ppid;
-            if !parsed.comm.is_empty() {
-                comm = Some(parsed.comm);
-            }
+    let inspector = LinuxProcInspector::default();
+    let (ppid, resolved_name) = match inspector.inspect_process(pid) {
+        Some(info) => {
+            let name = info
+                .exe_path
+                .as_deref()
+                .and_then(exe_basename_from_path)
+                .or(info.comm)
+                .unwrap_or_else(|| "unknown".to_string());
+            (info.ppid, name)
         }
-        if let Ok(exe_path) = fs::read_link(format!("/proc/{pid}/exe")) {
-            exe_basename = exe_basename_from_path(&exe_path);
-        }
-    }
-
-    let resolved_name = exe_basename
-        .or(comm)
-        .unwrap_or_else(|| "unknown".to_string());
+        None => (0, "unknown".to_string()),
+    };
 
     let tool = ToolContext {
         tool_name: resolved_name.clone(),
@@ -143,416 +109,136 @@ pub fn probe_caller(
     )
 }
 
-/// Resolves the default runtime directory for controlled session records:
-/// 1. `$EPOCHFS_RUNTIME_DIR` (if set and non-empty),
-/// 2. `$XDG_STATE_HOME/epochfs/runtime` (if set and non-empty),
-/// 3. `$HOME/.local/state/epochfs/runtime`.
-pub fn default_runtime_dir() -> CoreResult<PathBuf> {
-    if let Some(val) = std::env::var_os("EPOCHFS_RUNTIME_DIR")
-        && !val.is_empty()
-    {
-        return Ok(PathBuf::from(val));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("epochfs/runtime"));
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home).join(".local/state/epochfs/runtime"));
-    }
-    Err(EpochError::Platform(
-        "cannot determine runtime_dir: EPOCHFS_RUNTIME_DIR, XDG_STATE_HOME, and HOME are unset"
-            .to_string(),
-    ))
-}
-
-fn validate_token(token: &str) -> CoreResult<()> {
-    if is_valid_token(token) {
-        Ok(())
-    } else {
-        Err(EpochError::InvalidArgument(format!(
-            "invalid session token '{token}': must be 16..=64 lowercase hex chars [0-9a-f]"
-        )))
-    }
-}
-
-/// Generates a fresh 32-character (128-bit) lowercase hexadecimal session token.
-#[must_use]
-pub fn generate_token() -> String {
-    let mut bytes = [0u8; 16];
-    let mut filled = 0usize;
-    while filled < bytes.len() {
-        // SAFETY: `bytes[filled..]` is a valid mutable byte slice in stack memory.
-        let rc = unsafe {
-            libc::getrandom(
-                bytes[filled..].as_mut_ptr().cast::<libc::c_void>(),
-                bytes.len() - filled,
-                0,
-            )
-        };
-        if rc > 0 {
-            filled += rc as usize;
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            // Fallback to `/dev/urandom` or mixed timestamp/pid/seq if `getrandom` is unavailable.
-            if let Ok(mut urandom) = File::open("/dev/urandom")
-                && urandom.read_exact(&mut bytes[filled..]).is_ok()
-            {
-                break;
-            }
-            let seed_a = (now_unix_ns() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ u64::from(std::process::id());
-            let seed_b = TMP_SEQ
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            bytes[..8].copy_from_slice(&seed_a.to_le_bytes());
-            bytes[8..].copy_from_slice(&seed_b.to_le_bytes());
-            break;
-        }
-    }
-
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Filesystem-backed registry of controlled sessions stored at `<runtime_dir>/sessions/<token>.json`.
+/// Thin Linux `/proc` reader implementing [`ProcessInspector`] for [`CoreAttributionResolver`].
 #[derive(Debug, Clone)]
-pub struct SessionRegistry {
-    runtime_dir: PathBuf,
+pub struct LinuxProcInspector {
     proc_root: PathBuf,
 }
 
-impl SessionRegistry {
-    /// Creates a `SessionRegistry` rooted at `runtime_dir` using `/proc` for stale-PID liveness checks.
+impl Default for LinuxProcInspector {
+    fn default() -> Self {
+        Self::new(PathBuf::from("/proc"))
+    }
+}
+
+impl LinuxProcInspector {
+    /// Creates a [`LinuxProcInspector`] reading process metadata from `proc_root` (typically `/proc`).
     #[must_use]
-    pub fn new(runtime_dir: PathBuf) -> Self {
-        Self {
-            runtime_dir,
-            proc_root: PathBuf::from("/proc"),
-        }
+    pub fn new(proc_root: PathBuf) -> Self {
+        Self { proc_root }
     }
 
-    /// Creates a `SessionRegistry` using [`default_runtime_dir`].
-    pub fn with_default_runtime() -> CoreResult<Self> {
-        Ok(Self::new(default_runtime_dir()?))
-    }
-
-    /// Creates a `SessionRegistry` with a custom `proc_root` (used by deterministic fake-`/proc` tests).
+    /// Returns the configured `/proc` root directory.
     #[must_use]
-    pub fn with_proc_root(runtime_dir: PathBuf, proc_root: PathBuf) -> Self {
-        Self {
-            runtime_dir,
-            proc_root,
-        }
+    pub fn proc_root(&self) -> &Path {
+        &self.proc_root
     }
+}
 
-    /// Generates a 32-character lowercase hexadecimal session token.
-    #[must_use]
-    pub fn generate_token() -> String {
-        generate_token()
-    }
-
-    /// Returns the base runtime directory.
-    #[must_use]
-    pub fn runtime_dir(&self) -> &Path {
-        &self.runtime_dir
-    }
-
-    /// Returns `<runtime_dir>/sessions`.
-    #[must_use]
-    pub fn sessions_dir(&self) -> PathBuf {
-        self.runtime_dir.join("sessions")
-    }
-
-    fn ensure_sessions_dir(&self) -> CoreResult<PathBuf> {
-        ensure_private_dir(&self.runtime_dir, 0o700)?;
-        let sessions = self.sessions_dir();
-        ensure_private_dir(&sessions, 0o700)?;
-        Ok(sessions)
-    }
-
-    fn record_path(&self, token: &str) -> PathBuf {
-        self.sessions_dir().join(format!("{token}.json"))
-    }
-
-    /// Atomically persists `rec` to `<runtime_dir>/sessions/<token>.json` (`0700` dir, `0600` file,
-    /// `O_NOFOLLOW`, `.tmp.<pid> -> sync_all -> rename`).
-    pub fn register(&self, rec: &ControlledSessionRecord) -> CoreResult<()> {
-        rec.validate()?;
-
-        let sessions_dir = self.ensure_sessions_dir()?;
-        let dst_path = sessions_dir.join(format!("{}.json", rec.token));
-
-        match fs::symlink_metadata(&dst_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.is_dir() {
-                    return Err(EpochError::Storage(format!(
-                        "refusing non-regular file or symlink at '{}'",
-                        dst_path.display()
-                    )));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(EpochError::Io(e)),
-        }
-
-        let pid = std::process::id();
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = if seq == 1 {
-            format!(".{}.json.tmp.{pid}", rec.token)
-        } else {
-            format!(".{}.json.tmp.{pid}.{seq}", rec.token)
-        };
-        let tmp_path = sessions_dir.join(tmp_name);
-        let mut payload = serde_json::to_vec_pretty(rec)?;
-        payload.push(b'\n');
-
-        let write_res = (|| -> CoreResult<()> {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&tmp_path)?;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-            f.write_all(&payload)?;
-            f.sync_all()?;
-            drop(f);
-
-            if let Ok(meta) = fs::symlink_metadata(&dst_path)
-                && (meta.file_type().is_symlink() || meta.is_dir())
-            {
-                return Err(EpochError::Storage(format!(
-                    "refusing symlink or directory target '{}'",
-                    dst_path.display()
-                )));
-            }
-
-            fs::rename(&tmp_path, &dst_path)?;
-            fsync_dir_nofollow(&sessions_dir)?;
-            Ok(())
-        })();
-
-        if write_res.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_res
-    }
-
-    /// Marks an existing session record as ended at `ended_ns` via atomic rewrite.
-    pub fn mark_ended(&self, token: &str, ended_ns: i64) -> CoreResult<()> {
-        validate_token(token)?;
-        let mut rec = self.load_by_token(token).ok_or_else(|| {
-            EpochError::NotFound(format!("controlled session token '{token}' not found"))
-        })?;
-        rec.ended_ns = Some(ended_ns);
-        self.register(&rec)
-    }
-
-    /// Loads a persisted `ControlledSessionRecord` by `token`, refusing invalid tokens and symlinks.
-    #[must_use]
-    pub fn load_by_token(&self, token: &str) -> Option<ControlledSessionRecord> {
-        if !is_valid_token(token) {
+impl ProcessInspector for LinuxProcInspector {
+    fn inspect_process(&self, pid: u32) -> Option<ProcessBasicInfo> {
+        if pid == 0 {
             return None;
         }
-        let rt_meta = fs::symlink_metadata(&self.runtime_dir).ok()?;
-        if rt_meta.file_type().is_symlink() || !rt_meta.is_dir() {
-            return None;
-        }
-        let sessions_dir = self.sessions_dir();
-        let dir_meta = fs::symlink_metadata(&sessions_dir).ok()?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return None;
-        }
-        let path = self.record_path(token);
-        let rec = read_session_file_nofollow(&path)?;
-        if rec.token != token {
-            return None;
-        }
-        Some(rec)
-    }
+        let proc_dir = self.proc_root.join(pid.to_string());
+        let stat_opt = read_bounded_utf8(&proc_dir.join("stat")).and_then(|s| parse_proc_stat(&s));
 
-    fn classify_record_state(&self, rec: &ControlledSessionRecord, now_ns: i64) -> RecordLifecycle {
-        if let Some(ended) = rec.ended_ns {
-            let elapsed = now_ns.saturating_sub(ended);
-            if elapsed <= ENDED_GRACE_WINDOW_NS {
-                RecordLifecycle::ActiveOrGrace
-            } else if elapsed > ENDED_GC_THRESHOLD_NS {
-                RecordLifecycle::GarbageCollect
-            } else {
-                RecordLifecycle::ExpiredKeepFile
-            }
-        } else if rec.created_ns > 0
-            && now_ns.saturating_sub(rec.created_ns) > STALE_UNENDED_GC_NS
-            && !is_pid_alive_in_proc(&self.proc_root, rec.root_pid, rec.root_starttime)
+        if stat_opt.is_none()
+            && !fs::symlink_metadata(&proc_dir)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
         {
-            RecordLifecycle::GarbageCollect
-        } else {
-            RecordLifecycle::ActiveOrGrace
+            return None;
         }
-    }
 
-    pub(crate) fn load_valid_by_token(
-        &self,
-        token: &str,
-        now_ns: i64,
-    ) -> Option<ControlledSessionRecord> {
-        let rec = self.load_by_token(token)?;
-        match self.classify_record_state(&rec, now_ns) {
-            RecordLifecycle::ActiveOrGrace => Some(rec),
-            RecordLifecycle::ExpiredKeepFile => None,
-            RecordLifecycle::GarbageCollect => {
-                remove_file_if_regular(&self.record_path(token));
-                None
-            }
-        }
-    }
-
-    /// Returns all active sessions plus ended sessions still within the 30-second grace window,
-    /// opportunistically removing ended files older than 60 seconds and unended stale files older
-    /// than 24 hours whose `root_pid` no longer exists.
-    #[must_use]
-    pub fn active_or_recent_sessions(&self) -> Vec<ControlledSessionRecord> {
-        let Ok(rt_meta) = fs::symlink_metadata(&self.runtime_dir) else {
-            return Vec::new();
-        };
-        if rt_meta.file_type().is_symlink() || !rt_meta.is_dir() {
-            return Vec::new();
-        }
-        let sessions_dir = self.sessions_dir();
-        let Ok(dir_meta) = fs::symlink_metadata(&sessions_dir) else {
-            return Vec::new();
-        };
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return Vec::new();
-        }
-        let Ok(entries) = fs::read_dir(&sessions_dir) else {
-            return Vec::new();
+        let (ppid, starttime, stat_comm) = match stat_opt {
+            Some(st) => (
+                st.ppid,
+                st.starttime,
+                (!st.comm.is_empty()).then_some(st.comm),
+            ),
+            None => (0, 0, None),
         };
 
-        let now_ns = now_unix_ns();
-        let mut valid = Vec::new();
-
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with('.') {
-                continue;
-            }
-            let Some(token) = name_str.strip_suffix(".json") else {
-                continue;
-            };
-            if !is_valid_token(token) {
-                continue;
-            }
-            let path = entry.path();
-            let Some(rec) = read_session_file_nofollow(&path) else {
-                continue;
-            };
-            if rec.token != token {
-                continue;
-            }
-            match self.classify_record_state(&rec, now_ns) {
-                RecordLifecycle::ActiveOrGrace => valid.push(rec),
-                RecordLifecycle::ExpiredKeepFile => {}
-                RecordLifecycle::GarbageCollect => {
-                    remove_file_if_regular(&path);
-                }
-            }
-        }
-
-        // Prefer active sessions (`ended_ns.is_none()`) over ended grace-window sessions, and
-        // newer `created_ns` first when multiple records exist.
-        valid.sort_by(|a, b| {
-            a.ended_ns
-                .is_some()
-                .cmp(&b.ended_ns.is_some())
-                .then_with(|| b.created_ns.cmp(&a.created_ns))
-                .then_with(|| a.token.cmp(&b.token))
+        let comm = stat_comm.or_else(|| {
+            read_bounded_utf8(&proc_dir.join("comm"))
+                .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+                .filter(|s| !s.is_empty())
         });
-        valid
+
+        let exe_path = read_exe_path(&self.proc_root, &proc_dir);
+
+        Some(ProcessBasicInfo {
+            comm,
+            ppid,
+            starttime,
+            exe_path,
+        })
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecordLifecycle {
-    ActiveOrGrace,
-    ExpiredKeepFile,
-    GarbageCollect,
-}
-
-fn fsync_dir_nofollow(dir: &Path) -> CoreResult<()> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir)?;
-    f.sync_all()?;
-    Ok(())
-}
-
-fn remove_file_if_regular(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_symlink()
-        && meta.is_file()
-    {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn read_session_file_nofollow(path: &Path) -> Option<ControlledSessionRecord> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_PROC_FILE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    f.take(MAX_PROC_FILE_BYTES).read_to_end(&mut bytes).ok()?;
-    let rec = serde_json::from_slice::<ControlledSessionRecord>(&bytes).ok()?;
-    rec.validate().ok()?;
-    Some(rec)
-}
-
-fn is_pid_alive_in_proc(proc_root: &Path, pid: u32, expected_starttime: u64) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let proc_dir = proc_root.join(pid.to_string());
-    if let Some(raw) = read_bounded_utf8(&proc_dir.join("stat"))
-        && let Some(stat) = parse_proc_stat(&raw)
-    {
-        if expected_starttime != 0 && stat.starttime != 0 {
-            return stat.starttime == expected_starttime;
+    fn read_cmdline(&self, pid: u32) -> Vec<String> {
+        if pid == 0 {
+            return Vec::new();
         }
-        return true;
+        let cmdline_path = self.proc_root.join(pid.to_string()).join("cmdline");
+        let Ok(file) = File::open(cmdline_path) else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_PROC_FILE_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.is_empty()
+        {
+            return Vec::new();
+        }
+        parse_cmdline_bytes(&buf)
     }
-    fs::symlink_metadata(&proc_dir)
-        .map(|m| m.is_dir())
-        .unwrap_or(false)
+
+    fn read_cgroup_v2_scope(&self, pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let raw = read_bounded_utf8(&self.proc_root.join(pid.to_string()).join("cgroup"))?;
+        extract_cgroup_v2_scope_unit(&raw).map(str::to_owned)
+    }
+
+    fn read_session_token(&self, pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let file = File::open(self.proc_root.join(pid.to_string()).join("environ")).ok()?;
+        scan_whitelisted_session_token(file)
+    }
+
+    fn is_pid_alive_with_starttime(&self, pid: u32, expected_starttime: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let proc_dir = self.proc_root.join(pid.to_string());
+        if let Some(raw) = read_bounded_utf8(&proc_dir.join("stat"))
+            && let Some(stat) = parse_proc_stat(&raw)
+        {
+            return if expected_starttime != 0 && stat.starttime != 0 {
+                stat.starttime == expected_starttime
+            } else {
+                true
+            };
+        }
+        fs::symlink_metadata(&proc_dir)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+    }
 }
 
 /// Layered Linux `/proc` + mount-view + cgroup + subreaper attribution resolver (§5.1.1).
+///
+/// Thin OS adapter delegating the 5-tier attribution state machine, `SessionRegistry` scan cache,
+/// and live-PID `PidLruCache` directly to [`CoreAttributionResolver<LinuxProcInspector>`].
 #[derive(Debug)]
 pub struct LinuxAttributionProbe {
-    proc_root: PathBuf,
-    registry: SessionRegistry,
-    views: RwLock<HashMap<String, ViewRegistration>>,
-    cache: Mutex<PidLruCache>,
+    resolver: CoreAttributionResolver<LinuxProcInspector>,
 }
 
 impl LinuxAttributionProbe {
@@ -576,432 +262,53 @@ impl LinuxAttributionProbe {
     /// Creates a `LinuxAttributionProbe` with custom `proc_root`, `runtime_dir`, and PID cache TTL.
     #[must_use]
     pub fn with_roots_and_ttl(proc_root: PathBuf, runtime_dir: PathBuf, ttl: Duration) -> Self {
-        let registry = SessionRegistry::with_proc_root(runtime_dir, proc_root.clone());
         Self {
-            proc_root,
-            registry,
-            views: RwLock::new(HashMap::new()),
-            cache: Mutex::new(PidLruCache::new(PID_CACHE_CAPACITY, ttl)),
+            resolver: CoreAttributionResolver::with_ttl(
+                runtime_dir,
+                LinuxProcInspector::new(proc_root),
+                ttl,
+            ),
         }
+    }
+
+    /// Returns a reference to the underlying [`LinuxProcInspector`].
+    #[must_use]
+    pub fn inspector(&self) -> &LinuxProcInspector {
+        self.resolver.inspector()
     }
 
     /// Returns the underlying [`SessionRegistry`].
     #[must_use]
     pub fn registry(&self) -> &SessionRegistry {
-        &self.registry
+        self.resolver.registry()
     }
 
     /// Dynamically registers or updates a workspace mount view.
     pub fn register_view(&self, reg: ViewRegistration) {
-        let mut guard = self
-            .views
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(reg.view_id.clone(), reg);
+        self.resolver.register_view(reg);
     }
 
     /// Removes a workspace mount view registration by `view_id`.
     pub fn unregister_view(&self, view_id: &str) {
-        let mut guard = self
-            .views
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(view_id);
+        self.resolver.unregister_view(view_id);
     }
 
     /// Queries a registered view by `view_id`.
     #[must_use]
     pub fn get_view(&self, view_id: &str) -> Option<ViewRegistration> {
-        let guard = self
-            .views
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(view_id).cloned()
+        self.resolver.get_view(view_id)
     }
 
     /// Lists all currently registered workspace views sorted by `view_id`.
     #[must_use]
     pub fn list_views(&self) -> Vec<ViewRegistration> {
-        let guard = self
-            .views
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut out: Vec<ViewRegistration> = guard.values().cloned().collect();
-        out.sort_by(|a, b| a.view_id.cmp(&b.view_id));
-        out
-    }
-
-    fn probe_live_pid(&self, pid: u32) -> Option<LiveProcessSnapshot> {
-        if pid == 0 {
-            return None;
-        }
-        let proc_dir = self.proc_root.join(pid.to_string());
-        let stat_opt = read_bounded_utf8(&proc_dir.join("stat")).and_then(|s| parse_proc_stat(&s));
-
-        if stat_opt.is_none() {
-            let dir_alive = fs::symlink_metadata(&proc_dir)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            if !dir_alive {
-                return None;
-            }
-        }
-
-        let (ppid, starttime, stat_comm) = match stat_opt {
-            Some(st) => (
-                st.ppid,
-                st.starttime,
-                (!st.comm.is_empty()).then_some(st.comm),
-            ),
-            None => (0, 0, None),
-        };
-
-        let comm = stat_comm.or_else(|| {
-            read_bounded_utf8(&proc_dir.join("comm"))
-                .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
-                .filter(|s| !s.is_empty())
-        });
-
-        let exe_cleaned = read_exe_path_string(&self.proc_root, &proc_dir);
-        let exe_from_link = exe_cleaned
-            .as_deref()
-            .and_then(|s| exe_basename_from_path(Path::new(s)));
-
-        let exe_basename = exe_from_link
-            .or_else(|| comm.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-
-        let is_agy_ls =
-            is_antigravity_language_server(exe_cleaned.as_deref(), &exe_basename, comm.as_deref());
-
-        let tool_name = if is_agy_ls {
-            "antigravity-builtin".to_string()
-        } else if exe_basename.starts_with("python") {
-            let args = read_cmdline_args(&proc_dir.join("cmdline"));
-            if cmdline_invokes_pytest(&args) {
-                "pytest".to_string()
-            } else {
-                exe_basename.clone()
-            }
-        } else {
-            exe_basename.clone()
-        };
-
-        Some(LiveProcessSnapshot {
-            proc_dir,
-            starttime,
-            is_agy_ls,
-            tool: ToolContext {
-                tool_name,
-                pid,
-                ppid,
-                exe_basename,
-            },
-        })
-    }
-
-    fn resolve_cgroup_scope(
-        &self,
-        proc_dir: &Path,
-        now_ns: i64,
-        sessions_cache: &mut Option<Vec<ControlledSessionRecord>>,
-    ) -> Option<ControlledSessionRecord> {
-        let raw = read_bounded_utf8(&proc_dir.join("cgroup"))?;
-        let scope_unit = extract_cgroup_v2_scope_unit(&raw)?;
-
-        if let Some(tok) = scope_unit
-            .strip_prefix("epochfs-run-")
-            .and_then(|s| s.strip_suffix(".scope"))
-            && let Some(rec) = self.registry.load_valid_by_token(tok, now_ns)
-            && rec
-                .cgroup_scope
-                .as_deref()
-                .is_none_or(|configured| configured == scope_unit)
-        {
-            return Some(rec);
-        }
-
-        let sessions =
-            sessions_cache.get_or_insert_with(|| self.registry.active_or_recent_sessions());
-        sessions
-            .iter()
-            .find(|rec| rec.cgroup_scope.as_deref() == Some(scope_unit))
-            .cloned()
-    }
-
-    fn resolve_proc_lineage(
-        &self,
-        pid: u32,
-        live: &LiveProcessSnapshot,
-        sessions_cache: &mut Option<Vec<ControlledSessionRecord>>,
-    ) -> Option<(ActorId, SessionId)> {
-        let sessions =
-            sessions_cache.get_or_insert_with(|| self.registry.active_or_recent_sessions());
-
-        let mut visited = HashSet::with_capacity(MAX_LINEAGE_DEPTH);
-        let mut cur = pid;
-        let mut saw_antigravity_ls = live.is_agy_ls;
-
-        for depth in 0..MAX_LINEAGE_DEPTH {
-            if cur <= 1 || !visited.insert(cur) {
-                break;
-            }
-
-            let (cur_ppid, cur_starttime, cur_comm, cur_dir) = if depth == 0 {
-                (live.tool.ppid, live.starttime, None, live.proc_dir.clone())
-            } else {
-                let cdir = self.proc_root.join(cur.to_string());
-                let Some(raw_stat) = read_bounded_utf8(&cdir.join("stat")) else {
-                    break;
-                };
-                let Some(parsed) = parse_proc_stat(&raw_stat) else {
-                    break;
-                };
-                (parsed.ppid, parsed.starttime, Some(parsed.comm), cdir)
-            };
-
-            if let Some(rec) = sessions.iter().find(|rec| {
-                rec.root_pid == cur
-                    && (cur_starttime == 0
-                        || rec.root_starttime == 0
-                        || cur_starttime == rec.root_starttime)
-            }) {
-                return Some((rec.actor_id.clone(), rec.session_id.clone()));
-            }
-
-            if depth > 0 && !saw_antigravity_ls {
-                let exe_cleaned = read_exe_path_string(&self.proc_root, &cur_dir);
-                let exe_base = exe_cleaned
-                    .as_deref()
-                    .and_then(|s| exe_basename_from_path(Path::new(s)))
-                    .or_else(|| cur_comm.clone())
-                    .unwrap_or_default();
-                if is_antigravity_language_server(
-                    exe_cleaned.as_deref(),
-                    &exe_base,
-                    cur_comm.as_deref(),
-                ) {
-                    saw_antigravity_ls = true;
-                }
-            }
-
-            cur = cur_ppid;
-        }
-
-        if saw_antigravity_ls {
-            Some((
-                ActorId::new("agent:antigravity"),
-                SessionId::new("antigravity-shared"),
-            ))
-        } else {
-            None
-        }
-    }
-
-    fn resolve_session_token_env(
-        &self,
-        proc_dir: &Path,
-        now_ns: i64,
-    ) -> Option<ControlledSessionRecord> {
-        let token = read_whitelisted_session_token(&proc_dir.join("environ"))?;
-        self.registry.load_valid_by_token(&token, now_ns)
-    }
-
-    fn update_cache_live(
-        &self,
-        pid: u32,
-        starttime: u64,
-        tool: ToolContext,
-        actor_session: Option<(ActorId, SessionId)>,
-        preserve_same_process_session: bool,
-    ) {
-        let now = Instant::now();
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let merged_session = if preserve_same_process_session && actor_session.is_none() {
-            if let Some(existing) = cache.get(pid, now) {
-                if existing.starttime == starttime {
-                    existing.actor_session
-                } else {
-                    cache.remove(pid);
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            if let Some(existing) = cache.get(pid, now)
-                && existing.starttime != starttime
-            {
-                cache.remove(pid);
-            }
-            actor_session
-        };
-
-        cache.put(
-            pid,
-            CachedPidEntry {
-                starttime,
-                tool,
-                actor_session: merged_session,
-                cached_at: now,
-            },
-        );
-    }
-
-    fn lookup_cached(&self, pid: u32) -> Option<CachedPidEntry> {
-        let now = Instant::now();
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.get(pid, now)
+        self.resolver.list_views()
     }
 }
 
 impl AttributionProbe for LinuxAttributionProbe {
-    fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
-        let view = self.get_view(view_id);
-
-        // 1) Isolated per-session mount view (`L3` + `MountView`).
-        if let Some(ref reg) = view
-            && reg.kind == ViewKind::IsolatedSession
-        {
-            let tool = if pid == 0 {
-                unknown_tool(0)
-            } else if let Some(live) = self.probe_live_pid(pid) {
-                let t = live.tool.clone();
-                self.update_cache_live(pid, live.starttime, live.tool, None, true);
-                t
-            } else if let Some(cached) = self.lookup_cached(pid) {
-                cached.tool
-            } else {
-                unknown_tool(pid)
-            };
-
-            return Ok(AttributedIdentity {
-                actor_id: reg.default_actor.clone(),
-                session_id: reg.default_session.clone(),
-                tool,
-                trust_level: TrustLevel::L3,
-                evidence: EvidenceSource::MountView,
-            });
-        }
-
-        let (default_actor, default_session) = match view {
-            Some(reg) => (reg.default_actor, reg.default_session),
-            None => (ActorId::new("user:local"), SessionId::new("local")),
-        };
-
-        if pid == 0 {
-            return Ok(AttributedIdentity {
-                actor_id: default_actor,
-                session_id: default_session,
-                tool: unknown_tool(0),
-                trust_level: TrustLevel::L1,
-                evidence: EvidenceSource::UntrackedUid,
-            });
-        }
-
-        // 2) Shared mount view with live `/proc/<pid>`.
-        if let Some(live) = self.probe_live_pid(pid) {
-            let now_ns = now_unix_ns();
-            let mut sessions_cache: Option<Vec<ControlledSessionRecord>> = None;
-
-            // 2a) L3 `CgroupScope`
-            if let Some(rec) =
-                self.resolve_cgroup_scope(&live.proc_dir, now_ns, &mut sessions_cache)
-            {
-                let pair = (rec.actor_id.clone(), rec.session_id.clone());
-                self.update_cache_live(pid, live.starttime, live.tool.clone(), Some(pair), false);
-                return Ok(AttributedIdentity {
-                    actor_id: rec.actor_id,
-                    session_id: rec.session_id,
-                    tool: live.tool,
-                    trust_level: TrustLevel::L3,
-                    evidence: EvidenceSource::CgroupScope,
-                });
-            }
-
-            // 2b) L2 `ProcLineage`
-            if let Some((actor_id, session_id)) =
-                self.resolve_proc_lineage(pid, &live, &mut sessions_cache)
-            {
-                let pair = (actor_id.clone(), session_id.clone());
-                self.update_cache_live(pid, live.starttime, live.tool.clone(), Some(pair), false);
-                return Ok(AttributedIdentity {
-                    actor_id,
-                    session_id,
-                    tool: live.tool,
-                    trust_level: TrustLevel::L2,
-                    evidence: EvidenceSource::ProcLineage,
-                });
-            }
-
-            // 2c) L1 `SessionToken`
-            if let Some(rec) = self.resolve_session_token_env(&live.proc_dir, now_ns) {
-                let pair = (rec.actor_id.clone(), rec.session_id.clone());
-                self.update_cache_live(pid, live.starttime, live.tool.clone(), Some(pair), false);
-                return Ok(AttributedIdentity {
-                    actor_id: rec.actor_id,
-                    session_id: rec.session_id,
-                    tool: live.tool,
-                    trust_level: TrustLevel::L1,
-                    evidence: EvidenceSource::SessionToken,
-                });
-            }
-
-            // 2d) L1 `UntrackedUid` (overwrites any stale reused-PID cache entry with `None`)
-            self.update_cache_live(pid, live.starttime, live.tool.clone(), None, false);
-            return Ok(AttributedIdentity {
-                actor_id: default_actor,
-                session_id: default_session,
-                tool: live.tool,
-                trust_level: TrustLevel::L1,
-                evidence: EvidenceSource::UntrackedUid,
-            });
-        }
-
-        // 3) Shared mount view where `/proc/<pid>` has already exited (`ENOENT`).
-        if let Some(cached) = self.lookup_cached(pid)
-            && let Some((actor_id, session_id)) = cached.actor_session
-        {
-            return Ok(AttributedIdentity {
-                actor_id,
-                session_id,
-                tool: cached.tool,
-                trust_level: TrustLevel::L1,
-                evidence: EvidenceSource::PidCache,
-            });
-        }
-
-        Ok(AttributedIdentity {
-            actor_id: default_actor,
-            session_id: default_session,
-            tool: unknown_tool(pid),
-            trust_level: TrustLevel::L1,
-            evidence: EvidenceSource::UntrackedUid,
-        })
-    }
-}
-
-#[derive(Debug)]
-struct LiveProcessSnapshot {
-    proc_dir: PathBuf,
-    starttime: u64,
-    is_agy_ls: bool,
-    tool: ToolContext,
-}
-
-fn unknown_tool(pid: u32) -> ToolContext {
-    ToolContext {
-        tool_name: "unknown".to_string(),
-        pid,
-        ppid: 0,
-        exe_basename: "unknown".to_string(),
+    fn resolve(&self, view_id: &str, pid: u32, uid: u32) -> CoreResult<AttributedIdentity> {
+        self.resolver.resolve(view_id, pid, uid)
     }
 }
 
@@ -1012,13 +319,13 @@ fn read_bounded_utf8(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_exe_path_string(proc_root: &Path, proc_dir: &Path) -> Option<String> {
+fn read_exe_path(proc_root: &Path, proc_dir: &Path) -> Option<PathBuf> {
     let exe_link = proc_dir.join("exe");
     if let Ok(target) = fs::read_link(&exe_link) {
         let raw = target.to_string_lossy();
         let cleaned = strip_deleted_suffix(&raw);
         if !cleaned.is_empty() {
-            return Some(cleaned.to_string());
+            return Some(PathBuf::from(cleaned));
         }
     }
     if proc_root != Path::new("/proc")
@@ -1027,194 +334,10 @@ fn read_exe_path_string(proc_root: &Path, proc_dir: &Path) -> Option<String> {
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         let cleaned = strip_deleted_suffix(trimmed);
         if !cleaned.is_empty() {
-            return Some(cleaned.to_string());
+            return Some(PathBuf::from(cleaned));
         }
     }
     None
-}
-
-fn is_antigravity_language_server(
-    exe_cleaned: Option<&str>,
-    exe_basename: &str,
-    comm: Option<&str>,
-) -> bool {
-    exe_basename.starts_with("language_server")
-        || exe_cleaned.is_some_and(|p| p.contains(".antigravity-server"))
-        || comm.is_some_and(|c| c.starts_with("language_server"))
-}
-
-fn read_cmdline_args(cmdline_path: &Path) -> Vec<String> {
-    let Ok(f) = File::open(cmdline_path) else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    if f.take(MAX_PROC_FILE_BYTES).read_to_end(&mut buf).is_err() || buf.is_empty() {
-        return Vec::new();
-    }
-    buf.split(|&b| b == 0)
-        .filter(|seg| !seg.is_empty())
-        .map(|seg| String::from_utf8_lossy(seg).into_owned())
-        .collect()
-}
-
-fn path_basename_is_pytest(arg: &str) -> bool {
-    Path::new(arg).file_name().and_then(|n| n.to_str()) == Some("pytest")
-}
-
-fn cmdline_invokes_pytest(args: &[String]) -> bool {
-    let Some(arg0) = args.first() else {
-        return false;
-    };
-    if path_basename_is_pytest(arg0) {
-        return true;
-    }
-
-    let mut idx = 1usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if arg == "-m" {
-            return args.get(idx + 1).is_some_and(|m| m == "pytest");
-        }
-        if arg == "-c" || arg == "-" {
-            return false;
-        }
-        if arg == "--" {
-            return args
-                .get(idx + 1)
-                .is_some_and(|s| path_basename_is_pytest(s));
-        }
-        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
-            idx += 2;
-            continue;
-        }
-        if arg.starts_with("--") {
-            idx += 1;
-            continue;
-        }
-        if let Some(cluster) = arg.strip_prefix('-') {
-            let mut step = 1usize;
-            for (byte_pos, ch) in cluster.char_indices() {
-                let tail = &cluster[byte_pos + ch.len_utf8()..];
-                match ch {
-                    'm' => {
-                        return if tail.is_empty() {
-                            args.get(idx + 1).is_some_and(|m| m == "pytest")
-                        } else {
-                            tail == "pytest"
-                        };
-                    }
-                    'c' => return false,
-                    'W' | 'X' => {
-                        if tail.is_empty() {
-                            step = 2;
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            idx += step;
-            continue;
-        }
-        // First non-`-` positional script path argument: inspect ONLY its basename and stop!
-        return path_basename_is_pytest(arg);
-    }
-    false
-}
-
-fn extract_cgroup_v2_scope_unit(raw: &str) -> Option<&str> {
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("0::") {
-            let cg_path = rest.trim();
-            if let Some(seg) = cg_path.rsplit('/').find(|seg| seg.ends_with(".scope")) {
-                return Some(seg);
-            }
-        }
-    }
-    None
-}
-
-/// Streams `<proc_root>/<pid>/environ` up to 64 KiB and extracts ONLY `EPOCHFS_SESSION_TOKEN=<hex>`.
-///
-/// Privacy invariant (§5.9): non-matching environment variables are skipped byte-by-byte in place
-/// and are never copied into a `String`, `Vec`, log, or error payload.
-fn read_whitelisted_session_token(environ_path: &Path) -> Option<String> {
-    #[derive(Clone, Copy)]
-    enum ScanState {
-        MatchPrefix(usize),
-        ReadToken { len: usize, valid: bool },
-        SkipEntry,
-    }
-
-    let f = File::open(environ_path).ok()?;
-    let mut reader = f.take(MAX_PROC_FILE_BYTES);
-    let mut chunk = [0u8; 4096];
-    let mut token_buf = [0u8; 64];
-    let mut state = ScanState::MatchPrefix(0);
-    let mut matched_token: Option<String> = None;
-
-    loop {
-        let n = match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-
-        for &b in &chunk[..n] {
-            if b == 0 {
-                if let ScanState::ReadToken { len, valid: true } = state
-                    && (16..=64).contains(&len)
-                    && let Ok(s) = std::str::from_utf8(&token_buf[..len])
-                {
-                    matched_token = Some(s.to_string());
-                }
-                state = ScanState::MatchPrefix(0);
-                continue;
-            }
-
-            state = match state {
-                ScanState::MatchPrefix(idx) => {
-                    if b == ENV_SESSION_TOKEN_PREFIX[idx] {
-                        let next_idx = idx + 1;
-                        if next_idx == ENV_SESSION_TOKEN_PREFIX.len() {
-                            ScanState::ReadToken {
-                                len: 0,
-                                valid: true,
-                            }
-                        } else {
-                            ScanState::MatchPrefix(next_idx)
-                        }
-                    } else {
-                        ScanState::SkipEntry
-                    }
-                }
-                ScanState::ReadToken { len, valid } => {
-                    if valid && len < token_buf.len() && matches!(b, b'0'..=b'9' | b'a'..=b'f') {
-                        token_buf[len] = b;
-                        ScanState::ReadToken {
-                            len: len + 1,
-                            valid: true,
-                        }
-                    } else {
-                        ScanState::ReadToken { len, valid: false }
-                    }
-                }
-                ScanState::SkipEntry => ScanState::SkipEntry,
-            };
-        }
-    }
-
-    // Handle trailing entry without terminating NUL byte.
-    if let ScanState::ReadToken { len, valid: true } = state
-        && (16..=64).contains(&len)
-        && let Ok(s) = std::str::from_utf8(&token_buf[..len])
-    {
-        matched_token = Some(s.to_string());
-    }
-
-    chunk.fill(0);
-    matched_token
 }
 
 /// Options for launching a controlled session via [`LinuxSessionLauncher`] (§5.10).
@@ -1225,73 +348,99 @@ pub struct LaunchOptions {
     pub runtime_dir: Option<PathBuf>,
 }
 
+struct ActiveLauncherGuard;
+
+impl ActiveLauncherGuard {
+    fn enter() -> Self {
+        ACTIVE_LAUNCHER_RUNS.fetch_add(1, Ordering::SeqCst);
+        // Synchronize with any finishing sibling launcher holding `FOREGROUND_CHILD_PIDS`
+        // during `reap_reparented_orphans_if_idle()` before spawning a child process.
+        drop(
+            FOREGROUND_CHILD_PIDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        Self
+    }
+}
+
+impl Drop for ActiveLauncherGuard {
+    fn drop(&mut self) {
+        ACTIVE_LAUNCHER_RUNS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ForegroundChildGuard {
+    pid: i32,
+}
+
+impl ForegroundChildGuard {
+    fn register(pid: i32) -> Self {
+        if pid > 0 {
+            let mut guard = FOREGROUND_CHILD_PIDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(pid);
+        }
+        Self { pid }
+    }
+}
+
+impl Drop for ForegroundChildGuard {
+    fn drop(&mut self) {
+        if self.pid > 0 {
+            let mut guard = FOREGROUND_CHILD_PIDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.pid);
+        }
+    }
+}
+
 /// Probes whether user-level `systemd` scopes can be launched on the current host.
 #[must_use]
 pub fn systemd_user_usable() -> bool {
-    let systemctl_ok = with_tracked_probe_child(|| {
-        Command::new("systemctl")
-            .args(["--user", "show-environment"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    });
+    let _launcher_guard = ActiveLauncherGuard::enter();
+    let systemctl_ok = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
     if !systemctl_ok {
         return false;
     }
-    with_tracked_probe_child(|| {
-        Command::new("systemd-run")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    })
-}
-
-fn with_tracked_probe_child(spawn_fn: impl FnOnce() -> io::Result<std::process::Child>) -> bool {
-    let Ok(mut child) = spawn_fn() else {
-        return false;
-    };
-    let pid = child.id();
-    register_active_launcher_pid(pid);
-    let ok = child.wait().map(|st| st.success()).unwrap_or(false);
-    unregister_active_launcher_pid(pid);
-    ok
-}
-
-fn register_active_launcher_pid(pid: u32) {
-    let mut guard = ACTIVE_LAUNCHER_PIDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get_or_insert_with(HashSet::new).insert(pid);
-}
-
-fn unregister_active_launcher_pid(pid: u32) {
-    let mut guard = ACTIVE_LAUNCHER_PIDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(set) = guard.as_mut() {
-        set.remove(&pid);
-    }
+    Command::new("systemd-run")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
 }
 
 extern "C" fn forward_signal_to_child(sig: libc::c_int) {
-    let child_pid = FOREGROUND_CHILD_PID.load(Ordering::SeqCst);
-    if child_pid > 0 {
-        // SAFETY: `libc::getpgid`, `libc::getpgrp`, `libc::kill`, and atomic loads perform no
-        // heap allocation or locking and are safe inside a signal handler. When `sig == SIGINT`,
-        // skip manual forwarding if `child_pid` shares this process's foreground process group
-        // so terminal-generated `SIGINT` is not delivered twice; `SIGTERM`/`SIGHUP` always forward.
-        unsafe {
-            if sig != libc::SIGINT || libc::getpgid(child_pid) != libc::getpgrp() {
-                let _ = libc::kill(child_pid, sig);
+    // Non-blocking `try_lock` avoids deadlocking if a signal interrupts the thread holding the
+    // mutex; iterating the pre-initialized `HashSet<i32>` performs zero heap allocation.
+    if let Ok(pids) = FOREGROUND_CHILD_PIDS.try_lock() {
+        for &child_pid in pids.iter() {
+            if child_pid > 0 {
+                // SAFETY: `getpgid`, `getpgrp`, and `kill` are async-signal-safe syscalls.
+                // When `sig == SIGINT`, skip manual forwarding if `child_pid` shares this
+                // process's foreground process group so terminal `SIGINT` is not delivered twice.
+                unsafe {
+                    if sig != libc::SIGINT || libc::getpgid(child_pid) != libc::getpgrp() {
+                        let _ = libc::kill(child_pid, sig);
+                    }
+                }
             }
         }
     }
 }
 
 fn install_signal_forwarder_once() {
+    let _ = LazyLock::force(&FOREGROUND_CHILD_PIDS);
     SIGNAL_FORWARDER_INIT.call_once(|| {
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: Querying existing disposition and installing an async-signal-safe handler
@@ -1312,44 +461,21 @@ fn install_signal_forwarder_once() {
     });
 }
 
-fn reap_reparented_orphans() {
-    let other_active: HashSet<u32> = {
-        let guard = ACTIVE_LAUNCHER_PIDS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.clone().unwrap_or_default()
-    };
-
-    if other_active.is_empty() {
-        loop {
-            let mut status: libc::c_int = 0;
-            // SAFETY: Non-blocking `waitpid(-1, ..., WNOHANG)` reaps exited reparented zombies.
-            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if pid <= 0 {
-                break;
-            }
-        }
+fn reap_reparented_orphans_if_idle() {
+    let pids = FOREGROUND_CHILD_PIDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Multi-threaded safety: only invoke wildcard `waitpid(-1, WNOHANG)` when no concurrent
+    // sibling launcher invocation or tracked foreground child is running in this process.
+    if !pids.is_empty() || ACTIVE_LAUNCHER_RUNS.load(Ordering::SeqCst) > 1 {
         return;
     }
-
-    // Multi-threaded safety: only reap children not currently owned by another active launcher call.
-    let self_pid = std::process::id();
-    if let Ok(tasks) = fs::read_dir("/proc/self/task") {
-        for task in tasks.flatten() {
-            if let Ok(children_raw) = fs::read_to_string(task.path().join("children")) {
-                for tok in children_raw.split_whitespace() {
-                    if let Ok(cpid) = tok.parse::<u32>()
-                        && cpid != self_pid
-                        && !other_active.contains(&cpid)
-                    {
-                        let mut status: libc::c_int = 0;
-                        // SAFETY: `cpid > 0` is a non-tracked child of this process.
-                        unsafe {
-                            let _ = libc::waitpid(cpid as libc::pid_t, &mut status, libc::WNOHANG);
-                        }
-                    }
-                }
-            }
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: Non-blocking `waitpid(-1, ..., WNOHANG)` reaps exited reparented zombies.
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid <= 0 {
+            break;
         }
     }
 }
@@ -1418,6 +544,8 @@ impl LinuxSessionLauncher {
             )));
         }
 
+        let _launcher_guard = ActiveLauncherGuard::enter();
+
         // SAFETY: `PR_SET_CHILD_SUBREAPER` takes integer `1` to mark this process as a subreaper.
         let prctl_rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
         if prctl_rc != 0 {
@@ -1438,7 +566,8 @@ impl LinuxSessionLauncher {
             Some(dir) => dir.clone(),
             None => default_runtime_dir()?,
         };
-        let registry = SessionRegistry::new(runtime_dir);
+        let registry =
+            SessionRegistry::with_inspector(runtime_dir, Arc::new(LinuxProcInspector::default()));
 
         let use_cgroup = opts.allow_cgroup && systemd_user_usable();
         let token = SessionRegistry::generate_token();
@@ -1489,20 +618,13 @@ impl LinuxSessionLauncher {
             }
         };
 
-        let child_pid = child.id();
-        register_active_launcher_pid(child_pid);
-        FOREGROUND_CHILD_PID.store(child_pid as i32, Ordering::SeqCst);
+        let child_pid = i32::try_from(child.id()).unwrap_or(0);
+        let fg_guard = ForegroundChildGuard::register(child_pid);
 
         let wait_res = child.wait();
 
-        let _ = FOREGROUND_CHILD_PID.compare_exchange(
-            child_pid as i32,
-            0,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
-        unregister_active_launcher_pid(child_pid);
-        reap_reparented_orphans();
+        drop(fg_guard);
+        reap_reparented_orphans_if_idle();
 
         let ended_res = registry.mark_ended(&token, now_unix_ns());
         let status = wait_res?;
@@ -1593,169 +715,59 @@ mod tests {
     }
 
     #[test]
-    fn exe_basename_strips_deleted_suffix() {
-        assert_eq!(
-            exe_basename_from_path(Path::new("/usr/bin/static_patcher (deleted)")).as_deref(),
-            Some("static_patcher")
-        );
-        assert_eq!(
-            exe_basename_from_path(Path::new("/tmp/mytool")).as_deref(),
-            Some("mytool")
-        );
-    }
-
-    #[test]
-    fn cmdline_pytest_scanner_respects_python_option_boundaries() {
-        let to_args =
-            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
-
-        assert!(cmdline_invokes_pytest(&to_args(&["pytest", "-q"])));
-        assert!(cmdline_invokes_pytest(&to_args(&[
-            "/usr/bin/pytest",
-            "tests/"
-        ])));
-        assert!(cmdline_invokes_pytest(&to_args(&[
-            "python3", "-B", "-m", "pytest", "-q"
-        ])));
-        assert!(cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "-W",
-            "ignore",
-            "-X",
-            "dev",
-            "--check-hash-based-pycs",
-            "default",
-            "/usr/bin/pytest",
-            "tests/",
-        ])));
-        assert!(cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "--",
-            "/usr/bin/pytest",
-            "-q"
-        ])));
-
-        // Must NOT misclassify script arguments or non-pytest `-m`/`-c` invocations!
-        assert!(!cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "scripts/bench_eval.py",
-            "--suite",
-            "pytest",
-        ])));
-        assert!(!cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "scripts/bench_eval.py",
-            "-m",
-            "pytest",
-        ])));
-        assert!(!cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "-c",
-            "import pytest",
-            "pytest",
-        ])));
-        assert!(!cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "-m",
-            "http.server",
-            "pytest",
-        ])));
-        assert!(!cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "-W",
-            "pytest",
-            "scripts/bench_eval.py",
-        ])));
-        assert!(!cmdline_invokes_pytest(&to_args(&[
-            "python3",
-            "--",
-            "scripts/bench_eval.py",
-            "pytest",
-        ])));
-    }
-
-    #[test]
-    fn pid_lru_cache_enforces_capacity_and_lru_order() {
-        let mut cache = PidLruCache::new(3, Duration::from_secs(5));
-        let now = Instant::now();
-        for pid in 1..=3 {
-            cache.put(
-                pid,
-                CachedPidEntry {
-                    starttime: u64::from(pid),
-                    tool: unknown_tool(pid),
-                    actor_session: None,
-                    cached_at: now,
-                },
-            );
-        }
-        assert_eq!(cache.len(), 3);
-        // Touch PID 1 so PID 2 becomes the least-recently-used entry.
-        assert!(cache.get(1, now).is_some());
-        cache.put(
-            4,
-            CachedPidEntry {
-                starttime: 4,
-                tool: unknown_tool(4),
-                actor_session: None,
-                cached_at: now,
-            },
-        );
-        assert_eq!(cache.len(), 3);
-        assert!(cache.get(2, now).is_none());
-        assert!(cache.get(1, now).is_some());
-        assert!(cache.get(3, now).is_some());
-        assert!(cache.get(4, now).is_some());
-    }
-
-    #[test]
-    fn session_record_serde_roundtrip_and_token_mismatch_rejection() {
+    fn linux_proc_inspector_reads_fake_proc_and_python3_minor_version_normalizes() {
         let dir = tempfile::TempDir::new().unwrap();
-        let reg = SessionRegistry::new(dir.path().join("rt"));
-        let rec = ControlledSessionRecord {
-            token: "0123456789abcdef0123456789abcdef".to_string(),
-            actor_id: ActorId::new("agent:antigravity/\"quote\"\\slash"),
-            session_id: SessionId::new("agy-s1"),
-            root_pid: 4242,
-            root_starttime: 987_654_321,
-            cgroup_scope: Some("epochfs-run-0123456789abcdef0123456789abcdef.scope".to_string()),
-            created_ns: 1_700_000_000_000_000_000,
-            ended_ns: Some(1_700_000_005_000_000_000),
-        };
-        reg.register(&rec).unwrap();
-        assert_eq!(reg.load_by_token(&rec.token), Some(rec.clone()));
-
-        // Reordered fields with extra ignored attributes deserialize and validate via serde_json.
-        let other_tok = "abcdef0123456789";
-        let reordered = r#"{
-            "ended_ns": null,
-            "extra_ignored": [1, true, {"nested": "ok"}],
-            "created_ns": 12345,
-            "cgroup_scope": null,
-            "root_starttime": 77,
-            "root_pid": 99,
-            "session_id": "s\u002d1",
-            "actor_id": "user:local",
-            "token": "abcdef0123456789"
-        }"#;
+        let fake_proc = dir.path().join("proc");
+        let rt_dir = dir.path().join("rt");
+        let pid_dir = fake_proc.join("9001");
+        fs::create_dir_all(&pid_dir).unwrap();
         fs::write(
-            reg.sessions_dir().join(format!("{other_tok}.json")),
-            reordered,
+            pid_dir.join("stat"),
+            "9001 (python3.10) S 1 9001 9001 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 555 0 0",
         )
         .unwrap();
-        let parsed = reg.load_by_token(other_tok).expect("reordered decode");
-        assert_eq!(parsed.token, other_tok);
-        assert_eq!(parsed.session_id.as_str(), "s-1");
-        assert_eq!(parsed.cgroup_scope, None);
-        assert_eq!(parsed.ended_ns, None);
+        fs::write(pid_dir.join("exe"), "/usr/bin/python3.10 (deleted)\n").unwrap();
+        fs::write(pid_dir.join("cmdline"), b"python3.10\0script.py\0").unwrap();
+        fs::write(pid_dir.join("cgroup"), "0::/user.slice/demo.scope\n").unwrap();
 
-        // Mismatched `rec.token != requested_token` must be rejected!
-        let mismatch_tok = "1111222233334444";
-        fs::write(
-            reg.sessions_dir().join(format!("{mismatch_tok}.json")),
-            reordered,
-        )
-        .unwrap();
-        assert!(reg.load_by_token(mismatch_tok).is_none());
+        let probe = LinuxAttributionProbe::with_roots(fake_proc.clone(), rt_dir);
+        assert_eq!(probe.inspector().proc_root(), fake_proc.as_path());
+        assert_eq!(
+            probe.inspector().read_cgroup_v2_scope(9001).as_deref(),
+            Some("demo.scope")
+        );
+
+        let ident = probe.resolve("primary", 9001, 1000).unwrap();
+        assert_eq!(ident.tool.tool_name, "python3");
+        assert_eq!(ident.tool.exe_basename, "python3.10");
+    }
+
+    #[test]
+    fn foreground_child_pids_tracks_multiple_concurrent_children_and_skips_reap_until_idle() {
+        let g_run1 = ActiveLauncherGuard::enter();
+        let g_run2 = ActiveLauncherGuard::enter();
+        let g_child1 = ForegroundChildGuard::register(10_001);
+        let g_child2 = ForegroundChildGuard::register(10_002);
+
+        {
+            let set = FOREGROUND_CHILD_PIDS.lock().unwrap();
+            assert!(set.contains(&10_001));
+            assert!(set.contains(&10_002));
+        }
+
+        drop(g_child1);
+        {
+            let set = FOREGROUND_CHILD_PIDS.lock().unwrap();
+            assert!(!set.contains(&10_001));
+            assert!(set.contains(&10_002));
+        }
+        // Sibling launcher run2 is still active; reap is a safe no-op.
+        reap_reparented_orphans_if_idle();
+
+        drop(g_child2);
+        drop(g_run2);
+        reap_reparented_orphans_if_idle();
+        drop(g_run1);
+        assert!(FOREGROUND_CHILD_PIDS.lock().unwrap().is_empty());
     }
 }
