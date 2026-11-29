@@ -1475,6 +1475,9 @@ impl ViewSessionCore {
             return Err(errno::EBADF);
         };
         match &handle.kind {
+            HandleKind::TrackedWritable { detached, .. } if detached.load(Ordering::Acquire) => {
+                Err(errno::ESTALE)
+            }
             HandleKind::TrackedWritable {
                 staged: Some(st), ..
             } => st.read_at(offset as u64, size).map_err(|e| io_errno(&e)),
@@ -2913,7 +2916,8 @@ mod tests {
         );
         assert!(shared.snapshot_in_flight_handles().is_empty());
 
-        // Subsequent write, flush, fsync, seal, and handle setattr all return ESTALE.
+        // Subsequent read, write, flush, fsync, seal, and handle setattr all return ESTALE.
+        assert_eq!(core.read_handle(fh, 0, 16), Err(errno::ESTALE));
         assert_eq!(core.write_handle(301, fh, 0, b"more"), Err(errno::ESTALE));
         assert_eq!(core.flush_handle(301, 1000, fh), Err(errno::ESTALE));
         assert_eq!(core.fsync_handle(301, 1000, fh, false), Err(errno::ESTALE));
@@ -3166,6 +3170,7 @@ mod tests {
         assert!(shared.snapshot_in_flight_handles().is_empty());
 
         // Subsequent operations on detached handle return ESTALE.
+        assert_eq!(core.read_handle(fh_app, 0, 16), Err(errno::ESTALE));
         assert_eq!(
             core.write_handle(pid, fh_app, 0, b"more"),
             Err(errno::ESTALE)
@@ -3192,5 +3197,60 @@ mod tests {
         // Releasing the detached handle discards staging without overwriting restored `app.txt`.
         core.release_handle(pid, 1000, fh_app).unwrap();
         assert_eq!(fs::read(lower_dir.join("app.txt")).unwrap(), b"v1\n");
+    }
+
+    #[test]
+    fn read_handle_returns_estale_when_detached() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        fs::write(lower_dir.join("clean.txt"), b"clean-bytes").unwrap();
+        fs::write(lower_dir.join("staged.txt"), b"initial").unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_secs(10),
+            },
+            Arc::new(DummyProbe),
+        )
+        .unwrap();
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+
+        let ino_clean = core.inodes.get_or_alloc(PathBuf::from("clean.txt"));
+        let ino_staged = core.inodes.get_or_alloc(PathBuf::from("staged.txt"));
+
+        // 1. Unstaged TrackedWritable handle (`staged: None, lower_file: Some(...)`)
+        let (fh_clean, _) = core
+            .open_existing(501, 1000, ino_clean, open_flags::O_RDWR)
+            .unwrap();
+        assert_eq!(core.read_handle(fh_clean, 0, 32).unwrap(), b"clean-bytes");
+
+        // 2. Staged TrackedWritable handle (`staged: Some(...)`)
+        let (fh_staged, _) = core
+            .open_existing(501, 1000, ino_staged, open_flags::O_RDWR)
+            .unwrap();
+        core.write_handle(501, fh_staged, 0, b"staged-v2").unwrap();
+        assert_eq!(core.read_handle(fh_staged, 0, 32).unwrap(), b"staged-v2");
+
+        // Detach both handles and verify `read_handle` returns `ESTALE` for both.
+        assert_eq!(
+            shared
+                .check_or_detach_handles_for_restore(&[], true)
+                .unwrap(),
+            2
+        );
+        assert_eq!(core.read_handle(fh_clean, 0, 32), Err(errno::ESTALE));
+        assert_eq!(core.read_handle(fh_staged, 0, 32), Err(errno::ESTALE));
+
+        core.release_handle(501, 1000, fh_clean).unwrap();
+        core.release_handle(501, 1000, fh_staged).unwrap();
     }
 }
