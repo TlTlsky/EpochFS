@@ -1,9 +1,11 @@
 //! Day 2 (§5.3.1, §5.6.1): Durable WAL -> SQLite journal pipeline with crash replay on open.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -495,52 +497,157 @@ fn probe_branch_locks(locks_dir: &Path) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn acquire_commit_lock(state_dir: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
+type InodeMutexMap = Mutex<HashMap<(u64, u64), Arc<InodeMutex>>>;
+
+#[cfg(unix)]
+static COMMIT_INODE_LOCKS: OnceLock<InodeMutexMap> = OnceLock::new();
+
+#[cfg(unix)]
+#[derive(Default)]
+struct InodeMutex {
+    locked: Mutex<bool>,
+    cv: Condvar,
+}
+
+#[cfg(unix)]
+impl InodeMutex {
+    fn lock_arc(self: &Arc<Self>) -> InodeLockGuard {
+        let mut guard = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard = true;
+        InodeLockGuard {
+            mutex: Arc::clone(self),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct InodeLockGuard {
+    mutex: Arc<InodeMutex>,
+}
+
+#[cfg(unix)]
+impl Drop for InodeLockGuard {
+    fn drop(&mut self) {
+        let mut guard = self.mutex.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+        self.mutex.cv.notify_one();
+    }
+}
+
+#[cfg(unix)]
+struct CommitLockGuard {
+    file: Option<File>,
+    _in_proc_guard: InodeLockGuard,
+}
+
+#[cfg(unix)]
+impl Drop for CommitLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = fcntl_lock(&file, libc::F_SETLK, libc::F_UNLCK as libc::c_short);
+            drop(file);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let wal_dir = state_dir.join("wal");
     fsutil::ensure_private_dir(&wal_dir, DIR_MODE)?;
     let lock_path = wal_dir.join("commit.lock");
 
-    let existed = match fs::symlink_metadata(&lock_path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err(EpochError::Storage(format!(
-                "commit lock path must be a regular non-symlink file: {}",
-                lock_path.display()
-            )));
-        }
-        Ok(_) => true,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(EpochError::Io(e)),
+    // Resolve `(st_dev, st_ino)` and obtain the per-inode mutex without leaving any FD open across
+    // threads that might hold an `fcntl` record lock (closing any FD to that inode releases locks).
+    let (dev, ino, inode_mutex) = {
+        let map_mutex = COMMIT_INODE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        let meta = match fs::symlink_metadata(&lock_path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "commit lock path must be a regular non-symlink file: {}",
+                        lock_path.display()
+                    )));
+                }
+                m
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut create_opts = OpenOptions::new();
+                create_opts
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(LOCK_FILE_MODE);
+                fsutil::open_nofollow(&mut create_opts);
+                match create_opts.open(&lock_path) {
+                    Ok(created) => {
+                        fsutil::set_file_mode(&created, LOCK_FILE_MODE)?;
+                        let m = created.metadata()?;
+                        drop(created);
+                        fsutil::fsync_dir(&wal_dir)?;
+                        m
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                        let m = fs::symlink_metadata(&lock_path)?;
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            return Err(EpochError::Storage(format!(
+                                "commit lock path must be a regular non-symlink file: {}",
+                                lock_path.display()
+                            )));
+                        }
+                        m
+                    }
+                    Err(err) => return Err(EpochError::Io(err)),
+                }
+            }
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+
+        let key = (meta.dev(), meta.ino());
+        let mutex = Arc::clone(map.entry(key).or_default());
+        (key.0, key.1, mutex)
     };
 
+    let in_proc_guard = inode_mutex.lock_arc();
+
     let mut opts = OpenOptions::new();
-    opts.read(true)
-        .write(true)
-        .create(true)
-        .mode(LOCK_FILE_MODE);
+    opts.read(true).write(true);
     fsutil::open_nofollow(&mut opts);
     let file = opts.open(&lock_path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() || (meta.dev(), meta.ino()) != (dev, ino) {
         return Err(EpochError::Storage(format!(
-            "commit lock path is not a regular file: {}",
+            "commit lock path changed or is not a regular file: {}",
             lock_path.display()
         )));
     }
-
-    flock_blocking(&file, libc::LOCK_EX)?;
     fsutil::set_file_mode(&file, LOCK_FILE_MODE)?;
-    if !existed {
-        fsutil::fsync_dir(&wal_dir)?;
-    }
-    Ok(file)
+    fcntl_lock(&file, libc::F_SETLKW, libc::F_WRLCK as libc::c_short)?;
+
+    Ok(CommitLockGuard {
+        file: Some(file),
+        _in_proc_guard: in_proc_guard,
+    })
 }
 
 #[cfg(unix)]
-fn flock_blocking(file: &File, operation: libc::c_int) -> Result<()> {
+fn fcntl_lock(file: &File, cmd: libc::c_int, l_type: libc::c_short) -> Result<()> {
     use std::os::fd::AsRawFd;
     loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        let mut fl = libc::flock {
+            l_type,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), cmd, &mut fl) };
         if rc == 0 {
             return Ok(());
         }
