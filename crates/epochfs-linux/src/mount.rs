@@ -6,11 +6,11 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -69,18 +69,22 @@ pub fn daemon_socket_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Returns the control socket path for `branch`: `<state_dir>/daemon.sock` for `"main"`,
-/// or `<state_dir>/forks/<branch>/daemon.sock` for forked branches.
+/// or `<state_dir>/sockets/<branch>.sock` for forked branches.
 #[must_use]
 pub fn daemon_socket_for_branch(state_dir: &Path, branch: &str) -> PathBuf {
     if branch == "main" {
         daemon_socket_path(state_dir)
     } else {
-        state_dir.join("forks").join(branch).join(DAEMON_SOCK_NAME)
+        state_dir.join("sockets").join(format!("{branch}.sock"))
     }
 }
 
-fn send_daemon_request_at_dir(sock_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
-    let mut stream = connect_unix_socket(sock_dir, DAEMON_SOCK_NAME)?;
+fn send_daemon_request_at(
+    sock_dir: &Path,
+    sock_name: &str,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse> {
+    let mut stream = connect_unix_socket(sock_dir, sock_name)?;
     verify_peer_uid(&stream)?;
     let _ = stream.set_read_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
@@ -119,20 +123,28 @@ pub fn send_branch_daemon_request(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(state_dir);
-    send_daemon_request_at_dir(sock_dir, req)
+    let sock_name = sock_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(DAEMON_SOCK_NAME);
+    send_daemon_request_at(sock_dir, sock_name, req)
 }
 
-fn collect_branch_socket_dirs(state_dir: &Path) -> Vec<(String, PathBuf)> {
+fn collect_branch_sockets(state_dir: &Path) -> Vec<(String, PathBuf, String)> {
     let mut sockets = Vec::new();
     if fs::symlink_metadata(daemon_socket_path(state_dir)).is_ok() {
-        sockets.push(("main".to_string(), state_dir.to_path_buf()));
+        sockets.push((
+            "main".to_string(),
+            state_dir.to_path_buf(),
+            DAEMON_SOCK_NAME.to_string(),
+        ));
     }
 
-    let forks_dir = state_dir.join("forks");
-    if let Ok(meta) = fs::symlink_metadata(&forks_dir)
+    let sockets_dir = state_dir.join("sockets");
+    if let Ok(meta) = fs::symlink_metadata(&sockets_dir)
         && !meta.file_type().is_symlink()
         && meta.is_dir()
-        && let Ok(entries) = fs::read_dir(&forks_dir)
+        && let Ok(entries) = fs::read_dir(&sockets_dir)
     {
         let mut forked = Vec::new();
         for entry in entries.flatten() {
@@ -140,18 +152,19 @@ fn collect_branch_socket_dirs(state_dir: &Path) -> Vec<(String, PathBuf)> {
             let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            if entry_meta.file_type().is_symlink() || entry_meta.is_dir() {
                 continue;
             }
-            let Some(branch_name) = entry.file_name().to_str().map(str::to_owned) else {
+            let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if branch_name == "main" || validate_ws_id(&branch_name).is_err() {
+            let Some(branch_name) = file_name.strip_suffix(".sock") else {
+                continue;
+            };
+            if branch_name == "main" || validate_ws_id(branch_name).is_err() {
                 continue;
             }
-            if fs::symlink_metadata(entry_path.join(DAEMON_SOCK_NAME)).is_ok() {
-                forked.push((branch_name, entry_path));
-            }
+            forked.push((branch_name.to_string(), sockets_dir.clone(), file_name));
         }
         forked.sort_by(|a, b| a.0.cmp(&b.0));
         sockets.extend(forked);
@@ -161,15 +174,15 @@ fn collect_branch_socket_dirs(state_dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Queries active workspace views across `"main"` (`<state_dir>/daemon.sock`) and any active
-/// `<state_dir>/forks/*/daemon.sock` daemons, skipping unreachable/stale sockets cleanly.
+/// `<state_dir>/sockets/<branch>.sock` daemons, skipping unreachable/stale sockets cleanly.
 /// Returns `None` if no daemon is reachable.
 #[must_use]
 pub fn query_daemon_views(state_dir: &Path) -> Option<Vec<ActiveViewInfo>> {
     let mut all_views = Vec::new();
     let mut any_reachable = false;
-    for (_branch, sock_dir) in collect_branch_socket_dirs(state_dir) {
+    for (_branch, sock_dir, sock_name) in collect_branch_sockets(state_dir) {
         if let Ok(DaemonResponse::Views { views }) =
-            send_daemon_request_at_dir(&sock_dir, &DaemonRequest::ListViews)
+            send_daemon_request_at(&sock_dir, &sock_name, &DaemonRequest::ListViews)
         {
             any_reachable = true;
             all_views.extend(views);
@@ -179,16 +192,16 @@ pub fn query_daemon_views(state_dir: &Path) -> Option<Vec<ActiveViewInfo>> {
 }
 
 /// Discovers which mounted branch daemon serves `canon_mnt` by checking `"main"`'s `daemon.sock`
-/// and `<state_dir>/forks/*/daemon.sock` via `ListViews` and `Ping`.
+/// and `<state_dir>/sockets/<branch>.sock` via `ListViews` and `Ping`.
 #[must_use]
 pub fn discover_mounted_branch_for_mountpoint(
     state_dir: &Path,
     canon_mnt: &Path,
 ) -> Option<String> {
     let target_mnt = fs::canonicalize(canon_mnt).unwrap_or_else(|_| canon_mnt.to_path_buf());
-    for (_branch, sock_dir) in collect_branch_socket_dirs(state_dir) {
+    for (_branch, sock_dir, sock_name) in collect_branch_sockets(state_dir) {
         let Ok(DaemonResponse::Views { views }) =
-            send_daemon_request_at_dir(&sock_dir, &DaemonRequest::ListViews)
+            send_daemon_request_at(&sock_dir, &sock_name, &DaemonRequest::ListViews)
         else {
             continue;
         };
@@ -199,7 +212,7 @@ pub fn discover_mounted_branch_for_mountpoint(
             continue;
         }
         if let Ok(DaemonResponse::Pong { branch, .. }) =
-            send_daemon_request_at_dir(&sock_dir, &DaemonRequest::Ping)
+            send_daemon_request_at(&sock_dir, &sock_name, &DaemonRequest::Ping)
         {
             return Some(branch);
         }
@@ -222,7 +235,7 @@ fn reject_control_chars(label: &str, value: &str) -> Result<()> {
 }
 
 /// Linux [`VfsSessionHost`] adapter managing per-session workspace mount views over
-/// per-branch `daemon.sock` (`<state_dir>/daemon.sock` or `<state_dir>/forks/<branch>/daemon.sock`)
+/// per-branch control sockets (`<state_dir>/daemon.sock` or `<state_dir>/sockets/<branch>.sock`)
 /// with direct `fusermount3 -u` fallback (§4.4.1, §5.1.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxVfsHost {
@@ -1202,8 +1215,8 @@ fn spawn_unmount_signal_waiter(
 }
 
 /// Mounts the primary write-intercepted view at `mnt` and serves multi-view lifecycle requests
-/// over the branch's `daemon.sock` (`<state_dir>/daemon.sock` for `"main"`,
-/// `<state_dir>/forks/<branch>/daemon.sock` otherwise) until the primary mount exits.
+/// over the branch's control socket (`<state_dir>/daemon.sock` for `"main"`,
+/// `<state_dir>/sockets/<branch>.sock` otherwise) until the primary mount exits.
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount_multiview(
     lower: &Path,
@@ -1244,11 +1257,13 @@ pub fn run_mount_multiview(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(&state_dir)
         .to_path_buf();
+    let sock_name = sock_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(DAEMON_SOCK_NAME)
+        .to_string();
     if branch_name != "main" {
-        ensure_private_dir(&state_dir.join("forks"), 0o700)?;
-        if fs::symlink_metadata(&sock_parent_dir).is_err() {
-            ensure_private_dir(&sock_parent_dir, 0o700)?;
-        }
+        ensure_private_dir(&sock_parent_dir, 0o700)?;
     }
 
     let mut sigset = SigSet::empty();
@@ -1299,7 +1314,7 @@ pub fn run_mount_multiview(
         return Err(err);
     }
 
-    let listener = match bind_unix_socket(&sock_parent_dir, DAEMON_SOCK_NAME, &sock_path) {
+    let listener = match bind_unix_socket(&sock_parent_dir, &sock_name, &sock_path) {
         Ok(l) => l,
         Err(err) => {
             session.unmount();
@@ -1351,7 +1366,7 @@ pub fn run_mount_multiview(
         sig_stop.store(true, Ordering::Release);
         let _ = sig_handle.join();
         daemon_stop.store(true, Ordering::Release);
-        let _ = connect_unix_socket(&sock_parent_dir, DAEMON_SOCK_NAME);
+        let _ = connect_unix_socket(&sock_parent_dir, &sock_name);
         let _ = listener_handle.join();
         let _ = fs::remove_file(&sock_path);
         daemon_state.teardown_all_secondary_views();
@@ -1367,9 +1382,9 @@ pub fn run_mount_multiview(
     sig_stop.store(true, Ordering::Release);
     let _ = sig_handle.join();
 
-    // 1. Stop daemon.sock listener and delete the branch control socket.
+    // 1. Stop daemon control listener and delete the branch control socket.
     daemon_stop.store(true, Ordering::Release);
-    let _ = connect_unix_socket(&sock_parent_dir, DAEMON_SOCK_NAME);
+    let _ = connect_unix_socket(&sock_parent_dir, &sock_name);
     let _ = listener_handle.join();
     let _ = fs::remove_file(&sock_path);
 
@@ -1512,32 +1527,82 @@ fn remove_stale_socket_if_exists(sock_path: &Path) -> Result<()> {
     }
 }
 
-fn bind_unix_socket(state_dir: &Path, sock_name: &str, sock_path: &Path) -> Result<UnixListener> {
-    let listener = if sock_path.as_os_str().as_bytes().len() <= UNIX_PATH_DIRECT_MAX {
-        UnixListener::bind(sock_path)?
-    } else {
-        let dir_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(state_dir)?;
-        let proc_sock = format!("/proc/self/fd/{}/{sock_name}", dir_file.as_raw_fd());
-        UnixListener::bind(proc_sock)?
+static BIND_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn open_dir_nofollow(dir: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(dir)
+}
+
+fn open_sock_opath(dir_file: &fs::File, sock_name: &str) -> io::Result<OwnedFd> {
+    let c_name = std::ffi::CString::new(sock_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in socket name"))?;
+    // SAFETY: `dir_file` is a valid open directory descriptor and `c_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
-    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` was just returned by `openat` and is owned solely by this `OwnedFd`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn bind_unix_socket(sock_dir: &Path, sock_name: &str, sock_path: &Path) -> Result<UnixListener> {
+    if sock_path.as_os_str().as_bytes().len() <= UNIX_PATH_DIRECT_MAX {
+        let listener = UnixListener::bind(sock_path)?;
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+        return Ok(listener);
+    }
+
+    let dir_file = open_dir_nofollow(sock_dir)?;
+    let proc_sock = format!("/proc/self/fd/{}/{sock_name}", dir_file.as_raw_fd());
+    if proc_sock.len() <= UNIX_PATH_DIRECT_MAX {
+        let listener = UnixListener::bind(proc_sock)?;
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+        return Ok(listener);
+    }
+
+    // Even `/proc/self/fd/<fd>/<sock_name>` exceeds `SUN_LEN` when `<branch>.sock` is up to 133
+    // bytes: bind a short temp socket in `sock_dir`, set `0o600`, then atomically rename.
+    let seq = BIND_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".bind.{}.{seq}.sock", std::process::id());
+    let tmp_path = sock_dir.join(&tmp_name);
+    let _ = remove_stale_socket_if_exists(&tmp_path);
+    let tmp_proc = format!("/proc/self/fd/{}/{tmp_name}", dir_file.as_raw_fd());
+    let listener = UnixListener::bind(tmp_proc)?;
+    if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp_path, sock_path) {
+        drop(listener);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(listener)
 }
 
-fn connect_unix_socket(state_dir: &Path, sock_name: &str) -> Result<UnixStream> {
-    let sock_path = state_dir.join(sock_name);
+fn connect_unix_socket(sock_dir: &Path, sock_name: &str) -> Result<UnixStream> {
+    let sock_path = sock_dir.join(sock_name);
     let stream = if sock_path.as_os_str().as_bytes().len() <= UNIX_PATH_DIRECT_MAX {
         UnixStream::connect(&sock_path)?
     } else {
-        let dir_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(state_dir)?;
+        let dir_file = open_dir_nofollow(sock_dir)?;
         let proc_sock = format!("/proc/self/fd/{}/{sock_name}", dir_file.as_raw_fd());
-        UnixStream::connect(proc_sock)?
+        if proc_sock.len() <= UNIX_PATH_DIRECT_MAX {
+            UnixStream::connect(proc_sock)?
+        } else {
+            let sock_fd = open_sock_opath(&dir_file, sock_name)?;
+            UnixStream::connect(format!("/proc/self/fd/{}", sock_fd.as_raw_fd()))?
+        }
     };
     Ok(stream)
 }
@@ -2912,15 +2977,14 @@ mod tests {
         );
         assert_eq!(
             daemon_socket_for_branch(&state_dir, "branch-a"),
-            state_dir.join("forks/branch-a/daemon.sock")
+            state_dir.join("sockets/branch-a.sock")
         );
         let long_branch = "b".repeat(128);
         assert_eq!(
             daemon_socket_for_branch(&state_dir, &long_branch),
             state_dir
-                .join("forks")
-                .join(&long_branch)
-                .join("daemon.sock")
+                .join("sockets")
+                .join(format!("{long_branch}.sock"))
         );
 
         for bad_branch in ["", ".", "..", "../evil", "a/b", "bad branch"] {
