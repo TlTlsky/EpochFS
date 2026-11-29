@@ -1,0 +1,247 @@
+//! Day 4 (§5.1.1, §5.10): `epochfs view create|list|remove` CLI subcommands.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{ArgGroup, Subcommand};
+use epochfs_core::model::{ActorId, EpochError, SessionId};
+use epochfs_linux::mount::{
+    DaemonRequest, DaemonResponse, daemon_socket_path, send_daemon_request,
+};
+use serde_json::{Value, json};
+
+use crate::cmd_workspace::{WorkspaceLocator, resolve_workspace, view_mode_label, view_to_json};
+
+#[derive(Debug, Subcommand)]
+pub enum ViewCommand {
+    /// Create an isolated L3 per-session mount view attached to the running workspace daemon
+    Create {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long, visible_alias = "mountpoint")]
+        dir: PathBuf,
+        #[arg(long)]
+        view_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active workspace mount views
+    List {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an isolated secondary mount view by directory or view ID
+    #[command(group(
+        ArgGroup::new("remove_target")
+            .required(true)
+            .multiple(false)
+            .args(["dir", "view_id"])
+    ))]
+    Remove {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+        #[arg(long, visible_alias = "mountpoint")]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        view_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn validate_non_empty_no_ctrl(flag: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("{flag} must not be empty");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("{flag} must not contain control characters");
+    }
+    Ok(())
+}
+
+fn send_view_daemon_request(state_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
+    let sock = daemon_socket_path(state_dir);
+    if fs::symlink_metadata(&sock).is_err() {
+        bail!(
+            "workspace is not currently mounted (missing '{}'); start 'epochfs mount' first",
+            sock.display()
+        );
+    }
+    send_daemon_request(state_dir, req).map_err(|err| match err {
+        EpochError::Io(ref io_err)
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            anyhow::anyhow!(
+                "workspace is not currently mounted ({io_err}); start 'epochfs mount' first"
+            )
+        }
+        other => anyhow::Error::new(other),
+    })
+}
+
+fn absolutize_client_path(path: PathBuf) -> Result<PathBuf> {
+    if path.is_relative() {
+        Ok(std::env::current_dir()
+            .context("failed to determine current working directory")?
+            .join(path))
+    } else {
+        Ok(path)
+    }
+}
+
+pub fn run_view(cmd: ViewCommand) -> Result<()> {
+    match cmd {
+        ViewCommand::Create {
+            locator,
+            actor,
+            session,
+            dir,
+            view_id,
+            json: json_out,
+        } => {
+            validate_non_empty_no_ctrl("--actor", &actor)?;
+            validate_non_empty_no_ctrl("--session", &session)?;
+            if let Some(ref id) = view_id {
+                validate_non_empty_no_ctrl("--view-id", id)?;
+            }
+
+            let (state_dir, _meta) = resolve_workspace(&locator)?;
+            let mountpoint = absolutize_client_path(dir)?;
+            let req = DaemonRequest::CreateView {
+                view_id,
+                mountpoint,
+                actor_id: ActorId::new(actor),
+                session_id: SessionId::new(session),
+            };
+
+            match send_view_daemon_request(&state_dir, &req)? {
+                DaemonResponse::ViewCreated { view } => {
+                    if json_out {
+                        println!("{}", serde_json::to_string_pretty(&view_to_json(&view))?);
+                    } else {
+                        println!(
+                            "view_id: {}\nis_primary: {}\nmode: {}\nactor_id: {}\nsession_id: {}\ntrust_level: {:?}\nmountpoint: {}",
+                            view.view_id,
+                            view.is_primary,
+                            view_mode_label(&view),
+                            view.actor_id,
+                            view.session_id,
+                            view.trust_level,
+                            view.mountpoint.display()
+                        );
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        ViewCommand::List {
+            locator,
+            json: json_out,
+        } => {
+            let (state_dir, _meta) = resolve_workspace(&locator)?;
+            match send_view_daemon_request(&state_dir, &DaemonRequest::ListViews)? {
+                DaemonResponse::Views { views } => {
+                    if json_out {
+                        let items: Vec<Value> = views.iter().map(view_to_json).collect();
+                        println!("{}", serde_json::to_string_pretty(&items)?);
+                    } else if views.is_empty() {
+                        println!("no active views");
+                    } else {
+                        for v in &views {
+                            println!(
+                                "{} is_primary={} mode={} actor={} session={} trust={:?} mountpoint={}",
+                                v.view_id,
+                                v.is_primary,
+                                view_mode_label(v),
+                                v.actor_id,
+                                v.session_id,
+                                v.trust_level,
+                                v.mountpoint.display()
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        ViewCommand::Remove {
+            locator,
+            dir,
+            view_id,
+            json: json_out,
+        } => {
+            let (state_dir, _meta) = resolve_workspace(&locator)?;
+            let target = match (dir, view_id) {
+                (Some(d), None) => match fs::canonicalize(&d) {
+                    Ok(canon) => canon.to_string_lossy().into_owned(),
+                    Err(_) => d.to_string_lossy().into_owned(),
+                },
+                (None, Some(id)) => {
+                    validate_non_empty_no_ctrl("--view-id", &id)?;
+                    id
+                }
+                _ => bail!("specify exactly one of --dir or --view-id"),
+            };
+
+            match send_view_daemon_request(&state_dir, &DaemonRequest::RemoveView { target })? {
+                DaemonResponse::ViewRemoved {
+                    view_id,
+                    mountpoint,
+                } => {
+                    if json_out {
+                        let payload = json!({
+                            "view_id": view_id,
+                            "mountpoint": mountpoint,
+                            "removed": true,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        println!(
+                            "removed view '{}' (mountpoint={})",
+                            view_id,
+                            mountpoint.display()
+                        );
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_view_daemon_request_reports_unmounted_workspace_clearly() {
+        let dir =
+            std::env::temp_dir().join(format!("epochfs_view_unmounted_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = send_view_daemon_request(&dir, &DaemonRequest::ListViews).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("workspace is not currently mounted"), "{msg}");
+        assert!(msg.contains("epochfs mount"), "{msg}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
