@@ -250,6 +250,101 @@ pub enum ConflictStatus {
     },
 }
 
+/// In-flight open writable file handle captured when creating a checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightHandleInfo {
+    pub pid: u32,
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub rel_path: RelPath,
+    pub dirty: bool,
+}
+
+/// Checkpoint metadata attached to an [`OpKind::Checkpoint`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointEventMeta {
+    pub name: String,
+    pub note: Option<String>,
+    #[serde(default)]
+    pub in_flight_handles: Vec<InFlightHandleInfo>,
+}
+
+/// Compact tree item state snapshot used in restore deltas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeItemSnapshot {
+    pub kind: FileKind,
+    pub mode: u32,
+    pub size: u64,
+    pub content_hash: Option<ContentHash>,
+}
+
+/// Single path transition recorded in [`RestoreEventMeta::deltas`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeDeltaEntry {
+    pub rel_path: RelPath,
+    pub before: Option<TreeItemSnapshot>,
+    pub after: Option<TreeItemSnapshot>,
+}
+
+/// Restore/rollback metadata attached to an [`OpKind::Restore`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreEventMeta {
+    pub target_rev: String,
+    pub target_seq: Seq,
+    #[serde(default)]
+    pub paths: Vec<RelPath>,
+    pub restored_files: u64,
+    pub deleted_files: u64,
+    pub deltas: Vec<TreeDeltaEntry>,
+}
+
+/// Fork metadata attached to an [`OpKind::Fork`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkEventMeta {
+    pub parent_branch: BranchId,
+    pub parent_seq: Seq,
+    pub source_rev: String,
+}
+
+/// Materialized checkpoint record stored in `meta.db` (`checkpoints`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRecord {
+    pub cp_id: i64,
+    pub name: String,
+    pub branch_id: BranchId,
+    pub seq: Seq,
+    pub tree_root: ContentHash,
+    #[serde(default)]
+    pub in_flight_handles: Vec<InFlightHandleInfo>,
+    pub note: Option<String>,
+    pub created_ns: i64,
+}
+
+/// Materialized branch record stored in `meta.db` (`branches`) or synthesized for `"main"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchRecord {
+    pub branch_id: BranchId,
+    pub parent_branch: Option<BranchId>,
+    pub parent_seq: Option<Seq>,
+    pub fork_event_seq: Seq,
+    pub head_tree_root: ContentHash,
+    pub created_ns: i64,
+}
+
+/// Summary report returned after restoring or rolling back a workspace working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub branch_id: BranchId,
+    pub target_rev: String,
+    pub target_seq: Seq,
+    pub audit_seq: Seq,
+    pub restored_files: u64,
+    pub deleted_files: u64,
+    pub skipped_git: bool,
+    pub skipped_bypass: bool,
+    pub detached_handles: usize,
+}
+
 /// Extended context metadata attached to a [`WorkspaceEvent`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -259,6 +354,12 @@ pub struct EventMeta {
     pub audit_reason: Option<String>,
     pub git_head_before: Option<String>,
     pub git_head_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointEventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreEventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkEventMeta>,
 }
 
 /// Immutable structured workspace event (§5.2.1).
@@ -540,6 +641,7 @@ mod tests {
                 audit_reason: Some("burst flush".into()),
                 git_head_before: Some("deadbeef".into()),
                 git_head_after: None,
+                ..EventMeta::default()
             },
         };
         let decoded: WorkspaceEvent =

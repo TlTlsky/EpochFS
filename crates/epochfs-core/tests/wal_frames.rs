@@ -46,6 +46,7 @@ fn sample_event(seq: Seq, tx_id: TxId, path: &str, body: &[u8]) -> WorkspaceEven
             audit_reason: None,
             git_head_before: Some("abc123".into()),
             git_head_after: Some("abc123".into()),
+            ..EventMeta::default()
         },
     }
 }

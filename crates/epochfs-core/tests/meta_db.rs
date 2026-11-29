@@ -64,6 +64,7 @@ fn make_event(
             audit_reason: Some("day2 test".into()),
             git_head_before: Some("deadbeef".into()),
             git_head_after: Some("cafebabe".into()),
+            ..EventMeta::default()
         },
     }
 }
