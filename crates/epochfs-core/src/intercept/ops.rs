@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::coalesce::{DraftEvent, PathRoute};
 use crate::model::{
@@ -147,7 +148,8 @@ impl ViewSessionCore {
                             content_hash: None,
                         }
                     } else {
-                        match capture_state_from_path(abs, None) {
+                        let cas = self.intercept.as_ref().map(|c| &c.shared.cas);
+                        match capture_state_from_path(abs, cas) {
                             Ok(s) => s,
                             Err(e) => {
                                 let _ = remove_lower_entry(abs, is_dir, None);
@@ -258,7 +260,7 @@ impl ViewSessionCore {
                     .map_err(|e| io_errno(&e))?;
                 (before_state, open_identity)
             };
-            self.open_tracked_writable(
+            self.open_tracked_writable_inner(
                 ino,
                 abs,
                 flags,
@@ -274,6 +276,30 @@ impl ViewSessionCore {
     /// CAS fallback on `O_WRONLY` and returning `(fh, reply_flags)`).
     #[allow(clippy::too_many_arguments)]
     pub fn open_tracked_writable(
+        &mut self,
+        ino: u64,
+        abs: &Path,
+        flags: i32,
+        open_mode: TrackedOpenMode,
+        before_state: FileState,
+        owner_pid: u32,
+        open_identity: AttributedIdentity,
+    ) -> std::result::Result<(u64, u32), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        self.open_tracked_writable_inner(
+            ino,
+            abs,
+            flags,
+            open_mode,
+            before_state,
+            owner_pid,
+            open_identity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_tracked_writable_inner(
         &mut self,
         ino: u64,
         abs: &Path,
@@ -355,6 +381,8 @@ impl ViewSessionCore {
                     is_new_file: false,
                     create_count_pending: false,
                     dirty,
+                    dirty_flag: Arc::new(AtomicBool::new(dirty)),
+                    detached: Arc::new(AtomicBool::new(false)),
                     write_ops: 0,
                     before_state,
                     pending_mode,
@@ -377,6 +405,18 @@ impl ViewSessionCore {
 
     /// Seals buffered staged/bypassed writes on `fh` to CAS, `lower_dir`, and the write coalescer.
     pub fn seal_handle_caller(
+        &mut self,
+        caller_pid: u32,
+        caller_uid: u32,
+        fh: u64,
+        fsync_requested: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        self.seal_handle_caller_inner(caller_pid, caller_uid, fh, fsync_requested)
+    }
+
+    fn seal_handle_caller_inner(
         &mut self,
         caller_pid: u32,
         caller_uid: u32,
@@ -459,6 +499,8 @@ impl ViewSessionCore {
                 is_new_file,
                 create_count_pending,
                 dirty,
+                dirty_flag,
+                detached,
                 write_ops,
                 before_state,
                 pending_mode,
@@ -468,10 +510,14 @@ impl ViewSessionCore {
                 open_identity,
                 ..
             } => {
+                if detached.load(Ordering::Acquire) {
+                    return Err(errno::ESTALE);
+                }
                 if *unlinked || !ino_is_live {
                     *unlinked = true;
                     clear_writable_dirty_flags(
                         dirty,
+                        dirty_flag,
                         is_new_file,
                         create_count_pending,
                         had_trunc,
@@ -548,6 +594,7 @@ impl ViewSessionCore {
 
                             clear_writable_dirty_flags(
                                 dirty,
+                                dirty_flag,
                                 is_new_file,
                                 create_count_pending,
                                 had_trunc,
@@ -599,6 +646,7 @@ impl ViewSessionCore {
                             )?;
                             clear_writable_dirty_flags(
                                 dirty,
+                                dirty_flag,
                                 is_new_file,
                                 create_count_pending,
                                 had_trunc,
@@ -622,6 +670,7 @@ impl ViewSessionCore {
                             )?;
                             clear_writable_dirty_flags(
                                 dirty,
+                                dirty_flag,
                                 is_new_file,
                                 create_count_pending,
                                 had_trunc,
@@ -730,6 +779,8 @@ impl ViewSessionCore {
         if is_internal_promote_name(&name.to_string_lossy()) {
             return Err(errno::EACCES);
         }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_child(parent, name)?;
         let eff_mode = (mode & !umask) & 0o7777;
         self.flush_tracked_before_create(&rel)?;
@@ -757,6 +808,8 @@ impl ViewSessionCore {
         if is_internal_promote_name(&link_name.to_string_lossy()) {
             return Err(errno::EACCES);
         }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_child(parent, link_name)?;
         self.flush_tracked_before_create(&rel)?;
         match &self.intercept {
@@ -796,6 +849,8 @@ impl ViewSessionCore {
         name: &OsStr,
         is_dir: bool,
     ) -> std::result::Result<(), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_child(parent, name)?;
         if self.intercept.is_none() {
             remove_lower_entry(&abs, is_dir, None)?;
@@ -896,6 +951,8 @@ impl ViewSessionCore {
         if is_internal_promote_name(&newname.to_string_lossy()) {
             return Err(errno::EACCES);
         }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (old_rel, old_abs) = self.resolve_child(parent, name)?;
         let (new_rel, new_abs) = self.resolve_child(newparent, newname)?;
 
@@ -1145,6 +1202,8 @@ impl ViewSessionCore {
         ino: u64,
         flags: i32,
     ) -> std::result::Result<(u64, u32), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_abs(ino)?;
 
         if self.intercept.is_none() {
@@ -1208,6 +1267,8 @@ impl ViewSessionCore {
         if is_internal_promote_name(&name.to_string_lossy()) {
             return Err(errno::EACCES);
         }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_child(parent, name)?;
         let eff_mode = (mode & !umask) & 0o7777;
 
@@ -1305,7 +1366,7 @@ impl ViewSessionCore {
                             mode: created_mode,
                             content_hash: Some(empty_outcome.hash),
                         };
-                        let (fh, reply_flags) = match self.open_tracked_writable(
+                        let (fh, reply_flags) = match self.open_tracked_writable_inner(
                             ino,
                             &abs,
                             create_flags,
@@ -1443,6 +1504,8 @@ impl ViewSessionCore {
         if offset < 0 {
             return Err(errno::EINVAL);
         }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let Some(handle) = self.handles.get_mut(&fh) else {
             return Err(errno::EBADF);
         };
@@ -1465,6 +1528,8 @@ impl ViewSessionCore {
                 staged,
                 append_mode,
                 dirty,
+                dirty_flag,
+                detached,
                 write_ops,
                 pending_mode,
                 pending_atime,
@@ -1472,6 +1537,9 @@ impl ViewSessionCore {
                 writer_pids,
                 ..
             } => {
+                if detached.load(Ordering::Acquire) {
+                    return Err(errno::ESTALE);
+                }
                 let Some(ctx) = self.intercept.as_ref() else {
                     return Err(errno::EIO);
                 };
@@ -1490,6 +1558,7 @@ impl ViewSessionCore {
                 let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
                 record_writer_pid(writer_pids, caller_pid);
                 *dirty = true;
+                dirty_flag.store(true, Ordering::Release);
                 *write_ops = write_ops.saturating_add(1);
                 if written > 0 {
                     *pending_mtime = PendingFileTime::Omit;
@@ -1506,11 +1575,18 @@ impl ViewSessionCore {
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let Some(handle) = self.handles.get(&fh) else {
             return Err(errno::EBADF);
         };
+        if let HandleKind::TrackedWritable { detached, .. } = &handle.kind
+            && detached.load(Ordering::Acquire)
+        {
+            return Err(errno::ESTALE);
+        }
         if handle.kind.should_flush(caller_pid) {
-            self.seal_handle_caller(caller_pid, caller_uid, fh, false)?;
+            self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false)?;
         }
         Ok(())
     }
@@ -1522,7 +1598,22 @@ impl ViewSessionCore {
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
-        let seal_res = self.seal_handle_caller(caller_pid, caller_uid, fh, false);
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let is_detached = matches!(
+            self.handles.get(&fh).map(|h| &h.kind),
+            Some(HandleKind::TrackedWritable { detached, .. }) if detached.load(Ordering::Acquire)
+        );
+        if is_detached {
+            if let Some(mut removed) = self.remove_handle(fh)
+                && let HandleKind::TrackedWritable { staged, .. } = &mut removed.kind
+                && let Some(st) = staged.take()
+            {
+                let _ = st.discard();
+            }
+            return Ok(());
+        }
+        let seal_res = self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false);
         self.remove_handle(fh);
         seal_res
     }
@@ -1535,8 +1626,10 @@ impl ViewSessionCore {
         fh: u64,
         datasync: bool,
     ) -> std::result::Result<(), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         if self.intercept.is_some() {
-            return self.seal_handle_caller(caller_pid, caller_uid, fh, true);
+            return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true);
         }
         let Some(handle) = self.handles.get(&fh) else {
             return Err(errno::EBADF);
@@ -1569,6 +1662,9 @@ impl ViewSessionCore {
             fh,
         } = spec;
         let has_any_time = atime.is_some() || mtime.is_some();
+
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
 
         if self.intercept.is_none() {
             let target = self.resolve_setattr_target(ino, fh)?;
@@ -1611,6 +1707,12 @@ impl ViewSessionCore {
         };
 
         if let Some(id) = effective_fh {
+            if let Some(handle) = self.handles.get(&id)
+                && let HandleKind::TrackedWritable { detached, .. } = &handle.kind
+                && detached.load(Ordering::Acquire)
+            {
+                return Err(errno::ESTALE);
+            }
             let cur_attr = self.stat_ino_or_fh(ino, Some(id))?;
             check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid)?;
             let rel_route_abs = self.inodes.get_live_rel(ino).and_then(|rel| {
@@ -1699,6 +1801,8 @@ impl ViewSessionCore {
                         staged,
                         append_mode,
                         dirty,
+                        dirty_flag,
+                        detached,
                         write_ops,
                         pending_mode,
                         pending_atime,
@@ -1706,6 +1810,9 @@ impl ViewSessionCore {
                         writer_pids,
                         ..
                     } => {
+                        if detached.load(Ordering::Acquire) {
+                            return Err(errno::ESTALE);
+                        }
                         if mode.is_some() || size.is_some() {
                             let st = ensure_writable_staged(
                                 &shared.staging,
@@ -1723,10 +1830,12 @@ impl ViewSessionCore {
                                 *pending_mode = m & 0o7777;
                                 st.set_mode(*pending_mode);
                                 *dirty = true;
+                                dirty_flag.store(true, Ordering::Release);
                             }
                             if let Some(new_size) = size {
                                 st.set_len(new_size).map_err(|e| io_errno(&e))?;
                                 *dirty = true;
+                                dirty_flag.store(true, Ordering::Release);
                                 *write_ops = write_ops.saturating_add(1);
                                 *pending_mtime = PendingFileTime::Omit;
                             }
@@ -1833,14 +1942,20 @@ impl ViewSessionCore {
                                 .filter_map(|(&open_fh, h)| {
                                     (h.ino == ino
                                         && matches!(
-                                            h.kind,
-                                            HandleKind::TrackedWritable { dirty: true, .. }
+                                            &h.kind,
+                                            HandleKind::TrackedWritable {
+                                                dirty: true,
+                                                detached,
+                                                ..
+                                            } if !detached.load(Ordering::Acquire)
                                         ))
                                     .then_some(open_fh)
                                 })
                                 .collect();
                             for open_fh in dirty_fhs {
-                                self.seal_handle_caller(caller_pid, caller_uid, open_fh, false)?;
+                                self.seal_handle_caller_inner(
+                                    caller_pid, caller_uid, open_fh, false,
+                                )?;
                             }
                         }
                         let updated_after_state = if mode.is_some() || size.is_some() {
@@ -1958,12 +2073,15 @@ impl ViewSessionCore {
                     staged,
                     append_mode,
                     dirty,
+                    dirty_flag,
+                    detached,
                     before_state,
                     pending_mode,
                     pending_atime,
                     pending_mtime,
                     ..
                 } = &mut h.kind
+                && !detached.load(Ordering::Acquire)
             {
                 if let Some(new_after) = updated_after_state {
                     *before_state = new_after.clone();
@@ -1996,6 +2114,7 @@ impl ViewSessionCore {
                             );
                         }
                         *dirty = false;
+                        dirty_flag.store(false, Ordering::Release);
                     }
                     if mtime.is_omit() {
                         *pending_mtime = PendingFileTime::Omit;
@@ -2451,6 +2570,7 @@ mod tests {
                 lower_file,
                 staged,
                 dirty,
+                dirty_flag,
                 pending_mtime,
                 ..
             } = &mut h.kind
@@ -2461,6 +2581,7 @@ mod tests {
                     .unwrap();
                 st.write_at(0, b"v2").unwrap();
                 *dirty = true;
+                dirty_flag.store(true, Ordering::Release);
                 *pending_mtime = pft;
                 apply_file_times(st.file(), PendingFileTime::Omit, *pending_mtime).unwrap();
                 *staged = Some(st);
@@ -2600,5 +2721,321 @@ mod tests {
                 .engine
                 .has_pending_write(&BranchId::new("main"), &rel_path)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_op_persists_target_bytes_in_cas() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_millis(50),
+            },
+            Arc::new(DummyProbe),
+        )
+        .unwrap();
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+
+        let target = Path::new("src/real.rs");
+        let attr = core
+            .symlink_op(
+                std::process::id(),
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("link.rs"),
+                target,
+            )
+            .unwrap();
+        assert_eq!(attr.kind, VfsEntryKind::Symlink);
+
+        let expected_hash = ContentHash::of(b"src/real.rs");
+        assert!(shared.cas.contains(&expected_hash));
+        assert_eq!(shared.cas.get(&expected_hash).unwrap(), b"src/real.rs");
+
+        // Also verify `capture_state_from_path` with `Some(&cas)` stores symlink bytes.
+        let link2 = lower_dir.join("link2.rs");
+        std::os::unix::fs::symlink("other/target.txt", &link2).unwrap();
+        let st2 = capture_state_from_path(&link2, Some(&shared.cas)).unwrap();
+        let hash2 = ContentHash::of(b"other/target.txt");
+        assert_eq!(st2.kind, Some(FileKind::Symlink));
+        assert_eq!(st2.content_hash, Some(hash2));
+        assert_eq!(shared.cas.get(&hash2).unwrap(), b"other/target.txt");
+    }
+
+    #[test]
+    fn active_handle_registry_tracks_across_views_and_cleans_up_on_remove_and_destroy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(lower_dir.join("target")).unwrap();
+        fs::write(lower_dir.join("a.txt"), b"alpha").unwrap();
+        fs::write(lower_dir.join("b.txt"), b"beta").unwrap();
+        fs::write(lower_dir.join("target/out.o"), b"obj").unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_secs(10),
+            },
+            Arc::new(DummyProbe),
+        )
+        .unwrap();
+
+        let mut view1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v1");
+        let mut view2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v2");
+
+        let ino_a = view1.inodes.get_or_alloc(PathBuf::from("a.txt"));
+        let ino_b = view2.inodes.get_or_alloc(PathBuf::from("b.txt"));
+        let ino_bypass = view1.inodes.get_or_alloc(PathBuf::from("target/out.o"));
+
+        // Read-only and bypassed handles must NOT appear in `ActiveHandleRegistry`.
+        let (fh_ro, _) = view1
+            .open_existing(101, 1000, ino_a, open_flags::O_RDONLY)
+            .unwrap();
+        let (fh_bypass, _) = view1
+            .open_existing(101, 1000, ino_bypass, open_flags::O_RDWR)
+            .unwrap();
+        assert!(shared.active_handles().is_empty());
+        assert!(shared.snapshot_in_flight_handles().is_empty());
+
+        // TrackedWritable handles across two views are registered and track dirty toggles.
+        let (fh_a, _) = view1
+            .open_existing(201, 1000, ino_a, open_flags::O_RDWR)
+            .unwrap();
+        let (_fh_b, _) = view2
+            .open_existing(202, 1000, ino_b, open_flags::O_RDWR)
+            .unwrap();
+        assert_eq!(shared.active_handles().len(), 2);
+
+        let snap1 = shared.snapshot_in_flight_handles();
+        assert_eq!(snap1.len(), 2);
+        assert_eq!(snap1[0].rel_path.as_str(), "a.txt");
+        assert_eq!(snap1[0].pid, 201);
+        assert!(!snap1[0].dirty);
+        assert_eq!(snap1[1].rel_path.as_str(), "b.txt");
+        assert_eq!(snap1[1].pid, 202);
+        assert!(!snap1[1].dirty);
+
+        view1.write_handle(201, fh_a, 0, b"ALPHA!").unwrap();
+        let snap2 = shared.snapshot_in_flight_handles();
+        assert!(snap2[0].dirty);
+        assert!(!snap2[1].dirty);
+
+        view1.seal_handle_caller(201, 1000, fh_a, false).unwrap();
+        let snap3 = shared.snapshot_in_flight_handles();
+        assert!(!snap3[0].dirty);
+
+        // `remove_handle` unregisters `fh_a`; `release_all_view_pins` (via `destroy`) unregisters `fh_b`.
+        view1.remove_handle(fh_ro);
+        view1.remove_handle(fh_bypass);
+        view1.remove_handle(fh_a);
+        assert_eq!(shared.active_handles().len(), 1);
+        assert_eq!(shared.snapshot_in_flight_handles().len(), 1);
+
+        view2.destroy();
+        assert!(shared.active_handles().is_empty());
+        assert!(shared.snapshot_in_flight_handles().is_empty());
+    }
+
+    #[test]
+    fn detached_handle_returns_estale_and_releases_cleanly_without_promoting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        let doc_abs = lower_dir.join("doc.txt");
+        fs::write(&doc_abs, b"original").unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_secs(10),
+            },
+            Arc::new(DummyProbe),
+        )
+        .unwrap();
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+
+        let ino = core.inodes.get_or_alloc(PathBuf::from("doc.txt"));
+        let (fh, _) = core
+            .open_existing(301, 1000, ino, open_flags::O_RDWR)
+            .unwrap();
+        core.write_handle(301, fh, 0, b"stale-draft").unwrap();
+
+        let stage_path = shared.staging().staging_dir().join(format!("{fh}.stage"));
+        assert!(stage_path.exists());
+
+        // Without `force`, restore check rejects with Conflict and leaves handle attached.
+        let err = shared
+            .check_or_detach_handles_for_restore(&[], false)
+            .unwrap_err();
+        assert!(matches!(err, crate::model::EpochError::Conflict(_)));
+        assert_eq!(shared.snapshot_in_flight_handles().len(), 1);
+
+        // Non-overlapping path does not detach `doc.txt`.
+        assert_eq!(
+            shared
+                .check_or_detach_handles_for_restore(&[RelPath::new("other.txt").unwrap()], true)
+                .unwrap(),
+            0
+        );
+        assert_eq!(shared.snapshot_in_flight_handles().len(), 1);
+
+        // Overlapping restore with `force = true` detaches the handle.
+        assert_eq!(
+            shared
+                .check_or_detach_handles_for_restore(&[RelPath::new("doc.txt").unwrap()], true)
+                .unwrap(),
+            1
+        );
+        assert!(shared.snapshot_in_flight_handles().is_empty());
+
+        // Subsequent write, flush, fsync, seal, and handle setattr all return ESTALE.
+        assert_eq!(core.write_handle(301, fh, 0, b"more"), Err(errno::ESTALE));
+        assert_eq!(core.flush_handle(301, 1000, fh), Err(errno::ESTALE));
+        assert_eq!(core.fsync_handle(301, 1000, fh, false), Err(errno::ESTALE));
+        assert_eq!(
+            core.seal_handle_caller(301, 1000, fh, false),
+            Err(errno::ESTALE)
+        );
+        assert_eq!(
+            core.setattr_op(
+                301,
+                1000,
+                ino,
+                SetattrSpec {
+                    mode: Some(0o600),
+                    fh: Some(fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::ESTALE)
+        );
+
+        // Simulate restore rewriting `lower_dir/doc.txt`.
+        fs::write(&doc_abs, b"restored-v2").unwrap();
+
+        // Path-based setattr on restored file succeeds while detached handle awaits release.
+        let path_attr = core
+            .setattr_op(
+                301,
+                1000,
+                ino,
+                SetattrSpec {
+                    mode: Some(0o640),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(path_attr.size, 11);
+
+        // `release_handle` cleans up staged file and handle without promoting stale bytes or failing.
+        core.release_handle(301, 1000, fh).unwrap();
+        assert!(!stage_path.exists());
+        assert!(!core.handles.contains_key(&fh));
+        assert!(shared.active_handles().is_empty());
+        assert_eq!(fs::read(&doc_abs).unwrap(), b"restored-v2");
+
+        // Confirm no stale Write event with "stale-draft" was committed.
+        shared.flush_coalescer().unwrap();
+        let events = shared
+            .engine
+            .with_journal_mut(false, |j| {
+                j.db()
+                    .query_history(&crate::version::HistoryFilter::default())
+            })
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|ev| ev.after_state.content_hash != Some(ContentHash::of(b"stale-draft")))
+        );
+    }
+
+    #[test]
+    fn restore_barrier_helpers_reload_router_and_prune_inodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        fs::write(lower_dir.join("gone.txt"), b"x").unwrap();
+        fs::write(lower_dir.join("keep.txt"), b"y").unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_millis(50),
+            },
+            Arc::new(DummyProbe),
+        )
+        .unwrap();
+
+        let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let ino_gone = core.inodes.get_or_alloc(PathBuf::from("gone.txt"));
+        let ino_keep = core.inodes.get_or_alloc(PathBuf::from("keep.txt"));
+
+        assert_eq!(
+            shared.route(&RelPath::new("scratch.tmp").unwrap()),
+            PathRoute::Tracked
+        );
+        {
+            let _write_guard = shared.write_restore_barrier();
+            fs::write(lower_dir.join(".epochfsignore"), b"*.tmp\n").unwrap();
+            shared.reload_router();
+            shared.remove_inodes_for_paths(&[RelPath::new("gone.txt").unwrap()]);
+        }
+        assert!(matches!(
+            shared.route(&RelPath::new("scratch.tmp").unwrap()),
+            PathRoute::Bypassed { .. }
+        ));
+        assert_eq!(core.inodes.get_ino(Path::new("gone.txt")), None);
+        assert_eq!(core.inodes.get_rel(ino_gone), None);
+        assert_eq!(core.inodes.get_ino(Path::new("keep.txt")), Some(ino_keep));
+
+        // Verify `write_restore_barrier` blocks concurrent mutating VFS op until dropped.
+        let write_guard = shared.write_restore_barrier();
+        let shared_clone = Arc::clone(&shared);
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_clone = Arc::clone(&completed);
+        let handle = std::thread::spawn(move || {
+            let mut v2 = ViewSessionCore::with_shared_runtime(shared_clone, "v2");
+            v2.mkdir_op(401, 1000, ROOT_INODE_ID, OsStr::new("sub"), 0o755, 0)
+                .unwrap();
+            completed_clone.store(true, Ordering::Release);
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!completed.load(Ordering::Acquire));
+        drop(write_guard);
+        handle.join().unwrap();
+        assert!(completed.load(Ordering::Acquire));
     }
 }

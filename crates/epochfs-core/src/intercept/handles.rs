@@ -6,7 +6,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::coalesce::PathRoute;
 use crate::model::{FileState, RelPath};
@@ -48,6 +49,8 @@ pub enum HandleKind {
         is_new_file: bool,
         create_count_pending: bool,
         dirty: bool,
+        dirty_flag: Arc<AtomicBool>,
+        detached: Arc<AtomicBool>,
         write_ops: u32,
         before_state: FileState,
         pending_mode: u32,
@@ -120,6 +123,65 @@ pub struct SetattrSpec {
     pub fh: Option<u64>,
 }
 
+/// Snapshot entry for an active `TrackedWritable` handle across all views sharing a runtime.
+#[derive(Debug, Clone)]
+pub struct ActiveHandleEntry {
+    pub fh: u64,
+    pub ino: u64,
+    pub owner_pid: u32,
+    pub open_identity: AttributedIdentity,
+    pub dirty: Arc<AtomicBool>,
+    pub detached: Arc<AtomicBool>,
+}
+
+/// Thread-safe registry of open `TrackedWritable` handles across all views sharing [`SharedInterceptRuntime`].
+#[derive(Debug, Default)]
+pub struct ActiveHandleRegistry {
+    entries: Mutex<HashMap<u64, ActiveHandleEntry>>,
+}
+
+impl ActiveHandleRegistry {
+    /// Creates an empty [`ActiveHandleRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Registers or replaces an active `TrackedWritable` handle entry keyed by `entry.fh`.
+    pub fn register(&self, entry: ActiveHandleEntry) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(entry.fh, entry);
+    }
+
+    /// Unregisters the handle entry for `fh`, returning it if present.
+    pub fn unregister(&self, fh: u64) -> Option<ActiveHandleEntry> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&fh)
+    }
+
+    /// Returns a cloned snapshot of all currently registered entries.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<ActiveHandleEntry> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().cloned().collect()
+    }
+
+    /// Returns the number of registered handles.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.len()
+    }
+
+    /// Returns `true` when no `TrackedWritable` handles are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Indicates whether a tracked writable handle is opening an existing inode or a freshly created empty file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackedOpenMode {
@@ -140,12 +202,14 @@ pub(crate) fn record_writer_pid(writer_pids: &mut Vec<u32>, pid: u32) {
 
 pub(crate) fn clear_writable_dirty_flags(
     dirty: &mut bool,
+    dirty_flag: &AtomicBool,
     is_new_file: &mut bool,
     create_count_pending: &mut bool,
     had_trunc: &mut bool,
     write_ops: &mut u32,
 ) {
     *dirty = false;
+    dirty_flag.store(false, Ordering::Release);
     *is_new_file = false;
     *create_count_pending = false;
     *had_trunc = false;
@@ -356,18 +420,52 @@ impl ViewSessionCore {
         self.inodes.remove_ino_if_unpinned(ino);
     }
 
-    /// Inserts `handle` at `fh`, pinning its inode in `SharedInodeTable`.
+    /// Inserts `handle` at `fh`, pinning its inode in `SharedInodeTable` and registering
+    /// `TrackedWritable` handles in [`ActiveHandleRegistry`].
     pub fn insert_handle(&mut self, fh: u64, handle: OpenHandle) {
         self.inodes.pin(handle.ino);
+        let reg_entry = match &handle.kind {
+            HandleKind::TrackedWritable {
+                owner_pid,
+                open_identity,
+                dirty_flag,
+                detached,
+                ..
+            } => Some(ActiveHandleEntry {
+                fh,
+                ino: handle.ino,
+                owner_pid: *owner_pid,
+                open_identity: open_identity.clone(),
+                dirty: Arc::clone(dirty_flag),
+                detached: Arc::clone(detached),
+            }),
+            _ => None,
+        };
         if let Some(prev) = self.handles.insert(fh, handle) {
+            if matches!(prev.kind, HandleKind::TrackedWritable { .. })
+                && let Some(ctx) = &self.intercept
+            {
+                ctx.shared.active_handles.unregister(fh);
+            }
             self.inodes.unpin(prev.ino);
+        }
+        if let Some(entry) = reg_entry
+            && let Some(ctx) = &self.intercept
+        {
+            ctx.shared.active_handles.register(entry);
         }
     }
 
-    /// Removes `fh` from the handle table, unpinning its inode in `SharedInodeTable`.
+    /// Removes `fh` from the handle table, unpinning its inode in `SharedInodeTable` and
+    /// unregistering any `TrackedWritable` entry from [`ActiveHandleRegistry`].
     pub fn remove_handle(&mut self, fh: u64) -> Option<OpenHandle> {
         let removed = self.handles.remove(&fh);
         if let Some(ref h) = removed {
+            if matches!(h.kind, HandleKind::TrackedWritable { .. })
+                && let Some(ctx) = &self.intercept
+            {
+                ctx.shared.active_handles.unregister(fh);
+            }
             self.inodes.unpin(h.ino);
         }
         removed
@@ -375,7 +473,12 @@ impl ViewSessionCore {
 
     /// Releases all open handles, `nlookup` pins, and cached directory handles held by this view.
     pub fn release_all_view_pins(&mut self) {
-        for (_, h) in self.handles.drain() {
+        for (fh, h) in self.handles.drain() {
+            if matches!(h.kind, HandleKind::TrackedWritable { .. })
+                && let Some(ctx) = &self.intercept
+            {
+                ctx.shared.active_handles.unregister(fh);
+            }
             self.inodes.unpin(h.ino);
         }
         for (ino, count) in self.nlookup.drain() {
@@ -432,8 +535,9 @@ impl ViewSessionCore {
                     HandleKind::TrackedWritable {
                         staged: Some(_),
                         dirty: true,
+                        detached,
                         ..
-                    }
+                    } if !detached.load(Ordering::Acquire)
                 )
                 && h.kind.should_flush(pid)
         })

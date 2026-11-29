@@ -97,6 +97,11 @@ pub mod errno {
     pub const EOPNOTSUPP: VfsErrno = libc::EOPNOTSUPP;
     #[cfg(not(unix))]
     pub const EOPNOTSUPP: VfsErrno = 95;
+
+    #[cfg(unix)]
+    pub const ESTALE: VfsErrno = libc::ESTALE;
+    #[cfg(not(unix))]
+    pub const ESTALE: VfsErrno = 116;
 }
 
 /// Portable open-mode flags and reply flag constants for VFS handle state machines.
@@ -884,12 +889,17 @@ fn capture_state_inner(
     if ft.is_symlink() {
         let target = fs::read_link(abs)?;
         let bytes = target.as_os_str().as_encoded_bytes();
+        let content_hash = if let Some(cas) = cas {
+            cas.put_bytes(bytes).map_err(epoch_error_to_io)?.hash
+        } else {
+            ContentHash::of(bytes)
+        };
         Ok(FileState {
             exists: true,
             kind: Some(FileKind::Symlink),
             size: bytes.len() as u64,
             mode,
-            content_hash: Some(ContentHash::of(bytes)),
+            content_hash: Some(content_hash),
         })
     } else if ft.is_dir() {
         Ok(FileState {
