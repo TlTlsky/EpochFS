@@ -61,6 +61,7 @@ pub fn run_mount(
     };
 
     let canon_lower = validate_lower_dir(&lower)?;
+    let explicit_state_dir = state_dir.is_some();
     let state_dir = match state_dir {
         Some(dir) => dir,
         None => discover_state_dir(&canon_lower)?,
@@ -75,7 +76,9 @@ pub fn run_mount(
     let router = PathRouter::load(&canon_lower)?;
     let branch_id = BranchId::new(branch);
     let seeded = journal.ensure_baseline_seeded(&canon_lower, &cas, &router, &branch_id)?;
-    register_workspace(&ws_id, &canon_lower, &state_dir, &[])?;
+    let aliases =
+        epochfs_core::workspace::derive_state_dir_aliases(&state_dir, explicit_state_dir, None);
+    register_workspace(&ws_id, &canon_lower, &state_dir, &aliases)?;
 
     let (probe, callbacks) = build_multiview_probe(&canon_mnt, None, primary_isolated)?;
 
