@@ -243,6 +243,28 @@ impl SharedInodeTable {
         Some(ino)
     }
 
+    /// Removes `rel` and any live descendants under `rel/...` from `rel_to_ino`.
+    ///
+    /// Unpinned removed inodes are evicted from `ino_to_rel` immediately; pinned inodes remain
+    /// orphaned until their last holder calls [`Self::unpin`]. Returns removed inode numbers.
+    pub fn remove_path_or_subtree(&self, rel: &Path) -> Vec<u64> {
+        if rel.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = guard.collect_live_prefix(rel);
+        let mut removed = Vec::with_capacity(entries.len());
+        for (ino, p) in entries {
+            guard.rel_to_ino.remove(&p);
+            if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
+                guard.ino_to_rel.remove(&ino);
+            }
+            removed.push(ino);
+        }
+        removed.sort_unstable();
+        removed
+    }
+
     /// Removes `ino` (and its live `rel_to_ino` mapping, if still pointing to `ino`) iff `ino` is
     /// not [`ROOT_INODE_ID`] and currently has `pin_counts == 0`.
     pub fn remove_ino_if_unpinned(&self, ino: u64) {
@@ -487,6 +509,35 @@ impl EngineState {
         guard.commit_checked(remaining)
     }
 
+    /// Invokes `f` with exclusive mutable access to the underlying [`Journal`], optionally
+    /// flushing buffered coalescer drafts first.
+    ///
+    /// Storage/I/O/serialization errors returned by `f` trip the circuit breaker, whereas
+    /// user validation or lookup errors (`NotFound`, `Conflict`, `InvalidArgument`, `InvalidPath`,
+    /// `InvalidHash`) are propagated without poisoning the engine.
+    pub fn with_journal_mut<F, R>(&self, flush_coalescer: bool, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Journal) -> Result<R>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        if flush_coalescer {
+            let remaining = guard.coalescer.drain_all();
+            guard.commit_checked(remaining)?;
+        }
+        match f(&mut guard.journal) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if should_trip_circuit_breaker(&err) {
+                    let msg = err.to_string();
+                    eprintln!("epochfs: journal operation error: {msg}");
+                    guard.last_error = Some(msg);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Queries the indexed `ContentHash` of `(branch_id, rel_path)` when its recorded size matches
     /// `expected_size`, flushing pending coalescer writes for that path first if necessary.
     #[must_use]
@@ -529,6 +580,17 @@ impl EngineState {
             let _ = handle.join();
         }
     }
+}
+
+fn should_trip_circuit_breaker(err: &EpochError) -> bool {
+    !matches!(
+        err,
+        EpochError::NotFound(_)
+            | EpochError::Conflict(_)
+            | EpochError::InvalidArgument(_)
+            | EpochError::InvalidPath { .. }
+            | EpochError::InvalidHash(_)
+    )
 }
 
 fn flusher_loop(engine: Arc<EngineState>) {
@@ -954,6 +1016,45 @@ pub struct ActiveViewInfo {
     pub trust_level: TrustLevel,
 }
 
+/// Wire representation of an active in-flight `TrackedWritable` file handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireInFlightHandle {
+    pub pid: u32,
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub rel_path: RelPath,
+    pub dirty: bool,
+}
+
+/// Wire representation of a workspace checkpoint returned over `daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCheckpointInfo {
+    pub cp_id: i64,
+    pub name: String,
+    pub branch_id: BranchId,
+    pub seq: u64,
+    pub tree_root: ContentHash,
+    #[serde(default)]
+    pub in_flight_handles: Vec<WireInFlightHandle>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub created_ns: i64,
+}
+
+/// Wire representation of a workspace restore/rollback report returned over `daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRestoreReport {
+    pub branch_id: BranchId,
+    pub target_rev: String,
+    pub target_seq: u64,
+    pub audit_seq: u64,
+    pub restored_files: u64,
+    pub deleted_files: u64,
+    pub skipped_git: bool,
+    pub skipped_bypass: bool,
+    pub detached_handles: usize,
+}
+
 /// Control request sent over `<state_dir>/daemon.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -967,6 +1068,29 @@ pub enum DaemonRequest {
     },
     RemoveView {
         target: String,
+    },
+    Flush,
+    CheckpointCreate {
+        name: String,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        actor_id: Option<ActorId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    Restore {
+        rev: String,
+        #[serde(default)]
+        paths: Vec<RelPath>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        is_rollback: bool,
+        #[serde(default)]
+        actor_id: Option<ActorId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
     },
 }
 
@@ -988,6 +1112,13 @@ pub enum DaemonResponse {
     ViewRemoved {
         view_id: String,
         mountpoint: PathBuf,
+    },
+    Flushed,
+    CheckpointCreated {
+        checkpoint: WireCheckpointInfo,
+    },
+    Restored {
+        report: WireRestoreReport,
     },
     Error {
         message: String,
@@ -1468,6 +1599,34 @@ mod tests {
             session_id: SessionId::new("agy-s1"),
             trust_level: TrustLevel::L3,
         };
+        let in_flight = WireInFlightHandle {
+            pid: 4242,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s1"),
+            rel_path: RelPath::new("src/main.rs").unwrap(),
+            dirty: true,
+        };
+        let checkpoint = WireCheckpointInfo {
+            cp_id: 7,
+            name: "pre-refactor".to_string(),
+            branch_id: BranchId::new("main"),
+            seq: 42,
+            tree_root: ContentHash::of(b"tree-root"),
+            in_flight_handles: vec![in_flight.clone()],
+            note: Some("before day5".to_string()),
+            created_ns: 1_700_000_000_000_000_000,
+        };
+        let report = WireRestoreReport {
+            branch_id: BranchId::new("main"),
+            target_rev: "pre-refactor".to_string(),
+            target_seq: 42,
+            audit_seq: 55,
+            restored_files: 3,
+            deleted_files: 1,
+            skipped_git: true,
+            skipped_bypass: true,
+            detached_handles: 1,
+        };
         let requests = [
             DaemonRequest::Ping,
             DaemonRequest::ListViews,
@@ -1479,6 +1638,35 @@ mod tests {
             },
             DaemonRequest::RemoveView {
                 target: "agy-s1".to_string(),
+            },
+            DaemonRequest::Flush,
+            DaemonRequest::CheckpointCreate {
+                name: "pre-refactor".to_string(),
+                note: Some("before day5".to_string()),
+                actor_id: Some(ActorId::new("agent:antigravity")),
+                session_id: Some(SessionId::new("agy-s1")),
+            },
+            DaemonRequest::CheckpointCreate {
+                name: "minimal".to_string(),
+                note: None,
+                actor_id: None,
+                session_id: None,
+            },
+            DaemonRequest::Restore {
+                rev: "pre-refactor".to_string(),
+                paths: vec![RelPath::new("src/main.rs").unwrap()],
+                force: true,
+                is_rollback: false,
+                actor_id: Some(ActorId::new("user:local")),
+                session_id: None,
+            },
+            DaemonRequest::Restore {
+                rev: "@5".to_string(),
+                paths: Vec::new(),
+                force: false,
+                is_rollback: true,
+                actor_id: None,
+                session_id: None,
             },
         ];
         for req in requests {
@@ -1504,6 +1692,9 @@ mod tests {
                 view_id: "agy-s1".to_string(),
                 mountpoint: PathBuf::from("/tmp/ws_agy_a"),
             },
+            DaemonResponse::Flushed,
+            DaemonResponse::CheckpointCreated { checkpoint },
+            DaemonResponse::Restored { report },
             DaemonResponse::Error {
                 message: "already exists".to_string(),
             },
@@ -1751,5 +1942,94 @@ mod tests {
         assert_eq!(cache.len(), 1);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn engine_state_with_journal_mut_flushes_and_preserves_health_on_user_errors() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(10));
+        let main = BranchId::new("main");
+        let rel = RelPath::new("src/app.rs").unwrap();
+
+        engine
+            .submit_write(sample_draft(
+                "src/app.rs",
+                "agent:agy",
+                "s1",
+                OpKind::Write,
+                b"v1",
+                2,
+            ))
+            .unwrap();
+        assert!(engine.has_pending_write(&main, &rel));
+
+        // `flush_coalescer = false` leaves pending coalescer draft buffered.
+        let max_before = engine
+            .with_journal_mut(false, |j| j.db().max_seq())
+            .unwrap();
+        assert_eq!(max_before, None);
+        assert!(engine.has_pending_write(&main, &rel));
+
+        // User validation/lookup errors must NOT poison the engine.
+        for err in [
+            EpochError::NotFound("cp-missing".into()),
+            EpochError::Conflict("dirty handle".into()),
+            EpochError::InvalidArgument("bad rev".into()),
+        ] {
+            let res: Result<()> = engine.with_journal_mut(false, |_| Err(err));
+            assert!(res.is_err());
+            assert!(!engine.has_error());
+            assert_eq!(engine.last_error(), None);
+        }
+
+        // `flush_coalescer = true` drains & commits coalescer before running `f`.
+        let max_after = engine.with_journal_mut(true, |j| j.db().max_seq()).unwrap();
+        assert_eq!(max_after, Some(1));
+        assert!(!engine.has_pending_write(&main, &rel));
+
+        // Storage errors trip the circuit breaker and block subsequent calls.
+        let storage_err: Result<()> =
+            engine.with_journal_mut(false, |_| Err(EpochError::Storage("wal io failed".into())));
+        assert!(storage_err.is_err());
+        assert!(engine.has_error());
+        assert!(engine.last_error().is_some());
+        assert!(
+            engine
+                .with_journal_mut(false, |j| j.db().max_seq())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_inode_table_remove_path_or_subtree_reclaims_unpinned_and_keeps_pinned() {
+        let table = SharedInodeTable::new();
+        assert!(table.remove_path_or_subtree(Path::new("")).is_empty());
+
+        let ino_dir = table.get_or_alloc(PathBuf::from("dir"));
+        let ino_a = table.get_or_alloc(PathBuf::from("dir/a.txt"));
+        let ino_b = table.get_or_alloc(PathBuf::from("dir/sub/b.txt"));
+        let ino_sibling = table.get_or_alloc(PathBuf::from("dir2/keep.txt"));
+        table.pin(ino_a);
+
+        let mut expected = vec![ino_dir, ino_a, ino_b];
+        expected.sort_unstable();
+        let removed = table.remove_path_or_subtree(Path::new("dir"));
+        assert_eq!(removed, expected);
+
+        assert_eq!(table.get_ino(Path::new("dir")), None);
+        assert_eq!(table.get_ino(Path::new("dir/a.txt")), None);
+        assert_eq!(table.get_ino(Path::new("dir/sub/b.txt")), None);
+        assert_eq!(table.get_rel(ino_dir), None);
+        assert_eq!(table.get_rel(ino_b), None);
+        assert_eq!(table.get_rel(ino_a), Some(PathBuf::from("dir/a.txt")));
+        assert!(!table.is_live(ino_a));
+
+        table.unpin(ino_a);
+        assert_eq!(table.get_rel(ino_a), None);
+
+        // Sibling prefix `dir2` must stay completely intact.
+        assert_eq!(table.get_ino(Path::new("dir2/keep.txt")), Some(ino_sibling));
+        assert!(table.is_live(ino_sibling));
     }
 }

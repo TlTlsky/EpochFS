@@ -6,16 +6,17 @@ pub mod handles;
 pub mod ops;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::attribution::{resolve_with_probe, resolve_with_probe_and_handle};
 use crate::cas::CasStore;
 use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
-use crate::model::{BranchId, RelPath, Result as CoreResult, WorkspaceEvent};
+use crate::model::{BranchId, EpochError, RelPath, Result as CoreResult, WorkspaceEvent};
 use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo};
-use crate::runtime::{EngineState, SharedInodeTable};
+use crate::runtime::{EngineState, SharedInodeTable, WireInFlightHandle};
 use crate::staging::StagingManager;
 use crate::wal_meta::Journal;
 
@@ -25,7 +26,8 @@ pub use backing::{
     open_with_raw_flags, set_non_symlink_permissions,
 };
 pub use handles::{
-    DirEntryInfo, HandleKind, OpenHandle, SetattrSpec, TrackedOpenMode, ViewSessionCore,
+    ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, OpenHandle, SetattrSpec,
+    TrackedOpenMode, ViewSessionCore,
 };
 
 pub(crate) fn now_timestamp_ns() -> i64 {
@@ -55,6 +57,8 @@ pub struct SharedInterceptRuntime {
     pub(crate) engine: Arc<EngineState>,
     pub(crate) probe: Arc<dyn AttributionProbe>,
     pub(crate) backing: Arc<dyn BackingIo>,
+    pub(crate) active_handles: ActiveHandleRegistry,
+    restore_barrier: RwLock<()>,
     flusher: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -112,6 +116,8 @@ impl SharedInterceptRuntime {
             engine,
             probe,
             backing,
+            active_handles: ActiveHandleRegistry::new(),
+            restore_barrier: RwLock::new(()),
             flusher: Mutex::new(Some(flusher)),
         }))
     }
@@ -170,6 +176,130 @@ impl SharedInterceptRuntime {
         let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = guard.reload(&self.lower_dir) {
             eprintln!("epochfs: failed to reload .epochfsignore: {err}");
+        }
+    }
+
+    /// Returns the shared registry of open `TrackedWritable` handles across all views.
+    #[must_use]
+    pub fn active_handles(&self) -> &ActiveHandleRegistry {
+        &self.active_handles
+    }
+
+    /// Acquires the shared read side of `restore_barrier` for mutating VFS operations.
+    pub fn read_restore_barrier(&self) -> RwLockReadGuard<'_, ()> {
+        self.restore_barrier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Acquires the exclusive write side of `restore_barrier`, pausing concurrent mutating VFS ops.
+    pub fn write_restore_barrier(&self) -> RwLockWriteGuard<'_, ()> {
+        self.restore_barrier
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drains and commits all buffered write-coalescer events into the WAL/SQLite journal.
+    pub fn flush_coalescer(&self) -> CoreResult<()> {
+        self.engine.flush_all()
+    }
+
+    /// Captures a snapshot of currently active, non-detached `TrackedWritable` handles across all
+    /// views, resolving each handle's `ino` to its live workspace-relative path.
+    #[must_use]
+    pub fn snapshot_in_flight_handles(&self) -> Vec<WireInFlightHandle> {
+        let mut handles: Vec<WireInFlightHandle> = self
+            .active_handles
+            .snapshot()
+            .into_iter()
+            .filter(|entry| !entry.detached.load(Ordering::Acquire))
+            .filter_map(|entry| {
+                let rel = self.inodes.get_live_rel(entry.ino)?;
+                let rel_path = handles::path_to_relpath(&rel).ok()?;
+                Some(WireInFlightHandle {
+                    pid: entry.owner_pid,
+                    actor_id: entry.open_identity.actor_id,
+                    session_id: entry.open_identity.session_id,
+                    rel_path,
+                    dirty: entry.dirty.load(Ordering::Acquire),
+                })
+            })
+            .collect();
+        handles.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.pid.cmp(&b.pid)));
+        handles
+    }
+
+    /// Returns active, non-detached `TrackedWritable` handles overlapping `target_paths`
+    /// (or all active handles when `target_paths` is empty).
+    #[must_use]
+    pub fn overlapping_in_flight_handles(
+        &self,
+        target_paths: &[RelPath],
+    ) -> Vec<WireInFlightHandle> {
+        self.snapshot_in_flight_handles()
+            .into_iter()
+            .filter(|h| rel_path_overlaps_targets(&h.rel_path, target_paths))
+            .collect()
+    }
+
+    /// Marks all active `TrackedWritable` handles overlapping `target_paths` (or all when empty)
+    /// as `detached` so subsequent writes/flushes fail with `ESTALE`, returning the count newly detached.
+    pub fn detach_overlapping_handles(&self, target_paths: &[RelPath]) -> usize {
+        let mut detached_count = 0usize;
+        for entry in self.active_handles.snapshot() {
+            if entry.detached.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(rel) = self.inodes.get_live_rel(entry.ino) else {
+                continue;
+            };
+            let Ok(rel_path) = handles::path_to_relpath(&rel) else {
+                continue;
+            };
+            if rel_path_overlaps_targets(&rel_path, target_paths)
+                && !entry.detached.swap(true, Ordering::AcqRel)
+            {
+                detached_count += 1;
+            }
+        }
+        detached_count
+    }
+
+    /// Checks for active `TrackedWritable` handles overlapping `target_paths` (or all when empty).
+    ///
+    /// When `force == false` and any overlapping handle is active, returns `Err(EpochError::Conflict)`
+    /// without detaching any handles. When `force == true`, atomically detaches all overlapping
+    /// handles and returns the count detached.
+    pub fn check_or_detach_handles_for_restore(
+        &self,
+        target_paths: &[RelPath],
+        force: bool,
+    ) -> CoreResult<usize> {
+        let overlapping = self.overlapping_in_flight_handles(target_paths);
+        if overlapping.is_empty() {
+            return Ok(0);
+        }
+        if !force {
+            let summary = overlapping
+                .iter()
+                .map(|h| format!("{} (pid {}, dirty={})", h.rel_path, h.pid, h.dirty))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(EpochError::Conflict(format!(
+                "active in-flight writable handle(s) block restore (pass force to detach): {summary}"
+            )));
+        }
+        Ok(self.detach_overlapping_handles(target_paths))
+    }
+
+    /// Removes unlinked or type-changed paths (and any subtrees under them) from `self.inodes`
+    /// so subsequent lookups allocate fresh logical inodes matching the restored backing tree.
+    pub fn remove_inodes_for_paths(&self, paths: &[RelPath]) {
+        for rel_path in paths {
+            if !rel_path.is_root() {
+                self.inodes
+                    .remove_path_or_subtree(Path::new(rel_path.as_str()));
+            }
         }
     }
 
@@ -331,4 +461,20 @@ impl ViewInterceptContext {
             )
             .map_err(|_| errno::EIO)
     }
+}
+
+fn rel_path_overlaps_targets(handle_rel: &RelPath, target_paths: &[RelPath]) -> bool {
+    if target_paths.is_empty() {
+        return true;
+    }
+    let h = handle_rel.as_str();
+    target_paths.iter().any(|target| {
+        if target.is_root() {
+            return true;
+        }
+        let t = target.as_str();
+        h == t
+            || (h.starts_with(t) && h.as_bytes().get(t.len()) == Some(&b'/'))
+            || (t.starts_with(h) && t.as_bytes().get(h.len()) == Some(&b'/'))
+    })
 }
