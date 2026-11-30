@@ -31,6 +31,15 @@ DAY5_FD_HOLDER_PID=""
 DAY5_MNT="$WORKDIR/day5_mnt"
 DAY5_MNT_A="$WORKDIR/day5_mnt_a"
 DAY5_MNT_B="$WORKDIR/day5_mnt_b"
+DAY6_MNT="$WORKDIR/day6_mnt"
+DAY6_VIEW_A="$WORKDIR/day6_view_a"
+DAY6_VIEW_B="$WORKDIR/day6_view_b"
+DAY6_MNT_REJECT="$WORKDIR/day6_mnt_reject"
+DAY6_REJECT_VIEW_A="$WORKDIR/day6_reject_view_a"
+DAY6_REJECT_VIEW_B="$WORKDIR/day6_reject_view_b"
+DAY6_BRANCH_A_MNT="$WORKDIR/day6_branch_a"
+DAY6_BRANCH_B_MNT="$WORKDIR/day6_branch_b"
+DAY6_REJECT_PID=""
 
 is_mounted() {
     local target="$1"
@@ -62,7 +71,7 @@ cleanup() {
             wait "$holder_pid" 2>/dev/null || true
         fi
     done
-    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$MOUNT_PID"; do
+    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$DAY6_REJECT_PID" "$MOUNT_PID"; do
         if [[ -n "$mpid" ]] && kill -0 "$mpid" 2>/dev/null; then
             kill -TERM "$mpid" 2>/dev/null || true
         fi
@@ -76,12 +85,20 @@ cleanup() {
         "$WORKDIR/custom_mnt" \
         "$DAY5_MNT_A" \
         "$DAY5_MNT_B" \
-        "$DAY5_MNT"; do
+        "$DAY5_MNT" \
+        "$DAY6_VIEW_A" \
+        "$DAY6_VIEW_B" \
+        "$DAY6_BRANCH_A_MNT" \
+        "$DAY6_BRANCH_B_MNT" \
+        "$DAY6_MNT" \
+        "$DAY6_REJECT_VIEW_A" \
+        "$DAY6_REJECT_VIEW_B" \
+        "$DAY6_MNT_REJECT"; do
         if [[ -e "$mp" ]] && is_mounted "$mp"; then
             fusermount3 -uz "$mp" 2>/dev/null || true
         fi
     done
-    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$MOUNT_PID"; do
+    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$DAY6_REJECT_PID" "$MOUNT_PID"; do
         if [[ -n "$mpid" ]]; then
             wait "$mpid" 2>/dev/null || true
         fi
@@ -728,6 +745,323 @@ wait "$MOUNT_PID"
 MOUNT_PID=""
 
 for mp in "$DAY5_MNT" "$DAY5_MNT_A" "$DAY5_MNT_B"; do
+    if is_mounted "$mp"; then
+        echo "error: $mp still present in /proc/mounts after unmount" >&2
+        exit 1
+    fi
+done
+
+echo "=== 10. Day 6 concurrency & conflicts CLI smoke ==="
+DAY6_LOWER="$WORKDIR/day6_lower"
+DAY6_READY="$WORKDIR/day6_ready"
+DAY6_READY_A="$WORKDIR/day6_ready_a"
+DAY6_READY_B="$WORKDIR/day6_ready_b"
+DAY6_READY_REJECT="$WORKDIR/day6_ready_reject"
+mkdir -p \
+    "$DAY6_LOWER" \
+    "$DAY6_MNT" \
+    "$DAY6_VIEW_A" \
+    "$DAY6_VIEW_B" \
+    "$DAY6_MNT_REJECT" \
+    "$DAY6_REJECT_VIEW_A" \
+    "$DAY6_REJECT_VIEW_B" \
+    "$DAY6_BRANCH_A_MNT" \
+    "$DAY6_BRANCH_B_MNT"
+
+printf "base-v0\n" > "$DAY6_LOWER/shared.txt"
+printf "doc-v1\n" > "$DAY6_LOWER/doc.txt"
+printf "initial\n" > "$DAY6_LOWER/old_name.txt"
+
+"$BIN" init --lower "$DAY6_LOWER" --name day6-smoke
+"$BIN" mount --lower "$DAY6_LOWER" --mountpoint "$DAY6_MNT" --ready-file "$DAY6_READY" \
+    --coalesce-ms 80 --conflict-mode sidecar &
+MOUNT_PID=$!
+wait_for_ready "$DAY6_READY" "$MOUNT_PID"
+
+"$BIN" view create --workspace day6-smoke --actor agent:antigravity --session agy-s1 --dir "$DAY6_VIEW_A" --json
+"$BIN" view create --workspace day6-smoke --actor agent:antigravity --session agy-s2 --dir "$DAY6_VIEW_B" --json
+
+# 10.1 Write-write conflict in Sidecar mode + conflicts list/inspect/resolve
+python3 - "$DAY6_VIEW_A/shared.txt" "$DAY6_VIEW_B/shared.txt" <<'PYEOF'
+import os, sys
+
+p1, p2 = sys.argv[1], sys.argv[2]
+fd1 = os.open(p1, os.O_RDWR)
+fd2 = os.open(p2, os.O_RDWR)
+
+os.ftruncate(fd1, 0)
+os.write(fd1, b"prev-v1\n")
+os.fsync(fd1)
+os.close(fd1)
+
+os.ftruncate(fd2, 0)
+os.write(fd2, b"curr-v2\n")
+os.fsync(fd2)
+os.close(fd2)
+PYEOF
+
+[[ "$(cat "$DAY6_MNT/shared.txt")" == "curr-v2" ]]
+
+CONFLICTS_OPEN_JSON="$("$BIN" conflicts list --mount "$DAY6_MNT" --json)"
+printf "%s\n" "$CONFLICTS_OPEN_JSON"
+read -r CONFLICT_ID CONFLICT_SEQ SIDECAR_REL < <(python3 - "$CONFLICTS_OPEN_JSON" "$DAY6_MNT" <<'PYEOF'
+import json, os, sys
+conflicts = json.loads(sys.argv[1])
+mnt = sys.argv[2]
+assert len(conflicts) == 1, f"expected 1 open conflict, got {conflicts}"
+c = conflicts[0]
+assert c["status"] == "Open", c
+assert c["rel_path"] == "shared.txt", c
+assert c["prev_session"] == "agy-s1", c
+assert c["curr_session"] == "agy-s2", c
+assert c["base_hash"] and c["prev_hash"] and c["curr_hash"], c
+sc = c["sidecar_path"]
+assert sc and ".epochfs-conflict.agy-s1." in sc, c
+with open(os.path.join(mnt, sc), "r", encoding="utf-8") as fh:
+    assert fh.read() == "prev-v1\n"
+print(c["conflict_id"], c["event_seq"], sc)
+PYEOF
+)
+
+"$BIN" conflicts list --mount "$DAY6_MNT"
+"$BIN" conflicts inspect --mount "$DAY6_MNT" "@seq:$CONFLICT_SEQ"
+CONFLICT_INSPECT_JSON="$("$BIN" conflicts inspect --mount "$DAY6_MNT" "$CONFLICT_ID" --json)"
+SHARED_HIST_TEXT="$("$BIN" history --mount "$DAY6_MNT" --path shared.txt)"
+printf "%s\n" "$SHARED_HIST_TEXT"
+python3 - "$CONFLICT_INSPECT_JSON" "$SHARED_HIST_TEXT" "$CONFLICT_ID" <<'PYEOF'
+import json, sys
+inspected = json.loads(sys.argv[1])
+hist_text = sys.argv[2]
+cid = sys.argv[3]
+assert inspected["conflict_id"] == cid, inspected
+assert "CONFLICT(base=" in hist_text, hist_text
+PYEOF
+
+RESOLVE_JSON="$("$BIN" conflicts resolve --mount "$DAY6_MNT" "$CONFLICT_ID" --keep prev --json)"
+printf "%s\n" "$RESOLVE_JSON"
+[[ "$(cat "$DAY6_MNT/shared.txt")" == "prev-v1" ]]
+[[ ! -e "$DAY6_MNT/$SIDECAR_REL" ]]
+
+CONFLICTS_AFTER_OPEN="$("$BIN" conflicts list --mount "$DAY6_MNT" --status open --json)"
+CONFLICTS_AFTER_RESOLVED="$("$BIN" conflicts list --mount "$DAY6_MNT" --status resolved --json)"
+RESOLVE_HIST_JSON="$("$BIN" history --mount "$DAY6_MNT" --op Restore --json)"
+python3 - "$RESOLVE_JSON" "$CONFLICTS_AFTER_OPEN" "$CONFLICTS_AFTER_RESOLVED" "$RESOLVE_HIST_JSON" "$CONFLICT_ID" "$SIDECAR_REL" <<'PYEOF'
+import json, sys
+rep = json.loads(sys.argv[1])
+after_open = json.loads(sys.argv[2])
+after_res = json.loads(sys.argv[3])
+restore_evs = json.loads(sys.argv[4])
+cid = sys.argv[5]
+sc = sys.argv[6]
+
+assert rep["conflict_id"] == cid, rep
+assert rep["strategy"] == "Prev", rep
+assert rep["removed_sidecar"] == sc, rep
+assert after_open == [], after_open
+assert len(after_res) == 1, after_res
+assert after_res[0]["status"] == "Resolved", after_res[0]
+assert after_res[0]["resolved_strategy"] == "Prev", after_res[0]
+assert after_res[0]["resolved_seq"] == rep["audit_seq"], after_res[0]
+assert any(
+    ev["seq"] == rep["audit_seq"]
+    and ev["op"] == "Restore"
+    and (ev.get("meta", {}).get("conflict_resolution") or {}).get("conflict_id") == cid
+    for ev in restore_evs
+), restore_evs
+PYEOF
+
+# 10.2 OrphanedWriteAfterUnlink, ReincarnatedAfterUnlink, and rename InodeMovedTo
+python3 - "$DAY6_VIEW_A" "$DAY6_VIEW_B" "$DAY6_MNT" <<'PYEOF'
+import os, sys, time
+
+va, vb, mnt = sys.argv[1], sys.argv[2], sys.argv[3]
+
+# Open writable FD -> unlink from other view -> write -> close -> stays deleted
+fd_doc = os.open(os.path.join(va, "doc.txt"), os.O_RDWR)
+os.unlink(os.path.join(vb, "doc.txt"))
+os.ftruncate(fd_doc, 0)
+os.write(fd_doc, b"orphan-write\n")
+os.close(fd_doc)
+time.sleep(0.15)
+assert not os.path.exists(os.path.join(mnt, "doc.txt")), "unlinked file must stay deleted"
+
+# Recreate with O_CREAT -> ReincarnatedAfterUnlink
+fd_new = os.open(os.path.join(vb, "doc.txt"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+os.write(fd_new, b"reincarnated\n")
+os.fsync(fd_new)
+os.close(fd_new)
+
+# Open writable FD -> rename from other view -> write -> seals to new path
+fd_mv = os.open(os.path.join(va, "old_name.txt"), os.O_RDWR)
+os.rename(os.path.join(vb, "old_name.txt"), os.path.join(vb, "new_name.txt"))
+os.ftruncate(fd_mv, 0)
+os.write(fd_mv, b"moved-write\n")
+os.fsync(fd_mv)
+os.close(fd_mv)
+PYEOF
+
+[[ "$(cat "$DAY6_MNT/doc.txt")" == "reincarnated" ]]
+[[ ! -e "$DAY6_MNT/old_name.txt" ]]
+[[ "$(cat "$DAY6_MNT/new_name.txt")" == "moved-write" ]]
+
+DOC_HIST_JSON="$("$BIN" history --mount "$DAY6_MNT" --path doc.txt --json)"
+DOC_HIST_TEXT="$("$BIN" history --mount "$DAY6_MNT" --path doc.txt)"
+MOVED_HIST_JSON="$("$BIN" history --mount "$DAY6_MNT" --path new_name.txt --op Write --json)"
+printf "%s\n" "$DOC_HIST_TEXT"
+python3 - "$DOC_HIST_JSON" "$DOC_HIST_TEXT" "$MOVED_HIST_JSON" <<'PYEOF'
+import json, sys
+doc_evs = json.loads(sys.argv[1])
+doc_text = sys.argv[2]
+moved_evs = json.loads(sys.argv[3])
+
+assert any(
+    e["op"] == "Write"
+    and not e["after_state"]["exists"]
+    and (e.get("meta", {}).get("concurrency") or {}).get("orphaned_write_after_unlink") is True
+    for e in doc_evs
+), doc_evs
+assert "orphan:" in doc_text, doc_text
+assert any(
+    e["op"] == "Create"
+    and (e.get("meta", {}).get("concurrency") or {}).get("reincarnated_after_unlink") is True
+    for e in doc_evs
+), doc_evs
+assert any(
+    (e.get("meta", {}).get("concurrency") or {}).get("moved_from_path") == "old_name.txt"
+    and (e.get("meta", {}).get("concurrency") or {}).get("moved_to_path") == "new_name.txt"
+    for e in moved_evs
+), moved_evs
+PYEOF
+
+# 10.3 Parallel fork + concurrent writes across mounted branches
+"$BIN" checkpoint create --mount "$DAY6_MNT" cp-day6 --note "day6 baseline" --json
+"$BIN" fork --mount "$DAY6_MNT" cp-day6 --name day6-branch-a --json
+"$BIN" fork --mount "$DAY6_MNT" cp-day6 --name day6-branch-b --json
+
+"$BIN" mount --workspace day6-smoke --branch day6-branch-a --mountpoint "$DAY6_BRANCH_A_MNT" \
+    --ready-file "$DAY6_READY_A" --coalesce-ms 80 &
+BRANCH_A_PID=$!
+wait_for_ready "$DAY6_READY_A" "$BRANCH_A_PID"
+
+"$BIN" mount --workspace day6-smoke --branch day6-branch-b --mountpoint "$DAY6_BRANCH_B_MNT" \
+    --ready-file "$DAY6_READY_B" --coalesce-ms 80 &
+BRANCH_B_PID=$!
+wait_for_ready "$DAY6_READY_B" "$BRANCH_B_PID"
+
+python3 - "$DAY6_MNT" "$DAY6_BRANCH_A_MNT" "$DAY6_BRANCH_B_MNT" <<'PYEOF'
+import concurrent.futures, os, sys
+
+mounts = {
+    "main": sys.argv[1],
+    "branch-a": sys.argv[2],
+    "branch-b": sys.argv[3],
+}
+
+def worker(name, root):
+    for i in range(10):
+        p = os.path.join(root, f"parallel_{i}.txt")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(f"{name}-{i}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    futs = [pool.submit(worker, name, root) for name, root in mounts.items()]
+    for f in futs:
+        f.result()
+PYEOF
+
+[[ "$(cat "$DAY6_MNT/parallel_7.txt")" == "main-7" ]]
+[[ "$(cat "$DAY6_BRANCH_A_MNT/parallel_7.txt")" == "branch-a-7" ]]
+[[ "$(cat "$DAY6_BRANCH_B_MNT/parallel_7.txt")" == "branch-b-7" ]]
+
+DAY6_BRANCH_DIFF="$("$BIN" diff --workspace day6-smoke day6-branch-a@head day6-branch-b@head)"
+python3 - "$DAY6_BRANCH_DIFF" <<'PYEOF'
+import sys
+diff_text = sys.argv[1]
+assert "-branch-a-0" in diff_text and "+branch-b-0" in diff_text, diff_text
+assert "-branch-a-9" in diff_text and "+branch-b-9" in diff_text, diff_text
+PYEOF
+
+"$BIN" unmount --mountpoint "$DAY6_BRANCH_A_MNT"
+wait "$BRANCH_A_PID"
+BRANCH_A_PID=""
+
+"$BIN" unmount --mountpoint "$DAY6_BRANCH_B_MNT"
+wait "$BRANCH_B_PID"
+BRANCH_B_PID=""
+
+"$BIN" unmount --mountpoint "$DAY6_MNT"
+wait "$MOUNT_PID"
+MOUNT_PID=""
+
+# 10.4 --conflict-mode reject returns EAGAIN when second writer tries to overwrite
+"$BIN" mount --workspace day6-smoke --mountpoint "$DAY6_MNT_REJECT" \
+    --ready-file "$DAY6_READY_REJECT" --coalesce-ms 80 --conflict-mode reject &
+DAY6_REJECT_PID=$!
+wait_for_ready "$DAY6_READY_REJECT" "$DAY6_REJECT_PID"
+
+"$BIN" view create --workspace day6-smoke --actor agent:antigravity --session agy-s1 \
+    --dir "$DAY6_REJECT_VIEW_A" --json
+"$BIN" view create --workspace day6-smoke --actor agent:antigravity --session agy-s2 \
+    --dir "$DAY6_REJECT_VIEW_B" --json
+
+python3 - "$DAY6_REJECT_VIEW_A/reject_target.txt" "$DAY6_REJECT_VIEW_B/reject_target.txt" <<'PYEOF'
+import errno, os, sys
+
+p1, p2 = sys.argv[1], sys.argv[2]
+fd_seed = os.open(p1, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+os.write(fd_seed, b"reject-base\n")
+os.fsync(fd_seed)
+os.close(fd_seed)
+
+fd1 = os.open(p1, os.O_RDWR)
+fd2 = os.open(p2, os.O_RDWR)
+try:
+    os.ftruncate(fd1, 0)
+    os.write(fd1, b"winner-v1\n")
+    os.fsync(fd1)
+finally:
+    os.close(fd1)
+
+rejected_eagain = False
+try:
+    os.ftruncate(fd2, 0)
+    os.write(fd2, b"loser-v2\n")
+    try:
+        os.fsync(fd2)
+    except OSError as err:
+        assert err.errno == errno.EAGAIN, f"expected EAGAIN on fsync, got {err}"
+        rejected_eagain = True
+finally:
+    try:
+        os.close(fd2)
+    except OSError as err:
+        assert err.errno == errno.EAGAIN, f"expected EAGAIN on close, got {err}"
+        rejected_eagain = True
+
+assert rejected_eagain, "expected EAGAIN in --conflict-mode reject"
+PYEOF
+
+[[ "$(cat "$DAY6_MNT_REJECT/reject_target.txt")" == "winner-v1" ]]
+if compgen -G "$DAY6_MNT_REJECT/reject_target.txt.epochfs-conflict.*" >/dev/null; then
+    echo "error: unexpected conflict sidecar created in --conflict-mode reject" >&2
+    exit 1
+fi
+
+"$BIN" unmount --mountpoint "$DAY6_MNT_REJECT"
+wait "$DAY6_REJECT_PID"
+DAY6_REJECT_PID=""
+
+for mp in \
+    "$DAY6_MNT" \
+    "$DAY6_VIEW_A" \
+    "$DAY6_VIEW_B" \
+    "$DAY6_BRANCH_A_MNT" \
+    "$DAY6_BRANCH_B_MNT" \
+    "$DAY6_MNT_REJECT" \
+    "$DAY6_REJECT_VIEW_A" \
+    "$DAY6_REJECT_VIEW_B"; do
     if is_mounted "$mp"; then
         echo "error: $mp still present in /proc/mounts after unmount" >&2
         exit 1
