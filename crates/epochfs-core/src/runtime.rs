@@ -21,7 +21,7 @@ use crate::model::{
     ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::AttributedIdentity;
-use crate::wal_meta::Journal;
+use crate::wal_meta::{Journal, MetaDb};
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
 pub const ROOT_INODE_ID: u64 = 1;
@@ -530,13 +530,37 @@ impl EngineState {
     where
         F: FnOnce(&mut Journal) -> Result<R>,
     {
+        self.with_journal_preflight_then_commit(
+            flush_coalescer,
+            |_| Ok(()),
+            |journal, ()| f(journal),
+        )
+    }
+
+    /// Runs a read-only `preflight` against [`MetaDb`] before invoking `commit` on [`Journal`],
+    /// optionally flushing buffered coalescer drafts first.
+    ///
+    /// Any error returned by `preflight` is propagated immediately **without** setting
+    /// `last_error` (preserving engine health for subsequent writes), whereas errors from `commit`
+    /// follow [`should_trip_circuit_breaker`].
+    pub fn with_journal_preflight_then_commit<P, C, T, R>(
+        &self,
+        flush_coalescer: bool,
+        preflight: P,
+        commit: C,
+    ) -> Result<R>
+    where
+        P: FnOnce(&MetaDb) -> Result<T>,
+        C: FnOnce(&mut Journal, T) -> Result<R>,
+    {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_healthy()?;
         if flush_coalescer {
             let remaining = guard.coalescer.drain_all();
             guard.commit_checked(remaining)?;
         }
-        match f(&mut guard.journal) {
+        let prepared = preflight(guard.journal.db())?;
+        match commit(&mut guard.journal, prepared) {
             Ok(res) => Ok(res),
             Err(err) => {
                 if should_trip_circuit_breaker(&err) {

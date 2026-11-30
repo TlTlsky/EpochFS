@@ -2917,3 +2917,658 @@ fn resolve_conflict_rejects_missing_cas_hash_when_version_existed_and_materializ
     assert_eq!(absent_report.kept_hash, None);
     assert!(!work_dir.join(rel.as_str()).exists());
 }
+
+#[test]
+fn resolve_conflict_live_preflight_failure_does_not_poison_engine() {
+    use epochfs_core::model::{
+        ConflictEventMeta, ConflictStatus as Cs, EpochError, FileKind, FileState, InodeId,
+        WorkspaceEvent,
+    };
+
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let branch = BranchId::new("main");
+
+    // 1. Conflict with missing CAS object (`prev_hash` not stored in CAS).
+    let missing_hash = ContentHash::of(b"never-stored-in-cas");
+    let curr_out = shared.cas().put_bytes(b"curr-live").unwrap();
+    let rel_missing_cas = RelPath::new("missing_cas.txt").unwrap();
+    fs::write(lower_dir.join(rel_missing_cas.as_str()), b"curr-live").unwrap();
+
+    let ev_missing_cas = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_010,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: branch.clone(),
+        rel_path: rel_missing_cas.clone(),
+        dst_path: None,
+        inode_id: InodeId(100),
+        before_state: FileState::default(),
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: Some(missing_hash),
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: Some("cfl-missing-cas-live".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(missing_hash),
+                curr_hash: Some(curr_out.hash),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(19),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("agy-s1")),
+                sidecar_path: None,
+            }),
+            ..EventMeta::default()
+        },
+    };
+    shared.engine().commit_events(vec![ev_missing_cas]).unwrap();
+
+    let err_cas = shared
+        .resolve_conflict_live(
+            "cfl-missing-cas-live",
+            ConflictKeepStrategy::Prev,
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_cas, EpochError::NotFound(_)),
+        "got {err_cas:?}"
+    );
+    assert!(!shared.engine().has_error());
+    assert_eq!(shared.engine().last_error(), None);
+
+    // 2. Conflict with missing sidecar when `prev_hash` is absent.
+    let rel_missing_sc = RelPath::new("missing_sc.txt").unwrap();
+    fs::write(lower_dir.join(rel_missing_sc.as_str()), b"curr-live").unwrap();
+    let ev_missing_sc = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_011,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: branch.clone(),
+        rel_path: rel_missing_sc,
+        dst_path: None,
+        inode_id: InodeId(101),
+        before_state: FileState::default(),
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: None,
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: Some("cfl-missing-sc-live".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: None,
+                curr_hash: Some(curr_out.hash),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(12),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("agy-s1")),
+                sidecar_path: Some(
+                    RelPath::new("missing_sc.txt.epochfs-conflict.agy-s1.1").unwrap(),
+                ),
+            }),
+            ..EventMeta::default()
+        },
+    };
+    shared.engine().commit_events(vec![ev_missing_sc]).unwrap();
+
+    let err_sc = shared
+        .resolve_conflict_live(
+            "cfl-missing-sc-live",
+            ConflictKeepStrategy::Prev,
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err_sc, EpochError::Storage(_)), "got {err_sc:?}");
+    assert!(!shared.engine().has_error());
+    assert_eq!(shared.engine().last_error(), None);
+
+    // 3. Conflict whose workspace path traverses an unsafe symlinked ancestor directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(outside.path().join("inner")).unwrap();
+        symlink(outside.path(), lower_dir.join("sym_anc")).unwrap();
+
+        let rel_sym = RelPath::new("sym_anc/inner/file.txt").unwrap();
+        let ev_sym = WorkspaceEvent {
+            seq: 0,
+            tx_id: 0,
+            timestamp_ns: 1_700_000_000_000_000_012,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s2"),
+            tool: ToolContext {
+                tool_name: "test".into(),
+                pid: 1,
+                ppid: 1,
+                exe_basename: "test".into(),
+            },
+            trust_level: TrustLevel::L3,
+            evidence: EvidenceSource::MountView,
+            op: OpKind::Write,
+            branch_id: branch.clone(),
+            rel_path: rel_sym,
+            dst_path: None,
+            inode_id: InodeId(102),
+            before_state: FileState::default(),
+            after_state: FileState {
+                exists: true,
+                kind: Some(FileKind::File),
+                size: curr_out.size,
+                mode: 0o644,
+                content_hash: Some(curr_out.hash),
+            },
+            meta: EventMeta {
+                coalesced_count: 1,
+                conflict_status: Cs::WriteWriteConflict {
+                    base: None,
+                    prev: Some(curr_out.hash),
+                    curr: Some(curr_out.hash),
+                },
+                conflict: Some(ConflictEventMeta {
+                    conflict_id: Some("cfl-sym-anc-live".into()),
+                    mode: ConflictMode::Sidecar,
+                    base_hash: None,
+                    prev_hash: Some(curr_out.hash),
+                    curr_hash: Some(curr_out.hash),
+                    base_mode: None,
+                    base_size: None,
+                    prev_mode: Some(0o644),
+                    prev_size: Some(curr_out.size),
+                    curr_mode: Some(0o644),
+                    curr_size: Some(curr_out.size),
+                    prev_actor: Some(ActorId::new("agent:antigravity")),
+                    prev_session: Some(SessionId::new("agy-s1")),
+                    sidecar_path: None,
+                }),
+                ..EventMeta::default()
+            },
+        };
+        shared.engine().commit_events(vec![ev_sym]).unwrap();
+
+        let err_sym = shared
+            .resolve_conflict_live("cfl-sym-anc-live", ConflictKeepStrategy::Curr, false, None)
+            .unwrap_err();
+        assert!(matches!(err_sym, EpochError::Storage(_)), "got {err_sym:?}");
+        assert!(!shared.engine().has_error());
+        assert_eq!(shared.engine().last_error(), None);
+    }
+
+    // 4. Subsequent tracked VFS writes succeed normally and persist to disk and meta.db.
+    create_and_seal(&mut v1, 101, "healthy_after_err.txt", b"still-healthy");
+    shared.flush_coalescer().unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("healthy_after_err.txt")).unwrap(),
+        b"still-healthy"
+    );
+    let tree_entry = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db()
+                .get_tree_entry(&branch, &RelPath::new("healthy_after_err.txt").unwrap())
+        })
+        .unwrap()
+        .expect("tree entry persisted after preflight failure");
+    assert_eq!(
+        tree_entry.content_hash,
+        Some(ContentHash::of(b"still-healthy"))
+    );
+
+    // 5. Minor #3: resolving a conflict that changes entry kind invalidates cached path inode.
+    let kind_rel = RelPath::new("kind_change.txt").unwrap();
+    let kind_ino = shared.inodes.get_or_alloc(PathBuf::from(kind_rel.as_str()));
+    assert_eq!(
+        shared
+            .inodes
+            .get_ino(std::path::Path::new(kind_rel.as_str())),
+        Some(kind_ino)
+    );
+    let ev_kind = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_013,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Symlink,
+        branch_id: branch.clone(),
+        rel_path: kind_rel.clone(),
+        dst_path: None,
+        inode_id: InodeId(kind_ino),
+        before_state: FileState::default(),
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::Symlink),
+            size: 6,
+            mode: 0o777,
+            content_hash: None,
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: Some(curr_out.hash),
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: Some("cfl-kind-change-live".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(curr_out.hash),
+                curr_hash: Some(curr_out.hash),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(curr_out.size),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("agy-s1")),
+                sidecar_path: None,
+            }),
+            ..EventMeta::default()
+        },
+    };
+    shared.engine().commit_events(vec![ev_kind]).unwrap();
+
+    let kind_report = shared
+        .resolve_conflict_live(
+            "cfl-kind-change-live",
+            ConflictKeepStrategy::Curr,
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(!kind_report.deleted_target);
+    assert_eq!(
+        shared
+            .inodes
+            .get_ino(std::path::Path::new(kind_rel.as_str())),
+        None
+    );
+}
+
+#[test]
+fn unlinked_existing_writable_handle_ftruncate_emits_orphaned_write_after_unlink() {
+    use epochfs_core::intercept::SetattrSpec;
+
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let branch = BranchId::new("main");
+
+    // 1. Direct ftruncate (`fh: Some(fh)`) on an unlinked existing committed file.
+    let ino1 = create_and_seal(&mut v1, 101, "orphan_trunc_fh.txt", b"hello-world");
+    shared.flush_coalescer().unwrap();
+
+    let (fh1, _) = v1
+        .open_existing(101, 1000, ino1, open_flags::O_RDWR)
+        .unwrap();
+    v2.remove_entry_op(
+        201,
+        1000,
+        ROOT_INODE_ID,
+        OsStr::new("orphan_trunc_fh.txt"),
+        false,
+    )
+    .unwrap();
+
+    let attr1 = v1
+        .setattr_op(
+            101,
+            1000,
+            ino1,
+            SetattrSpec {
+                size: Some(3),
+                fh: Some(fh1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(attr1.size, 3);
+    v1.flush_handle(101, 1000, fh1).unwrap();
+    v1.release_handle(101, 1000, fh1).unwrap();
+    shared.flush_coalescer().unwrap();
+
+    assert!(!lower_dir.join("orphan_trunc_fh.txt").exists());
+    let rel1 = RelPath::new("orphan_trunc_fh.txt").unwrap();
+    let entry1 = shared
+        .engine()
+        .with_journal_mut(false, |j| j.db().get_tree_entry(&branch, &rel1))
+        .unwrap();
+    assert!(entry1.is_none(), "path must not be resurrected");
+
+    let expected_hash1 = ContentHash::of(b"hel");
+    assert_eq!(shared.cas().get(&expected_hash1).unwrap(), b"hel");
+    let events1 = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().query_history_ext(&HistoryFilterExt {
+                branch: Some("main".into()),
+                path: Some(rel1.clone()),
+                limit: 20,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let orphan_ev1 = events1
+        .iter()
+        .find(|e| {
+            e.op == OpKind::Write
+                && e.meta
+                    .concurrency
+                    .as_ref()
+                    .is_some_and(|c| c.orphaned_write_after_unlink)
+        })
+        .expect("OrphanedWriteAfterUnlink must be emitted for unlinked ftruncate");
+    assert!(!orphan_ev1.after_state.exists);
+    assert_eq!(orphan_ev1.after_state.size, 3);
+    assert_eq!(orphan_ev1.after_state.content_hash, Some(expected_hash1));
+    assert!(
+        orphan_ev1
+            .meta
+            .concurrency
+            .as_ref()
+            .is_some_and(|c| c.path_tombstone)
+    );
+
+    // 2. Fallback path (`fh: None` -> `setattr_unlinked_fallback`) on another unlinked file.
+    let ino2 = create_and_seal(&mut v1, 101, "orphan_trunc_fb.txt", b"abcdef");
+    shared.flush_coalescer().unwrap();
+
+    let (fh2, _) = v1
+        .open_existing(101, 1000, ino2, open_flags::O_RDWR)
+        .unwrap();
+    v2.remove_entry_op(
+        201,
+        1000,
+        ROOT_INODE_ID,
+        OsStr::new("orphan_trunc_fb.txt"),
+        false,
+    )
+    .unwrap();
+    let attr2 = v1
+        .setattr_op(
+            101,
+            1000,
+            ino2,
+            SetattrSpec {
+                size: Some(4),
+                fh: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(attr2.size, 4);
+    v1.release_handle(101, 1000, fh2).unwrap();
+    shared.flush_coalescer().unwrap();
+
+    assert!(!lower_dir.join("orphan_trunc_fb.txt").exists());
+    let expected_hash2 = ContentHash::of(b"abcd");
+    assert_eq!(shared.cas().get(&expected_hash2).unwrap(), b"abcd");
+    let events2 = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().query_history_ext(&HistoryFilterExt {
+                branch: Some("main".into()),
+                path: Some(RelPath::new("orphan_trunc_fb.txt").unwrap()),
+                limit: 20,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let orphan_ev2 = events2
+        .iter()
+        .find(|e| {
+            e.op == OpKind::Write
+                && e.meta
+                    .concurrency
+                    .as_ref()
+                    .is_some_and(|c| c.orphaned_write_after_unlink)
+        })
+        .expect("OrphanedWriteAfterUnlink must be emitted for setattr_unlinked_fallback");
+    assert!(!orphan_ev2.after_state.exists);
+    assert_eq!(orphan_ev2.after_state.size, 4);
+    assert_eq!(orphan_ev2.after_state.content_hash, Some(expected_hash2));
+}
+
+#[test]
+fn concurrent_tracked_readonly_fchmod_alongside_rename_and_unlink() {
+    use epochfs_core::intercept::SetattrSpec;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let branch = BranchId::new("main");
+
+    // (a) Concurrent fchmod on TrackedReadOnly alongside rename_op.
+    let payload = b"readonly-fchmod-payload";
+    let expected_hash = ContentHash::of(payload);
+    let ino = create_and_seal(&mut v1, 101, "ro_target.txt", payload);
+    shared.flush_coalescer().unwrap();
+
+    let (ro_fh, _) = v2
+        .open_existing(201, 1000, ino, open_flags::O_RDONLY)
+        .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    let renamer = thread::spawn(move || {
+        b1.wait();
+        for step in 0..40usize {
+            let (src, dst) = if step % 2 == 0 {
+                ("ro_target.txt", "ro_moved.txt")
+            } else {
+                ("ro_moved.txt", "ro_target.txt")
+            };
+            v1.rename_op(
+                101,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new(src),
+                ROOT_INODE_ID,
+                OsStr::new(dst),
+                0,
+            )
+            .unwrap();
+            thread::sleep(Duration::from_micros(100));
+        }
+        v1
+    });
+
+    let fchmoder = thread::spawn(move || {
+        b2.wait();
+        for step in 0..40usize {
+            let mode = if step % 2 == 0 { 0o640 } else { 0o644 };
+            v2.setattr_op(
+                201,
+                1000,
+                ino,
+                SetattrSpec {
+                    mode: Some(mode),
+                    fh: Some(ro_fh),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("TrackedReadOnly fchmod failed at step {step}: {e}"));
+        }
+        v2
+    });
+
+    let mut v1 = renamer.join().unwrap();
+    let mut v2 = fchmoder.join().unwrap();
+    v2.release_handle(201, 1000, ro_fh).unwrap();
+    shared.flush_coalescer().unwrap();
+
+    let disk_mode = fs::symlink_metadata(lower_dir.join("ro_target.txt"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    let tree_entry = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db()
+                .get_tree_entry(&branch, &RelPath::new("ro_target.txt").unwrap())
+        })
+        .unwrap()
+        .expect("ro_target.txt present after even number of renames");
+    assert_eq!(tree_entry.mode, disk_mode);
+
+    let chmod_events = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().query_history_ext(&HistoryFilterExt {
+                branch: Some("main".into()),
+                op: Some(OpKind::Chmod),
+                limit: 200,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(chmod_events.len(), 40);
+    for ev in &chmod_events {
+        assert!(ev.before_state.exists, "Chmod before_state must exist");
+        assert!(ev.after_state.exists, "Chmod after_state must exist");
+        assert_eq!(ev.before_state.content_hash, Some(expected_hash));
+        assert_eq!(ev.after_state.content_hash, Some(expected_hash));
+        assert!(
+            matches!(ev.rel_path.as_str(), "ro_target.txt" | "ro_moved.txt"),
+            "unexpected Chmod rel_path: {}",
+            ev.rel_path
+        );
+    }
+
+    // (b) Racing fchmod on TrackedReadOnly alongside remove_entry_op must not hit ENOENT
+    //     or emit a stale Chmod event after Unlink.
+    for round in 0..15usize {
+        let name = format!("ro_rm_{round}.txt");
+        let rm_ino = create_and_seal(&mut v1, 101, &name, b"ro-unlink");
+        shared.flush_coalescer().unwrap();
+        let (fh_ro, _) = v2
+            .open_existing(201, 1000, rm_ino, open_flags::O_RDONLY)
+            .unwrap();
+
+        let r_barrier = Arc::new(Barrier::new(2));
+        let rb1 = Arc::clone(&r_barrier);
+        let rb2 = Arc::clone(&r_barrier);
+        let name_c = name.clone();
+
+        let t_unlink = thread::spawn(move || {
+            rb1.wait();
+            v1.remove_entry_op(101, 1000, ROOT_INODE_ID, OsStr::new(&name_c), false)
+                .unwrap();
+            v1
+        });
+        let t_fchmod = thread::spawn(move || {
+            rb2.wait();
+            v2.setattr_op(
+                201,
+                1000,
+                rm_ino,
+                SetattrSpec {
+                    mode: Some(0o600),
+                    fh: Some(fh_ro),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("fchmod during unlink failed at round {round}: {e}"));
+            v2
+        });
+
+        v1 = t_unlink.join().unwrap();
+        v2 = t_fchmod.join().unwrap();
+        v2.release_handle(201, 1000, fh_ro).unwrap();
+        shared.flush_coalescer().unwrap();
+
+        let hist = shared
+            .engine()
+            .with_journal_mut(false, |j| {
+                j.db().query_history_ext(&HistoryFilterExt {
+                    branch: Some("main".into()),
+                    path: Some(RelPath::new(&name).unwrap()),
+                    limit: 20,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let unlink_seq = hist
+            .iter()
+            .find(|e| e.op == OpKind::Unlink)
+            .expect("Unlink event recorded")
+            .seq;
+        for ev in hist.iter().filter(|e| e.op == OpKind::Chmod) {
+            assert!(
+                ev.seq < unlink_seq,
+                "round {round}: stale Chmod seq {} after Unlink seq {unlink_seq}",
+                ev.seq
+            );
+            assert!(ev.before_state.exists && ev.after_state.exists);
+        }
+    }
+}

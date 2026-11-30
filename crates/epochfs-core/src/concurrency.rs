@@ -14,11 +14,11 @@ use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, ConflictKeepStrategy, ConflictMode, ConflictResolutionMeta,
     ConflictResolveReport, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
-    InodeId, OpKind, RelPath, RestoreEventMeta, Result, SessionId, ToolContext, TreeDeltaEntry,
-    TreeItemSnapshot, TrustLevel, WorkspaceEvent,
+    InodeId, OpKind, RelPath, RestoreEventMeta, Result, Seq, SessionId, ToolContext,
+    TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::staging::PROMOTE_PREFIX;
-use crate::wal_meta::{Journal, RestoreIntent};
+use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
 
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
 const CONFLICT_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.conflict.";
@@ -537,20 +537,41 @@ fn atomic_write_promote_file(
     Ok(())
 }
 
-/// Resolves an open conflict on `branch_id` (by `conflict_id`, `@seq:<n>`, or `event_seq`),
-/// validates the selected CAS payload, materializes or unlinks `work_dir/<rel_path>`, safely
-/// unlinks any regular non-symlink sidecar, and commits an append-only `OpKind::Restore` audit event.
-pub fn resolve_conflict_with_journal(
-    journal: &mut Journal,
+/// Validated, pre-staged payload and metadata deltas for resolving an open conflict without
+/// mutating the WAL, `meta.db`, or workspace disk until [`commit_prepared_conflict_resolve`].
+#[derive(Debug)]
+pub struct PreparedConflictResolve {
+    conflict_id: String,
+    branch_id: BranchId,
+    event_seq: Seq,
+    rel_path: RelPath,
+    sidecar_path: Option<RelPath>,
+    strategy: ConflictKeepStrategy,
+    actor_id: ActorId,
+    session_id: SessionId,
+    target_hash: Option<ContentHash>,
+    target_bytes: Option<Vec<u8>>,
+    target_mode: u32,
+    before_snap: Option<TreeItemSnapshot>,
+    after_snap: Option<TreeItemSnapshot>,
+    deltas: Vec<TreeDeltaEntry>,
+    restored_files: u64,
+    deleted_files: u64,
+    intent: RestoreIntent,
+}
+
+/// Validates and prepares an open conflict resolution against read-only [`MetaDb`], [`CasStore`],
+/// and workspace paths with zero WAL, `meta.db`, or workspace disk mutations.
+pub fn prepare_conflict_resolve(
+    db: &MetaDb,
     work_dir: &Path,
     branch_id: &BranchId,
     cas: &CasStore,
     conflict_selector: &str,
     strategy: ConflictKeepStrategy,
     actor: Option<(ActorId, SessionId)>,
-) -> Result<ConflictResolveReport> {
-    let conflict = journal
-        .db()
+) -> Result<PreparedConflictResolve> {
+    let conflict = db
         .get_conflict_by_id_or_seq(branch_id, conflict_selector)?
         .ok_or_else(|| {
             EpochError::NotFound(format!(
@@ -617,7 +638,17 @@ pub fn resolve_conflict_with_journal(
         if sc_meta.file_type().is_symlink() || !sc_meta.is_file() {
             return Err(unavailable_err());
         }
-        let bytes = fs::read(&sc_abs).map_err(|_| unavailable_err())?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        fsutil::open_nofollow(&mut opts);
+        let mut file = opts.open(&sc_abs).map_err(|_| unavailable_err())?;
+        let opened_meta = file.metadata().map_err(|_| unavailable_err())?;
+        if !opened_meta.is_file() {
+            return Err(unavailable_err());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| unavailable_err())?;
         let outcome = cas.put_bytes(&bytes)?;
         if !outcome.stored {
             return Err(unavailable_err());
@@ -627,7 +658,7 @@ pub fn resolve_conflict_with_journal(
         return Err(unavailable_err());
     };
 
-    let current_entry = journal.db().get_tree_entry(branch_id, &conflict.rel_path)?;
+    let current_entry = db.get_tree_entry(branch_id, &conflict.rel_path)?;
     let before_snap = current_entry.as_ref().map(|e| TreeItemSnapshot {
         kind: e.kind,
         mode: e.mode,
@@ -677,26 +708,60 @@ pub fn resolve_conflict_with_journal(
         target_bytes.is_some(),
     )?;
 
+    Ok(PreparedConflictResolve {
+        conflict_id: conflict.conflict_id,
+        branch_id: branch_id.clone(),
+        event_seq: conflict.event_seq,
+        rel_path: conflict.rel_path,
+        sidecar_path: conflict.sidecar_path,
+        strategy,
+        actor_id,
+        session_id,
+        target_hash,
+        target_bytes,
+        target_mode,
+        before_snap,
+        after_snap,
+        deltas,
+        restored_files,
+        deleted_files,
+        intent,
+    })
+}
+
+/// Executes disk materialization/cleanup and commits the append-only `OpKind::Restore` audit
+/// event for a [`PreparedConflictResolve`], returning `(report, kind_changed)`.
+pub fn commit_prepared_conflict_resolve(
+    journal: &mut Journal,
+    work_dir: &Path,
+    prepared: PreparedConflictResolve,
+) -> Result<(ConflictResolveReport, bool)> {
+    let kind_changed = prepared
+        .before_snap
+        .as_ref()
+        .zip(prepared.after_snap.as_ref())
+        .is_some_and(|(b, a)| b.kind != a.kind);
+    let deleted_target = prepared.target_bytes.is_none();
     let mut removed_sidecar = None;
 
-    let receipt = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
+    let receipt = journal.commit_restore_with_prepare(&prepared.intent, |_db, audit_seq| {
         let mut dir_guard = DirModeRestoreGuard::default();
-        let target_abs = work_dir.join(conflict.rel_path.as_str());
-        if let Some(ref bytes) = target_bytes {
-            ensure_safe_parent_dirs(work_dir, &conflict.rel_path, &mut dir_guard.0)?;
+        let target_abs = work_dir.join(prepared.rel_path.as_str());
+        if let Some(ref bytes) = prepared.target_bytes {
+            ensure_safe_parent_dirs(work_dir, &prepared.rel_path, &mut dir_guard.0)?;
             atomic_write_promote_file(
                 &target_abs,
                 bytes,
-                target_mode,
+                prepared.target_mode,
                 RESOLVE_PROMOTE_SUBPREFIX,
                 work_dir,
             )?;
         } else {
-            ensure_existing_parent_writable(work_dir, &conflict.rel_path, &mut dir_guard.0)?;
+            ensure_existing_parent_writable(work_dir, &prepared.rel_path, &mut dir_guard.0)?;
             remove_non_dir_if_exists(&target_abs)?;
         }
 
-        if let Some(ref sidecar_rel) = conflict.sidecar_path {
+        if let Some(ref sidecar_rel) = prepared.sidecar_path {
             let sidecar_abs = work_dir.join(sidecar_rel.as_str());
             if let Ok(meta) = fs::symlink_metadata(&sidecar_abs)
                 && !meta.file_type().is_symlink()
@@ -710,17 +775,19 @@ pub fn resolve_conflict_with_journal(
         }
         dir_guard.restore_all()?;
 
-        let before_state = current_entry
+        let before_state = prepared
+            .before_snap
             .as_ref()
-            .map(|e| FileState {
+            .map(|s| FileState {
                 exists: true,
-                kind: Some(e.kind),
-                size: e.size,
-                mode: e.mode,
-                content_hash: e.content_hash,
+                kind: Some(s.kind),
+                size: s.size,
+                mode: s.mode,
+                content_hash: s.content_hash,
             })
             .unwrap_or_default();
-        let after_state = after_snap
+        let after_state = prepared
+            .after_snap
             .as_ref()
             .map(|s| FileState {
                 exists: true,
@@ -735,8 +802,8 @@ pub fn resolve_conflict_with_journal(
             seq: audit_seq,
             tx_id: 0,
             timestamp_ns: current_timestamp_ns(),
-            actor_id,
-            session_id,
+            actor_id: prepared.actor_id,
+            session_id: prepared.session_id,
             tool: ToolContext {
                 tool_name: "epochfs-resolve-conflict".to_string(),
                 pid: std::process::id(),
@@ -746,8 +813,8 @@ pub fn resolve_conflict_with_journal(
             trust_level: TrustLevel::L3,
             evidence: EvidenceSource::MountView,
             op: OpKind::Restore,
-            branch_id: branch_id.clone(),
-            rel_path: conflict.rel_path.clone(),
+            branch_id: prepared.branch_id.clone(),
+            rel_path: prepared.rel_path.clone(),
             dst_path: None,
             inode_id: InodeId(0),
             before_state,
@@ -756,22 +823,22 @@ pub fn resolve_conflict_with_journal(
                 coalesced_count: 1,
                 audit_reason: Some(format!(
                     "resolve conflict {} keeping {} ({})",
-                    conflict.conflict_id, strategy, conflict.rel_path
+                    prepared.conflict_id, prepared.strategy, prepared.rel_path
                 )),
                 restore: Some(RestoreEventMeta {
-                    target_rev: format!("conflict:{}", conflict.conflict_id),
-                    target_seq: conflict.event_seq,
-                    paths: vec![conflict.rel_path.clone()],
-                    restored_files,
-                    deleted_files,
-                    deltas,
+                    target_rev: format!("conflict:{}", prepared.conflict_id),
+                    target_seq: prepared.event_seq,
+                    paths: vec![prepared.rel_path.clone()],
+                    restored_files: prepared.restored_files,
+                    deleted_files: prepared.deleted_files,
+                    deltas: prepared.deltas,
                 }),
                 conflict_resolution: Some(ConflictResolutionMeta {
-                    conflict_id: conflict.conflict_id.clone(),
-                    event_seq: conflict.event_seq,
-                    rel_path: conflict.rel_path.clone(),
-                    strategy,
-                    kept_hash: target_hash,
+                    conflict_id: prepared.conflict_id.clone(),
+                    event_seq: prepared.event_seq,
+                    rel_path: prepared.rel_path.clone(),
+                    strategy: prepared.strategy,
+                    kept_hash: prepared.target_hash,
                     removed_sidecar: removed_sidecar.clone(),
                 }),
                 ..EventMeta::default()
@@ -779,18 +846,46 @@ pub fn resolve_conflict_with_journal(
         })
     })?;
 
-    Ok(ConflictResolveReport {
-        conflict_id: conflict.conflict_id,
-        branch_id: branch_id.clone(),
-        event_seq: conflict.event_seq,
-        rel_path: conflict.rel_path,
+    Ok((
+        ConflictResolveReport {
+            conflict_id: prepared.conflict_id,
+            branch_id: prepared.branch_id,
+            event_seq: prepared.event_seq,
+            rel_path: prepared.rel_path,
+            strategy: prepared.strategy,
+            audit_seq: receipt.seqs[0],
+            kept_hash: prepared.target_hash,
+            removed_sidecar,
+            deleted_target,
+            detached_handles: 0,
+        },
+        kind_changed,
+    ))
+}
+
+/// Resolves an open conflict on `branch_id` (by `conflict_id`, `@seq:<n>`, or `event_seq`),
+/// validates the selected CAS payload, materializes or unlinks `work_dir/<rel_path>`, safely
+/// unlinks any regular non-symlink sidecar, and commits an append-only `OpKind::Restore` audit event.
+pub fn resolve_conflict_with_journal(
+    journal: &mut Journal,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    conflict_selector: &str,
+    strategy: ConflictKeepStrategy,
+    actor: Option<(ActorId, SessionId)>,
+) -> Result<ConflictResolveReport> {
+    let prepared = prepare_conflict_resolve(
+        journal.db(),
+        work_dir,
+        branch_id,
+        cas,
+        conflict_selector,
         strategy,
-        audit_seq: receipt.seqs[0],
-        kept_hash: target_hash,
-        removed_sidecar,
-        deleted_target: target_bytes.is_none(),
-        detached_handles: 0,
-    })
+        actor,
+    )?;
+    let (report, _) = commit_prepared_conflict_resolve(journal, work_dir, prepared)?;
+    Ok(report)
 }
 
 fn preflight_resolve_paths(
