@@ -14,7 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::attribution::{resolve_with_probe, resolve_with_probe_and_handle};
 use crate::cas::CasStore;
 use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
-use crate::concurrency::{ConcurrencyManager, resolve_conflict_with_journal};
+use crate::concurrency::{
+    ConcurrencyManager, commit_prepared_conflict_resolve, prepare_conflict_resolve,
+};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
     EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport, Result as CoreResult,
@@ -434,29 +436,34 @@ impl SharedInterceptRuntime {
         actor: Option<(ActorId, SessionId)>,
     ) -> CoreResult<ConflictResolveReport> {
         let _barrier = self.write_restore_barrier();
-        let mut report = self.engine.with_journal_mut(true, |journal| {
-            if !force
-                && let Some(ref rec) = journal
-                    .db()
-                    .get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?
-                && rec.status == "Open"
-            {
-                let overlapping =
-                    self.overlapping_in_flight_handles(std::slice::from_ref(&rec.rel_path));
-                if !overlapping.is_empty() {
-                    return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+        let (mut report, kind_changed) = self.engine.with_journal_preflight_then_commit(
+            true,
+            |db| {
+                if !force
+                    && let Some(ref rec) =
+                        db.get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?
+                    && rec.status == "Open"
+                {
+                    let overlapping =
+                        self.overlapping_in_flight_handles(std::slice::from_ref(&rec.rel_path));
+                    if !overlapping.is_empty() {
+                        return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+                    }
                 }
-            }
-            resolve_conflict_with_journal(
-                journal,
-                &self.lower_dir,
-                &self.branch_id,
-                &self.cas,
-                conflict_selector,
-                strategy,
-                actor,
-            )
-        })?;
+                prepare_conflict_resolve(
+                    db,
+                    &self.lower_dir,
+                    &self.branch_id,
+                    &self.cas,
+                    conflict_selector,
+                    strategy,
+                    actor,
+                )
+            },
+            |journal, prepared| {
+                commit_prepared_conflict_resolve(journal, &self.lower_dir, prepared)
+            },
+        )?;
         if force {
             report.detached_handles =
                 self.detach_overlapping_handles(std::slice::from_ref(&report.rel_path));
@@ -464,7 +471,7 @@ impl SharedInterceptRuntime {
         self.concurrency
             .clear_tombstones_for_paths(&self.branch_id, std::slice::from_ref(&report.rel_path));
         let mut invalidated = Vec::new();
-        if report.deleted_target {
+        if report.deleted_target || kind_changed {
             invalidated.push(report.rel_path.clone());
         }
         if let Some(ref sidecar) = report.removed_sidecar {

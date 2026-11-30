@@ -116,6 +116,58 @@ fn collect_create_lock_keys(parent: u64, rel_path: &RelPath) -> Vec<LockKey> {
     path_and_inode_lock_keys(rel_path, parent)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn promote_non_tracked_staged(
+    staging: &crate::staging::StagingManager,
+    fh: u64,
+    abs: &Path,
+    fsync_requested: bool,
+    lower_file: &mut Option<File>,
+    staged: &mut Option<crate::staging::StagedFile>,
+    append_mode: bool,
+    pending_mode: u32,
+    pending_atime: &mut PendingFileTime,
+    pending_mtime: &mut PendingFileTime,
+    dirty: &mut bool,
+    dirty_flag: &AtomicBool,
+    is_new_file: &mut bool,
+    create_count_pending: &mut bool,
+    had_trunc: &mut bool,
+    write_ops: &mut u32,
+) -> std::result::Result<(), VfsErrno> {
+    let st = ensure_writable_staged(
+        staging,
+        fh,
+        lower_file.as_ref(),
+        staged,
+        append_mode,
+        pending_mode,
+        *pending_atime,
+        *pending_mtime,
+        false,
+    )
+    .map_err(|e| io_errno(&e))?;
+    st.set_mode(pending_mode);
+    promote_staged_and_refresh_lower(
+        st,
+        staging,
+        abs,
+        fsync_requested,
+        pending_atime,
+        pending_mtime,
+        lower_file,
+    )?;
+    clear_writable_dirty_flags(
+        dirty,
+        dirty_flag,
+        is_new_file,
+        create_count_pending,
+        had_trunc,
+        write_ops,
+    );
+    Ok(())
+}
+
 impl ViewSessionCore {
     fn acquire_tracked_create_lock<'a>(
         &self,
@@ -1124,78 +1176,38 @@ impl ViewSessionCore {
                                         SealAction::None
                                     }
                                 }
-                                PathRoute::Bypassed {
-                                    matched_rule,
-                                    group_prefix,
-                                } => {
-                                    let st = ensure_writable_staged(
+                                PathRoute::Bypassed { .. } | PathRoute::GitProtected => {
+                                    promote_non_tracked_staged(
                                         &shared.staging,
                                         fh,
-                                        lower_file.as_ref(),
+                                        &abs,
+                                        fsync_requested,
+                                        lower_file,
                                         staged,
                                         *append_mode,
                                         *pending_mode,
-                                        *pending_atime,
-                                        *pending_mtime,
-                                        false,
-                                    )
-                                    .map_err(|e| io_errno(&e))?;
-                                    st.set_mode(*pending_mode);
-                                    promote_staged_and_refresh_lower(
-                                        st,
-                                        &shared.staging,
-                                        &abs,
-                                        fsync_requested,
                                         pending_atime,
                                         pending_mtime,
-                                        lower_file,
-                                    )?;
-                                    clear_writable_dirty_flags(
                                         dirty,
                                         dirty_flag,
                                         is_new_file,
                                         create_count_pending,
                                         had_trunc,
                                         write_ops,
-                                    );
-                                    SealAction::BypassSeal {
+                                    )?;
+                                    if let PathRoute::Bypassed {
                                         matched_rule,
                                         group_prefix,
-                                        open_identity: open_identity.clone(),
+                                    } = route
+                                    {
+                                        SealAction::BypassSeal {
+                                            matched_rule,
+                                            group_prefix,
+                                            open_identity: open_identity.clone(),
+                                        }
+                                    } else {
+                                        SealAction::None
                                     }
-                                }
-                                PathRoute::GitProtected => {
-                                    let st = ensure_writable_staged(
-                                        &shared.staging,
-                                        fh,
-                                        lower_file.as_ref(),
-                                        staged,
-                                        *append_mode,
-                                        *pending_mode,
-                                        *pending_atime,
-                                        *pending_mtime,
-                                        false,
-                                    )
-                                    .map_err(|e| io_errno(&e))?;
-                                    st.set_mode(*pending_mode);
-                                    promote_staged_and_refresh_lower(
-                                        st,
-                                        &shared.staging,
-                                        &abs,
-                                        fsync_requested,
-                                        pending_atime,
-                                        pending_mtime,
-                                        lower_file,
-                                    )?;
-                                    clear_writable_dirty_flags(
-                                        dirty,
-                                        dirty_flag,
-                                        is_new_file,
-                                        create_count_pending,
-                                        had_trunc,
-                                        write_ops,
-                                    );
-                                    SealAction::None
                                 }
                             }
                         }
@@ -2876,13 +2888,14 @@ impl ViewSessionCore {
         }
         let cur_attr = self.stat_ino_or_fh(ino, Some(id))?;
         check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid)?;
-        let rel_route_abs = self.inodes.get_live_rel(ino).and_then(|rel| {
-            self.route_for(&rel)
-                .ok()
-                .map(|(rel_path, route)| (rel_path, route, self.lower_dir.join(&rel)))
-        });
         let mut bypass_record: Option<(String, RelPath, Option<AttributedIdentity>)> = None;
-        let mut tracked_chmod: Option<(RelPath, FileState, FileState, BranchId)> = None;
+        let mut tracked_chmod: Option<(
+            MultiLockGuard<'_>,
+            RelPath,
+            FileState,
+            FileState,
+            BranchId,
+        )> = None;
         {
             let ctx = self.intercept.as_ref().expect("intercept checked");
             let shared = &ctx.shared;
@@ -2918,39 +2931,71 @@ impl ViewSessionCore {
                         return Err(errno::EBADF);
                     }
                     if let Some(m) = mode {
-                        let tracked_before =
-                            if let Some((rel_path, PathRoute::Tracked, abs)) = &rel_route_abs {
-                                shared.flush_path_or_prefix_errno(rel_path)?;
-                                let before = capture_runtime_tracked_state(abs, rel_path, shared)
-                                    .map_err(|e| io_errno(&e))?;
-                                Some((rel_path.clone(), abs.clone(), before))
-                            } else {
-                                None
+                        let mut completed = false;
+                        for _attempt in 0..MAX_CREATE_RETRIES {
+                            let Some(rel) = self.inodes.get_live_rel(ino) else {
+                                apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                completed = true;
+                                break;
                             };
-                        apply_handle_setattr(file, Some(m), None, atime, mtime)?;
-                        if let Some((rel_path, abs, before_state)) = tracked_before {
-                            if before_state.exists {
-                                let after_state =
-                                    capture_runtime_tracked_state(&abs, &rel_path, shared)
-                                        .map_err(|e| io_errno(&e))?;
-                                tracked_chmod = Some((
-                                    rel_path,
-                                    before_state,
-                                    after_state,
-                                    shared.branch_id.clone(),
-                                ));
+                            let rel_path = path_to_relpath(&rel)?;
+                            let _conc_lock = shared
+                                .concurrency
+                                .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                            let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                                drop(_conc_lock);
+                                apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                completed = true;
+                                break;
+                            };
+                            if live_rel != rel {
+                                drop(_conc_lock);
+                                std::thread::yield_now();
+                                continue;
                             }
-                        } else if let Some((
-                            _,
-                            PathRoute::Bypassed {
-                                matched_rule,
-                                group_prefix,
-                            },
-                            _,
-                        )) = &rel_route_abs
-                        {
-                            bypass_record =
-                                Some((matched_rule.clone(), group_prefix.clone(), None));
+                            match shared.route(&rel_path) {
+                                PathRoute::Tracked => {
+                                    let abs = self.lower_dir.join(&rel);
+                                    shared.flush_path_or_prefix_errno(&rel_path)?;
+                                    let before_state =
+                                        capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                            .map_err(|e| io_errno(&e))?;
+                                    apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    if before_state.exists {
+                                        let after_state =
+                                            capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                                .map_err(|e| io_errno(&e))?;
+                                        tracked_chmod = Some((
+                                            _conc_lock,
+                                            rel_path,
+                                            before_state,
+                                            after_state,
+                                            shared.branch_id.clone(),
+                                        ));
+                                    }
+                                    completed = true;
+                                    break;
+                                }
+                                PathRoute::Bypassed {
+                                    matched_rule,
+                                    group_prefix,
+                                } => {
+                                    drop(_conc_lock);
+                                    apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    bypass_record = Some((matched_rule, group_prefix, None));
+                                    completed = true;
+                                    break;
+                                }
+                                PathRoute::GitProtected => {
+                                    drop(_conc_lock);
+                                    apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    completed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !completed {
+                            return Err(EAGAIN_ERRNO);
                         }
                     } else {
                         apply_fd_utimens(file, atime, mtime)?;
@@ -2960,9 +3005,14 @@ impl ViewSessionCore {
                     lower_file,
                     staged,
                     append_mode,
+                    is_new_file,
+                    create_count_pending,
                     dirty,
                     dirty_flag,
                     detached,
+                    unlinked_flag,
+                    unlinked,
+                    wrote_after_unlink,
                     conflict_rejected,
                     write_ops,
                     pending_mode,
@@ -2975,6 +3025,16 @@ impl ViewSessionCore {
                         return Err(errno::ESTALE);
                     }
                     if mode.is_some() || size.is_some() {
+                        let now_unlinked = *unlinked
+                            || unlinked_flag.load(Ordering::Acquire)
+                            || !self.inodes.is_live(ino);
+                        if now_unlinked {
+                            *unlinked = true;
+                            unlinked_flag.store(true, Ordering::Release);
+                            if size.is_some() && !*is_new_file && !*create_count_pending {
+                                *wrote_after_unlink = true;
+                            }
+                        }
                         let st = ensure_writable_staged(
                             &shared.staging,
                             id,
@@ -3022,7 +3082,7 @@ impl ViewSessionCore {
                 }
             }
         }
-        if let Some((rel_path, before_state, after_state, branch_id)) = tracked_chmod {
+        if let Some((_conc_lock, rel_path, before_state, after_state, branch_id)) = tracked_chmod {
             self.commit_metadata_event(
                 caller_pid,
                 caller_uid,
