@@ -17,9 +17,10 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::fsutil;
 use crate::model::{
-    ActorId, BranchId, BranchRecord, CheckpointRecord, ContentHash, EpochError, FileKind,
-    FileState, InFlightHandleInfo, InodeId, OpKind, RelPath, Result, Seq, SessionId, ToolContext,
-    TreeItemSnapshot, TxId, WorkspaceEvent,
+    ActorId, BranchId, BranchRecord, CheckpointRecord, ConflictKeepStrategy, ConflictRecord,
+    ConflictStatus, ConflictStatusFilter, ContentHash, EpochError, FileKind, FileState,
+    InFlightHandleInfo, InodeId, OpKind, ReadSetEntry, RelPath, Result, Seq, SessionId,
+    ToolContext, TreeItemSnapshot, TxId, WorkspaceEvent,
 };
 use crate::version::{HistoryFilter, HistoryFilterExt, TreeEntry};
 use crate::wal_meta::frame::{ScanReport, decode_event};
@@ -39,7 +40,9 @@ CREATE TABLE IF NOT EXISTS tree_entries (branch_id TEXT NOT NULL, rel_path TEXT 
 CREATE TABLE IF NOT EXISTS checkpoints (cp_id INTEGER PRIMARY KEY, name TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, tree_root TEXT NOT NULL, in_flight_handles TEXT NOT NULL DEFAULT '[]', note TEXT, created_ns INTEGER NOT NULL, UNIQUE(branch_id, name));
 CREATE TABLE IF NOT EXISTS branches (branch_id TEXT PRIMARY KEY, parent_branch TEXT, parent_seq INTEGER, fork_event_seq INTEGER NOT NULL, head_tree_root TEXT NOT NULL, created_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS readsets (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, content_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_read_ns INTEGER NOT NULL, PRIMARY KEY(session_id, branch_id, rel_path, content_hash));
-CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT);";
+CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT);
+CREATE TABLE IF NOT EXISTS conflicts (conflict_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, rel_path TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Open','Resolved')), base_hash TEXT, prev_hash TEXT, curr_hash TEXT, base_mode INTEGER, base_size INTEGER, prev_mode INTEGER, prev_size INTEGER, curr_mode INTEGER, curr_size INTEGER, prev_actor TEXT, prev_session TEXT, curr_actor TEXT NOT NULL, curr_session TEXT NOT NULL, sidecar_path TEXT, created_ns INTEGER NOT NULL, resolved_seq INTEGER, resolved_strategy TEXT, resolved_ns INTEGER);
+CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);";
 
 const INSERT_EVENT_SQL: &str = "INSERT INTO events (seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)";
 const SELECT_EVENTS_SQL: &str = "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
@@ -564,6 +567,200 @@ impl MetaDb {
         rows.map(|r| r.map_err(storage_err)?).collect()
     }
 
+    /// Lists recorded conflicts filtered by optional `branch_id`, `status`, and `path`, ordered by `event_seq ASC`.
+    pub fn list_conflicts(
+        &self,
+        branch_id: Option<&BranchId>,
+        status: ConflictStatusFilter,
+        path: Option<&RelPath>,
+    ) -> Result<Vec<ConflictRecord>> {
+        let mut sql = String::from(
+            "SELECT conflict_id, branch_id, event_seq, rel_path, status, base_hash, prev_hash, curr_hash, base_mode, base_size, prev_mode, prev_size, curr_mode, curr_size, prev_actor, prev_session, curr_actor, curr_session, sidecar_path, created_ns, resolved_seq, resolved_strategy, resolved_ns FROM conflicts",
+        );
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(branch) = branch_id {
+            args.push(Value::Text(branch.as_str().to_owned()));
+            clauses.push(format!("branch_id = ?{}", args.len()));
+        }
+        match status {
+            ConflictStatusFilter::Open => clauses.push("status = 'Open'".to_string()),
+            ConflictStatusFilter::Resolved => clauses.push("status = 'Resolved'".to_string()),
+            ConflictStatusFilter::All => {}
+        }
+        if let Some(rel) = path {
+            args.push(Value::Text(rel.as_str().to_owned()));
+            clauses.push(format!("rel_path = ?{}", args.len()));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY event_seq ASC, conflict_id ASC");
+
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(args.iter()), |r| {
+                Ok(decode_conflict_row(r))
+            })
+            .map_err(storage_err)?;
+        rows.map(|r| r.map_err(storage_err)?).collect()
+    }
+
+    /// Fetches a conflict record on `branch_id` by `conflict_id`, `@seq:<n>`, or bare `<n>` (`event_seq`).
+    pub fn get_conflict_by_id_or_seq(
+        &self,
+        branch_id: &BranchId,
+        selector: &str,
+    ) -> Result<Option<ConflictRecord>> {
+        const SELECT_SQL: &str = "SELECT conflict_id, branch_id, event_seq, rel_path, status, base_hash, prev_hash, curr_hash, base_mode, base_size, prev_mode, prev_size, curr_mode, curr_size, prev_actor, prev_session, curr_actor, curr_session, sidecar_path, created_ns, resolved_seq, resolved_strategy, resolved_ns FROM conflicts";
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "conflict selector must not be empty".into(),
+            ));
+        }
+        if let Some(seq_raw) = trimmed.strip_prefix("@seq:") {
+            let seq = seq_raw.parse::<Seq>().map_err(|_| {
+                EpochError::InvalidArgument(format!(
+                    "invalid conflict sequence selector '{trimmed}'"
+                ))
+            })?;
+            return self
+                .conn
+                .query_row(
+                    &format!("{SELECT_SQL} WHERE branch_id = ?1 AND event_seq = ?2 LIMIT 1"),
+                    params![branch_id.as_str(), to_i64(seq, "event_seq")?],
+                    |r| Ok(decode_conflict_row(r)),
+                )
+                .optional()
+                .map_err(storage_err)?
+                .transpose();
+        }
+        if let Ok(seq) = trimmed.parse::<Seq>() {
+            return self
+                .conn
+                .query_row(
+                    &format!(
+                        "{SELECT_SQL} WHERE branch_id = ?1 AND (conflict_id = ?2 OR event_seq = ?3) LIMIT 1"
+                    ),
+                    params![branch_id.as_str(), trimmed, to_i64(seq, "event_seq")?],
+                    |r| Ok(decode_conflict_row(r)),
+                )
+                .optional()
+                .map_err(storage_err)?
+                .transpose();
+        }
+        self.conn
+            .query_row(
+                &format!("{SELECT_SQL} WHERE branch_id = ?1 AND conflict_id = ?2 LIMIT 1"),
+                params![branch_id.as_str(), trimmed],
+                |r| Ok(decode_conflict_row(r)),
+            )
+            .optional()
+            .map_err(storage_err)?
+            .transpose()
+    }
+
+    /// Returns the most recent writer `(actor_id, session_id, seq)` that produced a live state for `(branch_id, rel_path)`.
+    pub fn last_writer_for_path(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+    ) -> Result<Option<(ActorId, SessionId, Seq)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT actor_id, session_id, seq, op, after_state FROM events \
+                 WHERE branch_id = ?1 AND (rel_path = ?2 OR dst_path = ?2) \
+                 AND op IN ('Create', 'Write', 'Truncate', 'Rename', 'Chmod', 'Symlink', 'Restore') \
+                 ORDER BY seq DESC LIMIT 16",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt
+            .query(params![branch_id.as_str(), rel_path.as_str()])
+            .map_err(storage_err)?;
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let actor_raw: String = row.get(0).map_err(storage_err)?;
+            let session_raw: String = row.get(1).map_err(storage_err)?;
+            let seq = from_i64(row.get(2).map_err(storage_err)?, "seq")?;
+            let op_raw: String = row.get(3).map_err(storage_err)?;
+            let after_raw: String = row.get(4).map_err(storage_err)?;
+            let after_state: FileState = serde_json::from_str(&after_raw)?;
+            if matches!(op_raw.as_str(), "Create" | "Write" | "Truncate") && !after_state.exists {
+                continue;
+            }
+            return Ok(Some((
+                ActorId::new(actor_raw),
+                SessionId::new(session_raw),
+                seq,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Inserts or refreshes a `(session_id, branch_id, rel_path, content_hash)` entry in `readsets`.
+    pub fn upsert_readset_entry(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: &ContentHash,
+        first_seq: Seq,
+        last_read_ns: i64,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO readsets (session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(session_id, branch_id, rel_path, content_hash) \
+                 DO UPDATE SET last_read_ns = MAX(readsets.last_read_ns, excluded.last_read_ns)",
+                params![
+                    session_id.as_str(),
+                    branch_id.as_str(),
+                    rel_path.as_str(),
+                    content_hash.to_hex(),
+                    to_i64(first_seq, "first_seq")?,
+                    last_read_ns,
+                ],
+            )
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Lists materialized `readsets` entries filtered by optional `session_id` and `branch_id`.
+    pub fn list_readset(
+        &self,
+        session_id: Option<&SessionId>,
+        branch_id: Option<&BranchId>,
+    ) -> Result<Vec<ReadSetEntry>> {
+        let mut sql = String::from(
+            "SELECT session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns FROM readsets",
+        );
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+        if let Some(sess) = session_id {
+            args.push(Value::Text(sess.as_str().to_owned()));
+            clauses.push(format!("session_id = ?{}", args.len()));
+        }
+        if let Some(branch) = branch_id {
+            args.push(Value::Text(branch.as_str().to_owned()));
+            clauses.push(format!("branch_id = ?{}", args.len()));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY first_seq ASC, rel_path ASC, session_id ASC");
+
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(args.iter()), |r| Ok(decode_readset_row(r)))
+            .map_err(storage_err)?;
+        rows.map(|r| r.map_err(storage_err)?).collect()
+    }
+
     fn get_kv(&self, key: &str) -> Result<Option<String>> {
         self.conn
             .query_row(
@@ -986,6 +1183,18 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                     }
                 }
             }
+            if let Some(ref res) = ev.meta.conflict_resolution {
+                tx.execute(
+                    "UPDATE conflicts SET status = 'Resolved', resolved_seq = ?1, resolved_strategy = ?2, resolved_ns = ?3 WHERE conflict_id = ?4",
+                    params![
+                        to_i64(ev.seq, "resolved_seq")?,
+                        res.strategy.as_str(),
+                        ev.timestamp_ns,
+                        res.conflict_id.as_str(),
+                    ],
+                )
+                .map_err(storage_err)?;
+            }
         }
         OpKind::Fork => {
             if let Some(ref fm) = ev.meta.fork {
@@ -1038,6 +1247,77 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
         }
         OpKind::Read | OpKind::BypassWrite | OpKind::GitTransition => {}
     }
+    if matches!(
+        ev.meta.conflict_status,
+        ConflictStatus::WriteWriteConflict { .. }
+    ) || ev.meta.conflict.is_some()
+    {
+        insert_conflict_record(tx, ev)?;
+    }
+    Ok(())
+}
+
+fn insert_conflict_record(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
+    let (base_from_status, prev_from_status, curr_from_status) = match &ev.meta.conflict_status {
+        ConflictStatus::WriteWriteConflict { base, prev, curr } => (*base, *prev, *curr),
+        ConflictStatus::None => (None, None, None),
+    };
+    let cm = ev.meta.conflict.as_ref();
+    let conflict_id = cm
+        .and_then(|c| c.conflict_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("cfl-{}", ev.seq));
+    let base_hash = cm.and_then(|c| c.base_hash).or(base_from_status);
+    let prev_hash = cm.and_then(|c| c.prev_hash).or(prev_from_status);
+    let curr_hash = cm
+        .and_then(|c| c.curr_hash)
+        .or(curr_from_status)
+        .or(ev.after_state.content_hash);
+    let base_mode = cm.and_then(|c| c.base_mode);
+    let base_size = cm.and_then(|c| c.base_size);
+    let prev_mode = cm
+        .and_then(|c| c.prev_mode)
+        .or(ev.before_state.exists.then_some(ev.before_state.mode));
+    let prev_size = cm
+        .and_then(|c| c.prev_size)
+        .or(ev.before_state.exists.then_some(ev.before_state.size));
+    let curr_mode = cm
+        .and_then(|c| c.curr_mode)
+        .or(ev.after_state.exists.then_some(ev.after_state.mode));
+    let curr_size = cm
+        .and_then(|c| c.curr_size)
+        .or(ev.after_state.exists.then_some(ev.after_state.size));
+    let prev_actor = cm.and_then(|c| c.prev_actor.as_ref().map(ActorId::as_str));
+    let prev_session = cm.and_then(|c| c.prev_session.as_ref().map(SessionId::as_str));
+    let sidecar_path = cm.and_then(|c| c.sidecar_path.as_ref().map(RelPath::as_str));
+
+    tx.execute(
+        "INSERT INTO conflicts (conflict_id, branch_id, event_seq, rel_path, status, base_hash, prev_hash, curr_hash, base_mode, base_size, prev_mode, prev_size, curr_mode, curr_size, prev_actor, prev_session, curr_actor, curr_session, sidecar_path, created_ns) \
+         VALUES (?1, ?2, ?3, ?4, 'Open', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) \
+         ON CONFLICT(conflict_id) DO NOTHING",
+        params![
+            conflict_id,
+            ev.branch_id.as_str(),
+            to_i64(ev.seq, "event_seq")?,
+            ev.rel_path.as_str(),
+            base_hash.as_ref().map(ContentHash::to_hex),
+            prev_hash.as_ref().map(ContentHash::to_hex),
+            curr_hash.as_ref().map(ContentHash::to_hex),
+            base_mode.map(i64::from),
+            base_size.map(|s| to_i64(s, "base_size")).transpose()?,
+            prev_mode.map(i64::from),
+            prev_size.map(|s| to_i64(s, "prev_size")).transpose()?,
+            curr_mode.map(i64::from),
+            curr_size.map(|s| to_i64(s, "curr_size")).transpose()?,
+            prev_actor,
+            prev_session,
+            ev.actor_id.as_str(),
+            ev.session_id.as_str(),
+            sidecar_path,
+            ev.timestamp_ns,
+        ],
+    )
+    .map_err(storage_err)?;
     Ok(())
 }
 
@@ -1373,6 +1653,11 @@ fn unwind_tree_event(
         | OpKind::Chmod
         | OpKind::Mkdir
         | OpKind::Symlink => {
+            if matches!(ev.op, OpKind::Create | OpKind::Write | OpKind::Truncate)
+                && !ev.after_state.exists
+            {
+                return Ok(());
+            }
             if !ev.rel_path.is_root() {
                 if ev.before_state.exists {
                     let default_kind = match ev.op {
@@ -1542,5 +1827,84 @@ fn decode_tree_entry_row(row: &Row<'_>) -> Result<TreeEntry> {
             .map(ContentHash::from_str)
             .transpose()?,
         updated_seq,
+    })
+}
+
+fn decode_conflict_row(row: &Row<'_>) -> Result<ConflictRecord> {
+    let parse_opt_hash = |col: usize| -> Result<Option<ContentHash>> {
+        let raw: Option<String> = row.get(col).map_err(storage_err)?;
+        raw.as_deref().map(ContentHash::from_str).transpose()
+    };
+    let parse_opt_mode = |col: usize| -> Result<Option<u32>> {
+        let raw: Option<i64> = row.get(col).map_err(storage_err)?;
+        raw.map(to_u32).transpose()
+    };
+    let parse_opt_size = |col: usize, label: &str| -> Result<Option<u64>> {
+        let raw: Option<i64> = row.get(col).map_err(storage_err)?;
+        raw.map(|v| from_i64(v, label)).transpose()
+    };
+
+    let conflict_id: String = row.get(0).map_err(storage_err)?;
+    let branch_id: String = row.get(1).map_err(storage_err)?;
+    let event_seq = from_i64(row.get(2).map_err(storage_err)?, "event_seq")?;
+    let rel_raw: String = row.get(3).map_err(storage_err)?;
+    let status: String = row.get(4).map_err(storage_err)?;
+    let prev_actor: Option<String> = row.get(14).map_err(storage_err)?;
+    let prev_session: Option<String> = row.get(15).map_err(storage_err)?;
+    let curr_actor: String = row.get(16).map_err(storage_err)?;
+    let curr_session: String = row.get(17).map_err(storage_err)?;
+    let sidecar_raw: Option<String> = row.get(18).map_err(storage_err)?;
+    let created_ns: i64 = row.get(19).map_err(storage_err)?;
+    let resolved_seq: Option<i64> = row.get(20).map_err(storage_err)?;
+    let resolved_strategy_raw: Option<String> = row.get(21).map_err(storage_err)?;
+    let resolved_ns: Option<i64> = row.get(22).map_err(storage_err)?;
+
+    Ok(ConflictRecord {
+        conflict_id,
+        branch_id: BranchId::new(branch_id),
+        event_seq,
+        rel_path: RelPath::parse_or_root(&rel_raw)?,
+        status,
+        base_hash: parse_opt_hash(5)?,
+        prev_hash: parse_opt_hash(6)?,
+        curr_hash: parse_opt_hash(7)?,
+        base_mode: parse_opt_mode(8)?,
+        base_size: parse_opt_size(9, "base_size")?,
+        prev_mode: parse_opt_mode(10)?,
+        prev_size: parse_opt_size(11, "prev_size")?,
+        curr_mode: parse_opt_mode(12)?,
+        curr_size: parse_opt_size(13, "curr_size")?,
+        prev_actor: prev_actor.map(ActorId::new),
+        prev_session: prev_session.map(SessionId::new),
+        curr_actor: ActorId::new(curr_actor),
+        curr_session: SessionId::new(curr_session),
+        sidecar_path: sidecar_raw.as_deref().map(RelPath::new).transpose()?,
+        created_ns,
+        resolved_seq: resolved_seq
+            .map(|v| from_i64(v, "resolved_seq"))
+            .transpose()?,
+        resolved_strategy: resolved_strategy_raw
+            .as_deref()
+            .map(ConflictKeepStrategy::from_str)
+            .transpose()?,
+        resolved_ns,
+    })
+}
+
+fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
+    let session_id: String = row.get(0).map_err(storage_err)?;
+    let branch_id: String = row.get(1).map_err(storage_err)?;
+    let rel_raw: String = row.get(2).map_err(storage_err)?;
+    let hash_hex: String = row.get(3).map_err(storage_err)?;
+    let first_seq = from_i64(row.get(4).map_err(storage_err)?, "first_seq")?;
+    let last_read_ns: i64 = row.get(5).map_err(storage_err)?;
+
+    Ok(ReadSetEntry {
+        session_id: SessionId::new(session_id),
+        branch_id: BranchId::new(branch_id),
+        rel_path: RelPath::new(&rel_raw)?,
+        content_hash: ContentHash::from_str(&hash_hex)?,
+        first_seq,
+        last_read_ns,
     })
 }

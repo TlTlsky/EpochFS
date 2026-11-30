@@ -8,13 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::coalesce::{DraftEvent, PathRoute};
+use crate::concurrency::{
+    LockKey, TombstoneRecord, format_conflict_sidecar_rel, materialize_conflict_sidecar,
+};
 use crate::model::{
-    ActorId, BranchId, EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath,
+    ActorId, BranchId, ConcurrencyEventMeta, ConflictEventMeta, ConflictMode, ConflictStatus,
+    ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath,
     SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, BackingIo};
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
-use crate::staging::{PendingFileTime, is_internal_promote_name};
+use crate::staging::{PendingFileTime, STAGE_COPY_BUF, file_read_at, is_internal_promote_name};
 
 use super::backing::{
     LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, apply_fd_utimens, apply_handle_setattr,
@@ -29,7 +33,33 @@ use super::handles::{
     ViewSessionCore, clear_writable_dirty_flags, ensure_writable_staged, path_to_relpath,
     promote_staged_and_refresh_lower, record_writer_pid,
 };
-use super::{SharedInterceptRuntime, now_timestamp_ns};
+use super::{SharedInterceptRuntime, now_timestamp_ms, now_timestamp_ns};
+
+#[cfg(unix)]
+const EAGAIN_ERRNO: VfsErrno = libc::EAGAIN;
+#[cfg(not(unix))]
+const EAGAIN_ERRNO: VfsErrno = 11;
+
+fn hash_staged_file(st: &crate::staging::StagedFile) -> io::Result<(ContentHash, u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; STAGE_COPY_BUF];
+    let mut offset = 0u64;
+    loop {
+        match file_read_at(st.file(), &mut buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((
+        ContentHash::from_bytes(*hasher.finalize().as_bytes()),
+        offset,
+    ))
+}
 
 fn capture_runtime_tracked_state(
     abs: &Path,
@@ -67,6 +97,8 @@ impl ViewSessionCore {
         rel_path: RelPath,
         before_state: FileState,
         after_state: FileState,
+        audit_reason: Option<String>,
+        concurrency: Option<ConcurrencyEventMeta>,
     ) -> std::result::Result<(), VfsErrno> {
         let Some(ctx) = self.intercept.as_ref() else {
             return Ok(());
@@ -88,6 +120,8 @@ impl ViewSessionCore {
             after_state,
             meta: EventMeta {
                 coalesced_count: 1,
+                audit_reason,
+                concurrency,
                 ..EventMeta::default()
             },
         };
@@ -174,6 +208,8 @@ impl ViewSessionCore {
                         rel_path,
                         FileState::default(),
                         after_state,
+                        None,
+                        None,
                     ) {
                         let _ = remove_lower_entry(abs, is_dir, None);
                         self.rollback_created_lookup(ino);
@@ -237,21 +273,48 @@ impl ViewSessionCore {
     ) -> std::result::Result<(u64, u32), VfsErrno> {
         let acc = flags & open_flags::O_ACCMODE;
         if acc == open_flags::O_RDONLY {
-            if let Some(ctx) = self.intercept.as_ref() {
+            let (file, committed_state, open_identity, active_cross_writers) = {
+                let ctx = self.intercept.as_ref().expect("intercept checked");
+                let _conc_lock = ctx
+                    .shared
+                    .concurrency
+                    .acquire([LockKey::Path(rel_path.clone()), LockKey::Inode(ino)]);
                 ctx.on_external_access(rel_path, caller_pid, caller_uid)?;
-            }
-            let file = open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW)
-                .map_err(|e| io_errno(&e))?;
+                let committed_state = capture_runtime_tracked_state(abs, rel_path, &ctx.shared)
+                    .map_err(|e| io_errno(&e))?;
+                let file =
+                    open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW)
+                        .map_err(|e| io_errno(&e))?;
+                let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
+                let active_cross_writers = ctx.shared.active_handles.active_cross_writers(
+                    ino,
+                    rel_path,
+                    &open_identity.session_id,
+                    &ctx.shared.inodes,
+                );
+                (file, committed_state, open_identity, active_cross_writers)
+            };
             let fh = self.alloc_fh();
             self.insert_handle(
                 fh,
                 OpenHandle {
                     ino,
-                    kind: HandleKind::TrackedReadOnly { file },
+                    kind: HandleKind::TrackedReadOnly {
+                        file,
+                        rel_path: rel_path.clone(),
+                        committed_state,
+                        open_identity,
+                        active_cross_writers,
+                        recorded_read: AtomicBool::new(false),
+                    },
                 },
             );
             Ok((fh, open_flags::VFS_FOPEN_DIRECT_IO))
         } else {
+            let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+            let _conc_lock = shared
+                .concurrency
+                .acquire([LockKey::Path(rel_path.clone()), LockKey::Inode(ino)]);
             let (before_state, open_identity) = {
                 let ctx = self.intercept.as_ref().expect("intercept checked");
                 let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
@@ -369,6 +432,21 @@ impl ViewSessionCore {
             }
         };
 
+        let opened_rel_path = self
+            .inodes
+            .get_live_rel(ino)
+            .and_then(|rel| path_to_relpath(&rel).ok())
+            .or_else(|| {
+                abs.strip_prefix(&self.lower_dir)
+                    .ok()
+                    .and_then(|rel| path_to_relpath(rel).ok())
+            })
+            .unwrap_or_else(RelPath::root);
+        let base_hash = before_state.content_hash;
+        let base_exists = before_state.exists;
+        let base_mode = before_state.exists.then_some(before_state.mode);
+        let base_size = before_state.exists.then_some(before_state.size);
+
         self.insert_handle(
             fh,
             OpenHandle {
@@ -383,12 +461,20 @@ impl ViewSessionCore {
                     dirty,
                     dirty_flag: Arc::new(AtomicBool::new(dirty)),
                     detached: Arc::new(AtomicBool::new(false)),
+                    unlinked_flag: Arc::new(AtomicBool::new(false)),
                     write_ops: 0,
                     before_state,
+                    opened_rel_path,
+                    base_hash,
+                    base_exists,
+                    base_mode,
+                    base_size,
+                    conflict_rejected: false,
                     pending_mode,
                     pending_atime: PendingFileTime::Omit,
                     pending_mtime: PendingFileTime::Omit,
                     unlinked: false,
+                    wrote_after_unlink: false,
                     owner_pid,
                     writer_pids: Vec::new(),
                     open_identity,
@@ -413,7 +499,7 @@ impl ViewSessionCore {
     ) -> std::result::Result<(), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        self.seal_handle_caller_inner(caller_pid, caller_uid, fh, fsync_requested)
+        self.seal_handle_caller_inner(caller_pid, caller_uid, fh, fsync_requested, false)
     }
 
     fn seal_handle_caller_inner(
@@ -422,6 +508,7 @@ impl ViewSessionCore {
         caller_uid: u32,
         fh: u64,
         fsync_requested: bool,
+        is_release: bool,
     ) -> std::result::Result<(), VfsErrno> {
         let Some(ctx) = self.intercept.as_ref() else {
             return if self.handles.contains_key(&fh) {
@@ -436,6 +523,7 @@ impl ViewSessionCore {
         };
         let ino = handle.ino;
         let rel_opt = self.inodes.get_live_rel(ino);
+        let fallback_rel_opt = self.inodes.get_rel(ino);
         let ino_is_live = self.inodes.is_live(ino);
 
         enum SealAction {
@@ -446,16 +534,12 @@ impl ViewSessionCore {
                 group_prefix: RelPath,
                 open_identity: AttributedIdentity,
             },
-            TrackedSeal {
-                draft: Box<DraftEvent>,
-                rel_path: RelPath,
-                absorb_create_unit: bool,
-            },
+            CommitImmediate(Box<WorkspaceEvent>),
         }
 
         let action = match &mut handle.kind {
             HandleKind::Passthrough { .. } => SealAction::None,
-            HandleKind::TrackedReadOnly { file } => {
+            HandleKind::TrackedReadOnly { file, .. } => {
                 if fsync_requested {
                     file.sync_all().map_err(|e| io_errno(&e))?;
                     if let Some(rel) = rel_opt
@@ -501,31 +585,156 @@ impl ViewSessionCore {
                 dirty,
                 dirty_flag,
                 detached,
+                unlinked_flag,
                 write_ops,
                 before_state,
+                opened_rel_path,
+                base_hash,
+                base_exists,
+                base_mode,
+                base_size,
+                conflict_rejected,
                 pending_mode,
                 pending_atime,
                 pending_mtime,
                 unlinked,
+                wrote_after_unlink,
                 open_identity,
                 ..
             } => {
                 if detached.load(Ordering::Acquire) {
                     return Err(errno::ESTALE);
                 }
-                if *unlinked || !ino_is_live {
+                if *conflict_rejected {
+                    if is_release {
+                        clear_writable_dirty_flags(
+                            dirty,
+                            dirty_flag,
+                            is_new_file,
+                            create_count_pending,
+                            had_trunc,
+                            write_ops,
+                        );
+                        *wrote_after_unlink = false;
+                        *pending_atime = PendingFileTime::Omit;
+                        *pending_mtime = PendingFileTime::Omit;
+                        SealAction::None
+                    } else {
+                        return Err(EAGAIN_ERRNO);
+                    }
+                } else if *unlinked || unlinked_flag.load(Ordering::Acquire) || !ino_is_live {
                     *unlinked = true;
-                    clear_writable_dirty_flags(
-                        dirty,
-                        dirty_flag,
-                        is_new_file,
-                        create_count_pending,
-                        had_trunc,
-                        write_ops,
-                    );
-                    *pending_atime = PendingFileTime::Omit;
-                    *pending_mtime = PendingFileTime::Omit;
-                    SealAction::None
+                    unlinked_flag.store(true, Ordering::Release);
+                    if !is_release {
+                        // CONC-3: `flush_handle` on unlinked handles leaves `dirty`/`staged`
+                        // intact when writes occurred after unlink, for `release_handle` to archive.
+                        if *wrote_after_unlink {
+                            return Ok(());
+                        }
+                        clear_writable_dirty_flags(
+                            dirty,
+                            dirty_flag,
+                            is_new_file,
+                            create_count_pending,
+                            had_trunc,
+                            write_ops,
+                        );
+                        *pending_atime = PendingFileTime::Omit;
+                        *pending_mtime = PendingFileTime::Omit;
+                        SealAction::None
+                    } else if *wrote_after_unlink
+                        && (*dirty || *had_trunc || *is_new_file || staged.is_some())
+                    {
+                        if shared.engine.has_error() {
+                            return Err(errno::EIO);
+                        }
+                        let st = ensure_writable_staged(
+                            &shared.staging,
+                            fh,
+                            lower_file.as_ref(),
+                            staged,
+                            *append_mode,
+                            *pending_mode,
+                            *pending_atime,
+                            *pending_mtime,
+                            false,
+                        )
+                        .map_err(|e| io_errno(&e))?;
+                        st.set_mode(*pending_mode);
+                        let outcome = st.store_in_cas(&shared.cas).map_err(|_| errno::EIO)?;
+                        let orphan_rel = if !opened_rel_path.is_root() {
+                            opened_rel_path.clone()
+                        } else {
+                            fallback_rel_opt
+                                .as_deref()
+                                .and_then(|p| path_to_relpath(p).ok())
+                                .unwrap_or_else(RelPath::root)
+                        };
+                        let after_state = FileState {
+                            exists: false,
+                            kind: Some(FileKind::File),
+                            size: outcome.size,
+                            mode: st.mode(),
+                            content_hash: Some(outcome.hash),
+                        };
+                        let coalesced_count = (*write_ops).max(1);
+                        let prev_before = std::mem::replace(before_state, after_state.clone());
+                        clear_writable_dirty_flags(
+                            dirty,
+                            dirty_flag,
+                            is_new_file,
+                            create_count_pending,
+                            had_trunc,
+                            write_ops,
+                        );
+                        *wrote_after_unlink = false;
+                        *pending_atime = PendingFileTime::Omit;
+                        *pending_mtime = PendingFileTime::Omit;
+                        let ident =
+                            ctx.resolve_with_handle(caller_pid, caller_uid, Some(open_identity));
+                        let ev = DraftEvent {
+                            timestamp_ns: now_timestamp_ns(),
+                            actor_id: ident.actor_id,
+                            session_id: ident.session_id,
+                            tool: ident.tool,
+                            trust_level: ident.trust_level,
+                            evidence: ident.evidence,
+                            op: OpKind::Write,
+                            branch_id: shared.branch_id.clone(),
+                            rel_path: orphan_rel,
+                            dst_path: None,
+                            inode_id: InodeId(ino),
+                            before_state: prev_before,
+                            after_state,
+                            meta: EventMeta {
+                                coalesced_count,
+                                audit_reason: Some(
+                                    "OrphanedWriteAfterUnlink:PathTombstone".to_string(),
+                                ),
+                                concurrency: Some(ConcurrencyEventMeta {
+                                    path_tombstone: true,
+                                    orphaned_write_after_unlink: true,
+                                    ..Default::default()
+                                }),
+                                ..EventMeta::default()
+                            },
+                        }
+                        .into_workspace_event();
+                        SealAction::CommitImmediate(Box::new(ev))
+                    } else {
+                        clear_writable_dirty_flags(
+                            dirty,
+                            dirty_flag,
+                            is_new_file,
+                            create_count_pending,
+                            had_trunc,
+                            write_ops,
+                        );
+                        *wrote_after_unlink = false;
+                        *pending_atime = PendingFileTime::Omit;
+                        *pending_mtime = PendingFileTime::Omit;
+                        SealAction::None
+                    }
                 } else if !*dirty && !*is_new_file {
                     if fsync_requested
                         && let Some(rel) = rel_opt
@@ -547,22 +756,135 @@ impl ViewSessionCore {
                     let route = shared.route(&rel_path);
                     let abs = self.lower_dir.join(&rel);
 
-                    let st = ensure_writable_staged(
-                        &shared.staging,
-                        fh,
-                        lower_file.as_ref(),
-                        staged,
-                        *append_mode,
-                        *pending_mode,
-                        *pending_atime,
-                        *pending_mtime,
-                        false,
-                    )
-                    .map_err(|e| io_errno(&e))?;
-                    st.set_mode(*pending_mode);
-
                     match route {
                         PathRoute::Tracked => {
+                            let mut lock_keys =
+                                vec![LockKey::Path(rel_path.clone()), LockKey::Inode(ino)];
+                            if !opened_rel_path.is_root() && *opened_rel_path != rel_path {
+                                lock_keys.push(LockKey::Path(opened_rel_path.clone()));
+                            }
+                            let _conc_lock = shared.concurrency.acquire(lock_keys);
+
+                            let ident = ctx.resolve_with_handle(
+                                caller_pid,
+                                caller_uid,
+                                Some(open_identity),
+                            );
+                            ctx.on_external_access_with_identity(&rel_path, &ident)?;
+                            let prev_state = capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                .map_err(|e| io_errno(&e))?;
+
+                            let st = ensure_writable_staged(
+                                &shared.staging,
+                                fh,
+                                lower_file.as_ref(),
+                                staged,
+                                *append_mode,
+                                *pending_mode,
+                                *pending_atime,
+                                *pending_mtime,
+                                false,
+                            )
+                            .map_err(|e| io_errno(&e))?;
+                            st.set_mode(*pending_mode);
+
+                            let (curr_hash, _) = hash_staged_file(st).map_err(|e| io_errno(&e))?;
+                            let state_diverged = prev_state.exists != *base_exists
+                                || prev_state.content_hash != *base_hash;
+
+                            let mut conflict_status = ConflictStatus::None;
+                            let mut conflict_meta = None;
+                            let mut conflict_reason = None;
+
+                            if state_diverged {
+                                shared.flush_path_or_prefix_errno(&rel_path)?;
+                                let last_writer = shared
+                                    .engine
+                                    .with_journal_mut(false, |j| {
+                                        j.db().last_writer_for_path(&shared.branch_id, &rel_path)
+                                    })
+                                    .map_err(|_| errno::EIO)?;
+                                let is_cross_session = last_writer
+                                    .as_ref()
+                                    .is_none_or(|(_, prev_sess, _)| prev_sess != &ident.session_id);
+                                if is_cross_session
+                                    && (!prev_state.exists
+                                        || prev_state.content_hash != Some(curr_hash))
+                                {
+                                    match shared.concurrency.conflict_mode() {
+                                        ConflictMode::Reject => {
+                                            *conflict_rejected = true;
+                                            return Err(EAGAIN_ERRNO);
+                                        }
+                                        ConflictMode::Sidecar => {
+                                            let (prev_actor, prev_session) = match last_writer {
+                                                Some((a, s, _)) => (a, s),
+                                                None => (
+                                                    ActorId::new("user:local"),
+                                                    SessionId::new("unknown"),
+                                                ),
+                                            };
+                                            let sidecar_rel = if prev_state.exists {
+                                                let sc = format_conflict_sidecar_rel(
+                                                    &self.lower_dir,
+                                                    &rel_path,
+                                                    &prev_session,
+                                                    now_timestamp_ms(),
+                                                )
+                                                .map_err(|e| epoch_err_errno(&e))?;
+                                                materialize_conflict_sidecar(
+                                                    &self.lower_dir,
+                                                    &rel_path,
+                                                    &sc,
+                                                    &shared.cas,
+                                                    &prev_state,
+                                                )
+                                                .map_err(|e| epoch_err_errno(&e))?;
+                                                Some(sc)
+                                            } else {
+                                                None
+                                            };
+                                            let base_opt =
+                                                if *base_exists { *base_hash } else { None };
+                                            conflict_status = ConflictStatus::WriteWriteConflict {
+                                                base: base_opt,
+                                                prev: prev_state.content_hash,
+                                                curr: Some(curr_hash),
+                                            };
+                                            conflict_reason = Some(match &sidecar_rel {
+                                                Some(sc) => format!(
+                                                    "write-write conflict on {} (sidecar={})",
+                                                    rel_path, sc
+                                                ),
+                                                None => {
+                                                    format!("write-write conflict on {}", rel_path)
+                                                }
+                                            });
+                                            conflict_meta = Some(ConflictEventMeta {
+                                                conflict_id: None,
+                                                mode: ConflictMode::Sidecar,
+                                                base_hash: base_opt,
+                                                prev_hash: prev_state.content_hash,
+                                                curr_hash: Some(curr_hash),
+                                                base_mode: *base_mode,
+                                                base_size: *base_size,
+                                                prev_mode: prev_state
+                                                    .exists
+                                                    .then_some(prev_state.mode),
+                                                prev_size: prev_state
+                                                    .exists
+                                                    .then_some(prev_state.size),
+                                                curr_mode: Some(st.mode()),
+                                                curr_size: Some(st.len()),
+                                                prev_actor: Some(prev_actor),
+                                                prev_session: Some(prev_session),
+                                                sidecar_path: sidecar_rel,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+
                             let outcome = st.store_in_cas(&shared.cas).map_err(|_| errno::EIO)?;
                             promote_staged_and_refresh_lower(
                                 st,
@@ -581,7 +903,7 @@ impl ViewSessionCore {
                                 mode: st.mode(),
                                 content_hash: Some(outcome.hash),
                             };
-                            let op = if *is_new_file {
+                            let op = if *is_new_file && !prev_state.exists {
                                 OpKind::Create
                             } else if *had_trunc && *write_ops == 0 {
                                 OpKind::Truncate
@@ -589,8 +911,33 @@ impl ViewSessionCore {
                                 OpKind::Write
                             };
                             let coalesced_count = (*write_ops).max(1);
-                            let absorb_create_unit = *create_count_pending;
-                            let prev_before = std::mem::replace(before_state, after_state.clone());
+                            let absorb_create_unit =
+                                *create_count_pending && conflict_meta.is_none();
+
+                            let was_moved =
+                                !opened_rel_path.is_root() && *opened_rel_path != rel_path;
+                            let mut concurrency_meta = None;
+                            let mut audit_reason = conflict_reason;
+                            if was_moved {
+                                let moved_tag = format!("InodeMovedTo({rel_path})");
+                                audit_reason = Some(match audit_reason {
+                                    Some(existing) => format!("{existing}; {moved_tag}"),
+                                    None => moved_tag,
+                                });
+                                concurrency_meta = Some(ConcurrencyEventMeta {
+                                    moved_from_path: Some(opened_rel_path.clone()),
+                                    moved_to_path: Some(rel_path.clone()),
+                                    ..Default::default()
+                                });
+                                *opened_rel_path = rel_path.clone();
+                            }
+
+                            *before_state = after_state.clone();
+                            *base_hash = after_state.content_hash;
+                            *base_exists = true;
+                            *base_mode = Some(after_state.mode);
+                            *base_size = Some(after_state.size);
+                            *conflict_rejected = false;
 
                             clear_writable_dirty_flags(
                                 dirty,
@@ -601,11 +948,6 @@ impl ViewSessionCore {
                                 write_ops,
                             );
 
-                            let ident = ctx.resolve_with_handle(
-                                caller_pid,
-                                caller_uid,
-                                Some(open_identity),
-                            );
                             let draft = DraftEvent {
                                 timestamp_ns: now_timestamp_ns(),
                                 actor_id: ident.actor_id,
@@ -618,23 +960,56 @@ impl ViewSessionCore {
                                 rel_path: rel_path.clone(),
                                 dst_path: None,
                                 inode_id: InodeId(ino),
-                                before_state: prev_before,
+                                before_state: prev_state,
                                 after_state,
                                 meta: EventMeta {
                                     coalesced_count,
+                                    conflict_status,
+                                    audit_reason,
+                                    conflict: conflict_meta,
+                                    concurrency: concurrency_meta,
                                     ..EventMeta::default()
                                 },
                             };
-                            SealAction::TrackedSeal {
-                                draft: Box::new(draft),
-                                rel_path,
-                                absorb_create_unit,
+
+                            if draft.meta.conflict.is_some() {
+                                shared.flush_path_or_prefix_errno(&rel_path)?;
+                                shared.commit_events_errno(vec![draft.into_workspace_event()])?;
+                                if rel_path.as_str() == ".epochfsignore" {
+                                    shared.reload_router();
+                                }
+                                SealAction::None
+                            } else {
+                                shared.submit_write_with_create_flag_errno(
+                                    draft,
+                                    absorb_create_unit,
+                                )?;
+                                if fsync_requested {
+                                    shared.flush_path_or_prefix_errno(&rel_path)?;
+                                }
+                                if rel_path.as_str() == ".epochfsignore" {
+                                    shared.reload_router();
+                                }
+                                SealAction::None
                             }
                         }
                         PathRoute::Bypassed {
                             matched_rule,
                             group_prefix,
                         } => {
+                            let st = ensure_writable_staged(
+                                &shared.staging,
+                                fh,
+                                lower_file.as_ref(),
+                                staged,
+                                *append_mode,
+                                *pending_mode,
+                                *pending_atime,
+                                *pending_mtime,
+                                false,
+                            )
+                            .map_err(|e| io_errno(&e))?;
+                            st.set_mode(*pending_mode);
                             promote_staged_and_refresh_lower(
                                 st,
                                 &shared.staging,
@@ -659,6 +1034,19 @@ impl ViewSessionCore {
                             }
                         }
                         PathRoute::GitProtected => {
+                            let st = ensure_writable_staged(
+                                &shared.staging,
+                                fh,
+                                lower_file.as_ref(),
+                                staged,
+                                *append_mode,
+                                *pending_mode,
+                                *pending_atime,
+                                *pending_mtime,
+                                false,
+                            )
+                            .map_err(|e| io_errno(&e))?;
+                            st.set_mode(*pending_mode);
                             promote_staged_and_refresh_lower(
                                 st,
                                 &shared.staging,
@@ -699,20 +1087,7 @@ impl ViewSessionCore {
                 Some(&open_identity),
                 &matched_rule,
             ),
-            SealAction::TrackedSeal {
-                draft,
-                rel_path,
-                absorb_create_unit,
-            } => {
-                shared.submit_write_with_create_flag_errno(*draft, absorb_create_unit)?;
-                if fsync_requested {
-                    shared.flush_path_or_prefix_errno(&rel_path)?;
-                }
-                if rel_path.as_str() == ".epochfsignore" {
-                    shared.reload_router();
-                }
-                Ok(())
-            }
+            SealAction::CommitImmediate(ev) => shared.commit_events_errno(vec![*ev]),
         }
     }
 
@@ -891,29 +1266,55 @@ impl ViewSessionCore {
                 Ok(())
             }
             PathRoute::Tracked => {
-                let (before_state, branch_id) = {
-                    let ctx = self.intercept.as_ref().expect("intercept checked");
-                    ctx.shared.flush_path_or_prefix_errno(&rel_path)?;
-                    let before_state = capture_runtime_tracked_state(&abs, &rel_path, &ctx.shared)
-                        .map_err(|e| io_errno(&e))?;
-                    (before_state, ctx.shared.branch_id.clone())
-                };
+                let shared =
+                    Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+                let mut lock_keys = vec![LockKey::Path(rel_path.clone())];
+                if let Some(existing_ino) = self.inodes.get_ino(&rel) {
+                    lock_keys.push(LockKey::Inode(existing_ino));
+                }
+                let _conc_lock = shared.concurrency.acquire(lock_keys);
 
-                let backing = self
-                    .intercept
-                    .as_ref()
-                    .map(|ctx| ctx.shared.backing.as_ref());
-                remove_lower_entry(&abs, is_dir, backing)?;
+                shared.flush_path_or_prefix_errno(&rel_path)?;
+                let before_state = capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                    .map_err(|e| io_errno(&e))?;
+                let branch_id = shared.branch_id.clone();
+
+                remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
 
                 let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
                 if !is_dir && removed_ino != 0 {
                     self.mark_unlinked_handles(removed_ino);
+                    shared.active_handles.mark_ino_unlinked(removed_ino);
+                    let ident = self
+                        .intercept
+                        .as_ref()
+                        .expect("intercept checked")
+                        .resolve_caller(caller_pid, caller_uid);
+                    shared.concurrency.record_unlink_tombstone(TombstoneRecord {
+                        branch_id: branch_id.clone(),
+                        rel_path: rel_path.clone(),
+                        unlinked_ino: removed_ino,
+                        actor_id: ident.actor_id,
+                        session_id: ident.session_id,
+                        unlinked_at_ns: now_timestamp_ns(),
+                    });
                 }
 
                 let op = if is_dir {
                     OpKind::Rmdir
                 } else {
                     OpKind::Unlink
+                };
+                let (audit_reason, concurrency) = if is_dir {
+                    (None, None)
+                } else {
+                    (
+                        Some("PathTombstone".to_string()),
+                        Some(ConcurrencyEventMeta {
+                            path_tombstone: true,
+                            ..Default::default()
+                        }),
+                    )
                 };
                 self.commit_metadata_event(
                     caller_pid,
@@ -924,12 +1325,12 @@ impl ViewSessionCore {
                     rel_path.clone(),
                     before_state,
                     FileState::default(),
+                    audit_reason,
+                    concurrency,
                 )?;
-                if !is_dir
-                    && rel_path.as_str() == ".epochfsignore"
-                    && let Some(ctx) = self.intercept.as_ref()
-                {
-                    ctx.shared.reload_router();
+                drop(_conc_lock);
+                if !is_dir && rel_path.as_str() == ".epochfsignore" {
+                    shared.reload_router();
                 }
                 Ok(())
             }
@@ -969,10 +1370,26 @@ impl ViewSessionCore {
             matches!(old_route, PathRoute::Tracked),
             matches!(new_route, PathRoute::Tracked),
         )?;
+        let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+        let mut lock_keys = vec![
+            LockKey::Path(old_rel_path.clone()),
+            LockKey::Path(new_rel_path.clone()),
+        ];
+        for (entry_ino, entry_path) in self
+            .inodes
+            .collect_prefix_entries(&old_rel)
+            .into_iter()
+            .chain(self.inodes.collect_prefix_entries(&new_rel))
+        {
+            lock_keys.push(LockKey::Inode(entry_ino));
+            if let Ok(rp) = path_to_relpath(&entry_path) {
+                lock_keys.push(LockKey::Path(rp));
+            }
+        }
+        let _conc_lock = shared.concurrency.acquire(lock_keys);
         let old_ino = self.inodes.get_ino(&old_rel).unwrap_or(0);
 
         let (old_before, new_before) = {
-            let shared = &self.intercept.as_ref().expect("intercept checked").shared;
             if matches!(old_route, PathRoute::Tracked) {
                 shared.flush_path_or_prefix_errno(&old_rel_path)?;
             }
@@ -980,13 +1397,13 @@ impl ViewSessionCore {
                 shared.flush_path_or_prefix_errno(&new_rel_path)?;
             }
             let ob = if matches!(old_route, PathRoute::Tracked) {
-                capture_runtime_tracked_state(&old_abs, &old_rel_path, shared)
+                capture_runtime_tracked_state(&old_abs, &old_rel_path, &shared)
                     .map_err(|e| io_errno(&e))?
             } else {
                 FileState::default()
             };
             let nb = if matches!(new_route, PathRoute::Tracked) {
-                capture_runtime_tracked_state(&new_abs, &new_rel_path, shared)
+                capture_runtime_tracked_state(&new_abs, &new_rel_path, &shared)
                     .map_err(|e| io_errno(&e))?
             } else {
                 FileState::default()
@@ -994,17 +1411,18 @@ impl ViewSessionCore {
             (ob, nb)
         };
 
-        let exchange = {
-            let backing = self
-                .intercept
-                .as_ref()
-                .map(|ctx| ctx.shared.backing.as_ref());
-            execute_lower_rename(&old_abs, &new_abs, flags, backing)?
-        };
+        let exchange =
+            execute_lower_rename(&old_abs, &new_abs, flags, Some(shared.backing.as_ref()))?;
 
         let overwritten = self.inodes.rename(&old_rel, &new_rel, exchange);
         for ino in overwritten {
             self.mark_unlinked_handles(ino);
+            shared.active_handles.mark_ino_unlinked(ino);
+        }
+        if !exchange && matches!(new_route, PathRoute::Tracked) {
+            shared
+                .concurrency
+                .clear_tombstones_for_paths(&shared.branch_id, std::slice::from_ref(&new_rel_path));
         }
 
         let ts = now_timestamp_ns();
@@ -1334,6 +1752,13 @@ impl ViewSessionCore {
                 Ok((metadata_to_vfs_attr(ino, &meta), fh, 0))
             }
             PathRoute::Tracked => {
+                let shared =
+                    Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+                let conc_lock = shared
+                    .concurrency
+                    .acquire([LockKey::Path(rel_path.clone())]);
+                shared.flush_path_or_prefix_errno(&rel_path)?;
+
                 let create_flags = flags & !open_flags::O_TRUNC;
                 match create_exclusive_with_mode(
                     &abs,
@@ -1382,9 +1807,21 @@ impl ViewSessionCore {
                                 return Err(err);
                             }
                         };
+                        let tombstone = shared
+                            .concurrency
+                            .take_tombstone_on_create(&shared.branch_id, &rel_path);
+                        let (audit_reason, concurrency) = if tombstone.is_some() {
+                            (
+                                Some("ReincarnatedAfterUnlink".to_string()),
+                                Some(ConcurrencyEventMeta {
+                                    reincarnated_after_unlink: true,
+                                    ..Default::default()
+                                }),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         {
-                            let shared =
-                                &self.intercept.as_ref().expect("intercept checked").shared;
                             let create_draft = DraftEvent {
                                 timestamp_ns: now_timestamp_ns(),
                                 actor_id: open_identity.actor_id,
@@ -1401,6 +1838,8 @@ impl ViewSessionCore {
                                 after_state: created_state,
                                 meta: EventMeta {
                                     coalesced_count: 1,
+                                    audit_reason,
+                                    concurrency,
                                     ..EventMeta::default()
                                 },
                             };
@@ -1425,12 +1864,14 @@ impl ViewSessionCore {
                         {
                             *create_count_pending = true;
                         }
+                        drop(conc_lock);
                         Ok((metadata_to_vfs_attr(ino, &meta), fh, reply_flags))
                     }
                     Err(e)
                         if e.kind() == io::ErrorKind::AlreadyExists
                             && (flags & open_flags::O_EXCL) == 0 =>
                     {
+                        drop(conc_lock);
                         let ino = self.inodes.get_or_alloc(rel);
                         self.bump_nlookup(ino);
                         let (fh, reply_flags) = match self.open_existing_tracked_ino(
@@ -1486,8 +1927,91 @@ impl ViewSessionCore {
                 ..
             }
             | HandleKind::Passthrough { file }
-            | HandleKind::Bypassed { file, .. }
-            | HandleKind::TrackedReadOnly { file } => read_up_to_at(file, offset as u64, size),
+            | HandleKind::Bypassed { file, .. } => read_up_to_at(file, offset as u64, size),
+            HandleKind::TrackedReadOnly {
+                file,
+                rel_path,
+                committed_state,
+                open_identity,
+                active_cross_writers,
+                recorded_read,
+            } => {
+                let bytes = read_up_to_at(file, offset as u64, size)?;
+                if !recorded_read.swap(true, Ordering::AcqRel)
+                    && let Some(ctx) = self.intercept.as_ref()
+                    && let Some(hash) = committed_state.content_hash
+                {
+                    let need_readset = ctx.shared.concurrency.should_record_readset(
+                        &open_identity.session_id,
+                        &ctx.shared.branch_id,
+                        rel_path,
+                        hash,
+                    );
+                    let need_read_ev = !active_cross_writers.is_empty()
+                        && ctx.shared.concurrency.should_emit_concurrent_read_event(
+                            &open_identity.session_id,
+                            &ctx.shared.branch_id,
+                            rel_path,
+                            hash,
+                        );
+                    if need_readset || need_read_ev {
+                        ctx.shared
+                            .engine
+                            .with_journal_mut(false, |journal| {
+                                let seq = if need_read_ev {
+                                    let ev = DraftEvent {
+                                        timestamp_ns: now_timestamp_ns(),
+                                        actor_id: open_identity.actor_id.clone(),
+                                        session_id: open_identity.session_id.clone(),
+                                        tool: open_identity.tool.clone(),
+                                        trust_level: open_identity.trust_level,
+                                        evidence: open_identity.evidence,
+                                        op: OpKind::Read,
+                                        branch_id: ctx.shared.branch_id.clone(),
+                                        rel_path: rel_path.clone(),
+                                        dst_path: None,
+                                        inode_id: InodeId(handle.ino),
+                                        before_state: committed_state.clone(),
+                                        after_state: committed_state.clone(),
+                                        meta: EventMeta {
+                                            coalesced_count: 1,
+                                            audit_reason: Some(
+                                                "concurrent_active_writer".to_string(),
+                                            ),
+                                            concurrency: Some(ConcurrencyEventMeta {
+                                                concurrent_active_writer: true,
+                                                active_writers: active_cross_writers.clone(),
+                                                ..Default::default()
+                                            }),
+                                            ..EventMeta::default()
+                                        },
+                                    }
+                                    .into_workspace_event();
+                                    let receipt = journal.commit(vec![ev])?;
+                                    receipt.seqs[0]
+                                } else {
+                                    journal
+                                        .db()
+                                        .max_seq_for_branch(&ctx.shared.branch_id)?
+                                        .unwrap_or(0)
+                                };
+                                if need_readset {
+                                    journal.db().upsert_readset_entry(
+                                        &open_identity.session_id,
+                                        &ctx.shared.branch_id,
+                                        rel_path,
+                                        &hash,
+                                        seq,
+                                        now_timestamp_ns(),
+                                    )?;
+                                }
+                                Ok(())
+                            })
+                            .map_err(|_| errno::EIO)?;
+                    }
+                }
+                Ok(bytes)
+            }
             HandleKind::TrackedWritable {
                 staged: None,
                 lower_file: None,
@@ -1512,6 +2036,7 @@ impl ViewSessionCore {
         let Some(handle) = self.handles.get_mut(&fh) else {
             return Err(errno::EBADF);
         };
+        let ino_is_live = self.inodes.is_live(handle.ino);
         match &mut handle.kind {
             HandleKind::Passthrough { file } => write_all_at(file, offset as u64, data),
             HandleKind::Bypassed {
@@ -1533,6 +2058,10 @@ impl ViewSessionCore {
                 dirty,
                 dirty_flag,
                 detached,
+                unlinked_flag,
+                unlinked,
+                wrote_after_unlink,
+                conflict_rejected,
                 write_ops,
                 pending_mode,
                 pending_atime,
@@ -1542,6 +2071,11 @@ impl ViewSessionCore {
             } => {
                 if detached.load(Ordering::Acquire) {
                     return Err(errno::ESTALE);
+                }
+                if *unlinked || unlinked_flag.load(Ordering::Acquire) || !ino_is_live {
+                    *unlinked = true;
+                    unlinked_flag.store(true, Ordering::Release);
+                    *wrote_after_unlink = true;
                 }
                 let Some(ctx) = self.intercept.as_ref() else {
                     return Err(errno::EIO);
@@ -1562,6 +2096,7 @@ impl ViewSessionCore {
                 record_writer_pid(writer_pids, caller_pid);
                 *dirty = true;
                 dirty_flag.store(true, Ordering::Release);
+                *conflict_rejected = false;
                 *write_ops = write_ops.saturating_add(1);
                 if written > 0 {
                     *pending_mtime = PendingFileTime::Omit;
@@ -1589,7 +2124,7 @@ impl ViewSessionCore {
             return Err(errno::ESTALE);
         }
         if handle.kind.should_flush(caller_pid) {
-            self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false)?;
+            self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, false)?;
         }
         Ok(())
     }
@@ -1616,7 +2151,7 @@ impl ViewSessionCore {
             }
             return Ok(());
         }
-        let seal_res = self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false);
+        let seal_res = self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, true);
         self.remove_handle(fh);
         seal_res
     }
@@ -1632,7 +2167,7 @@ impl ViewSessionCore {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         if self.intercept.is_some() {
-            return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true);
+            return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false);
         }
         let Some(handle) = self.handles.get(&fh) else {
             return Err(errno::EBADF);
@@ -1755,7 +2290,7 @@ impl ViewSessionCore {
                             ));
                         }
                     }
-                    HandleKind::TrackedReadOnly { file } => {
+                    HandleKind::TrackedReadOnly { file, .. } => {
                         if size.is_some() {
                             return Err(errno::EBADF);
                         }
@@ -1806,6 +2341,7 @@ impl ViewSessionCore {
                         dirty,
                         dirty_flag,
                         detached,
+                        conflict_rejected,
                         write_ops,
                         pending_mode,
                         pending_atime,
@@ -1834,11 +2370,13 @@ impl ViewSessionCore {
                                 st.set_mode(*pending_mode);
                                 *dirty = true;
                                 dirty_flag.store(true, Ordering::Release);
+                                *conflict_rejected = false;
                             }
                             if let Some(new_size) = size {
                                 st.set_len(new_size).map_err(|e| io_errno(&e))?;
                                 *dirty = true;
                                 dirty_flag.store(true, Ordering::Release);
+                                *conflict_rejected = false;
                                 *write_ops = write_ops.saturating_add(1);
                                 *pending_mtime = PendingFileTime::Omit;
                             }
@@ -1872,6 +2410,8 @@ impl ViewSessionCore {
                     rel_path,
                     before_state,
                     after_state,
+                    None,
+                    None,
                 )?;
             }
             if let Some((matched_rule, group_prefix, open_id)) = bypass_record
@@ -1957,17 +2497,20 @@ impl ViewSessionCore {
                                 .collect();
                             for open_fh in dirty_fhs {
                                 self.seal_handle_caller_inner(
-                                    caller_pid, caller_uid, open_fh, false,
+                                    caller_pid, caller_uid, open_fh, false, false,
                                 )?;
                             }
                         }
+                        let shared =
+                            Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+                        let _conc_lock = shared
+                            .concurrency
+                            .acquire([LockKey::Path(rel_path.clone()), LockKey::Inode(ino)]);
                         let updated_after_state = if mode.is_some() || size.is_some() {
                             let (before_state, after_state, branch_id) = {
-                                let ctx = self.intercept.as_ref().expect("intercept checked");
-                                let shared = &ctx.shared;
                                 shared.flush_path_or_prefix_errno(&rel_path)?;
                                 let before_state =
-                                    capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
                                         .map_err(|e| io_errno(&e))?;
                                 let (trunc_outcome, target_mode) = if let Some(new_size) = size {
                                     let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
@@ -2002,7 +2545,7 @@ impl ViewSessionCore {
                                         content_hash: Some(outcome.hash),
                                     }
                                 } else {
-                                    capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
                                         .map_err(|e| io_errno(&e))?
                                 };
                                 (before_state, after_state, shared.branch_id.clone())
@@ -2021,12 +2564,11 @@ impl ViewSessionCore {
                                 rel_path.clone(),
                                 before_state,
                                 after_state.clone(),
+                                None,
+                                None,
                             )?;
-                            if rel_path.as_str() == ".epochfsignore"
-                                && size.is_some()
-                                && let Some(ctx) = self.intercept.as_ref()
-                            {
-                                ctx.shared.reload_router();
+                            if rel_path.as_str() == ".epochfsignore" && size.is_some() {
+                                shared.reload_router();
                             }
                             Some(after_state)
                         } else {
@@ -2034,9 +2576,6 @@ impl ViewSessionCore {
                             None
                         };
                         if mode.is_some() || size.is_some() || has_any_time {
-                            let shared = Arc::clone(
-                                &self.intercept.as_ref().expect("intercept checked").shared,
-                            );
                             self.refresh_open_handles_after_path_setattr(
                                 ino,
                                 &abs,
@@ -2079,6 +2618,10 @@ impl ViewSessionCore {
                     dirty_flag,
                     detached,
                     before_state,
+                    base_hash,
+                    base_exists,
+                    base_mode,
+                    base_size,
                     pending_mode,
                     pending_atime,
                     pending_mtime,
@@ -2088,6 +2631,10 @@ impl ViewSessionCore {
             {
                 if let Some(new_after) = updated_after_state {
                     *before_state = new_after.clone();
+                    *base_hash = new_after.content_hash;
+                    *base_exists = new_after.exists;
+                    *base_mode = new_after.exists.then_some(new_after.mode);
+                    *base_size = new_after.exists.then_some(new_after.size);
                 }
                 if let Some(m) = mode {
                     *pending_mode = m & 0o7777;
@@ -2485,11 +3032,24 @@ mod tests {
 
         let ro_fh = core.alloc_fh();
         let ro_file = open_with_raw_flags(&file_path, open_flags::O_RDONLY, None, 0).unwrap();
+        let ro_state = capture_state_from_path(&file_path, None).unwrap();
+        let ro_ident = core
+            .intercept
+            .as_ref()
+            .unwrap()
+            .resolve_caller(std::process::id(), 1000);
         core.insert_handle(
             ro_fh,
             OpenHandle {
                 ino,
-                kind: HandleKind::TrackedReadOnly { file: ro_file },
+                kind: HandleKind::TrackedReadOnly {
+                    file: ro_file,
+                    rel_path: RelPath::new("ephemeral.txt").unwrap(),
+                    committed_state: ro_state,
+                    open_identity: ro_ident,
+                    active_cross_writers: Vec::new(),
+                    recorded_read: AtomicBool::new(false),
+                },
             },
         );
 

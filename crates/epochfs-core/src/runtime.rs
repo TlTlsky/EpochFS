@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::coalesce::{DraftEvent, WriteCoalescer};
 use crate::model::{
-    ActorId, BranchId, CheckpointRecord, ContentHash, EpochError, EvidenceSource,
-    InFlightHandleInfo, RelPath, RestoreReport, Result, SessionId, ToolContext, TrustLevel,
-    WorkspaceEvent,
+    ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
+    EpochError, EvidenceSource, InFlightHandleInfo, RelPath, RestoreReport, Result, SessionId,
+    ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::AttributedIdentity;
 use crate::wal_meta::Journal;
@@ -158,6 +158,16 @@ impl SharedInodeTable {
     pub fn get_ino(&self, rel: &Path) -> Option<u64> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.rel_to_ino.get(rel).copied()
+    }
+
+    /// Collects all live `(ino, rel)` entries equal to or nested under `prefix`.
+    #[must_use]
+    pub fn collect_prefix_entries(&self, prefix: &Path) -> Vec<(u64, PathBuf)> {
+        if prefix.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.collect_live_prefix(prefix)
     }
 
     /// Returns the existing logical inode for `rel`, or allocates a fresh monotonically increasing one.
@@ -1026,6 +1036,9 @@ pub type WireCheckpointInfo = CheckpointRecord;
 /// Wire representation of a workspace restore/rollback report returned over `daemon.sock`.
 pub type WireRestoreReport = RestoreReport;
 
+/// Wire representation of a conflict resolution report returned over `daemon.sock`.
+pub type WireConflictResolveReport = ConflictResolveReport;
+
 /// Control request sent over `<state_dir>/daemon.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -1063,6 +1076,14 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<SessionId>,
     },
+    ResolveConflict {
+        conflict: String,
+        strategy: ConflictKeepStrategy,
+        #[serde(default)]
+        actor_id: Option<ActorId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
 }
 
 /// Control response returned over `<state_dir>/daemon.sock`.
@@ -1090,6 +1111,9 @@ pub enum DaemonResponse {
     },
     Restored {
         report: RestoreReport,
+    },
+    ConflictResolved {
+        report: ConflictResolveReport,
     },
     Error {
         message: String,
@@ -1639,6 +1663,12 @@ mod tests {
                 actor_id: None,
                 session_id: None,
             },
+            DaemonRequest::ResolveConflict {
+                conflict: "cfl-7".to_string(),
+                strategy: ConflictKeepStrategy::Prev,
+                actor_id: Some(ActorId::new("user:local")),
+                session_id: Some(SessionId::new("human-main")),
+            },
         ];
         for req in requests {
             let encoded = serde_json::to_string(&req).unwrap();
@@ -1648,6 +1678,17 @@ mod tests {
             );
         }
 
+        let conflict_report = ConflictResolveReport {
+            conflict_id: "cfl-7".to_string(),
+            branch_id: BranchId::new("main"),
+            event_seq: 7,
+            rel_path: RelPath::new("src/main.rs").unwrap(),
+            strategy: ConflictKeepStrategy::Prev,
+            audit_seq: 56,
+            kept_hash: Some(ContentHash::of(b"prev")),
+            removed_sidecar: Some(RelPath::new("src/main.rs.epochfs-conflict.s1.123").unwrap()),
+            deleted_target: false,
+        };
         let responses = [
             DaemonResponse::Pong {
                 pid: 100,
@@ -1666,6 +1707,9 @@ mod tests {
             DaemonResponse::Flushed,
             DaemonResponse::CheckpointCreated { checkpoint },
             DaemonResponse::Restored { report },
+            DaemonResponse::ConflictResolved {
+                report: conflict_report,
+            },
             DaemonResponse::Error {
                 message: "already exists".to_string(),
             },

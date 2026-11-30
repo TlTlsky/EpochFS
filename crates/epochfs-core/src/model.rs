@@ -250,6 +250,256 @@ pub enum ConflictStatus {
     },
 }
 
+/// Policy applied when sealing a tracked file whose committed state was modified by another session (§5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConflictMode {
+    /// Adopt the latest write on the primary path and materialize the displaced version as a conflict sidecar.
+    #[default]
+    Sidecar,
+    /// Reject the conflicting commit with `EAGAIN` without overwriting the primary path.
+    Reject,
+}
+
+impl ConflictMode {
+    /// Returns the canonical lowercase string representation (`"sidecar"` or `"reject"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidecar => "sidecar",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+impl fmt::Display for ConflictMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ConflictMode {
+    type Err = EpochError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sidecar" => Ok(Self::Sidecar),
+            "reject" => Ok(Self::Reject),
+            other => Err(EpochError::InvalidArgument(format!(
+                "invalid conflict mode '{other}': expected 'sidecar' or 'reject'"
+            ))),
+        }
+    }
+}
+
+/// Resolution strategy selecting which version to keep when resolving a recorded conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConflictKeepStrategy {
+    /// Keep the latest committed version (`curr` / `theirs` / `latest` / `head`).
+    Curr,
+    /// Restore the displaced version (`prev` / `ours` / `sidecar` / `displaced`).
+    Prev,
+    /// Restore the common ancestor baseline version (`base`).
+    Base,
+}
+
+impl ConflictKeepStrategy {
+    /// Returns the canonical lowercase string representation (`"curr"`, `"prev"`, or `"base"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Curr => "curr",
+            Self::Prev => "prev",
+            Self::Base => "base",
+        }
+    }
+}
+
+impl fmt::Display for ConflictKeepStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ConflictKeepStrategy {
+    type Err = EpochError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "curr" | "theirs" | "latest" | "head" => Ok(Self::Curr),
+            "prev" | "ours" | "sidecar" | "displaced" => Ok(Self::Prev),
+            "base" => Ok(Self::Base),
+            other => Err(EpochError::InvalidArgument(format!(
+                "invalid conflict resolution strategy '{other}': expected curr, prev, or base"
+            ))),
+        }
+    }
+}
+
+/// Filter for querying conflict records by status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConflictStatusFilter {
+    #[default]
+    Open,
+    Resolved,
+    All,
+}
+
+impl ConflictStatusFilter {
+    /// Returns the canonical lowercase string representation (`"open"`, `"resolved"`, or `"all"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+            Self::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for ConflictStatusFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ConflictStatusFilter {
+    type Err = EpochError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "resolved" => Ok(Self::Resolved),
+            "all" => Ok(Self::All),
+            other => Err(EpochError::InvalidArgument(format!(
+                "invalid conflict status filter '{other}': expected open, resolved, or all"
+            ))),
+        }
+    }
+}
+
+/// Conflict metadata attached to a [`WorkspaceEvent`] when a write-write conflict is recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConflictEventMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_id: Option<String>,
+    pub mode: ConflictMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_hash: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curr_hash: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curr_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curr_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_actor: Option<ActorId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<RelPath>,
+}
+
+/// Resolution metadata attached to an [`OpKind::Restore`] event produced by conflict resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictResolutionMeta {
+    pub conflict_id: String,
+    pub event_seq: Seq,
+    pub rel_path: RelPath,
+    pub strategy: ConflictKeepStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_hash: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_sidecar: Option<RelPath>,
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Concurrency context metadata attached to read, unlink, create, orphan-write, and moved-inode events (§5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConcurrencyEventMeta {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub concurrent_active_writer: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_writers: Vec<InFlightHandleInfo>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub path_tombstone: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orphaned_write_after_unlink: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reincarnated_after_unlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from_path: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to_path: Option<RelPath>,
+}
+
+/// Materialized conflict record stored in `meta.db` (`conflicts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictRecord {
+    pub conflict_id: String,
+    pub branch_id: BranchId,
+    pub event_seq: Seq,
+    pub rel_path: RelPath,
+    pub status: String,
+    pub base_hash: Option<ContentHash>,
+    pub prev_hash: Option<ContentHash>,
+    pub curr_hash: Option<ContentHash>,
+    pub base_mode: Option<u32>,
+    pub base_size: Option<u64>,
+    pub prev_mode: Option<u32>,
+    pub prev_size: Option<u64>,
+    pub curr_mode: Option<u32>,
+    pub curr_size: Option<u64>,
+    pub prev_actor: Option<ActorId>,
+    pub prev_session: Option<SessionId>,
+    pub curr_actor: ActorId,
+    pub curr_session: SessionId,
+    pub sidecar_path: Option<RelPath>,
+    pub created_ns: i64,
+    pub resolved_seq: Option<Seq>,
+    pub resolved_strategy: Option<ConflictKeepStrategy>,
+    pub resolved_ns: Option<i64>,
+}
+
+/// Summary report returned after resolving a recorded write-write conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictResolveReport {
+    pub conflict_id: String,
+    pub branch_id: BranchId,
+    pub event_seq: Seq,
+    pub rel_path: RelPath,
+    pub strategy: ConflictKeepStrategy,
+    pub audit_seq: Seq,
+    pub kept_hash: Option<ContentHash>,
+    pub removed_sidecar: Option<RelPath>,
+    pub deleted_target: bool,
+}
+
+/// Materialized read-set record stored in `meta.db` (`readsets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSetEntry {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub rel_path: RelPath,
+    pub content_hash: ContentHash,
+    pub first_seq: Seq,
+    pub last_read_ns: i64,
+}
+
 /// In-flight open writable file handle captured when creating a checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InFlightHandleInfo {
@@ -361,6 +611,12 @@ pub struct EventMeta {
     pub restore: Option<RestoreEventMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkEventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictEventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_resolution: Option<ConflictResolutionMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<ConcurrencyEventMeta>,
 }
 
 /// Immutable structured workspace event (§5.2.1).

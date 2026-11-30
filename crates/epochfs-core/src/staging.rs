@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cas::{CasStore, PutOutcome};
 use crate::ensure_private_dir;
-use crate::model::{ContentHash, EpochError, Result};
+use crate::model::{BranchId, ContentHash, EpochError, Result};
+use crate::runtime::validate_ws_id;
 
 pub(crate) const STAGE_COPY_BUF: usize = 64 * 1024;
 pub(crate) const PROMOTE_PREFIX: &str = ".epochfs-promote.";
@@ -140,6 +141,22 @@ impl StagingManager {
     /// Opens or creates `<state_dir>/staging` (`0700`) and removes leftover `*.stage` files.
     pub fn open(state_dir: &Path) -> Result<Self> {
         let staging_dir = state_dir.join("staging");
+        ensure_private_dir(&staging_dir, 0o700)?;
+        clean_leftover_stage_files(&staging_dir)?;
+        Ok(Self {
+            staging_dir,
+            promote_seq: AtomicU64::new(1),
+            next_fh: AtomicU64::new(1),
+        })
+    }
+
+    /// Opens or creates `<state_dir>/staging/<branch_id>` (`0700`) and cleans leftover `*.stage`
+    /// files solely inside that branch's directory (`CONC-5`).
+    pub fn open_for_branch(state_dir: &Path, branch_id: &BranchId) -> Result<Self> {
+        validate_ws_id(branch_id.as_str())?;
+        let base_dir = state_dir.join("staging");
+        ensure_private_dir(&base_dir, 0o700)?;
+        let staging_dir = base_dir.join(branch_id.as_str());
         ensure_private_dir(&staging_dir, 0o700)?;
         clean_leftover_stage_files(&staging_dir)?;
         Ok(Self {
