@@ -648,18 +648,24 @@ impl ViewSessionCore {
         Ok((rel, abs))
     }
 
+    pub(crate) fn resolve_child_with_parent(
+        &self,
+        parent: u64,
+        name: &OsStr,
+    ) -> std::result::Result<(PathBuf, PathBuf, PathBuf), VfsErrno> {
+        validate_child_name(name)?;
+        let parent_rel = self.inodes.get_live_rel(parent).ok_or(errno::ENOENT)?;
+        let rel = parent_rel.join(name);
+        let abs = self.lower_dir.join(&rel);
+        Ok((parent_rel, rel, abs))
+    }
+
     pub(crate) fn resolve_child(
         &self,
         parent: u64,
         name: &OsStr,
     ) -> std::result::Result<(PathBuf, PathBuf), VfsErrno> {
-        validate_child_name(name)?;
-        let rel = self
-            .inodes
-            .get_live_rel(parent)
-            .ok_or(errno::ENOENT)?
-            .join(name);
-        let abs = self.lower_dir.join(&rel);
+        let (_, rel, abs) = self.resolve_child_with_parent(parent, name)?;
         Ok((rel, abs))
     }
 

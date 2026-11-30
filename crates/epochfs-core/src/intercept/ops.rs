@@ -76,7 +76,13 @@ fn capture_runtime_tracked_state(
     )
 }
 
-const MAX_CREATE_RETRIES: usize = 8;
+const MAX_CREATE_RETRIES: usize = 64;
+
+fn sorted_prefix_entries(inodes: &SharedInodeTable, prefix: &Path) -> Vec<(u64, PathBuf)> {
+    let mut entries = inodes.collect_prefix_entries(prefix);
+    entries.sort();
+    entries
+}
 
 enum OpenTrackedOutcome {
     Opened(u64, u32),
@@ -866,6 +872,7 @@ impl ViewSessionCore {
                                             Some(live_rel) if live_rel == rel => Some(lock),
                                             _ => {
                                                 drop(lock);
+                                                std::thread::yield_now();
                                                 continue;
                                             }
                                         }
@@ -1307,7 +1314,10 @@ impl ViewSessionCore {
             let _conc_lock = if matches!(route, PathRoute::Tracked) {
                 match self.acquire_tracked_create_lock(&shared, parent, name, &rel, &rel_path)? {
                     TrackedCreateLock::Acquired(lock) => Some(lock),
-                    TrackedCreateLock::Retry => continue,
+                    TrackedCreateLock::Retry => {
+                        std::thread::yield_now();
+                        continue;
+                    }
                 }
             } else {
                 None
@@ -1370,7 +1380,10 @@ impl ViewSessionCore {
                     .acquire_tracked_create_lock(&shared, parent, link_name, &rel, &rel_path)?
                 {
                     TrackedCreateLock::Acquired(lock) => Some(lock),
-                    TrackedCreateLock::Retry => continue,
+                    TrackedCreateLock::Retry => {
+                        std::thread::yield_now();
+                        continue;
+                    }
                 }
             } else {
                 None
@@ -1410,21 +1423,62 @@ impl ViewSessionCore {
     ) -> std::result::Result<(), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let (rel, abs) = self.resolve_child(parent, name)?;
-        if self.intercept.is_none() {
+        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+            let (rel, abs) = self.resolve_child(parent, name)?;
             remove_lower_entry(&abs, is_dir, None)?;
             self.inodes.remove_path(&rel);
             return Ok(());
-        }
+        };
 
-        let (rel_path, route) = self.route_for(&rel)?;
+        let (rel, abs, rel_path, route, _conc_lock) = 'remove_retry: {
+            for _attempt in 0..MAX_CREATE_RETRIES {
+                let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
+                let (rel_path, _) = self.route_for(&rel)?;
+                let pre_existing_ino = self.inodes.get_ino(&rel);
+                let prefix_entries = if is_dir {
+                    sorted_prefix_entries(&self.inodes, &rel)
+                } else {
+                    Vec::new()
+                };
+
+                let mut lock_keys = Vec::new();
+                push_path_and_ancestors(&mut lock_keys, &rel_path);
+                if parent != ROOT_INODE_ID {
+                    lock_keys.push(LockKey::Inode(parent));
+                }
+                if let Some(ino) = pre_existing_ino {
+                    lock_keys.push(LockKey::Inode(ino));
+                }
+                for (entry_ino, entry_path) in &prefix_entries {
+                    lock_keys.push(LockKey::Inode(*entry_ino));
+                    if let Ok(rp) = path_to_relpath(entry_path) {
+                        lock_keys.push(LockKey::Path(rp));
+                    }
+                }
+
+                let conc_lock = shared.concurrency.acquire(lock_keys);
+                let Some(live_parent_rel) = self.inodes.get_live_rel(parent) else {
+                    return Err(errno::ENOENT);
+                };
+                let prefix_changed =
+                    is_dir && sorted_prefix_entries(&self.inodes, &rel) != prefix_entries;
+                if live_parent_rel != parent_rel
+                    || self.inodes.get_ino(&rel) != pre_existing_ino
+                    || prefix_changed
+                {
+                    drop(conc_lock);
+                    std::thread::yield_now();
+                    continue;
+                }
+                let (rel_path, route) = self.route_for(&rel)?;
+                break 'remove_retry (rel, abs, rel_path, route, conc_lock);
+            }
+            return Err(EAGAIN_ERRNO);
+        };
+
         match route {
             PathRoute::GitProtected => {
-                let backing = self
-                    .intercept
-                    .as_ref()
-                    .map(|ctx| ctx.shared.backing.as_ref());
-                remove_lower_entry(&abs, is_dir, backing)?;
+                remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
                 self.inodes.remove_path(&rel);
                 Ok(())
             }
@@ -1432,11 +1486,7 @@ impl ViewSessionCore {
                 matched_rule,
                 group_prefix,
             } => {
-                let backing = self
-                    .intercept
-                    .as_ref()
-                    .map(|ctx| ctx.shared.backing.as_ref());
-                remove_lower_entry(&abs, is_dir, backing)?;
+                remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
                 self.inodes.remove_path(&rel);
                 if let Some(ctx) = self.intercept.as_ref() {
                     ctx.record_bypass_write(
@@ -1450,15 +1500,6 @@ impl ViewSessionCore {
                 Ok(())
             }
             PathRoute::Tracked => {
-                let shared =
-                    Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
-                let mut lock_keys = Vec::new();
-                push_path_and_ancestors(&mut lock_keys, &rel_path);
-                if let Some(existing_ino) = self.inodes.get_ino(&rel) {
-                    lock_keys.push(LockKey::Inode(existing_ino));
-                }
-                let _conc_lock = shared.concurrency.acquire(lock_keys);
-
                 shared.flush_path_or_prefix_errno(&rel_path)?;
                 let before_state = capture_runtime_tracked_state(&abs, &rel_path, &shared)
                     .map_err(|e| io_errno(&e))?;
@@ -1539,38 +1580,90 @@ impl ViewSessionCore {
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let (old_rel, old_abs) = self.resolve_child(parent, name)?;
-        let (new_rel, new_abs) = self.resolve_child(newparent, newname)?;
-
-        if self.intercept.is_none() {
+        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+            let (old_rel, old_abs) = self.resolve_child(parent, name)?;
+            let (new_rel, new_abs) = self.resolve_child(newparent, newname)?;
             let exchange = execute_lower_rename(&old_abs, &new_abs, flags, None)?;
             self.inodes.rename(&old_rel, &new_rel, exchange);
             return Ok(());
-        }
+        };
 
-        let (old_rel_path, old_route) = self.route_for(&old_rel)?;
-        let (new_rel_path, new_route) = self.route_for(&new_rel)?;
+        let (
+            old_rel,
+            old_abs,
+            new_rel,
+            new_abs,
+            old_rel_path,
+            old_route,
+            new_rel_path,
+            new_route,
+            _conc_lock,
+        ) = 'rename_retry: {
+            for _attempt in 0..MAX_CREATE_RETRIES {
+                let (old_parent_rel, old_rel, old_abs) =
+                    self.resolve_child_with_parent(parent, name)?;
+                let (new_parent_rel, new_rel, new_abs) =
+                    self.resolve_child_with_parent(newparent, newname)?;
+                let (old_rel_path, _) = self.route_for(&old_rel)?;
+                let (new_rel_path, _) = self.route_for(&new_rel)?;
+
+                let old_prefix = sorted_prefix_entries(&self.inodes, &old_rel);
+                let new_prefix = sorted_prefix_entries(&self.inodes, &new_rel);
+
+                let mut lock_keys = Vec::new();
+                push_path_and_ancestors(&mut lock_keys, &old_rel_path);
+                push_path_and_ancestors(&mut lock_keys, &new_rel_path);
+                if parent != ROOT_INODE_ID {
+                    lock_keys.push(LockKey::Inode(parent));
+                }
+                if newparent != ROOT_INODE_ID {
+                    lock_keys.push(LockKey::Inode(newparent));
+                }
+                for (entry_ino, entry_path) in old_prefix.iter().chain(new_prefix.iter()) {
+                    lock_keys.push(LockKey::Inode(*entry_ino));
+                    if let Ok(rp) = path_to_relpath(entry_path) {
+                        lock_keys.push(LockKey::Path(rp));
+                    }
+                }
+
+                let conc_lock = shared.concurrency.acquire(lock_keys);
+                let Some(live_old_parent) = self.inodes.get_live_rel(parent) else {
+                    return Err(errno::ENOENT);
+                };
+                let Some(live_new_parent) = self.inodes.get_live_rel(newparent) else {
+                    return Err(errno::ENOENT);
+                };
+                if live_old_parent != old_parent_rel
+                    || live_new_parent != new_parent_rel
+                    || sorted_prefix_entries(&self.inodes, &old_rel) != old_prefix
+                    || sorted_prefix_entries(&self.inodes, &new_rel) != new_prefix
+                {
+                    drop(conc_lock);
+                    std::thread::yield_now();
+                    continue;
+                }
+                let (old_rel_path, old_route) = self.route_for(&old_rel)?;
+                let (new_rel_path, new_route) = self.route_for(&new_rel)?;
+                break 'rename_retry (
+                    old_rel,
+                    old_abs,
+                    new_rel,
+                    new_abs,
+                    old_rel_path,
+                    old_route,
+                    new_rel_path,
+                    new_route,
+                    conc_lock,
+                );
+            }
+            return Err(EAGAIN_ERRNO);
+        };
+
         validate_rename_flags(
             flags,
             matches!(old_route, PathRoute::Tracked),
             matches!(new_route, PathRoute::Tracked),
         )?;
-        let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
-        let mut lock_keys = Vec::new();
-        push_path_and_ancestors(&mut lock_keys, &old_rel_path);
-        push_path_and_ancestors(&mut lock_keys, &new_rel_path);
-        for (entry_ino, entry_path) in self
-            .inodes
-            .collect_prefix_entries(&old_rel)
-            .into_iter()
-            .chain(self.inodes.collect_prefix_entries(&new_rel))
-        {
-            lock_keys.push(LockKey::Inode(entry_ino));
-            if let Ok(rp) = path_to_relpath(&entry_path) {
-                lock_keys.push(LockKey::Path(rp));
-            }
-        }
-        let _conc_lock = shared.concurrency.acquire(lock_keys);
         let old_ino = self.inodes.get_ino(&old_rel).unwrap_or(0);
 
         let (old_before, new_before) = {
@@ -1966,7 +2059,10 @@ impl ViewSessionCore {
                         .acquire_tracked_create_lock(&shared, parent, name, &rel, &rel_path)?
                     {
                         TrackedCreateLock::Acquired(lock) => lock,
-                        TrackedCreateLock::Retry => continue,
+                        TrackedCreateLock::Retry => {
+                            std::thread::yield_now();
+                            continue;
+                        }
                     };
 
                     match create_exclusive_with_mode(
@@ -2091,6 +2187,7 @@ impl ViewSessionCore {
                                 }
                                 Ok(OpenTrackedOutcome::RelChanged) => {
                                     self.undo_lookup(ino);
+                                    std::thread::yield_now();
                                     continue;
                                 }
                                 Err(err) if err == errno::ENOENT => {
@@ -2101,6 +2198,7 @@ impl ViewSessionCore {
                                     {
                                         self.inodes.remove_ino_if_unpinned(ino);
                                     }
+                                    std::thread::yield_now();
                                     continue;
                                 }
                                 Err(err) => {
@@ -2186,10 +2284,15 @@ impl ViewSessionCore {
                         );
                     if need_readset || need_read_ev {
                         // Day 8 handoff: `readsets` WAL framing will align in Day 8 (`epochfs-core::readset`).
-                        let mut committed_read_ev = false;
-                        let mut upserted_readset = false;
                         let journal_res = ctx.shared.engine.with_journal_mut(false, |journal| {
-                            let seq = if need_read_ev {
+                            let emit_read_ev = need_read_ev
+                                && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
+                                    &open_identity.session_id,
+                                    &ctx.shared.branch_id,
+                                    rel_path,
+                                    hash,
+                                );
+                            let seq = if emit_read_ev {
                                 let ev = DraftEvent {
                                     timestamp_ns: now_timestamp_ns(),
                                     actor_id: open_identity.actor_id.clone(),
@@ -2217,7 +2320,12 @@ impl ViewSessionCore {
                                 }
                                 .into_workspace_event();
                                 let receipt = journal.commit(vec![ev])?;
-                                committed_read_ev = true;
+                                ctx.shared.concurrency.mark_concurrent_read_event_emitted(
+                                    &open_identity.session_id,
+                                    &ctx.shared.branch_id,
+                                    rel_path,
+                                    hash,
+                                );
                                 receipt.seqs[0]
                             } else {
                                 journal
@@ -2225,7 +2333,14 @@ impl ViewSessionCore {
                                     .max_seq_for_branch(&ctx.shared.branch_id)?
                                     .unwrap_or(0)
                             };
-                            if need_readset {
+                            if need_readset
+                                && !ctx.shared.concurrency.is_readset_recorded(
+                                    &open_identity.session_id,
+                                    &ctx.shared.branch_id,
+                                    rel_path,
+                                    hash,
+                                )
+                            {
                                 journal.db().upsert_readset_entry(
                                     &open_identity.session_id,
                                     &ctx.shared.branch_id,
@@ -2234,26 +2349,15 @@ impl ViewSessionCore {
                                     seq,
                                     now_timestamp_ns(),
                                 )?;
-                                upserted_readset = true;
+                                ctx.shared.concurrency.mark_readset_recorded(
+                                    &open_identity.session_id,
+                                    &ctx.shared.branch_id,
+                                    rel_path,
+                                    hash,
+                                );
                             }
                             Ok(())
                         });
-                        if committed_read_ev {
-                            ctx.shared.concurrency.mark_concurrent_read_event_emitted(
-                                &open_identity.session_id,
-                                &ctx.shared.branch_id,
-                                rel_path,
-                                hash,
-                            );
-                        }
-                        if upserted_readset {
-                            ctx.shared.concurrency.mark_readset_recorded(
-                                &open_identity.session_id,
-                                &ctx.shared.branch_id,
-                                rel_path,
-                                hash,
-                            );
-                        }
                         journal_res.map_err(|_| errno::EIO)?;
                     }
                     recorded_read.store(true, Ordering::Release);
@@ -2688,145 +2792,149 @@ impl ViewSessionCore {
                     let _conc_lock = shared
                         .concurrency
                         .acquire(path_and_inode_lock_keys(&rel_path, ino));
-                    let Some(live_rel) = self.inodes.get_live_rel(ino) else {
-                        return Err(errno::ENOENT);
-                    };
-                    if live_rel != rel {
-                        drop(_conc_lock);
-                        continue;
-                    }
-                    let abs = self.lower_dir.join(&rel);
-                    let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
-                    let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
-                    check_chown_noop(cur_uid, cur_gid, uid, gid)?;
+                    if let Some(live_rel) = self.inodes.get_live_rel(ino) {
+                        if live_rel != rel {
+                            drop(_conc_lock);
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        let abs = self.lower_dir.join(&rel);
+                        let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                        let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
+                        check_chown_noop(cur_uid, cur_gid, uid, gid)?;
 
-                    let caller_identity =
-                        (mode.is_some() || size.is_some() || has_any_time).then(|| {
-                            self.intercept
-                                .as_ref()
-                                .expect("intercept checked")
-                                .resolve_caller(caller_pid, caller_uid)
-                        });
-                    if let Some(ref caller_identity) = caller_identity {
-                        let dirty_fhs: Vec<u64> = self
-                            .handles
-                            .iter()
-                            .filter_map(|(&open_fh, h)| {
-                                (h.ino == ino
-                                    && matches!(
-                                        &h.kind,
-                                        HandleKind::TrackedWritable {
-                                            dirty: true,
-                                            detached,
-                                            open_identity,
-                                            ..
-                                        } if !detached.load(Ordering::Acquire)
-                                            && open_identity.actor_id
-                                                == caller_identity.actor_id
-                                            && open_identity.session_id
-                                                == caller_identity.session_id
-                                    ))
-                                .then_some(open_fh)
-                            })
-                            .collect();
-                        for open_fh in dirty_fhs {
-                            // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
-                            // so skip `concurrency.acquire` to avoid same-thread deadlock.
-                            self.seal_handle_caller_inner_with_lock(
-                                caller_pid, caller_uid, open_fh, false, false, false,
+                        let caller_identity = (mode.is_some() || size.is_some() || has_any_time)
+                            .then(|| {
+                                self.intercept
+                                    .as_ref()
+                                    .expect("intercept checked")
+                                    .resolve_caller(caller_pid, caller_uid)
+                            });
+                        if let Some(ref caller_identity) = caller_identity {
+                            let dirty_fhs: Vec<u64> = self
+                                .handles
+                                .iter()
+                                .filter_map(|(&open_fh, h)| {
+                                    (h.ino == ino
+                                        && matches!(
+                                            &h.kind,
+                                            HandleKind::TrackedWritable {
+                                                dirty: true,
+                                                detached,
+                                                open_identity,
+                                                ..
+                                            } if !detached.load(Ordering::Acquire)
+                                                && open_identity.actor_id
+                                                    == caller_identity.actor_id
+                                                && open_identity.session_id
+                                                    == caller_identity.session_id
+                                        ))
+                                    .then_some(open_fh)
+                                })
+                                .collect();
+                            for open_fh in dirty_fhs {
+                                // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
+                                // so skip `concurrency.acquire` to avoid same-thread deadlock.
+                                self.seal_handle_caller_inner_with_lock(
+                                    caller_pid, caller_uid, open_fh, false, false, false,
+                                )?;
+                            }
+                        }
+                        let updated_after_state = if mode.is_some() || size.is_some() {
+                            let (before_state, after_state, branch_id) = {
+                                shared.flush_path_or_prefix_errno(&rel_path)?;
+                                let before_state =
+                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                                        .map_err(|e| io_errno(&e))?;
+                                let (trunc_outcome, target_mode) = if let Some(new_size) = size {
+                                    let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
+                                    let outcome = shared
+                                        .staging
+                                        .atomic_truncate_with_cas(
+                                            &abs,
+                                            new_size,
+                                            target_mode,
+                                            true,
+                                            &shared.cas,
+                                            before_state.content_hash.as_ref(),
+                                        )
+                                        .map_err(|e| io_errno(&e))?;
+                                    (Some(outcome), target_mode)
+                                } else if let Some(m) = mode {
+                                    shared
+                                        .backing
+                                        .set_mode(&abs, m)
+                                        .map_err(|e| epoch_err_errno(&e))?;
+                                    (None, m & 0o7777)
+                                } else {
+                                    (None, before_state.mode)
+                                };
+                                apply_path_utimens(&abs, atime, mtime)?;
+                                let after_state = if let Some(outcome) = trunc_outcome {
+                                    FileState {
+                                        exists: true,
+                                        kind: Some(FileKind::File),
+                                        size: outcome.size,
+                                        mode: target_mode,
+                                        content_hash: Some(outcome.hash),
+                                    }
+                                } else {
+                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                                        .map_err(|e| io_errno(&e))?
+                                };
+                                (before_state, after_state, shared.branch_id.clone())
+                            };
+                            let op = if size.is_some() {
+                                OpKind::Truncate
+                            } else {
+                                OpKind::Chmod
+                            };
+                            self.commit_metadata_event(
+                                caller_pid,
+                                caller_uid,
+                                ino,
+                                op,
+                                branch_id,
+                                rel_path.clone(),
+                                before_state,
+                                after_state.clone(),
+                                None,
+                                None,
                             )?;
-                        }
-                    }
-                    let updated_after_state = if mode.is_some() || size.is_some() {
-                        let (before_state, after_state, branch_id) = {
-                            shared.flush_path_or_prefix_errno(&rel_path)?;
-                            let before_state =
-                                capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                                    .map_err(|e| io_errno(&e))?;
-                            let (trunc_outcome, target_mode) = if let Some(new_size) = size {
-                                let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
-                                let outcome = shared
-                                    .staging
-                                    .atomic_truncate_with_cas(
-                                        &abs,
-                                        new_size,
-                                        target_mode,
-                                        true,
-                                        &shared.cas,
-                                        before_state.content_hash.as_ref(),
-                                    )
-                                    .map_err(|e| io_errno(&e))?;
-                                (Some(outcome), target_mode)
-                            } else if let Some(m) = mode {
-                                shared
-                                    .backing
-                                    .set_mode(&abs, m)
-                                    .map_err(|e| epoch_err_errno(&e))?;
-                                (None, m & 0o7777)
-                            } else {
-                                (None, before_state.mode)
-                            };
-                            apply_path_utimens(&abs, atime, mtime)?;
-                            let after_state = if let Some(outcome) = trunc_outcome {
-                                FileState {
-                                    exists: true,
-                                    kind: Some(FileKind::File),
-                                    size: outcome.size,
-                                    mode: target_mode,
-                                    content_hash: Some(outcome.hash),
-                                }
-                            } else {
-                                capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                                    .map_err(|e| io_errno(&e))?
-                            };
-                            (before_state, after_state, shared.branch_id.clone())
-                        };
-                        let op = if size.is_some() {
-                            OpKind::Truncate
+                            if rel_path.as_str() == ".epochfsignore" && size.is_some() {
+                                shared.reload_router();
+                            }
+                            Some(after_state)
                         } else {
-                            OpKind::Chmod
+                            apply_path_utimens(&abs, atime, mtime)?;
+                            None
                         };
-                        self.commit_metadata_event(
-                            caller_pid,
-                            caller_uid,
-                            ino,
-                            op,
-                            branch_id,
-                            rel_path.clone(),
-                            before_state,
-                            after_state.clone(),
-                            None,
-                            None,
-                        )?;
-                        if rel_path.as_str() == ".epochfsignore" && size.is_some() {
-                            shared.reload_router();
+                        if let Some(ref caller_identity) = caller_identity {
+                            self.refresh_open_handles_after_path_setattr(
+                                ino,
+                                &abs,
+                                &shared,
+                                caller_identity,
+                                mode,
+                                size,
+                                atime,
+                                mtime,
+                                updated_after_state.as_ref(),
+                            );
                         }
-                        Some(after_state)
-                    } else {
-                        apply_path_utimens(&abs, atime, mtime)?;
-                        None
-                    };
-                    if let Some(ref caller_identity) = caller_identity {
-                        self.refresh_open_handles_after_path_setattr(
-                            ino,
-                            &abs,
-                            &shared,
-                            caller_identity,
-                            mode,
-                            size,
-                            atime,
-                            mtime,
-                            updated_after_state.as_ref(),
-                        );
+                        let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                        return Ok(metadata_to_vfs_attr(ino, &meta));
                     }
-                    let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
-                    return Ok(metadata_to_vfs_attr(ino, &meta));
+                    drop(_conc_lock);
                 }
             }
 
             let target = match self.resolve_setattr_target(ino, None) {
                 Ok(t) => t,
-                Err(err) if err == errno::ENOENT && self.inodes.is_live(ino) => continue,
+                Err(err) if err == errno::ENOENT && self.inodes.is_live(ino) => {
+                    std::thread::yield_now();
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             match target {
@@ -2851,6 +2959,7 @@ impl ViewSessionCore {
                     }
 
                     let Some(rel) = self.inodes.get_live_rel(ino) else {
+                        std::thread::yield_now();
                         continue;
                     };
                     let (_rel_path, route) = self.route_for(&rel)?;
@@ -2895,6 +3004,7 @@ impl ViewSessionCore {
                             return Ok(metadata_to_vfs_attr(ino, &meta));
                         }
                         PathRoute::Tracked => {
+                            std::thread::yield_now();
                             continue;
                         }
                     }

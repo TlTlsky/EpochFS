@@ -1890,3 +1890,381 @@ fn concurrent_rename_and_path_setattr_plus_dirty_handle_no_deadlock() {
     let disk_mode = fs::symlink_metadata(&abs).unwrap().permissions().mode() & 0o7777;
     assert_eq!(disk_mode, 0o600);
 }
+
+#[test]
+fn concurrent_parent_rename_with_child_remove_and_rename_no_lost_or_phantom_events() {
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    let dir_attr = v1
+        .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("dir_a"), 0o755, 0)
+        .unwrap();
+    let dir_ino = dir_attr.ino;
+
+    let item_count = 16usize;
+    for i in 0..item_count {
+        let del_name = format!("del_{i}.txt");
+        let (attr, fh, _) = v1
+            .create_file(
+                101,
+                1000,
+                dir_ino,
+                OsStr::new(&del_name),
+                0o644,
+                0,
+                open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+            )
+            .unwrap();
+        assert_ne!(attr.ino, 0);
+        v1.write_handle(101, fh, 0, format!("del-{i}").as_bytes())
+            .unwrap();
+        v1.release_handle(101, 1000, fh).unwrap();
+
+        let mv_name = format!("mv_{i}_a.txt");
+        let (_attr, mv_fh, _) = v1
+            .create_file(
+                101,
+                1000,
+                dir_ino,
+                OsStr::new(&mv_name),
+                0o644,
+                0,
+                open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+            )
+            .unwrap();
+        v1.write_handle(101, mv_fh, 0, format!("mv-{i}").as_bytes())
+            .unwrap();
+        v1.release_handle(101, 1000, mv_fh).unwrap();
+    }
+    v1.mkdir_op(101, 1000, dir_ino, OsStr::new("sub_0"), 0o755, 0)
+        .unwrap();
+    shared.flush_coalescer().unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    let child_worker = thread::spawn(move || {
+        b1.wait();
+        for i in 0..item_count {
+            let src_name = format!("mv_{i}_a.txt");
+            let dst_name = format!("mv_{i}_b.txt");
+            v1.rename_op(
+                101,
+                1000,
+                dir_ino,
+                OsStr::new(&src_name),
+                dir_ino,
+                OsStr::new(&dst_name),
+                0,
+            )
+            .unwrap_or_else(|e| panic!("child rename {src_name}->{dst_name} failed: {e}"));
+
+            let del_name = format!("del_{i}.txt");
+            v1.remove_entry_op(101, 1000, dir_ino, OsStr::new(&del_name), false)
+                .unwrap_or_else(|e| panic!("child unlink {del_name} failed: {e}"));
+        }
+        v1.remove_entry_op(101, 1000, dir_ino, OsStr::new("sub_0"), true)
+            .unwrap_or_else(|e| panic!("child rmdir sub_0 failed: {e}"));
+    });
+
+    let renamer = thread::spawn(move || {
+        b2.wait();
+        for step in 0..30usize {
+            let (src, dst) = if step % 2 == 0 {
+                ("dir_a", "dir_b")
+            } else {
+                ("dir_b", "dir_a")
+            };
+            v2.rename_op(
+                201,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new(src),
+                ROOT_INODE_ID,
+                OsStr::new(dst),
+                0,
+            )
+            .unwrap_or_else(|e| panic!("parent rename {src}->{dst} failed: {e}"));
+            thread::sleep(Duration::from_micros(150));
+        }
+    });
+
+    child_worker.join().unwrap();
+    renamer.join().unwrap();
+    shared.flush_coalescer().unwrap();
+
+    let final_dir = if lower_dir.join("dir_a").exists() {
+        assert!(!lower_dir.join("dir_b").exists());
+        "dir_a"
+    } else {
+        assert!(lower_dir.join("dir_b").exists());
+        "dir_b"
+    };
+
+    assert!(!lower_dir.join(final_dir).join("sub_0").exists());
+    for i in 0..item_count {
+        assert!(
+            !lower_dir
+                .join(final_dir)
+                .join(format!("del_{i}.txt"))
+                .exists()
+        );
+        assert!(
+            !lower_dir
+                .join(final_dir)
+                .join(format!("mv_{i}_a.txt"))
+                .exists()
+        );
+        assert_eq!(
+            fs::read(lower_dir.join(final_dir).join(format!("mv_{i}_b.txt"))).unwrap(),
+            format!("mv-{i}").as_bytes()
+        );
+    }
+
+    let mut events = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().query_history_ext(&HistoryFilterExt {
+                branch: Some("main".into()),
+                limit: 1000,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    events.sort_by_key(|e| e.seq);
+
+    let mut live_dirs = BTreeSet::new();
+    let mut live_files = BTreeSet::new();
+    for ev in &events {
+        let rel_str = ev.rel_path.as_str();
+        match ev.op {
+            OpKind::Mkdir => {
+                if let Some((parent, _)) = rel_str.rsplit_once('/') {
+                    assert!(
+                        live_dirs.contains(parent),
+                        "phantom Mkdir {rel_str} at seq {} with live_dirs={live_dirs:?}",
+                        ev.seq
+                    );
+                }
+                live_dirs.insert(rel_str.to_string());
+            }
+            OpKind::Create | OpKind::Write => {
+                if let Some((parent, _)) = rel_str.rsplit_once('/') {
+                    assert!(
+                        live_dirs.contains(parent),
+                        "phantom {:?} {rel_str} at seq {} with live_dirs={live_dirs:?}",
+                        ev.op,
+                        ev.seq
+                    );
+                }
+                live_files.insert(rel_str.to_string());
+            }
+            OpKind::Unlink => {
+                if let Some((parent, _)) = rel_str.rsplit_once('/') {
+                    assert!(
+                        live_dirs.contains(parent),
+                        "phantom Unlink {rel_str} at seq {} with live_dirs={live_dirs:?}",
+                        ev.seq
+                    );
+                }
+                assert!(
+                    live_files.remove(rel_str),
+                    "Unlink target {rel_str} missing from live_files at seq {}",
+                    ev.seq
+                );
+            }
+            OpKind::Rmdir => {
+                if let Some((parent, _)) = rel_str.rsplit_once('/') {
+                    assert!(
+                        live_dirs.contains(parent),
+                        "phantom Rmdir {rel_str} at seq {} with live_dirs={live_dirs:?}",
+                        ev.seq
+                    );
+                }
+                assert!(
+                    live_dirs.remove(rel_str),
+                    "Rmdir target {rel_str} missing from live_dirs at seq {}",
+                    ev.seq
+                );
+            }
+            OpKind::Rename => {
+                let dst = ev.dst_path.as_ref().unwrap().as_str().to_string();
+                if live_dirs.remove(rel_str) {
+                    let prefix = format!("{rel_str}/");
+                    let moved_dirs: Vec<String> = live_dirs
+                        .iter()
+                        .filter(|p| p.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for p in moved_dirs {
+                        live_dirs.remove(&p);
+                        live_dirs.insert(format!("{dst}/{}", &p[prefix.len()..]));
+                    }
+                    let moved_files: Vec<String> = live_files
+                        .iter()
+                        .filter(|p| p.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for p in moved_files {
+                        live_files.remove(&p);
+                        live_files.insert(format!("{dst}/{}", &p[prefix.len()..]));
+                    }
+                    live_dirs.insert(dst);
+                } else {
+                    if let Some((parent, _)) = rel_str.rsplit_once('/') {
+                        assert!(
+                            live_dirs.contains(parent),
+                            "phantom Rename src {rel_str} at seq {} with live_dirs={live_dirs:?}",
+                            ev.seq
+                        );
+                    }
+                    if let Some((dst_parent, _)) = dst.rsplit_once('/') {
+                        assert!(
+                            live_dirs.contains(dst_parent),
+                            "phantom Rename dst {dst} at seq {} with live_dirs={live_dirs:?}",
+                            ev.seq
+                        );
+                    }
+                    assert!(
+                        live_files.remove(rel_str),
+                        "Rename source {rel_str} missing from live_files at seq {}",
+                        ev.seq
+                    );
+                    live_files.insert(dst);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_unlink_setattr_open_handle_fallback_and_same_session_read_dedup() {
+    use epochfs_core::intercept::SetattrSpec;
+
+    let (_dir, _state_dir, _lower_dir, shared) = setup_runtime();
+
+    // 1. Concurrent `unlink` vs `setattr_op` with an open handle must fall back cleanly instead of ENOENT.
+    for i in 0..24usize {
+        let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+        let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let name = format!("unlink_setattr_{i}.txt");
+        let ino = create_and_seal(&mut v1, 101, &name, b"payload");
+        let (ro_fh, _) = v1
+            .open_existing(101, 1000, ino, open_flags::O_RDONLY)
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let name_for_unlink = name.clone();
+
+        let setter = thread::spawn(move || {
+            b1.wait();
+            let attr = v1
+                .setattr_op(
+                    101,
+                    1000,
+                    ino,
+                    SetattrSpec {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("setattr fallback failed on {name}: {e}"));
+            assert_eq!(attr.perm & 0o7777, 0o600);
+            v1.release_handle(101, 1000, ro_fh).unwrap();
+        });
+
+        let unlinker = thread::spawn(move || {
+            b2.wait();
+            v2.remove_entry_op(
+                201,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new(&name_for_unlink),
+                false,
+            )
+            .unwrap();
+        });
+
+        setter.join().unwrap();
+        unlinker.join().unwrap();
+
+        // After the last open handle closes, `setattr_op` on unlinked `ino` returns ENOENT.
+        let mut v_check = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+        assert_eq!(
+            v_check.setattr_op(
+                101,
+                1000,
+                ino,
+                SetattrSpec {
+                    mode: Some(0o644),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::ENOENT)
+        );
+    }
+
+    // 2. Two concurrent views sharing `session_id` reading the same file emit at most one `OpKind::Read`.
+    let mut writer_view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    for i in 0..8usize {
+        let fname = format!("same_sess_read_{i}.txt");
+        let ino = create_and_seal(&mut writer_view, 101, &fname, b"committed-v1");
+        shared.flush_coalescer().unwrap();
+        let (wr_fh, _) = writer_view
+            .open_existing(101, 1000, ino, open_flags::O_RDWR)
+            .unwrap();
+        writer_view
+            .write_handle(101, wr_fh, 0, b"dirty-draft")
+            .unwrap();
+
+        let mut r_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let mut r_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let (fh_a, _) = r_a
+            .open_existing(201, 1000, ino, open_flags::O_RDONLY)
+            .unwrap();
+        let (fh_b, _) = r_b
+            .open_existing(202, 1000, ino, open_flags::O_RDONLY)
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let ba = Arc::clone(&barrier);
+        let bb = Arc::clone(&barrier);
+
+        let ta = thread::spawn(move || {
+            ba.wait();
+            assert_eq!(r_a.read_handle(fh_a, 0, 32).unwrap(), b"committed-v1");
+            r_a.release_handle(201, 1000, fh_a).unwrap();
+        });
+        let tb = thread::spawn(move || {
+            bb.wait();
+            assert_eq!(r_b.read_handle(fh_b, 0, 32).unwrap(), b"committed-v1");
+            r_b.release_handle(202, 1000, fh_b).unwrap();
+        });
+        ta.join().unwrap();
+        tb.join().unwrap();
+        writer_view.release_handle(101, 1000, wr_fh).unwrap();
+
+        let read_evs = shared
+            .engine()
+            .with_journal_mut(false, |j| {
+                j.db().query_history_ext(&HistoryFilterExt {
+                    op: Some(OpKind::Read),
+                    path: Some(RelPath::new(&fname).unwrap()),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            read_evs.len(),
+            1,
+            "expected exactly 1 OpKind::Read for {fname}, got {}",
+            read_evs.len()
+        );
+    }
+}
