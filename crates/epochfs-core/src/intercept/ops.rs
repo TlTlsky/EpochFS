@@ -1652,9 +1652,19 @@ impl ViewSessionCore {
         ino: u64,
         flags: i32,
     ) -> std::result::Result<(u64, u32), VfsErrno> {
-        const MAX_RENAME_RETRIES: usize = 64;
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        self.open_existing_inner(caller_pid, caller_uid, ino, flags)
+    }
+
+    fn open_existing_inner(
+        &mut self,
+        caller_pid: u32,
+        caller_uid: u32,
+        ino: u64,
+        flags: i32,
+    ) -> std::result::Result<(u64, u32), VfsErrno> {
+        const MAX_RENAME_RETRIES: usize = 64;
 
         for _ in 0..MAX_RENAME_RETRIES {
             let (rel, abs) = self.resolve_abs(ino)?;
@@ -1926,7 +1936,7 @@ impl ViewSessionCore {
                                 Ok((fh, reply_flags))
                             }
                             Ok(OpenTrackedOutcome::RelChanged) => {
-                                self.open_existing(caller_pid, caller_uid, ino, flags)
+                                self.open_existing_inner(caller_pid, caller_uid, ino, flags)
                             }
                             Err(err) => Err(err),
                         };
