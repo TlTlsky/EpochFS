@@ -2268,3 +2268,652 @@ fn concurrent_unlink_setattr_open_handle_fallback_and_same_session_read_dedup() 
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn concurrent_unlink_setattr_tracked_writable_and_readonly_fallback() {
+    use epochfs_core::intercept::SetattrSpec;
+
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+
+    // 1. Race path-based `setattr_op` (`size` + `mode`) against `unlink` while a `TrackedWritable`
+    //    handle is open (covering both unstaged and already-staged handles).
+    for i in 0..24usize {
+        let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+        let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let name = format!("unlink_wr_setattr_{i}.txt");
+        let ino = create_and_seal(&mut v1, 101, &name, b"0123456789abcdef");
+        let (wr_fh, _) = v1
+            .open_existing(101, 1000, ino, open_flags::O_RDWR)
+            .unwrap();
+        if i % 2 == 1 {
+            // Pre-stage on odd iterations so both `staged: None` and `staged: Some(_)` paths run.
+            v1.write_handle(101, wr_fh, 0, b"ABCDEFGHIJKLMNOP").unwrap();
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let name_for_unlink = name.clone();
+
+        let setter = thread::spawn(move || {
+            b1.wait();
+            let attr = v1
+                .setattr_op(
+                    101,
+                    1000,
+                    ino,
+                    SetattrSpec {
+                        mode: Some(0o600),
+                        size: Some(4),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("writable setattr fallback failed on {name}: {e}"));
+            assert_eq!(attr.size, 4);
+            assert_eq!(attr.perm & 0o7777, 0o600);
+            let handle_attr = v1.stat_ino_or_fh(ino, Some(wr_fh)).unwrap();
+            assert_eq!(handle_attr.size, 4);
+            assert_eq!(handle_attr.perm & 0o7777, 0o600);
+            let bytes = v1.read_handle(wr_fh, 0, 16).unwrap();
+            assert_eq!(bytes.len(), 4);
+            v1.release_handle(101, 1000, wr_fh).unwrap();
+        });
+
+        let unlinker = thread::spawn(move || {
+            b2.wait();
+            v2.remove_entry_op(
+                201,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new(&name_for_unlink),
+                false,
+            )
+            .unwrap();
+        });
+
+        setter.join().unwrap();
+        unlinker.join().unwrap();
+    }
+
+    // 2. Deterministic and racing post-unlink `setattr_op` (`size: Some(...)`) on `TrackedReadOnly`
+    //    must return `EBADF` (never misrouting to `raw_lower_file()`/`EINVAL`), while `mode` succeeds.
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let ro_ino = create_and_seal(&mut v1, 101, "unlink_ro_det.txt", b"readonly-data");
+    let (ro_fh, _) = v1
+        .open_existing(101, 1000, ro_ino, open_flags::O_RDONLY)
+        .unwrap();
+    v2.remove_entry_op(
+        201,
+        1000,
+        ROOT_INODE_ID,
+        OsStr::new("unlink_ro_det.txt"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        v1.setattr_op(
+            101,
+            1000,
+            ro_ino,
+            SetattrSpec {
+                size: Some(2),
+                ..Default::default()
+            },
+        ),
+        Err(errno::EBADF)
+    );
+    let ro_chmod = v1
+        .setattr_op(
+            101,
+            1000,
+            ro_ino,
+            SetattrSpec {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ro_chmod.perm & 0o7777, 0o600);
+    v1.release_handle(101, 1000, ro_fh).unwrap();
+
+    for i in 0..16usize {
+        let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+        let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let name = format!("unlink_ro_race_{i}.txt");
+        let ino = create_and_seal(&mut v1, 101, &name, b"ro-race-bytes");
+        let (ro_fh, _) = v1
+            .open_existing(101, 1000, ino, open_flags::O_RDONLY)
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let name_unlink = name.clone();
+
+        let setter = thread::spawn(move || {
+            b1.wait();
+            let res = v1.setattr_op(
+                101,
+                1000,
+                ino,
+                SetattrSpec {
+                    size: Some(3),
+                    ..Default::default()
+                },
+            );
+            match res {
+                Ok(attr) => assert_eq!(attr.size, 3),
+                Err(e) => assert_eq!(e, errno::EBADF, "unexpected errno {e} on {name}"),
+            }
+            v1.release_handle(101, 1000, ro_fh).unwrap();
+        });
+        let unlinker = thread::spawn(move || {
+            b2.wait();
+            v2.remove_entry_op(201, 1000, ROOT_INODE_ID, OsStr::new(&name_unlink), false)
+                .unwrap();
+        });
+        setter.join().unwrap();
+        unlinker.join().unwrap();
+    }
+
+    // 3. Passthrough (`intercept.is_none()`) `resolve_setattr_target` fallback remains safe.
+    let pt_path = lower_dir.join("pt_unlinked.txt");
+    fs::write(&pt_path, b"passthrough").unwrap();
+    let mut pt = ViewSessionCore::new(lower_dir.clone());
+    let pt_attr = pt
+        .lookup_op(ROOT_INODE_ID, OsStr::new("pt_unlinked.txt"))
+        .unwrap();
+    let (pt_fh, _) = pt
+        .open_existing(101, 1000, pt_attr.ino, open_flags::O_RDWR)
+        .unwrap();
+    pt.remove_entry_op(
+        101,
+        1000,
+        ROOT_INODE_ID,
+        OsStr::new("pt_unlinked.txt"),
+        false,
+    )
+    .unwrap();
+    let pt_res = pt
+        .setattr_op(
+            101,
+            1000,
+            pt_attr.ino,
+            SetattrSpec {
+                size: Some(4),
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(pt_res.size, 4);
+    assert_eq!(pt_res.perm & 0o7777, 0o600);
+    pt.release_handle(101, 1000, pt_fh).unwrap();
+    pt.forget_op(pt_attr.ino, 1);
+}
+
+#[test]
+fn concurrent_lookup_rename_remove_no_phantom_pinned_inodes() {
+    use std::collections::HashMap;
+
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v_setup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let dir_attr = v_setup
+        .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("dir_a"), 0o755, 0)
+        .unwrap();
+    let dir_ino = dir_attr.ino;
+
+    let count = 20usize;
+    for i in 0..count {
+        let (_a, fh_del, _) = v_setup
+            .create_file(
+                101,
+                1000,
+                dir_ino,
+                OsStr::new(&format!("del_{i}.txt")),
+                0o644,
+                0,
+                open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+            )
+            .unwrap();
+        v_setup.release_handle(101, 1000, fh_del).unwrap();
+
+        let (_b, fh_mv, _) = v_setup
+            .create_file(
+                101,
+                1000,
+                dir_ino,
+                OsStr::new(&format!("mv_{i}.txt")),
+                0o644,
+                0,
+                open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+            )
+            .unwrap();
+        v_setup.release_handle(101, 1000, fh_mv).unwrap();
+    }
+    shared.flush_coalescer().unwrap();
+    drop(v_setup);
+
+    let mut v_lookup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v_mut = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let mut v_dir = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    let barrier = Arc::new(Barrier::new(3));
+    let b_lookup = Arc::clone(&barrier);
+    let b_mut = Arc::clone(&barrier);
+    let b_dir = Arc::clone(&barrier);
+
+    let looker = thread::spawn(move || {
+        b_lookup.wait();
+        let mut counts: HashMap<u64, u64> = HashMap::new();
+        for round in 0..10usize {
+            for i in 0..count {
+                for name in [
+                    format!("del_{i}.txt"),
+                    format!("mv_{i}.txt"),
+                    format!("mv_{i}_done.txt"),
+                ] {
+                    if let Ok(attr) = v_lookup.lookup_op(dir_ino, OsStr::new(&name)) {
+                        *counts.entry(attr.ino).or_insert(0) += 1;
+                    }
+                }
+            }
+            if round % 3 == 0 {
+                thread::yield_now();
+            }
+        }
+        (v_lookup, counts)
+    });
+
+    let mutator = thread::spawn(move || {
+        b_mut.wait();
+        for i in 0..count {
+            v_mut
+                .remove_entry_op(
+                    201,
+                    1000,
+                    dir_ino,
+                    OsStr::new(&format!("del_{i}.txt")),
+                    false,
+                )
+                .unwrap();
+            v_mut
+                .rename_op(
+                    201,
+                    1000,
+                    dir_ino,
+                    OsStr::new(&format!("mv_{i}.txt")),
+                    dir_ino,
+                    OsStr::new(&format!("mv_{i}_done.txt")),
+                    0,
+                )
+                .unwrap();
+        }
+    });
+
+    let dir_renamer = thread::spawn(move || {
+        b_dir.wait();
+        for step in 0..24usize {
+            let (src, dst) = if step % 2 == 0 {
+                ("dir_a", "dir_b")
+            } else {
+                ("dir_b", "dir_a")
+            };
+            v_dir
+                .rename_op(
+                    202,
+                    1000,
+                    ROOT_INODE_ID,
+                    OsStr::new(src),
+                    ROOT_INODE_ID,
+                    OsStr::new(dst),
+                    0,
+                )
+                .unwrap();
+            thread::sleep(Duration::from_micros(100));
+        }
+    });
+
+    let (mut v_lookup, looked_up_counts) = looker.join().unwrap();
+    mutator.join().unwrap();
+    dir_renamer.join().unwrap();
+
+    let final_dir = if lower_dir.join("dir_a").exists() {
+        "dir_a"
+    } else {
+        "dir_b"
+    };
+
+    // Even BEFORE `forget_op`, no deleted or renamed-away path may appear as a live entry in `SharedInodeTable`.
+    for i in 0..count {
+        for dir_name in ["dir_a", "dir_b"] {
+            assert_eq!(
+                shared
+                    .inodes
+                    .get_ino(&PathBuf::from(dir_name).join(format!("del_{i}.txt"))),
+                None,
+                "phantom live inode for deleted {dir_name}/del_{i}.txt"
+            );
+            assert_eq!(
+                shared
+                    .inodes
+                    .get_ino(&PathBuf::from(dir_name).join(format!("mv_{i}.txt"))),
+                None,
+                "phantom live inode for renamed {dir_name}/mv_{i}.txt"
+            );
+        }
+        assert!(
+            lower_dir
+                .join(final_dir)
+                .join(format!("mv_{i}_done.txt"))
+                .exists()
+        );
+    }
+
+    // Release all `nlookup` pins accumulated by `lookup_op` and confirm zero orphan pins remain.
+    for (&ino, &n) in &looked_up_counts {
+        v_lookup.forget_op(ino, n);
+        assert_eq!(
+            shared.inodes.pin_count(ino),
+            0,
+            "dangling pin_count on inode {ino}"
+        );
+        if !shared.inodes.is_live(ino) {
+            assert_eq!(
+                shared.inodes.get_rel(ino),
+                None,
+                "unreclaimed orphaned inode {ino}"
+            );
+        }
+    }
+}
+
+#[test]
+fn resolve_conflict_rejects_missing_cas_hash_when_version_existed_and_materializes_prev_sidecar() {
+    use epochfs_core::model::{
+        ConflictEventMeta, ConflictStatus as Cs, EpochError, FileKind, FileState, InodeId,
+        WorkspaceEvent,
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let branch = BranchId::new("main");
+    let rel = RelPath::new("target.txt").unwrap();
+    let sidecar_rel = RelPath::new("target.txt.epochfs-conflict.s1.100").unwrap();
+
+    let curr_bytes = b"live-target-bytes";
+    let curr_out = cas.put_bytes(curr_bytes).unwrap();
+    fs::write(work_dir.join(rel.as_str()), curr_bytes).unwrap();
+
+    // 1. Base version existed (`base_mode` / `base_size` set) without `base_hash`:
+    //    `resolve_conflict_with_journal(..., Base)` must reject without deleting `target.txt`.
+    let cfl_base_missing = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: branch.clone(),
+        rel_path: rel.clone(),
+        dst_path: None,
+        inode_id: InodeId(10),
+        before_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: Some(curr_out.hash),
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: Some("cfl-base-nohash".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(curr_out.hash),
+                curr_hash: Some(curr_out.hash),
+                base_mode: Some(0o644),
+                base_size: Some(12),
+                prev_mode: Some(0o644),
+                prev_size: Some(curr_out.size),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("s1")),
+                sidecar_path: None,
+            }),
+            ..EventMeta::default()
+        },
+    };
+    journal.commit(vec![cfl_base_missing]).unwrap();
+
+    let err = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        "cfl-base-nohash",
+        ConflictKeepStrategy::Base,
+        None,
+    )
+    .unwrap_err();
+    match err {
+        EpochError::Storage(msg) => {
+            assert!(msg.contains("CAS payload unavailable"), "unexpected: {msg}");
+        }
+        other => panic!("expected Storage error, got {other:?}"),
+    }
+    assert_eq!(fs::read(work_dir.join(rel.as_str())).unwrap(), curr_bytes);
+    assert_eq!(
+        journal
+            .db()
+            .get_conflict_by_id_or_seq(&branch, "cfl-base-nohash")
+            .unwrap()
+            .unwrap()
+            .status,
+        "Open"
+    );
+
+    // 2. Prev version existed (`prev_mode` / `prev_size` set) without `prev_hash`:
+    //    - Rejected when sidecar is missing on disk (without deleting `target.txt`).
+    //    - Materialized from sidecar into CAS + target when regular non-symlink sidecar exists.
+    let cfl_prev_sidecar = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_001,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: branch.clone(),
+        rel_path: rel.clone(),
+        dst_path: None,
+        inode_id: InodeId(10),
+        before_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: None,
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: Some("cfl-prev-nohash".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: None,
+                curr_hash: Some(curr_out.hash),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(12),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("s1")),
+                sidecar_path: Some(sidecar_rel.clone()),
+            }),
+            ..EventMeta::default()
+        },
+    };
+    journal.commit(vec![cfl_prev_sidecar]).unwrap();
+
+    let missing_sc_err = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        "cfl-prev-nohash",
+        ConflictKeepStrategy::Prev,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(missing_sc_err, EpochError::Storage(_)));
+    assert_eq!(fs::read(work_dir.join(rel.as_str())).unwrap(), curr_bytes);
+
+    let sidecar_bytes = b"from-sidecar";
+    fs::write(work_dir.join(sidecar_rel.as_str()), sidecar_bytes).unwrap();
+    let prev_report = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        "cfl-prev-nohash",
+        ConflictKeepStrategy::Prev,
+        None,
+    )
+    .unwrap();
+    let expected_sc_hash = ContentHash::of(sidecar_bytes);
+    assert_eq!(prev_report.kept_hash, Some(expected_sc_hash));
+    assert!(!prev_report.deleted_target);
+    assert!(cas.contains(&expected_sc_hash));
+    assert_eq!(
+        fs::read(work_dir.join(rel.as_str())).unwrap(),
+        sidecar_bytes
+    );
+    assert!(!work_dir.join(sidecar_rel.as_str()).exists());
+
+    // 3. Genuinely non-existent base (`base_hash == None`, `base_mode == None`, `base_size == None`)
+    //    still deletes the target when keeping `Base`.
+    let cfl_base_absent = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_002,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: branch.clone(),
+        rel_path: rel.clone(),
+        dst_path: None,
+        inode_id: InodeId(10),
+        before_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: sidecar_bytes.len() as u64,
+            mode: 0o644,
+            content_hash: Some(expected_sc_hash),
+        },
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: Some(expected_sc_hash),
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: Some("cfl-base-absent".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(expected_sc_hash),
+                curr_hash: Some(curr_out.hash),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(sidecar_bytes.len() as u64),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("s1")),
+                sidecar_path: None,
+            }),
+            ..EventMeta::default()
+        },
+    };
+    journal.commit(vec![cfl_base_absent]).unwrap();
+
+    let absent_report = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        "cfl-base-absent",
+        ConflictKeepStrategy::Base,
+        None,
+    )
+    .unwrap();
+    assert!(absent_report.deleted_target);
+    assert_eq!(absent_report.kept_hash, None);
+    assert!(!work_dir.join(rel.as_str()).exists());
+}
