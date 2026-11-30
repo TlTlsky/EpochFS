@@ -1078,6 +1078,161 @@ fn conc3_rename_unlink_concurrency_orphan_tombstone_reincarnation_and_move() {
 }
 
 #[test]
+fn conc3_concurrent_child_create_during_parent_dir_rename() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping conc3 parent-rename E5.1 test: FUSE unavailable");
+        return;
+    }
+
+    let (root, lower, state_dir, mut daemon) = setup_seeded_main_env(
+        "e51-conc3-parent-rename",
+        Duration::from_millis(50),
+        ConflictMode::Sidecar,
+        &[],
+    );
+    let mnt_s1 = daemon.create_view(
+        &root.path().join("mnt_s1"),
+        "agy-s1",
+        "agent:antigravity",
+        "agy-s1",
+    );
+    let mnt_s2 = daemon.create_view(
+        &root.path().join("mnt_s2"),
+        "agy-s2",
+        "agent:antigravity",
+        "agy-s2",
+    );
+
+    fs::create_dir(mnt_s1.join("dir_a")).unwrap();
+    daemon.flush();
+
+    let c_dir_a = CString::new(mnt_s1.join("dir_a").as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_dir_a` is a valid NUL-terminated path pointing to an existing directory.
+    let dir_fd = unsafe { libc::open(c_dir_a.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    assert!(
+        dir_fd >= 0,
+        "open dir_a failed: {}",
+        io::Error::last_os_error()
+    );
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let file_count = 20usize;
+
+    let creator = thread::spawn(move || {
+        b1.wait();
+        for i in 0..file_count {
+            let name = CString::new(format!("child_{i}.txt")).unwrap();
+            // SAFETY: `dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
+                    0o644,
+                )
+            };
+            assert!(
+                fd >= 0,
+                "openat child_{i}.txt failed: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: `fd` is a freshly opened valid file descriptor.
+            let mut file = unsafe { fs::File::from_raw_fd(fd) };
+            file.write_all(format!("child-{i}\n").as_bytes()).unwrap();
+            drop(file);
+        }
+        // SAFETY: `dir_fd` is still open and owned by this thread.
+        unsafe { libc::close(dir_fd) };
+    });
+
+    let mnt_s2_ren = mnt_s2.clone();
+    let renamer = thread::spawn(move || {
+        b2.wait();
+        for step in 0..24usize {
+            let (src, dst) = if step % 2 == 0 {
+                ("dir_a", "dir_b")
+            } else {
+                ("dir_b", "dir_a")
+            };
+            fs::rename(mnt_s2_ren.join(src), mnt_s2_ren.join(dst))
+                .unwrap_or_else(|e| panic!("FUSE rename {src}->{dst} failed at step {step}: {e}"));
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    creator.join().unwrap();
+    renamer.join().unwrap();
+    daemon.flush();
+
+    let final_dir = if lower.join("dir_a").exists() {
+        assert!(!lower.join("dir_b").exists());
+        "dir_a"
+    } else {
+        assert!(lower.join("dir_b").exists());
+        "dir_b"
+    };
+    for i in 0..file_count {
+        let p = lower.join(final_dir).join(format!("child_{i}.txt"));
+        assert_eq!(
+            fs::read(&p).unwrap_or_else(|e| panic!("missing child_{i}.txt under {final_dir}: {e}")),
+            format!("child-{i}\n").as_bytes()
+        );
+    }
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let mut events = db
+        .query_history_ext(&HistoryFilterExt {
+            branch: Some("main".into()),
+            limit: 500,
+            ..Default::default()
+        })
+        .unwrap();
+    events.sort_by_key(|e| e.seq);
+    let mut live_dirs = BTreeSet::new();
+    for ev in &events {
+        let rel_str = ev.rel_path.as_str();
+        match ev.op {
+            OpKind::Mkdir => {
+                live_dirs.insert(rel_str.to_string());
+            }
+            OpKind::Rename => {
+                let dst = ev.dst_path.as_ref().unwrap().as_str().to_string();
+                assert!(
+                    live_dirs.remove(rel_str),
+                    "rename source {rel_str} missing from live_dirs at seq {}",
+                    ev.seq
+                );
+                live_dirs.insert(dst);
+            }
+            OpKind::Create | OpKind::Write => {
+                let (parent, _) = rel_str.rsplit_once('/').expect("child path has parent");
+                assert!(
+                    live_dirs.contains(parent),
+                    "phantom {:?} {} at seq {} when live_dirs={live_dirs:?}",
+                    ev.op,
+                    rel_str,
+                    ev.seq
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mnt_main = daemon.mnt.clone();
+    daemon.shutdown();
+    assert!(!is_fuse_mounted(&mnt_main));
+    assert!(!is_fuse_mounted(&mnt_s1));
+    assert!(!is_fuse_mounted(&mnt_s2));
+}
+
+#[test]
 fn conc4_live_checkpoint_and_restore_under_continuous_background_writes() {
     let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !fuse_available() {
