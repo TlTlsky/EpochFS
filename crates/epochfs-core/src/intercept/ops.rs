@@ -836,9 +836,12 @@ impl ViewSessionCore {
                                         j.db().last_writer_for_path(&shared.branch_id, &rel_path)
                                     })
                                     .map_err(|_| errno::EIO)?;
-                                let is_cross_session = last_writer
-                                    .as_ref()
-                                    .is_none_or(|(_, prev_sess, _)| prev_sess != &ident.session_id);
+                                let is_cross_session = last_writer.as_ref().is_none_or(
+                                    |(prev_actor, prev_sess, _)| {
+                                        (prev_actor, prev_sess)
+                                            != (&ident.actor_id, &ident.session_id)
+                                    },
+                                );
                                 if is_cross_session
                                     && (!prev_state.exists
                                         || prev_state.content_hash != Some(curr_hash))
@@ -1807,161 +1810,175 @@ impl ViewSessionCore {
                 Ok((metadata_to_vfs_attr(ino, &meta), fh, 0))
             }
             PathRoute::Tracked => {
+                const MAX_CREATE_RETRIES: usize = 8;
                 let shared =
                     Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
-                let conc_lock = shared
-                    .concurrency
-                    .acquire([LockKey::Path(rel_path.clone())]);
-                shared.flush_path_or_prefix_errno(&rel_path)?;
-
                 let create_flags = flags & !open_flags::O_TRUNC;
-                match create_exclusive_with_mode(
-                    &abs,
-                    create_flags,
-                    eff_mode,
-                    open_flags::O_NOFOLLOW,
-                ) {
-                    Ok((f, meta)) => {
-                        drop(f);
-                        let ino = self.inodes.get_or_alloc(rel);
-                        self.bump_nlookup(ino);
-                        let created_mode = crate::staging::metadata_mode(&meta);
-                        let (empty_outcome, open_identity) = {
-                            let ctx = self.intercept.as_ref().expect("intercept checked");
-                            let o = match ctx.shared.cas.put_bytes(b"") {
-                                Ok(o) => o,
-                                Err(_) => {
+                for _attempt in 0..MAX_CREATE_RETRIES {
+                    let conc_lock = shared
+                        .concurrency
+                        .acquire([LockKey::Path(rel_path.clone())]);
+                    shared.flush_path_or_prefix_errno(&rel_path)?;
+
+                    match create_exclusive_with_mode(
+                        &abs,
+                        create_flags,
+                        eff_mode,
+                        open_flags::O_NOFOLLOW,
+                    ) {
+                        Ok((f, meta)) => {
+                            drop(f);
+                            let ino = self.inodes.get_or_alloc(rel);
+                            self.bump_nlookup(ino);
+                            let created_mode = crate::staging::metadata_mode(&meta);
+                            let (empty_outcome, open_identity) = {
+                                let ctx = self.intercept.as_ref().expect("intercept checked");
+                                let o = match ctx.shared.cas.put_bytes(b"") {
+                                    Ok(o) => o,
+                                    Err(_) => {
+                                        let _ = fs::remove_file(&abs);
+                                        self.rollback_created_lookup(ino);
+                                        return Err(errno::EIO);
+                                    }
+                                };
+                                let ident = ctx.resolve_caller(caller_pid, caller_uid);
+                                (o, ident)
+                            };
+                            let created_state = FileState {
+                                exists: true,
+                                kind: Some(FileKind::File),
+                                size: 0,
+                                mode: created_mode,
+                                content_hash: Some(empty_outcome.hash),
+                            };
+                            let (fh, reply_flags) = match self.open_tracked_writable_inner(
+                                ino,
+                                &abs,
+                                create_flags,
+                                TrackedOpenMode::CreatedEmpty,
+                                created_state.clone(),
+                                caller_pid,
+                                open_identity.clone(),
+                            ) {
+                                Ok(v) => v,
+                                Err(err) => {
                                     let _ = fs::remove_file(&abs);
                                     self.rollback_created_lookup(ino);
-                                    return Err(errno::EIO);
+                                    return Err(err);
                                 }
                             };
-                            let ident = ctx.resolve_caller(caller_pid, caller_uid);
-                            (o, ident)
-                        };
-                        let created_state = FileState {
-                            exists: true,
-                            kind: Some(FileKind::File),
-                            size: 0,
-                            mode: created_mode,
-                            content_hash: Some(empty_outcome.hash),
-                        };
-                        let (fh, reply_flags) = match self.open_tracked_writable_inner(
-                            ino,
-                            &abs,
-                            create_flags,
-                            TrackedOpenMode::CreatedEmpty,
-                            created_state.clone(),
-                            caller_pid,
-                            open_identity.clone(),
-                        ) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                let _ = fs::remove_file(&abs);
-                                self.rollback_created_lookup(ino);
-                                return Err(err);
-                            }
-                        };
-                        let tombstone = shared
-                            .concurrency
-                            .take_tombstone_on_create(&shared.branch_id, &rel_path);
-                        let (audit_reason, concurrency) = if tombstone.is_some() {
-                            (
-                                Some("ReincarnatedAfterUnlink".to_string()),
-                                Some(ConcurrencyEventMeta {
-                                    reincarnated_after_unlink: true,
-                                    ..Default::default()
-                                }),
-                            )
-                        } else {
-                            (None, None)
-                        };
-                        {
-                            let create_draft = DraftEvent {
-                                timestamp_ns: now_timestamp_ns(),
-                                actor_id: open_identity.actor_id,
-                                session_id: open_identity.session_id,
-                                tool: open_identity.tool,
-                                trust_level: open_identity.trust_level,
-                                evidence: open_identity.evidence,
-                                op: OpKind::Create,
-                                branch_id: shared.branch_id.clone(),
-                                rel_path,
-                                dst_path: None,
-                                inode_id: InodeId(ino),
-                                before_state: FileState::default(),
-                                after_state: created_state,
-                                meta: EventMeta {
-                                    coalesced_count: 1,
-                                    audit_reason,
-                                    concurrency,
-                                    ..EventMeta::default()
-                                },
+                            let tombstone = shared
+                                .concurrency
+                                .take_tombstone_on_create(&shared.branch_id, &rel_path);
+                            let (audit_reason, concurrency) = if tombstone.is_some() {
+                                (
+                                    Some("ReincarnatedAfterUnlink".to_string()),
+                                    Some(ConcurrencyEventMeta {
+                                        reincarnated_after_unlink: true,
+                                        ..Default::default()
+                                    }),
+                                )
+                            } else {
+                                (None, None)
                             };
-                            if let Err(err) = shared.submit_write_errno(create_draft) {
-                                if let Some(h) = self.remove_handle(fh)
-                                    && let HandleKind::TrackedWritable {
-                                        staged: Some(st), ..
-                                    } = h.kind
-                                {
-                                    let _ = fs::remove_file(st.path());
+                            {
+                                let create_draft = DraftEvent {
+                                    timestamp_ns: now_timestamp_ns(),
+                                    actor_id: open_identity.actor_id,
+                                    session_id: open_identity.session_id,
+                                    tool: open_identity.tool,
+                                    trust_level: open_identity.trust_level,
+                                    evidence: open_identity.evidence,
+                                    op: OpKind::Create,
+                                    branch_id: shared.branch_id.clone(),
+                                    rel_path,
+                                    dst_path: None,
+                                    inode_id: InodeId(ino),
+                                    before_state: FileState::default(),
+                                    after_state: created_state,
+                                    meta: EventMeta {
+                                        coalesced_count: 1,
+                                        audit_reason,
+                                        concurrency,
+                                        ..EventMeta::default()
+                                    },
+                                };
+                                if let Err(err) = shared.submit_write_errno(create_draft) {
+                                    if let Some(h) = self.remove_handle(fh)
+                                        && let HandleKind::TrackedWritable {
+                                            staged: Some(st), ..
+                                        } = h.kind
+                                    {
+                                        let _ = fs::remove_file(st.path());
+                                    }
+                                    let _ = fs::remove_file(&abs);
+                                    self.rollback_created_lookup(ino);
+                                    return Err(err);
                                 }
-                                let _ = fs::remove_file(&abs);
-                                self.rollback_created_lookup(ino);
-                                return Err(err);
                             }
+                            if let Some(handle) = self.handles.get_mut(&fh)
+                                && let HandleKind::TrackedWritable {
+                                    create_count_pending,
+                                    ..
+                                } = &mut handle.kind
+                            {
+                                *create_count_pending = true;
+                            }
+                            drop(conc_lock);
+                            return Ok((metadata_to_vfs_attr(ino, &meta), fh, reply_flags));
                         }
-                        if let Some(handle) = self.handles.get_mut(&fh)
-                            && let HandleKind::TrackedWritable {
-                                create_count_pending,
-                                ..
-                            } = &mut handle.kind
+                        Err(e)
+                            if e.kind() == io::ErrorKind::AlreadyExists
+                                && (flags & open_flags::O_EXCL) == 0 =>
                         {
-                            *create_count_pending = true;
-                        }
-                        drop(conc_lock);
-                        Ok((metadata_to_vfs_attr(ino, &meta), fh, reply_flags))
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::AlreadyExists
-                            && (flags & open_flags::O_EXCL) == 0 =>
-                    {
-                        drop(conc_lock);
-                        let ino = self.inodes.get_or_alloc(rel);
-                        self.bump_nlookup(ino);
-                        let opened = match self.open_existing_tracked_ino(
-                            caller_pid, caller_uid, ino, &abs, &rel_path, flags,
-                        ) {
-                            Ok(OpenTrackedOutcome::Opened(fh, reply_flags)) => {
-                                Ok((fh, reply_flags))
-                            }
-                            Ok(OpenTrackedOutcome::RelChanged) => {
-                                self.open_existing_inner(caller_pid, caller_uid, ino, flags)
-                            }
-                            Err(err) => Err(err),
-                        };
-                        let (fh, reply_flags) = match opened {
-                            Ok(v) => v,
-                            Err(err) => {
-                                self.undo_lookup(ino);
-                                if !abs.exists() {
-                                    self.inodes.remove_ino_if_unpinned(ino);
+                            drop(conc_lock);
+                            let ino = self.inodes.get_or_alloc(rel.clone());
+                            self.bump_nlookup(ino);
+                            let (fh, reply_flags) = match self.open_existing_tracked_ino(
+                                caller_pid, caller_uid, ino, &abs, &rel_path, flags,
+                            ) {
+                                Ok(OpenTrackedOutcome::Opened(fh, reply_flags)) => {
+                                    (fh, reply_flags)
                                 }
-                                return Err(err);
-                            }
-                        };
-                        let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
-                            Ok(attr) => attr,
-                            Err(err) => {
-                                self.remove_handle(fh);
-                                self.undo_lookup(ino);
-                                return Err(err);
-                            }
-                        };
-                        Ok((attr, fh, reply_flags))
+                                Ok(OpenTrackedOutcome::RelChanged) => {
+                                    self.undo_lookup(ino);
+                                    continue;
+                                }
+                                Err(err) if err == errno::ENOENT => {
+                                    self.undo_lookup(ino);
+                                    if !abs.exists()
+                                        && self.inodes.get_live_rel(ino).as_deref()
+                                            == Some(rel.as_path())
+                                    {
+                                        self.inodes.remove_ino_if_unpinned(ino);
+                                    }
+                                    continue;
+                                }
+                                Err(err) => {
+                                    self.undo_lookup(ino);
+                                    if !abs.exists()
+                                        && self.inodes.get_live_rel(ino).as_deref()
+                                            == Some(rel.as_path())
+                                    {
+                                        self.inodes.remove_ino_if_unpinned(ino);
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
+                                Ok(attr) => attr,
+                                Err(err) => {
+                                    self.remove_handle(fh);
+                                    self.undo_lookup(ino);
+                                    return Err(err);
+                                }
+                            };
+                            return Ok((attr, fh, reply_flags));
+                        }
+                        Err(e) => return Err(io_errno(&e)),
                     }
-                    Err(e) => Err(io_errno(&e)),
                 }
+                Err(EAGAIN_ERRNO)
             }
         }
     }
@@ -2542,7 +2559,14 @@ impl ViewSessionCore {
                         }
                     }
                     PathRoute::Tracked => {
-                        if mode.is_some() || size.is_some() || has_any_time {
+                        let caller_identity = (mode.is_some() || size.is_some() || has_any_time)
+                            .then(|| {
+                                self.intercept
+                                    .as_ref()
+                                    .expect("intercept checked")
+                                    .resolve_caller(caller_pid, caller_uid)
+                            });
+                        if let Some(ref caller_identity) = caller_identity {
                             let dirty_fhs: Vec<u64> = self
                                 .handles
                                 .iter()
@@ -2553,8 +2577,13 @@ impl ViewSessionCore {
                                             HandleKind::TrackedWritable {
                                                 dirty: true,
                                                 detached,
+                                                open_identity,
                                                 ..
                                             } if !detached.load(Ordering::Acquire)
+                                                && open_identity.actor_id
+                                                    == caller_identity.actor_id
+                                                && open_identity.session_id
+                                                    == caller_identity.session_id
                                         ))
                                     .then_some(open_fh)
                                 })
@@ -2639,17 +2668,12 @@ impl ViewSessionCore {
                             apply_path_utimens(&abs, atime, mtime)?;
                             None
                         };
-                        if mode.is_some() || size.is_some() || has_any_time {
-                            let caller_identity = self
-                                .intercept
-                                .as_ref()
-                                .expect("intercept checked")
-                                .resolve_caller(caller_pid, caller_uid);
+                        if let Some(ref caller_identity) = caller_identity {
                             self.refresh_open_handles_after_path_setattr(
                                 ino,
                                 &abs,
                                 &shared,
-                                &caller_identity,
+                                caller_identity,
                                 mode,
                                 size,
                                 atime,
@@ -2703,60 +2727,62 @@ impl ViewSessionCore {
             {
                 let same_session = open_identity.actor_id == caller_identity.actor_id
                     && open_identity.session_id == caller_identity.session_id;
-                if same_session && let Some(new_after) = updated_after_state {
-                    *before_state = new_after.clone();
-                    *base_hash = new_after.content_hash;
-                    *base_exists = new_after.exists;
-                    *base_mode = new_after.exists.then_some(new_after.mode);
-                    *base_size = new_after.exists.then_some(new_after.size);
-                }
-                if let Some(m) = mode {
-                    *pending_mode = m & 0o7777;
-                    if let Some(st) = staged.as_mut() {
-                        st.set_mode(*pending_mode);
+                if same_session {
+                    if let Some(new_after) = updated_after_state {
+                        *before_state = new_after.clone();
+                        *base_hash = new_after.content_hash;
+                        *base_exists = new_after.exists;
+                        *base_mode = new_after.exists.then_some(new_after.mode);
+                        *base_size = new_after.exists.then_some(new_after.size);
                     }
-                }
-                if size.is_some() {
-                    *lower_file = open_with_raw_flags(
-                        abs,
-                        open_flags::O_RDONLY,
-                        None,
-                        open_flags::O_NOFOLLOW,
-                    )
-                    .ok();
-                    if let Some(st) = staged.take() {
-                        let _ = st.discard();
-                    }
-                    if lower_file.is_none() {
-                        if let Some(new_after) = updated_after_state {
-                            *staged = rematerialize_unreadable_truncated_stage(
-                                shared,
-                                open_fh,
-                                *append_mode,
-                                *pending_mode,
-                                new_after,
-                            );
+                    if let Some(m) = mode {
+                        *pending_mode = m & 0o7777;
+                        if let Some(st) = staged.as_mut() {
+                            st.set_mode(*pending_mode);
                         }
-                        *dirty = false;
-                        dirty_flag.store(false, Ordering::Release);
                     }
-                    if mtime.is_omit() {
-                        *pending_mtime = PendingFileTime::Omit;
+                    if size.is_some() {
+                        *lower_file = open_with_raw_flags(
+                            abs,
+                            open_flags::O_RDONLY,
+                            None,
+                            open_flags::O_NOFOLLOW,
+                        )
+                        .ok();
+                        if let Some(st) = staged.take() {
+                            let _ = st.discard();
+                        }
+                        if lower_file.is_none() {
+                            if let Some(new_after) = updated_after_state {
+                                *staged = rematerialize_unreadable_truncated_stage(
+                                    shared,
+                                    open_fh,
+                                    *append_mode,
+                                    *pending_mode,
+                                    new_after,
+                                );
+                            }
+                            *dirty = false;
+                            dirty_flag.store(false, Ordering::Release);
+                        }
+                        if mtime.is_omit() {
+                            *pending_mtime = PendingFileTime::Omit;
+                        }
                     }
-                }
-                if atime.is_some() {
-                    *pending_atime = atime;
-                }
-                if mtime.is_some() {
-                    *pending_mtime = mtime;
-                }
-                if (atime.is_some() || mtime.is_some())
-                    && let Some(st) = staged.as_ref()
-                    && let Err(e) = apply_fd_utimens(st.file(), atime, mtime)
-                {
-                    eprintln!(
-                        "epochfs: failed to update timestamps on staged handle {open_fh}: {e}"
-                    );
+                    if atime.is_some() {
+                        *pending_atime = atime;
+                    }
+                    if mtime.is_some() {
+                        *pending_mtime = mtime;
+                    }
+                    if (atime.is_some() || mtime.is_some())
+                        && let Some(st) = staged.as_ref()
+                        && let Err(e) = apply_fd_utimens(st.file(), atime, mtime)
+                    {
+                        eprintln!(
+                            "epochfs: failed to update timestamps on staged handle {open_fh}: {e}"
+                        );
+                    }
                 }
             }
         }

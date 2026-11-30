@@ -3,7 +3,7 @@ use clap::Subcommand;
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::concurrency::resolve_conflict_with_journal;
 use epochfs_core::model::{
-    BranchId, ConflictKeepStrategy, ConflictResolveReport, ConflictStatusFilter,
+    BranchId, ConflictKeepStrategy, ConflictResolveReport, ConflictStatusFilter, RelPath,
 };
 use epochfs_core::wal_meta::MetaDb;
 #[cfg(target_os = "linux")]
@@ -28,6 +28,8 @@ pub enum ConflictsCommand {
         branch: Option<String>,
         #[arg(long, default_value_t = ConflictStatusFilter::Open, value_name = "STATUS")]
         status: ConflictStatusFilter,
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -67,8 +69,9 @@ pub fn run_conflicts(cmd: ConflictsCommand) -> Result<()> {
             locator,
             branch,
             status,
+            path,
             json: json_out,
-        } => run_conflicts_list(locator, branch, status, json_out),
+        } => run_conflicts_list(locator, branch, status, path, json_out),
         ConflictsCommand::Inspect {
             locator,
             target,
@@ -94,7 +97,9 @@ fn list_conflicts_for_locator(
     locator: &WorkspaceLocator,
     branch: Option<String>,
     status: ConflictStatusFilter,
+    path: Option<String>,
 ) -> Result<Vec<epochfs_core::model::ConflictRecord>> {
+    let parsed_path = path.as_deref().map(RelPath::new).transpose()?;
     let (state_dir, _meta) = resolve_workspace(locator)?;
     let branch_filter: Option<BranchId> = if let Some(b) = branch {
         validate_ws_name(&b)?;
@@ -111,7 +116,7 @@ fn list_conflicts_for_locator(
     }
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
-    Ok(db.list_conflicts(branch_filter.as_ref(), status, None)?)
+    Ok(db.list_conflicts(branch_filter.as_ref(), status, parsed_path.as_ref())?)
 }
 
 fn inspect_conflict_for_locator(
@@ -204,9 +209,10 @@ fn run_conflicts_list(
     locator: WorkspaceLocator,
     branch: Option<String>,
     status: ConflictStatusFilter,
+    path: Option<String>,
     json_out: bool,
 ) -> Result<()> {
-    let conflicts = list_conflicts_for_locator(&locator, branch, status)?;
+    let conflicts = list_conflicts_for_locator(&locator, branch, status, path)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&conflicts)?);
     } else {
@@ -409,12 +415,43 @@ mod tests {
             ..Default::default()
         };
 
-        let open = list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Open).unwrap();
+        let open =
+            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Open, None).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].conflict_id, "cfl-1");
         assert_eq!(open[0].status, "Open");
+        assert_eq!(
+            list_conflicts_for_locator(
+                &locator,
+                None,
+                ConflictStatusFilter::Open,
+                Some("src/shared.rs".to_string()),
+            )
+            .unwrap()
+            .len(),
+            1
+        );
         assert!(
-            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Resolved)
+            list_conflicts_for_locator(
+                &locator,
+                None,
+                ConflictStatusFilter::Open,
+                Some("src/other.rs".to_string()),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            list_conflicts_for_locator(
+                &locator,
+                None,
+                ConflictStatusFilter::Open,
+                Some("/abs/path.rs".to_string()),
+            )
+            .is_err()
+        );
+        assert!(
+            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Resolved, None)
                 .unwrap()
                 .is_empty()
         );
@@ -450,12 +487,13 @@ mod tests {
         assert!(!lower_dir.join(sidecar_rel.as_str()).exists());
 
         assert!(
-            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Open)
+            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Open, None)
                 .unwrap()
                 .is_empty()
         );
         let resolved =
-            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Resolved).unwrap();
+            list_conflicts_for_locator(&locator, None, ConflictStatusFilter::Resolved, None)
+                .unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].resolved_seq, Some(report.audit_seq));
         assert_eq!(

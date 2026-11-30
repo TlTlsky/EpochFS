@@ -1312,3 +1312,105 @@ fn setattr_path_refresh_scopes_base_to_same_session() {
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].base_hash, Some(ContentHash::of(b"initial-v0")));
 }
+
+#[test]
+fn setattr_path_preserves_other_session_dirty_staged_handle_and_detects_conflict() {
+    use epochfs_core::intercept::SetattrSpec;
+
+    struct PidSessionProbe;
+    impl AttributionProbe for PidSessionProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let session = if pid == 101 { "sess-a" } else { "sess-b" };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new(session),
+                tool: ToolContext {
+                    tool_name: "test-tool".to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "test-tool".to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let lower_dir = dir.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    let (journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir,
+            branch_id: BranchId::new("main"),
+            coalesce_window: Duration::from_millis(40),
+        },
+        Arc::new(PidSessionProbe),
+    )
+    .unwrap();
+
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let ino = create_and_seal(&mut view, 101, "dirty_scoped.txt", b"initial-v0");
+    shared.flush_coalescer().unwrap();
+
+    // Session B opens with O_APPEND and stages a dirty write (not yet sealed).
+    let (fh_b, _) = view
+        .open_existing(201, 1000, ino, open_flags::O_RDWR | open_flags::O_APPEND)
+        .unwrap();
+    view.write_handle(201, fh_b, 0, b"-appended-by-b").unwrap();
+
+    // Session A executes path-based truncate(4) on the same ViewSessionCore.
+    view.setattr_op(
+        101,
+        1000,
+        ino,
+        SetattrSpec {
+            size: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("dirty_scoped.txt")).unwrap(),
+        b"init"
+    );
+
+    // Session B seals its dirty staged handle: its staged payload must NOT have been
+    // discarded or pre-sealed under sess-a, and sealing detects WriteWriteConflict
+    // preserving sess-a's truncated state as the conflict sidecar.
+    view.release_handle(201, 1000, fh_b).unwrap();
+    shared.flush_coalescer().unwrap();
+
+    assert_eq!(
+        fs::read(lower_dir.join("dirty_scoped.txt")).unwrap(),
+        b"initial-v0-appended-by-b"
+    );
+
+    let conflicts = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db()
+                .list_conflicts(None, ConflictStatusFilter::Open, None)
+        })
+        .unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].base_hash, Some(ContentHash::of(b"initial-v0")));
+    assert_eq!(conflicts[0].prev_hash, Some(ContentHash::of(b"init")));
+    assert_eq!(
+        conflicts[0].curr_hash,
+        Some(ContentHash::of(b"initial-v0-appended-by-b"))
+    );
+    assert_eq!(conflicts[0].curr_session, SessionId::new("sess-b"));
+    assert_eq!(conflicts[0].prev_session, Some(SessionId::new("sess-a")));
+    let sidecar_rel = conflicts[0].sidecar_path.as_ref().unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join(sidecar_rel.as_str())).unwrap(),
+        b"init"
+    );
+}
