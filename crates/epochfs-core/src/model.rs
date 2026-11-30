@@ -487,6 +487,8 @@ pub struct ConflictResolveReport {
     pub kept_hash: Option<ContentHash>,
     pub removed_sidecar: Option<RelPath>,
     pub deleted_target: bool,
+    #[serde(default)]
+    pub detached_handles: usize,
 }
 
 /// Materialized read-set record stored in `meta.db` (`readsets`).

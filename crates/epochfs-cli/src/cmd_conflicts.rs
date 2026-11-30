@@ -140,7 +140,6 @@ fn resolve_conflict_for_locator(
     actor: Option<String>,
     session: Option<String>,
 ) -> Result<ConflictResolveReport> {
-    let _ = force;
     let identity = validate_identity_pair(actor, session)?;
     let (state_dir, meta) = resolve_workspace(locator)?;
     let target_branch = resolve_target_branch(&state_dir, locator, branch)?;
@@ -156,6 +155,7 @@ fn resolve_conflict_for_locator(
         let req = DaemonRequest::ResolveConflict {
             conflict: target.to_string(),
             strategy: keep,
+            force,
             actor_id,
             session_id,
         };
@@ -174,7 +174,7 @@ fn resolve_conflict_for_locator(
     };
     #[cfg(not(target_os = "linux"))]
     let report_opt: Option<ConflictResolveReport> = {
-        let _ = (actor_id, session_id);
+        let _ = (force, actor_id, session_id);
         None
     };
 
@@ -246,7 +246,7 @@ fn run_conflicts_resolve(
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_conflict_resolve_report(&report);
+        print_conflict_resolve_report(&report, force);
     }
     Ok(())
 }
@@ -496,6 +496,7 @@ mod tests {
             kept_hash: Some(h_prev),
             removed_sidecar: Some(sidecar_rel),
             deleted_target: false,
+            detached_handles: 1,
         };
         let report_for_srv = expected_report.clone();
 
@@ -508,11 +509,13 @@ mod tests {
                 DaemonRequest::ResolveConflict {
                     conflict,
                     strategy,
+                    force,
                     actor_id,
                     session_id,
                 } => {
                     assert_eq!(conflict, "cfl-1");
                     assert_eq!(strategy, ConflictKeepStrategy::Prev);
+                    assert!(force);
                     assert_eq!(actor_id, Some(ActorId::new("user:local")));
                     assert_eq!(session_id, Some(SessionId::new("human-cli")));
                 }
@@ -534,7 +537,7 @@ mod tests {
             "cfl-1",
             ConflictKeepStrategy::Prev,
             None,
-            false,
+            true,
             Some("user:local".into()),
             Some("human-cli".into()),
         )
