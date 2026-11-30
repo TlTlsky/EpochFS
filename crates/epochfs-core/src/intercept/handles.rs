@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::coalesce::PathRoute;
-use crate::model::{FileState, RelPath};
+use crate::model::{ContentHash, FileState, InFlightHandleInfo, RelPath, SessionId};
 use crate::platform::AttributedIdentity;
 use crate::runtime::SharedInodeTable;
 use crate::staging::{
@@ -40,6 +40,11 @@ pub enum HandleKind {
     },
     TrackedReadOnly {
         file: File,
+        rel_path: RelPath,
+        committed_state: FileState,
+        open_identity: AttributedIdentity,
+        active_cross_writers: Vec<InFlightHandleInfo>,
+        recorded_read: AtomicBool,
     },
     TrackedWritable {
         lower_file: Option<File>,
@@ -51,12 +56,20 @@ pub enum HandleKind {
         dirty: bool,
         dirty_flag: Arc<AtomicBool>,
         detached: Arc<AtomicBool>,
+        unlinked_flag: Arc<AtomicBool>,
         write_ops: u32,
         before_state: FileState,
+        opened_rel_path: RelPath,
+        base_hash: Option<ContentHash>,
+        base_exists: bool,
+        base_mode: Option<u32>,
+        base_size: Option<u64>,
+        conflict_rejected: bool,
         pending_mode: u32,
         pending_atime: PendingFileTime,
         pending_mtime: PendingFileTime,
         unlinked: bool,
+        wrote_after_unlink: bool,
         owner_pid: u32,
         writer_pids: Vec<u32>,
         open_identity: AttributedIdentity,
@@ -97,7 +110,7 @@ impl OpenHandle {
         match &self.kind {
             HandleKind::Passthrough { file }
             | HandleKind::Bypassed { file, .. }
-            | HandleKind::TrackedReadOnly { file } => Some(file),
+            | HandleKind::TrackedReadOnly { file, .. } => Some(file),
             HandleKind::TrackedWritable { lower_file, .. } => lower_file.as_ref(),
         }
     }
@@ -128,10 +141,12 @@ pub struct SetattrSpec {
 pub struct ActiveHandleEntry {
     pub fh: u64,
     pub ino: u64,
+    pub opened_rel_path: RelPath,
     pub owner_pid: u32,
     pub open_identity: AttributedIdentity,
     pub dirty: Arc<AtomicBool>,
     pub detached: Arc<AtomicBool>,
+    pub unlinked: Arc<AtomicBool>,
 }
 
 /// Thread-safe registry of open `TrackedWritable` handles across all views sharing [`SharedInterceptRuntime`].
@@ -159,6 +174,63 @@ impl ActiveHandleRegistry {
     pub fn unregister(&self, fh: u64) -> Option<ActiveHandleEntry> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&fh)
+    }
+
+    /// Marks all registered `TrackedWritable` handles for `ino` as unlinked across all views.
+    pub fn mark_ino_unlinked(&self, ino: u64) {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.values() {
+            if entry.ino == ino {
+                entry.unlinked.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Returns active, non-detached, non-unlinked `TrackedWritable` handles on `ino` or `rel_path`
+    /// belonging to sessions other than `reader_session` (`CONC-1`).
+    #[must_use]
+    pub fn active_cross_writers(
+        &self,
+        ino: u64,
+        rel_path: &RelPath,
+        reader_session: &SessionId,
+        inodes: &SharedInodeTable,
+    ) -> Vec<InFlightHandleInfo> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writers: Vec<InFlightHandleInfo> = guard
+            .values()
+            .filter(|entry| {
+                !entry.detached.load(Ordering::Acquire)
+                    && !entry.unlinked.load(Ordering::Acquire)
+                    && entry.open_identity.session_id != *reader_session
+                    && (entry.ino == ino
+                        || inodes
+                            .get_live_rel(entry.ino)
+                            .and_then(|p| path_to_relpath(&p).ok())
+                            .as_ref()
+                            == Some(rel_path))
+            })
+            .map(|entry| {
+                let live_rel = inodes
+                    .get_live_rel(entry.ino)
+                    .and_then(|p| path_to_relpath(&p).ok())
+                    .unwrap_or_else(|| entry.opened_rel_path.clone());
+                InFlightHandleInfo {
+                    pid: entry.owner_pid,
+                    actor_id: entry.open_identity.actor_id.clone(),
+                    session_id: entry.open_identity.session_id.clone(),
+                    rel_path: live_rel,
+                    dirty: entry.dirty.load(Ordering::Acquire),
+                }
+            })
+            .collect();
+        writers.sort_by(|a, b| {
+            a.session_id
+                .cmp(&b.session_id)
+                .then(a.pid.cmp(&b.pid))
+                .then(a.rel_path.cmp(&b.rel_path))
+        });
+        writers
     }
 
     /// Returns a cloned snapshot of all currently registered entries.
@@ -426,18 +498,22 @@ impl ViewSessionCore {
         self.inodes.pin(handle.ino);
         let reg_entry = match &handle.kind {
             HandleKind::TrackedWritable {
+                opened_rel_path,
                 owner_pid,
                 open_identity,
                 dirty_flag,
                 detached,
+                unlinked_flag,
                 ..
             } => Some(ActiveHandleEntry {
                 fh,
                 ino: handle.ino,
+                opened_rel_path: opened_rel_path.clone(),
                 owner_pid: *owner_pid,
                 open_identity: open_identity.clone(),
                 dirty: Arc::clone(dirty_flag),
                 detached: Arc::clone(detached),
+                unlinked: Arc::clone(unlinked_flag),
             }),
             _ => None,
         };
@@ -536,8 +612,12 @@ impl ViewSessionCore {
                         staged: Some(_),
                         dirty: true,
                         detached,
+                        unlinked,
+                        unlinked_flag,
                         ..
                     } if !detached.load(Ordering::Acquire)
+                        && !*unlinked
+                        && !unlinked_flag.load(Ordering::Acquire)
                 )
                 && h.kind.should_flush(pid)
         })
@@ -547,9 +627,14 @@ impl ViewSessionCore {
     pub fn mark_unlinked_handles(&mut self, ino: u64) {
         for handle in self.handles.values_mut() {
             if handle.ino == ino
-                && let HandleKind::TrackedWritable { unlinked, .. } = &mut handle.kind
+                && let HandleKind::TrackedWritable {
+                    unlinked,
+                    unlinked_flag,
+                    ..
+                } = &mut handle.kind
             {
                 *unlinked = true;
+                unlinked_flag.store(true, Ordering::Release);
             }
         }
     }
@@ -599,7 +684,7 @@ impl ViewSessionCore {
         match &handle.kind {
             HandleKind::Passthrough { file }
             | HandleKind::Bypassed { file, .. }
-            | HandleKind::TrackedReadOnly { file } => {
+            | HandleKind::TrackedReadOnly { file, .. } => {
                 let meta = file.metadata().map_err(|e| io_errno(&e))?;
                 Ok(metadata_to_vfs_attr(ino, &meta))
             }

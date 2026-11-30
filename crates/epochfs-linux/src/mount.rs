@@ -17,7 +17,10 @@ use std::time::Duration;
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
-use epochfs_core::model::{ActorId, EpochError, RelPath, Result, SessionId, TrustLevel};
+pub use epochfs_core::model::ConflictMode;
+use epochfs_core::model::{
+    ActorId, ConflictKeepStrategy, EpochError, RelPath, Result, SessionId, TrustLevel,
+};
 use epochfs_core::platform::{AttributionProbe, VfsSessionHost, ViewMountSpec};
 use epochfs_core::runtime::validate_ws_id;
 pub use epochfs_core::runtime::{
@@ -701,6 +704,12 @@ impl DaemonControlState {
                 actor_id,
                 session_id,
             } => self.handle_restore(rev, paths, force, is_rollback, actor_id, session_id),
+            DaemonRequest::ResolveConflict {
+                conflict,
+                strategy,
+                actor_id,
+                session_id,
+            } => self.handle_resolve_conflict(conflict, strategy, actor_id, session_id),
         }
     }
 
@@ -776,6 +785,39 @@ impl DaemonControlState {
         };
         match self.shared.restore_live(opts) {
             Ok(report) => DaemonResponse::Restored { report },
+            Err(err) => DaemonResponse::Error {
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn handle_resolve_conflict(
+        &self,
+        conflict: String,
+        strategy: ConflictKeepStrategy,
+        actor_id: Option<ActorId>,
+        session_id: Option<SessionId>,
+    ) -> DaemonResponse {
+        let (actor_id, session_id) =
+            match Self::validate_optional_actor_session(actor_id, session_id) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+        let actor = match (actor_id, session_id) {
+            (Some(a), Some(s)) => Some((a, s)),
+            (Some(a), None) => Some((a, SessionId::new("conflict-resolve"))),
+            (None, Some(s)) => Some((ActorId::new("system:epochfs"), s)),
+            (None, None) => None,
+        };
+        match self
+            .shared
+            .resolve_conflict_live(&conflict, strategy, actor)
+        {
+            Ok(report) => DaemonResponse::ConflictResolved { report },
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
@@ -1225,9 +1267,37 @@ pub fn run_mount_multiview(
     ready_file: Option<&Path>,
     journal: Journal,
     cas: CasStore,
+    cfg: InterceptConfig,
+    probe: Arc<dyn AttributionProbe>,
+    callbacks: MultiViewCallbacks,
+) -> Result<()> {
+    run_mount_multiview_with_conflict_mode(
+        lower,
+        mnt,
+        ws_id,
+        ready_file,
+        journal,
+        cas,
+        cfg,
+        probe,
+        callbacks,
+        ConflictMode::Sidecar,
+    )
+}
+
+/// Mounts the primary write-intercepted view at `mnt` with an explicit [`ConflictMode`] policy.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mount_multiview_with_conflict_mode(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
     mut cfg: InterceptConfig,
     probe: Arc<dyn AttributionProbe>,
     callbacks: MultiViewCallbacks,
+    conflict_mode: ConflictMode,
 ) -> Result<()> {
     validate_ws_id(ws_id)?;
     let branch_name = cfg.branch_id.as_str().to_string();
@@ -1280,6 +1350,7 @@ pub fn run_mount_multiview(
             return Err(err);
         }
     };
+    shared.set_conflict_mode(conflict_mode);
 
     // Resolve view-level static registration (`pid = 0`) so a shared primary view always
     // advertises its configured default `(actor_id, session_id, TrustLevel::L1)` rather than

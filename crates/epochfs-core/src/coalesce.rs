@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::fsutil;
 use crate::model::{
-    ActorId, BranchId, ConflictStatus, EpochError, EventMeta, EvidenceSource, FileState, InodeId,
-    OpKind, RelPath, Result, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+    ActorId, BranchId, ConcurrencyEventMeta, ConflictStatus, EpochError, EventMeta, EvidenceSource,
+    FileState, InodeId, OpKind, RelPath, Result, SessionId, ToolContext, TrustLevel,
+    WorkspaceEvent,
 };
 
 const MAX_WINDOW_MULTIPLIER: u32 = 5;
@@ -42,6 +43,8 @@ impl PathRouter {
         "**/.pytest_cache/**",
         "*.o",
         "*.d",
+        "*.epochfs-conflict.*",
+        ".epochfs-conflict.*",
     ];
 
     /// Loads default bypass rules plus `<lower_dir>/.epochfsignore` (if present).
@@ -363,6 +366,8 @@ impl WriteCoalescer {
                 let entry = &self.entries[idx];
                 entry.event.actor_id == draft.actor_id
                     && entry.event.session_id == draft.session_id
+                    && entry.event.meta.conflict_status == ConflictStatus::None
+                    && draft.meta.conflict_status == ConflictStatus::None
                     && now < entry.deadline
             };
             if can_fold {
@@ -395,6 +400,9 @@ impl WriteCoalescer {
                 }
                 if draft.meta.git_head_after.is_some() {
                     entry.event.meta.git_head_after = draft.meta.git_head_after;
+                }
+                if let Some(new_conc) = draft.meta.concurrency {
+                    merge_concurrency_meta(&mut entry.event.meta.concurrency, new_conc);
                 }
                 entry.deadline = capped_deadline(now, entry.first_seen, self.window);
                 return Vec::new();
@@ -580,4 +588,27 @@ impl WriteCoalescer {
 fn capped_deadline(now: Instant, first_seen: Instant, window: Duration) -> Instant {
     let max_deadline = first_seen + window.saturating_mul(MAX_WINDOW_MULTIPLIER);
     (now + window).min(max_deadline)
+}
+
+fn merge_concurrency_meta(slot: &mut Option<ConcurrencyEventMeta>, incoming: ConcurrencyEventMeta) {
+    match slot {
+        Some(existing) => {
+            existing.concurrent_active_writer |= incoming.concurrent_active_writer;
+            for w in incoming.active_writers {
+                if !existing.active_writers.contains(&w) {
+                    existing.active_writers.push(w);
+                }
+            }
+            existing.path_tombstone |= incoming.path_tombstone;
+            existing.orphaned_write_after_unlink |= incoming.orphaned_write_after_unlink;
+            existing.reincarnated_after_unlink |= incoming.reincarnated_after_unlink;
+            if existing.moved_from_path.is_none() {
+                existing.moved_from_path = incoming.moved_from_path;
+            }
+            if incoming.moved_to_path.is_some() {
+                existing.moved_to_path = incoming.moved_to_path;
+            }
+        }
+        None => *slot = Some(incoming),
+    }
 }

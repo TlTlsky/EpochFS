@@ -14,9 +14,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::attribution::{resolve_with_probe, resolve_with_probe_and_handle};
 use crate::cas::CasStore;
 use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
+use crate::concurrency::{ConcurrencyManager, resolve_conflict_with_journal};
 use crate::model::{
-    ActorId, BranchId, CheckpointRecord, EpochError, InFlightHandleInfo, OpKind, RelPath,
-    RestoreReport, Result as CoreResult, SessionId, WorkspaceEvent,
+    ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
+    EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport, Result as CoreResult,
+    SessionId, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo};
 use crate::runtime::{EngineState, SharedInodeTable};
@@ -44,6 +46,13 @@ pub(crate) fn now_timestamp_ns() -> i64 {
         .as_nanos() as i64
 }
 
+pub(crate) fn now_timestamp_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
 /// Configuration for write-intercepted EpochFS VFS sessions.
 #[derive(Debug, Clone)]
 pub struct InterceptConfig {
@@ -65,6 +74,7 @@ pub struct SharedInterceptRuntime {
     pub(crate) probe: Arc<dyn AttributionProbe>,
     pub(crate) backing: Arc<dyn BackingIo>,
     pub(crate) active_handles: ActiveHandleRegistry,
+    pub(crate) concurrency: Arc<ConcurrencyManager>,
     restore_barrier: RwLock<()>,
     flusher: Mutex<Option<JoinHandle<()>>>,
 }
@@ -109,7 +119,10 @@ impl SharedInterceptRuntime {
         probe: Arc<dyn AttributionProbe>,
         backing: Arc<dyn BackingIo>,
     ) -> CoreResult<Arc<Self>> {
-        let staging = Arc::new(StagingManager::open(&cfg.state_dir)?);
+        let staging = Arc::new(StagingManager::open_for_branch(
+            &cfg.state_dir,
+            &cfg.branch_id,
+        )?);
         let router = RwLock::new(PathRouter::load(&lower_dir)?);
         let (engine, flusher) = EngineState::spawn(journal, cfg.coalesce_window)?;
 
@@ -124,6 +137,7 @@ impl SharedInterceptRuntime {
             probe,
             backing,
             active_handles: ActiveHandleRegistry::new(),
+            concurrency: Arc::new(ConcurrencyManager::default()),
             restore_barrier: RwLock::new(()),
             flusher: Mutex::new(Some(flusher)),
         }))
@@ -190,6 +204,23 @@ impl SharedInterceptRuntime {
     #[must_use]
     pub fn active_handles(&self) -> &ActiveHandleRegistry {
         &self.active_handles
+    }
+
+    /// Returns the shared [`ConcurrencyManager`].
+    #[must_use]
+    pub fn concurrency(&self) -> &Arc<ConcurrencyManager> {
+        &self.concurrency
+    }
+
+    /// Returns the active write-write [`ConflictMode`] (`Sidecar` by default or `Reject`).
+    #[must_use]
+    pub fn conflict_mode(&self) -> ConflictMode {
+        self.concurrency.conflict_mode()
+    }
+
+    /// Configures the active write-write [`ConflictMode`].
+    pub fn set_conflict_mode(&self, mode: ConflictMode) {
+        self.concurrency.set_conflict_mode(mode);
     }
 
     /// Acquires the shared read side of `restore_barrier` for mutating VFS operations.
@@ -385,8 +416,45 @@ impl SharedInterceptRuntime {
         if opts.force {
             report.detached_handles = self.detach_overlapping_handles(&opts.paths);
         }
+        self.concurrency
+            .clear_tombstones_for_paths(&self.branch_id, &opts.paths);
         self.remove_inodes_for_paths(&invalidated_paths);
         self.reload_router();
+        Ok(report)
+    }
+
+    /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, resolves an open
+    /// conflict on `self.branch_id`, and prunes invalidated sidecar/deleted path inodes.
+    pub fn resolve_conflict_live(
+        &self,
+        conflict_selector: &str,
+        strategy: ConflictKeepStrategy,
+        actor: Option<(ActorId, SessionId)>,
+    ) -> CoreResult<ConflictResolveReport> {
+        let _barrier = self.write_restore_barrier();
+        let report = self.engine.with_journal_mut(true, |journal| {
+            resolve_conflict_with_journal(
+                journal,
+                &self.lower_dir,
+                &self.branch_id,
+                &self.cas,
+                conflict_selector,
+                strategy,
+                actor,
+            )
+        })?;
+        self.concurrency
+            .clear_tombstones_for_paths(&self.branch_id, std::slice::from_ref(&report.rel_path));
+        let mut invalidated = Vec::new();
+        if report.deleted_target {
+            invalidated.push(report.rel_path.clone());
+        }
+        if let Some(ref sidecar) = report.removed_sidecar {
+            invalidated.push(sidecar.clone());
+        }
+        if !invalidated.is_empty() {
+            self.remove_inodes_for_paths(&invalidated);
+        }
         Ok(report)
     }
 
