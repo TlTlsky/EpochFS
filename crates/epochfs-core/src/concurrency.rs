@@ -1,7 +1,7 @@
 //! Day 6 (§5.5): Five concurrency scenario policies, refcounted dual-key locks,
 //! conflict sidecar materialization, path tombstones, readset deduplication, and conflict resolution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -175,6 +175,41 @@ impl ConcurrencyManager {
         }
     }
 
+    /// Returns `true` if `(session_id, branch_id, rel_path, content_hash)` has already been recorded for `readsets`.
+    #[must_use]
+    pub fn is_readset_recorded(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: ContentHash,
+    ) -> bool {
+        let seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.contains(&(
+            session_id.clone(),
+            branch_id.clone(),
+            rel_path.clone(),
+            content_hash,
+        ))
+    }
+
+    /// Marks `(session_id, branch_id, rel_path, content_hash)` as recorded for `readsets`.
+    pub fn mark_readset_recorded(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: ContentHash,
+    ) {
+        let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert((
+            session_id.clone(),
+            branch_id.clone(),
+            rel_path.clone(),
+            content_hash,
+        ));
+    }
+
     /// Returns `true` the first time `(session_id, branch_id, rel_path, content_hash)` is recorded for `readsets`.
     pub fn should_record_readset(
         &self,
@@ -190,6 +225,49 @@ impl ConcurrencyManager {
             rel_path.clone(),
             content_hash,
         ))
+    }
+
+    /// Returns `true` if `(session_id, branch_id, rel_path, content_hash)` has already emitted a
+    /// cross-session `concurrent_active_writer` `OpKind::Read` event.
+    #[must_use]
+    pub fn is_concurrent_read_event_emitted(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: ContentHash,
+    ) -> bool {
+        let seen = self
+            .concurrent_read_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        seen.contains(&(
+            session_id.clone(),
+            branch_id.clone(),
+            rel_path.clone(),
+            content_hash,
+        ))
+    }
+
+    /// Marks `(session_id, branch_id, rel_path, content_hash)` as having emitted a
+    /// cross-session `concurrent_active_writer` `OpKind::Read` event.
+    pub fn mark_concurrent_read_event_emitted(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: ContentHash,
+    ) {
+        let mut seen = self
+            .concurrent_read_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        seen.insert((
+            session_id.clone(),
+            branch_id.clone(),
+            rel_path.clone(),
+            content_hash,
+        ));
     }
 
     /// Returns `true` the first time `(session_id, branch_id, rel_path, content_hash)` triggers a
@@ -263,8 +341,24 @@ pub fn is_conflict_sidecar_name(name: &str) -> bool {
         .is_some_and(|(_, tail)| !tail.is_empty())
 }
 
+const MAX_COMPONENT_BYTES: usize = 255;
+const MAX_SUFFIX_RESERVE: usize = 21;
+const MAX_SESSION_TOKEN_BYTES: usize = 64;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Sanitizes `session_id` to `[A-Za-z0-9._-]` and formats a non-colliding sidecar path
-/// `<parent>/<filename>.epochfs-conflict.<sanitized_session>.<ts_ms>[-<suffix>]`.
+/// `<parent>/<filename>.epochfs-conflict.<sanitized_session>.<ts_ms>[-<suffix>]`,
+/// bounding the filename component within 255 bytes to avoid `ENAMETOOLONG`.
 pub fn format_conflict_sidecar_rel(
     lower_dir: &Path,
     target_rel: &RelPath,
@@ -276,18 +370,53 @@ pub fn format_conflict_sidecar_rel(
             "cannot build conflict sidecar for workspace root".into(),
         ));
     }
+    let (parent_prefix, file_name) = match target_rel.as_str().rsplit_once('/') {
+        Some((p, f)) => (Some(p), f),
+        None => (None, target_rel.as_str()),
+    };
     let sanitized = sanitize_session_token(session_id.as_str());
-    let base_rel = format!(
-        "{}{CONFLICT_SIDECAR_MARKER}{sanitized}.{ts_ms}",
-        target_rel.as_str()
-    );
-    if fs::symlink_metadata(lower_dir.join(&base_rel)).is_err() {
-        return RelPath::new(&base_rel);
+    let ts_str = ts_ms.to_string();
+    let fixed_overhead = CONFLICT_SIDECAR_MARKER.len() + 1 + ts_str.len() + MAX_SUFFIX_RESERVE;
+    let component_budget = MAX_COMPONENT_BYTES.saturating_sub(fixed_overhead);
+
+    let (bounded_name, bounded_session) = if file_name.len() + sanitized.len() <= component_budget {
+        (file_name, sanitized)
+    } else {
+        let session_cap = MAX_SESSION_TOKEN_BYTES
+            .min(
+                component_budget
+                    .saturating_sub(file_name.len())
+                    .max(component_budget / 3),
+            )
+            .max(1);
+        let mut sess = truncate_utf8_bytes(&sanitized, session_cap).to_string();
+        if sess.is_empty() || sess == "." || sess == ".." {
+            sess = "u".to_string();
+        }
+        let name_budget = component_budget.saturating_sub(sess.len()).max(1);
+        let mut name = truncate_utf8_bytes(file_name, name_budget);
+        if name.is_empty() || name == "." || name == ".." {
+            name = "file";
+        }
+        (name, sess)
+    };
+
+    let sidecar_name = format!("{bounded_name}{CONFLICT_SIDECAR_MARKER}{bounded_session}.{ts_str}");
+    let base_rel = match parent_prefix {
+        Some(p) => format!("{p}/{sidecar_name}"),
+        None => sidecar_name,
+    };
+    match fs::symlink_metadata(lower_dir.join(&base_rel)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return RelPath::new(&base_rel),
+        Ok(_) => {}
+        Err(e) => return Err(EpochError::Io(e)),
     }
     for suffix in 1u64.. {
         let candidate = format!("{base_rel}-{suffix}");
-        if fs::symlink_metadata(lower_dir.join(&candidate)).is_err() {
-            return RelPath::new(&candidate);
+        match fs::symlink_metadata(lower_dir.join(&candidate)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return RelPath::new(&candidate),
+            Ok(_) => {}
+            Err(e) => return Err(EpochError::Io(e)),
         }
     }
     Err(EpochError::Storage(
@@ -510,14 +639,24 @@ pub fn resolve_conflict_with_journal(
             SessionId::new("conflict-resolve"),
         )
     });
+
+    // Preflight validation BEFORE `commit_restore_with_prepare` so invalid workspace paths
+    // (symlinked/non-directory ancestors, directory targets, or directory sidecars) fail cleanly
+    // with zero WAL or `meta.db` mutations.
+    preflight_resolve_paths(
+        work_dir,
+        &conflict.rel_path,
+        conflict.sidecar_path.as_ref(),
+        target_bytes.is_some(),
+    )?;
+
     let mut removed_sidecar = None;
 
     let receipt = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
+        let mut dir_guard = DirModeRestoreGuard::default();
         let target_abs = work_dir.join(conflict.rel_path.as_str());
         if let Some(ref bytes) = target_bytes {
-            if let Some(parent) = target_abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            ensure_safe_parent_dirs(work_dir, &conflict.rel_path, &mut dir_guard.0)?;
             atomic_write_promote_file(
                 &target_abs,
                 bytes,
@@ -526,15 +665,23 @@ pub fn resolve_conflict_with_journal(
                 work_dir,
             )?;
         } else {
+            ensure_existing_parent_writable(work_dir, &conflict.rel_path, &mut dir_guard.0)?;
             remove_non_dir_if_exists(&target_abs)?;
         }
 
         if let Some(ref sidecar_rel) = conflict.sidecar_path {
             let sidecar_abs = work_dir.join(sidecar_rel.as_str());
+            if let Ok(meta) = fs::symlink_metadata(&sidecar_abs)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                ensure_existing_parent_writable(work_dir, sidecar_rel, &mut dir_guard.0)?;
+            }
             if remove_regular_nonsymlink_if_exists(&sidecar_abs)? {
                 removed_sidecar = Some(sidecar_rel.clone());
             }
         }
+        dir_guard.restore_all()?;
 
         let before_state = current_entry
             .as_ref()
@@ -617,6 +764,220 @@ pub fn resolve_conflict_with_journal(
         deleted_target: target_bytes.is_none(),
         detached_handles: 0,
     })
+}
+
+fn preflight_resolve_paths(
+    work_dir: &Path,
+    rel_path: &RelPath,
+    sidecar_path: Option<&RelPath>,
+    has_target_bytes: bool,
+) -> Result<()> {
+    let work_meta = fs::symlink_metadata(work_dir)?;
+    if work_meta.file_type().is_symlink() || !work_meta.is_dir() {
+        return Err(EpochError::Storage(format!(
+            "working directory '{}' is not a regular directory",
+            work_dir.display()
+        )));
+    }
+    validate_existing_ancestors_under_work_dir(work_dir, rel_path)?;
+    let target_abs = work_dir.join(rel_path.as_str());
+    check_non_dir_target(&target_abs, "target path", has_target_bytes)?;
+
+    if let Some(sidecar_rel) = sidecar_path {
+        validate_existing_ancestors_under_work_dir(work_dir, sidecar_rel)?;
+        let sidecar_abs = work_dir.join(sidecar_rel.as_str());
+        check_non_dir_target(&sidecar_abs, "sidecar path", false)?;
+    }
+    Ok(())
+}
+
+fn validate_existing_ancestors_under_work_dir(work_dir: &Path, rel_path: &RelPath) -> Result<()> {
+    let mut cur = work_dir.to_path_buf();
+    if let Some(parent) = Path::new(rel_path.as_str()).parent() {
+        for comp in parent.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(EpochError::Storage(format!(
+                            "unsafe non-directory or symlinked ancestor '{}' under work_dir",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(EpochError::Io(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_non_dir_target(path: &Path, label: &str, reject_symlink_to_dir: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(EpochError::Storage(format!(
+                    "expected file at {label} '{}', found directory",
+                    path.display()
+                )));
+            }
+            if reject_symlink_to_dir
+                && meta.file_type().is_symlink()
+                && fs::metadata(path).is_ok_and(|target| target.is_dir())
+            {
+                return Err(EpochError::Storage(format!(
+                    "expected file at {label} '{}', found symlinked directory",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EpochError::Io(e)),
+    }
+}
+
+fn ensure_safe_parent_dirs(
+    work_dir: &Path,
+    rel_path: &RelPath,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+) -> Result<()> {
+    let work_meta = fs::symlink_metadata(work_dir)?;
+    if work_meta.file_type().is_symlink() || !work_meta.is_dir() {
+        return Err(EpochError::Storage(format!(
+            "working directory '{}' is not a regular directory",
+            work_dir.display()
+        )));
+    }
+    let mut cur = work_dir.to_path_buf();
+    if let Some(parent) = Path::new(rel_path.as_str()).parent() {
+        for comp in parent.components() {
+            let parent_dir = cur.clone();
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(EpochError::Storage(format!(
+                            "unsafe non-directory or symlinked ancestor '{}' under work_dir",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    ensure_dir_writable_temporarily(&parent_dir, dirs_to_restore)?;
+                    match fs::create_dir(&cur) {
+                        Ok(()) => {
+                            fsutil::set_path_mode(&cur, 0o755)?;
+                            fsutil::fsync_dir(&parent_dir)?;
+                        }
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&cur)?;
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(EpochError::Storage(format!(
+                                    "unsafe non-directory or symlinked ancestor '{}' under work_dir",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                        Err(e) => return Err(EpochError::Io(e)),
+                    }
+                }
+                Err(e) => return Err(EpochError::Io(e)),
+            }
+        }
+    }
+    ensure_dir_writable_temporarily(&cur, dirs_to_restore)?;
+    Ok(())
+}
+
+fn ensure_existing_parent_writable(
+    work_dir: &Path,
+    rel_path: &RelPath,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+) -> Result<()> {
+    let abs = work_dir.join(rel_path.as_str());
+    let Some(parent) = abs.parent() else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(EpochError::Storage(format!(
+                    "unsafe non-directory or symlinked ancestor '{}' under work_dir",
+                    parent.display()
+                )));
+            }
+            ensure_dir_writable_temporarily(parent, dirs_to_restore)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EpochError::Io(e)),
+    }
+}
+
+fn ensure_dir_writable_temporarily(
+    dir: &Path,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(EpochError::Storage(format!(
+            "expected non-symlink directory at '{}'",
+            dir.display()
+        )));
+    }
+    let cur = dir_mode(&meta);
+    if (cur & 0o700) != 0o700 {
+        dirs_to_restore.entry(dir.to_path_buf()).or_insert(cur);
+        fsutil::set_path_mode(dir, cur | 0o700)?;
+    }
+    Ok(())
+}
+
+fn dir_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o755
+    }
+}
+
+#[derive(Default)]
+struct DirModeRestoreGuard(BTreeMap<PathBuf, u32>);
+
+impl DirModeRestoreGuard {
+    fn restore_all(&mut self) -> Result<()> {
+        let map = std::mem::take(&mut self.0);
+        let mut restore_list: Vec<(PathBuf, u32)> = map.into_iter().collect();
+        restore_list.sort_by(|a, b| {
+            b.0.components()
+                .count()
+                .cmp(&a.0.components().count())
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        for (dir_path, mode) in restore_list {
+            if let Ok(meta) = fs::symlink_metadata(&dir_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                fsutil::set_path_mode(&dir_path, mode)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DirModeRestoreGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = self.restore_all();
+        }
+    }
 }
 
 fn remove_non_dir_if_exists(path: &Path) -> Result<()> {
@@ -739,5 +1100,35 @@ mod tests {
         // Subsequent acquisition still succeeds cleanly without poison cascade.
         let _g2 = mgr.acquire([LockKey::Path(p), LockKey::Inode(9)]);
         assert_eq!(mgr.active_lock_keys_count(), 2);
+    }
+
+    #[test]
+    fn sidecar_name_bounded_within_component_limit_and_handles_collision() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let long_name = "a".repeat(250);
+        let long_rel = RelPath::new(&format!("nested/{long_name}")).unwrap();
+        let long_session = SessionId::new("sess_".to_string() + &"x".repeat(200));
+        fs::create_dir_all(dir.path().join("nested")).unwrap();
+
+        let sidecar1 =
+            format_conflict_sidecar_rel(dir.path(), &long_rel, &long_session, 1_700_000_000_000)
+                .unwrap();
+        let comp1 = sidecar1.as_str().rsplit('/').next().unwrap();
+        assert!(
+            comp1.len() <= MAX_COMPONENT_BYTES - MAX_SUFFIX_RESERVE,
+            "base sidecar component too long: {}",
+            comp1.len()
+        );
+        assert!(is_conflict_sidecar_name(comp1));
+
+        // Writing the sidecar file on disk must succeed without ENAMETOOLONG.
+        fs::write(dir.path().join(sidecar1.as_str()), b"prev-1").unwrap();
+        let sidecar2 =
+            format_conflict_sidecar_rel(dir.path(), &long_rel, &long_session, 1_700_000_000_000)
+                .unwrap();
+        let comp2 = sidecar2.as_str().rsplit('/').next().unwrap();
+        assert!(comp2.len() <= MAX_COMPONENT_BYTES);
+        assert!(comp2.ends_with("-1"));
+        fs::write(dir.path().join(sidecar2.as_str()), b"prev-2").unwrap();
     }
 }

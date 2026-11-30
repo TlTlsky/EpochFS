@@ -1414,3 +1414,479 @@ fn setattr_path_preserves_other_session_dirty_staged_handle_and_detects_conflict
         b"init"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn resolve_conflict_rejects_symlink_ancestor_and_invalid_targets_with_zero_mutations() {
+    use epochfs_core::model::{
+        ConflictEventMeta, ConflictStatus as Cs, EpochError, FileKind, FileState, InodeId,
+        WorkspaceEvent,
+    };
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let work_dir = dir.path().join("work");
+    let outside_dir = dir.path().join("outside");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let branch = BranchId::new("main");
+    let rel = RelPath::new("nested/sub/target.txt").unwrap();
+    let sidecar_rel = RelPath::new("nested/sub/target.txt.epochfs-conflict.s1.100").unwrap();
+
+    let prev_bytes = b"prev-content";
+    let curr_bytes = b"curr-content";
+    let prev_out = cas.put_bytes(prev_bytes).unwrap();
+    let curr_out = cas.put_bytes(curr_bytes).unwrap();
+
+    let conflict_ev = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: branch.clone(),
+        rel_path: rel.clone(),
+        dst_path: None,
+        inode_id: InodeId(10),
+        before_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: prev_out.size,
+            mode: 0o644,
+            content_hash: Some(prev_out.hash),
+        },
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: curr_out.size,
+            mode: 0o644,
+            content_hash: Some(curr_out.hash),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: Cs::WriteWriteConflict {
+                base: None,
+                prev: Some(prev_out.hash),
+                curr: Some(curr_out.hash),
+            },
+            conflict: Some(ConflictEventMeta {
+                conflict_id: None,
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(prev_out.hash),
+                curr_hash: Some(curr_out.hash),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(prev_out.size),
+                curr_mode: Some(0o644),
+                curr_size: Some(curr_out.size),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("s1")),
+                sidecar_path: Some(sidecar_rel.clone()),
+            }),
+            ..EventMeta::default()
+        },
+    };
+    journal.commit(vec![conflict_ev]).unwrap();
+
+    let events_before = journal
+        .db()
+        .query_history_ext(&HistoryFilterExt {
+            branch: Some("main".into()),
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let tree_before = journal.db().get_tree_entry(&branch, &rel).unwrap().unwrap();
+    let open_before = journal
+        .db()
+        .list_conflicts(Some(&branch), ConflictStatusFilter::Open, None)
+        .unwrap();
+    assert_eq!(open_before.len(), 1);
+    let conflict_id = open_before[0].conflict_id.clone();
+
+    // 1. Symlinked ancestor directory under `work_dir` must be rejected with zero WAL/DB or target mutations.
+    fs::create_dir_all(outside_dir.join("sub")).unwrap();
+    let outside_target = outside_dir.join("sub/target.txt");
+    let outside_sidecar = outside_dir.join("sub/target.txt.epochfs-conflict.s1.100");
+    fs::write(&outside_target, b"outside-sentinel").unwrap();
+    fs::write(&outside_sidecar, b"outside-sidecar").unwrap();
+    symlink(&outside_dir, work_dir.join("nested")).unwrap();
+
+    let err = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        &conflict_id,
+        ConflictKeepStrategy::Curr,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, EpochError::Storage(_)), "got {err:?}");
+    assert_eq!(fs::read(&outside_target).unwrap(), b"outside-sentinel");
+    assert_eq!(fs::read(&outside_sidecar).unwrap(), b"outside-sidecar");
+    assert_eq!(
+        journal
+            .db()
+            .query_history_ext(&HistoryFilterExt {
+                branch: Some("main".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        events_before.len()
+    );
+    assert_eq!(
+        journal.db().get_tree_entry(&branch, &rel).unwrap().unwrap(),
+        tree_before
+    );
+    assert_eq!(
+        journal
+            .db()
+            .list_conflicts(Some(&branch), ConflictStatusFilter::Open, None)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Directory at `target_abs` or `sidecar_abs` must also be rejected with zero DB mutations.
+    fs::remove_file(work_dir.join("nested")).unwrap();
+    fs::create_dir_all(work_dir.join(rel.as_str())).unwrap();
+    let dir_target_err = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        &conflict_id,
+        ConflictKeepStrategy::Prev,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(dir_target_err, EpochError::Storage(_)));
+    assert_eq!(
+        journal
+            .db()
+            .list_conflicts(Some(&branch), ConflictStatusFilter::Open, None)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    fs::remove_dir_all(work_dir.join(rel.as_str())).unwrap();
+    fs::create_dir_all(work_dir.join(sidecar_rel.as_str())).unwrap();
+    let dir_sidecar_err = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        &conflict_id,
+        ConflictKeepStrategy::Prev,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(dir_sidecar_err, EpochError::Storage(_)));
+    assert_eq!(
+        journal
+            .db()
+            .list_conflicts(Some(&branch), ConflictStatusFilter::Open, None)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Real `0555` parent directory + missing subdir resolves cleanly and restores `0555` mode.
+    fs::remove_dir_all(work_dir.join("nested/sub")).unwrap();
+    let nested_dir = work_dir.join("nested");
+    fs::set_permissions(&nested_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let report = resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        &conflict_id,
+        ConflictKeepStrategy::Prev,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.kept_hash, Some(prev_out.hash));
+    assert_eq!(fs::read(work_dir.join(rel.as_str())).unwrap(), prev_bytes);
+    let restored_mode = fs::symlink_metadata(&nested_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    // Restore writable mode before TempDir cleanup, after asserting 0555 was preserved.
+    fs::set_permissions(&nested_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(restored_mode, 0o555);
+}
+
+#[test]
+fn concurrent_create_mkdir_symlink_with_parent_rename_no_lost_or_phantom_events() {
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    let dir_attr = v1
+        .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("dir_a"), 0o755, 0)
+        .unwrap();
+    let dir_ino = dir_attr.ino;
+    shared.flush_coalescer().unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    let file_count = 20usize;
+    let dir_count = 4usize;
+    let sym_count = 4usize;
+
+    let creator = thread::spawn(move || {
+        b1.wait();
+        for i in 0..file_count {
+            let name = format!("f_{i}.txt");
+            let (attr, fh, _) = v1
+                .create_file(
+                    101,
+                    1000,
+                    dir_ino,
+                    OsStr::new(&name),
+                    0o644,
+                    0,
+                    open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_EXCL,
+                )
+                .unwrap_or_else(|e| panic!("create_file {name} failed: {e}"));
+            assert_ne!(attr.ino, 0);
+            v1.write_handle(101, fh, 0, format!("payload-{i}").as_bytes())
+                .unwrap();
+            v1.release_handle(101, 1000, fh).unwrap();
+        }
+        for i in 0..dir_count {
+            let name = format!("sub_{i}");
+            v1.mkdir_op(101, 1000, dir_ino, OsStr::new(&name), 0o755, 0)
+                .unwrap_or_else(|e| panic!("mkdir_op {name} failed: {e}"));
+        }
+        for i in 0..sym_count {
+            let name = format!("sym_{i}");
+            v1.symlink_op(
+                101,
+                1000,
+                dir_ino,
+                OsStr::new(&name),
+                std::path::Path::new("target.txt"),
+            )
+            .unwrap_or_else(|e| panic!("symlink_op {name} failed: {e}"));
+        }
+    });
+
+    let renamer = thread::spawn(move || {
+        b2.wait();
+        for step in 0..30usize {
+            let (src, dst) = if step % 2 == 0 {
+                ("dir_a", "dir_b")
+            } else {
+                ("dir_b", "dir_a")
+            };
+            v2.rename_op(
+                201,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new(src),
+                ROOT_INODE_ID,
+                OsStr::new(dst),
+                0,
+            )
+            .unwrap_or_else(|e| panic!("rename {src}->{dst} failed: {e}"));
+            thread::sleep(Duration::from_micros(150));
+        }
+    });
+
+    creator.join().unwrap();
+    renamer.join().unwrap();
+    shared.flush_coalescer().unwrap();
+
+    let final_dir = if lower_dir.join("dir_a").exists() {
+        assert!(!lower_dir.join("dir_b").exists());
+        "dir_a"
+    } else {
+        assert!(lower_dir.join("dir_b").exists());
+        "dir_b"
+    };
+
+    for i in 0..file_count {
+        let p = lower_dir.join(final_dir).join(format!("f_{i}.txt"));
+        assert_eq!(fs::read(&p).unwrap(), format!("payload-{i}").as_bytes());
+    }
+    for i in 0..dir_count {
+        assert!(lower_dir.join(final_dir).join(format!("sub_{i}")).is_dir());
+    }
+    for i in 0..sym_count {
+        let meta =
+            fs::symlink_metadata(lower_dir.join(final_dir).join(format!("sym_{i}"))).unwrap();
+        assert!(meta.file_type().is_symlink());
+    }
+
+    // Replay WAL events in seq order: every child Create/Mkdir/Symlink/Write must have a
+    // currently-live parent directory at that seq (zero phantom `dir_a/x.txt` events).
+    let mut events = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().query_history_ext(&HistoryFilterExt {
+                branch: Some("main".into()),
+                limit: 500,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    events.sort_by_key(|e| e.seq);
+    let mut live_dirs = BTreeSet::new();
+    for ev in &events {
+        let rel_str = ev.rel_path.as_str();
+        match ev.op {
+            OpKind::Mkdir => {
+                if let Some((parent, _)) = rel_str.rsplit_once('/') {
+                    assert!(
+                        live_dirs.contains(parent),
+                        "phantom Mkdir {} at seq {} when live_dirs={live_dirs:?}",
+                        rel_str,
+                        ev.seq
+                    );
+                }
+                live_dirs.insert(rel_str.to_string());
+            }
+            OpKind::Rename => {
+                let dst = ev.dst_path.as_ref().unwrap().as_str().to_string();
+                assert!(
+                    live_dirs.remove(rel_str),
+                    "rename source {rel_str} missing from live_dirs at seq {}",
+                    ev.seq
+                );
+                live_dirs.insert(dst);
+            }
+            OpKind::Create | OpKind::Symlink | OpKind::Write => {
+                let (parent, _) = rel_str.rsplit_once('/').expect("child path has parent");
+                assert!(
+                    live_dirs.contains(parent),
+                    "phantom {:?} {} at seq {} when live_dirs={live_dirs:?}",
+                    ev.op,
+                    rel_str,
+                    ev.seq
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_rename_and_path_setattr_plus_dirty_handle_no_deadlock() {
+    use epochfs_core::intercept::SetattrSpec;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    let ino = create_and_seal(&mut v1, 101, "r1.txt", b"setattr-target");
+    shared.flush_coalescer().unwrap();
+
+    // (a) Concurrent rename_op <-> path-based setattr_op must never fail with ENOENT or deadlock.
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    let renamer = thread::spawn(move || {
+        b1.wait();
+        for step in 0..30usize {
+            let (src, dst) = if step % 2 == 0 {
+                ("r1.txt", "r2.txt")
+            } else {
+                ("r2.txt", "r1.txt")
+            };
+            v1.rename_op(
+                101,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new(src),
+                ROOT_INODE_ID,
+                OsStr::new(dst),
+                0,
+            )
+            .unwrap();
+            thread::sleep(Duration::from_micros(150));
+        }
+    });
+
+    let chmoder = thread::spawn(move || {
+        b2.wait();
+        for step in 0..30usize {
+            let mode = if step % 2 == 0 { 0o640 } else { 0o644 };
+            v2.setattr_op(
+                201,
+                1000,
+                ino,
+                SetattrSpec {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("path setattr failed at step {step}: {e}"));
+        }
+    });
+
+    renamer.join().unwrap();
+    chmoder.join().unwrap();
+    shared.flush_coalescer().unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("r1.txt")).unwrap(),
+        b"setattr-target"
+    );
+
+    // (b) Path-based setattr_op with a dirty same-session handle must seal without recursive LockKey deadlock.
+    let mut v3 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let dirty_ino = create_and_seal(&mut v3, 101, "dirty_setattr.txt", b"init");
+    let (dirty_fh, _) = v3
+        .open_existing(101, 1000, dirty_ino, open_flags::O_RDWR)
+        .unwrap();
+    v3.write_handle(101, dirty_fh, 0, b"dirty-staged-payload")
+        .unwrap();
+
+    let attr = v3
+        .setattr_op(
+            101,
+            1000,
+            dirty_ino,
+            SetattrSpec {
+                mode: Some(0o600),
+                size: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(attr.size, 5);
+    assert_eq!(attr.perm & 0o7777, 0o600);
+    v3.release_handle(101, 1000, dirty_fh).unwrap();
+    shared.flush_coalescer().unwrap();
+
+    let abs = lower_dir.join("dirty_setattr.txt");
+    assert_eq!(fs::read(&abs).unwrap(), b"dirty");
+    let disk_mode = fs::symlink_metadata(&abs).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(disk_mode, 0o600);
+}
