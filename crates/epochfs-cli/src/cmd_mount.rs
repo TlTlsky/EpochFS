@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use epochfs_core::cas::{CasConfig, CasStore};
 #[cfg(target_os = "linux")]
 use epochfs_core::coalesce::PathRouter;
+use epochfs_core::model::ConflictMode;
 #[cfg(target_os = "linux")]
 use epochfs_core::model::{BranchId, EpochError};
 #[cfg(target_os = "linux")]
@@ -15,8 +16,8 @@ use epochfs_core::wal_meta::{Journal, MetaDb};
 use epochfs_linux::fuse_fs::InterceptConfig;
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
-    build_multiview_probe, run_mount_multiview, unmount, validate_lower_dir, validate_mount_paths,
-    validate_state_dir_placement_for_branch,
+    build_multiview_probe, run_mount_multiview_with_conflict_mode, unmount, validate_lower_dir,
+    validate_mount_paths, validate_state_dir_placement_for_branch,
 };
 
 #[cfg(target_os = "linux")]
@@ -37,6 +38,7 @@ pub fn run_mount(
     branch: String,
     actor: Option<String>,
     session: Option<String>,
+    conflict_mode: ConflictMode,
 ) -> Result<()> {
     validate_ws_name(&branch)?;
     let primary_isolated = validate_identity_pair(actor, session)?;
@@ -119,7 +121,7 @@ pub fn run_mount(
     let (probe, callbacks) = build_multiview_probe(&canon_mnt, None, primary_isolated)?;
 
     eprintln!(
-        "epochfs: wal frames={}, valid_len={}, replayed_txs={}, torn_tail_repaired={}, incomplete_txs={}, invalid_txs={}, seeded_entries={}, coalesce_ms={}, branch={}",
+        "epochfs: wal frames={}, valid_len={}, replayed_txs={}, torn_tail_repaired={}, incomplete_txs={}, invalid_txs={}, seeded_entries={}, coalesce_ms={}, branch={}, conflict_mode={}",
         report.wal_frames,
         report.wal_valid_len,
         report.replayed_txs,
@@ -128,7 +130,8 @@ pub fn run_mount(
         report.invalid_txs.len(),
         seeded,
         coalesce_ms,
-        branch_id
+        branch_id,
+        conflict_mode
     );
 
     let cfg = InterceptConfig {
@@ -136,7 +139,7 @@ pub fn run_mount(
         branch_id,
         coalesce_window: Duration::from_millis(coalesce_ms),
     };
-    run_mount_multiview(
+    run_mount_multiview_with_conflict_mode(
         &canon_branch_lower,
         &canon_mnt,
         &ws_id,
@@ -146,6 +149,7 @@ pub fn run_mount(
         cfg,
         probe,
         callbacks,
+        conflict_mode,
     )?;
     Ok(())
 }
@@ -162,6 +166,7 @@ pub fn run_mount(
     branch: String,
     actor: Option<String>,
     session: Option<String>,
+    conflict_mode: ConflictMode,
 ) -> Result<()> {
     let _ = (
         lower,
@@ -173,6 +178,7 @@ pub fn run_mount(
         branch,
         actor,
         session,
+        conflict_mode,
     );
     bail!("FUSE mount (`epochfs mount`) is only supported on Linux")
 }

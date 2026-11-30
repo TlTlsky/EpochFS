@@ -16,7 +16,7 @@ A user-space, zero-intrusion, Git-coexisting versioned workspace and verifiable 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 epochfs init --lower ~/ws_lower --name demo
-epochfs mount --lower ~/ws_lower --mountpoint ~/ws --coalesce-ms 200 --branch main &
+epochfs mount --lower ~/ws_lower --mountpoint ~/ws --coalesce-ms 200 --branch main --conflict-mode sidecar &
 
 # Create L3 per-session isolated mount views (solves shared-PID daemon agents like Antigravity language_server)
 epochfs view create --workspace demo --actor agent:antigravity --session agy-s1 --dir ~/ws_agy_a
@@ -44,6 +44,13 @@ epochfs branches --workspace demo --json
 epochfs mount --workspace demo --branch branch-a --mountpoint ~/ws_branch_a &
 epochfs diff --workspace demo main@head branch-a@head
 
+# Concurrency policies and write-write conflict inspection/resolution (Day 6)
+# Use `--conflict-mode sidecar` (default: preserves displaced versions in `.epochfs-conflict.*`)
+# or `--conflict-mode reject` (returns `EAGAIN` when another session already modified the file).
+epochfs conflicts list --mount ~/ws --status open --json
+epochfs conflicts inspect --mount ~/ws @seq:42 --json
+epochfs conflicts resolve --mount ~/ws @seq:42 --keep prev --json   # curr|prev|base (plus ours/theirs/latest/head/sidecar/displaced)
+
 # Remove an individual secondary view or unmount primary (automatically cascades remaining secondary views)
 epochfs view remove --workspace demo --dir ~/ws_agy_a
 epochfs unmount --mountpoint ~/ws_branch_a
@@ -57,7 +64,7 @@ epochfs unmount --mountpoint ~/ws
 epochfs history --lower ~/ws_lower --path patched.txt
 ```
 
-Run the end-to-end mount + write-interception + multi-view attribution + Git + Day 5 time-travel/multi-branch smoke test:
+Run the end-to-end mount + write-interception + multi-view attribution + Git + Day 5 time-travel/multi-branch + Day 6 concurrency/conflicts smoke test:
 
 ```bash
 bash scripts/smoke_mount.sh

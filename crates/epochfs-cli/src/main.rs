@@ -1,6 +1,7 @@
 //! `epochfs` CLI entrypoint.
 
 mod cmd_checkpoint;
+mod cmd_conflicts;
 mod cmd_diff;
 mod cmd_fork;
 mod cmd_history;
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Parser, Subcommand};
-use epochfs_core::model::OpKind;
+use epochfs_core::model::{ConflictMode, OpKind};
 
 use crate::cmd_history::parse_op_kind;
 use crate::cmd_workspace::WorkspaceLocator;
@@ -69,6 +70,8 @@ enum Command {
         actor: Option<String>,
         #[arg(long, requires = "actor")]
         session: Option<String>,
+        #[arg(long, default_value_t = ConflictMode::Sidecar, value_name = "MODE")]
+        conflict_mode: ConflictMode,
     },
     /// Unmount a controlled workspace view (Day 2)
     Unmount {
@@ -214,8 +217,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect detected write-write conflicts (Day 6)
-    Conflicts,
+    /// List, inspect, or resolve write-write conflicts (Day 6)
+    Conflicts {
+        #[command(subcommand)]
+        action: cmd_conflicts::ConflictsCommand,
+    },
     /// Manage ReadSet-bound derived claims and handoff verification (Day 8)
     Claim,
     /// Inspect or export session ReadSet dependencies (Day 8)
@@ -244,7 +250,7 @@ impl Command {
             | Self::Rollback { .. }
             | Self::Fork { .. }
             | Self::Branches { .. } => 5,
-            Self::Conflicts => 6,
+            Self::Conflicts { .. } => 6,
             Self::Fsck => 7,
             Self::Claim | Self::Readset | Self::Handoff => 8,
             Self::Gc | Self::Purge => 9,
@@ -270,6 +276,7 @@ fn main() -> ExitCode {
             branch,
             actor,
             session,
+            conflict_mode,
         } => cmd_mount::run_mount(
             lower,
             workspace,
@@ -280,6 +287,7 @@ fn main() -> ExitCode {
             branch,
             actor,
             session,
+            conflict_mode,
         ),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
         Command::View { action } => cmd_view::run_view(action),
@@ -364,6 +372,7 @@ fn main() -> ExitCode {
             json,
         } => cmd_fork::run_fork(locator, rev, name, branch, actor, session, json),
         Command::Branches { locator, json } => cmd_fork::run_branches(locator, json),
+        Command::Conflicts { action } => cmd_conflicts::run_conflicts(action),
         other => {
             eprintln!("not implemented yet (Day {})", other.planned_day());
             return ExitCode::from(2);
@@ -801,6 +810,233 @@ mod tests {
                 "epochfs", "fork", "--mount", "/tmp/ws", "cp-init", "--name", "branch-a", "--json",
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn day6_mount_conflict_mode_and_conflicts_subcommands_parse_cleanly() {
+        use epochfs_core::model::{ConflictKeepStrategy, ConflictStatusFilter};
+
+        let default_mount = Cli::try_parse_from([
+            "epochfs",
+            "mount",
+            "--lower",
+            "/tmp/l",
+            "--mountpoint",
+            "/tmp/m",
+        ])
+        .unwrap();
+        match default_mount.command {
+            Command::Mount { conflict_mode, .. } => {
+                assert_eq!(conflict_mode, ConflictMode::Sidecar);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let reject_mount = Cli::try_parse_from([
+            "epochfs",
+            "mount",
+            "--lower",
+            "/tmp/l",
+            "--mountpoint",
+            "/tmp/m",
+            "--conflict-mode",
+            "reject",
+        ])
+        .unwrap();
+        match reject_mount.command {
+            Command::Mount { conflict_mode, .. } => {
+                assert_eq!(conflict_mode, ConflictMode::Reject);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m",
+                "--conflict-mode",
+                "invalid",
+            ])
+            .is_err()
+        );
+
+        let c_list = Cli::try_parse_from([
+            "epochfs",
+            "conflicts",
+            "list",
+            "--workspace",
+            "demo",
+            "--branch",
+            "branch-a",
+            "--status",
+            "all",
+            "--json",
+        ])
+        .unwrap();
+        match c_list.command {
+            Command::Conflicts {
+                action:
+                    cmd_conflicts::ConflictsCommand::List {
+                        branch,
+                        status,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(branch.as_deref(), Some("branch-a"));
+                assert_eq!(status, ConflictStatusFilter::All);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let c_list_default =
+            Cli::try_parse_from(["epochfs", "conflicts", "list", "--mount", "/tmp/ws"]).unwrap();
+        match c_list_default.command {
+            Command::Conflicts {
+                action: cmd_conflicts::ConflictsCommand::List { status, .. },
+            } => assert_eq!(status, ConflictStatusFilter::Open),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "conflicts",
+                "list",
+                "--workspace",
+                "demo",
+                "--status",
+                "bogus",
+            ])
+            .is_err()
+        );
+
+        let c_inspect = Cli::try_parse_from([
+            "epochfs",
+            "conflicts",
+            "inspect",
+            "--workspace",
+            "demo",
+            "@seq:12",
+            "--branch",
+            "main",
+            "--json",
+        ])
+        .unwrap();
+        match c_inspect.command {
+            Command::Conflicts {
+                action:
+                    cmd_conflicts::ConflictsCommand::Inspect {
+                        target,
+                        branch,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "@seq:12");
+                assert_eq!(branch.as_deref(), Some("main"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (raw, expected) in [
+            ("curr", ConflictKeepStrategy::Curr),
+            ("theirs", ConflictKeepStrategy::Curr),
+            ("latest", ConflictKeepStrategy::Curr),
+            ("head", ConflictKeepStrategy::Curr),
+            ("prev", ConflictKeepStrategy::Prev),
+            ("ours", ConflictKeepStrategy::Prev),
+            ("sidecar", ConflictKeepStrategy::Prev),
+            ("displaced", ConflictKeepStrategy::Prev),
+            ("base", ConflictKeepStrategy::Base),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "epochfs",
+                "conflicts",
+                "resolve",
+                "--mount",
+                "/tmp/ws",
+                "cfl-1",
+                "--keep",
+                raw,
+                "--force",
+                "--actor",
+                "user:local",
+                "--session",
+                "human",
+                "--json",
+            ])
+            .unwrap();
+            match parsed.command {
+                Command::Conflicts {
+                    action:
+                        cmd_conflicts::ConflictsCommand::Resolve {
+                            target,
+                            keep,
+                            force,
+                            actor,
+                            session,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(target, "cfl-1");
+                    assert_eq!(keep, expected);
+                    assert!(force);
+                    assert_eq!(actor.as_deref(), Some("user:local"));
+                    assert_eq!(session.as_deref(), Some("human"));
+                    assert!(json);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        // Missing --keep or unpaired --actor/--session must fail.
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "conflicts",
+                "resolve",
+                "--mount",
+                "/tmp/ws",
+                "cfl-1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "conflicts",
+                "resolve",
+                "--mount",
+                "/tmp/ws",
+                "cfl-1",
+                "--keep",
+                "prev",
+                "--actor",
+                "user:local",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "conflicts",
+                "resolve",
+                "--mount",
+                "/tmp/ws",
+                "cfl-1",
+                "--keep",
+                "prev",
+                "--session",
+                "human",
+            ])
+            .is_err()
         );
     }
 }
