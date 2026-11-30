@@ -18,7 +18,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, BranchRecord, CheckpointRecord, ConflictKeepStrategy, ConflictRecord,
-    ConflictStatus, ConflictStatusFilter, ContentHash, EpochError, FileKind, FileState,
+    ConflictStatus, ConflictStatusFilter, ContentHash, EpochError, EventMeta, FileKind, FileState,
     InFlightHandleInfo, InodeId, OpKind, ReadSetEntry, RelPath, Result, Seq, SessionId,
     ToolContext, TreeItemSnapshot, TxId, WorkspaceEvent,
 };
@@ -574,6 +574,9 @@ impl MetaDb {
         status: ConflictStatusFilter,
         path: Option<&RelPath>,
     ) -> Result<Vec<ConflictRecord>> {
+        if !self.table_exists("conflicts")? {
+            return Ok(Vec::new());
+        }
         let mut sql = String::from(
             "SELECT conflict_id, branch_id, event_seq, rel_path, status, base_hash, prev_hash, curr_hash, base_mode, base_size, prev_mode, prev_size, curr_mode, curr_size, prev_actor, prev_session, curr_actor, curr_session, sidecar_path, created_ns, resolved_seq, resolved_strategy, resolved_ns FROM conflicts",
         );
@@ -627,6 +630,9 @@ impl MetaDb {
                     "invalid conflict sequence selector '{trimmed}'"
                 ))
             })?;
+            if !self.table_exists("conflicts")? {
+                return Ok(None);
+            }
             return self
                 .conn
                 .query_row(
@@ -637,6 +643,9 @@ impl MetaDb {
                 .optional()
                 .map_err(storage_err)?
                 .transpose();
+        }
+        if !self.table_exists("conflicts")? {
+            return Ok(None);
         }
         if let Ok(seq) = trimmed.parse::<Seq>() {
             return self
@@ -669,27 +678,72 @@ impl MetaDb {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Result<Option<(ActorId, SessionId, Seq)>> {
+        if let Some(entry) = self.get_tree_entry(branch_id, rel_path)? {
+            if entry.updated_seq == 0 {
+                return Ok(None);
+            }
+            let row = self
+                .conn
+                .query_row(
+                    "SELECT actor_id, session_id, seq FROM events WHERE seq = ?1",
+                    params![to_i64(entry.updated_seq, "updated_seq")?],
+                    |r| {
+                        let actor_raw: String = r.get(0)?;
+                        let session_raw: String = r.get(1)?;
+                        let seq_raw: i64 = r.get(2)?;
+                        Ok((actor_raw, session_raw, seq_raw))
+                    },
+                )
+                .optional()
+                .map_err(storage_err)?;
+            return match row {
+                Some((actor_raw, session_raw, seq_raw)) => Ok(Some((
+                    ActorId::new(actor_raw),
+                    SessionId::new(session_raw),
+                    from_i64(seq_raw, "seq")?,
+                ))),
+                None => Ok(None),
+            };
+        }
+
+        let rel_str = rel_path.as_str();
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT actor_id, session_id, seq, op, after_state FROM events \
+                "SELECT actor_id, session_id, seq, op, rel_path, dst_path, after_state, meta FROM events \
                  WHERE branch_id = ?1 AND (rel_path = ?2 OR dst_path = ?2) \
-                 AND op IN ('Create', 'Write', 'Truncate', 'Rename', 'Chmod', 'Symlink', 'Restore') \
-                 ORDER BY seq DESC LIMIT 16",
+                 AND op IN ('Create', 'Write', 'Truncate', 'Rename', 'Chmod', 'Symlink', 'Restore', 'Unlink', 'Rmdir') \
+                 ORDER BY seq DESC",
             )
             .map_err(storage_err)?;
         let mut rows = stmt
-            .query(params![branch_id.as_str(), rel_path.as_str()])
+            .query(params![branch_id.as_str(), rel_str])
             .map_err(storage_err)?;
         while let Some(row) = rows.next().map_err(storage_err)? {
             let actor_raw: String = row.get(0).map_err(storage_err)?;
             let session_raw: String = row.get(1).map_err(storage_err)?;
             let seq = from_i64(row.get(2).map_err(storage_err)?, "seq")?;
             let op_raw: String = row.get(3).map_err(storage_err)?;
-            let after_raw: String = row.get(4).map_err(storage_err)?;
+            let row_rel_path: String = row.get(4).map_err(storage_err)?;
+            let dst_path: Option<String> = row.get(5).map_err(storage_err)?;
+            let after_raw: String = row.get(6).map_err(storage_err)?;
+            let meta_raw: String = row.get(7).map_err(storage_err)?;
+
+            if matches!(op_raw.as_str(), "Unlink" | "Rmdir") && row_rel_path == rel_str {
+                return Ok(None);
+            }
             let after_state: FileState = serde_json::from_str(&after_raw)?;
             if matches!(op_raw.as_str(), "Create" | "Write" | "Truncate") && !after_state.exists {
                 continue;
+            }
+            if op_raw == "Rename" {
+                let meta: EventMeta = serde_json::from_str(&meta_raw)?;
+                if row_rel_path == rel_str
+                    && dst_path.as_deref() != Some(rel_str)
+                    && meta.audit_reason.as_deref() != Some("rename_exchange")
+                {
+                    continue;
+                }
             }
             return Ok(Some((
                 ActorId::new(actor_raw),
@@ -735,6 +789,9 @@ impl MetaDb {
         session_id: Option<&SessionId>,
         branch_id: Option<&BranchId>,
     ) -> Result<Vec<ReadSetEntry>> {
+        if !self.table_exists("readsets")? {
+            return Ok(Vec::new());
+        }
         let mut sql = String::from(
             "SELECT session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns FROM readsets",
         );
@@ -759,6 +816,18 @@ impl MetaDb {
             .query_map(params_from_iter(args.iter()), |r| Ok(decode_readset_row(r)))
             .map_err(storage_err)?;
         rows.map(|r| r.map_err(storage_err)?).collect()
+    }
+
+    fn table_exists(&self, table: &str) -> Result<bool> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .map_err(storage_err)?;
+        Ok(count > 0)
     }
 
     fn get_kv(&self, key: &str) -> Result<Option<String>> {

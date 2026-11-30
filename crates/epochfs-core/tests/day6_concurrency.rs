@@ -362,6 +362,7 @@ fn conc2_sidecar_vs_reject_same_session_linearity_and_conflict_resolution() {
         .resolve_conflict_live(
             &format!("@seq:{}", cfl.event_seq),
             ConflictKeepStrategy::Prev,
+            false,
             Some((ActorId::new("user:local"), SessionId::new("human"))),
         )
         .unwrap();
@@ -874,4 +875,440 @@ fn conc4_and_conc5_branch_scoped_staging_and_live_checkpoint_restore() {
     assert_eq!(v1.write_handle(101, fh, 0, b"after"), Err(errno::ESTALE));
     v1.release_handle(101, 1000, fh).unwrap();
     assert_eq!(fs::read(lower_dir.join("live.txt")).unwrap(), b"v1");
+}
+
+#[test]
+fn resolve_conflict_live_force_refusal_and_detachment_including_keep_base() {
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    // 1. Real Sidecar conflict on `shared.rs`
+    let ino = create_and_seal(&mut v1, 101, "shared.rs", b"base-v0");
+    shared.flush_coalescer().unwrap();
+
+    let (fh1, _) = v1
+        .open_existing(101, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+    let (fh2, _) = v2
+        .open_existing(201, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+    v1.write_handle(101, fh1, 0, b"prev-v1").unwrap();
+    v1.release_handle(101, 1000, fh1).unwrap();
+    v2.write_handle(201, fh2, 0, b"curr-v2").unwrap();
+    v2.release_handle(201, 1000, fh2).unwrap();
+
+    let open_cfls = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().list_conflicts(
+                Some(&BranchId::new("main")),
+                ConflictStatusFilter::Open,
+                None,
+            )
+        })
+        .unwrap();
+    assert_eq!(open_cfls.len(), 1);
+    let cfl = &open_cfls[0];
+    let sidecar_rel = cfl.sidecar_path.clone().unwrap();
+
+    // Open an active dirty handle on `shared.rs`.
+    let (fh_live, _) = v1
+        .open_existing(101, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+    v1.write_handle(101, fh_live, 0, b"active-dirty").unwrap();
+
+    // `force: false` refuses with zero changes and leaves handle attached.
+    let err = shared
+        .resolve_conflict_live(&cfl.conflict_id, ConflictKeepStrategy::Prev, false, None)
+        .unwrap_err();
+    assert!(matches!(err, epochfs_core::model::EpochError::Conflict(_)));
+    assert_eq!(fs::read(lower_dir.join("shared.rs")).unwrap(), b"curr-v2");
+    assert!(lower_dir.join(sidecar_rel.as_str()).exists());
+    v1.write_handle(101, fh_live, 0, b"still-writable").unwrap();
+
+    // `force: true` resolves conflict, detaches active handle, and returns ESTALE on subsequent I/O.
+    let rep = shared
+        .resolve_conflict_live(&cfl.conflict_id, ConflictKeepStrategy::Prev, true, None)
+        .unwrap();
+    assert_eq!(rep.detached_handles, 1);
+    assert_eq!(fs::read(lower_dir.join("shared.rs")).unwrap(), b"prev-v1");
+    assert!(!lower_dir.join(sidecar_rel.as_str()).exists());
+    assert_eq!(
+        v1.write_handle(101, fh_live, 0, b"after-resolve"),
+        Err(errno::ESTALE)
+    );
+    v1.release_handle(101, 1000, fh_live).unwrap();
+    shared.flush_coalescer().unwrap();
+    assert_eq!(fs::read(lower_dir.join("shared.rs")).unwrap(), b"prev-v1");
+
+    // 2. `--keep base` when target was created in the conflict (`base == None`)
+    let h_prev = shared.cas().put_bytes(b"first").unwrap().hash;
+    let h_curr = shared.cas().put_bytes(b"second").unwrap().hash;
+    fs::write(lower_dir.join("raced.txt"), b"second").unwrap();
+    fs::write(lower_dir.join("raced.txt.epochfs-conflict.s1.1"), b"first").unwrap();
+    let raced_ev = epochfs_core::model::WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: BranchId::new("main"),
+        rel_path: RelPath::new("raced.txt").unwrap(),
+        dst_path: None,
+        inode_id: epochfs_core::model::InodeId(99),
+        before_state: epochfs_core::model::FileState {
+            exists: true,
+            kind: Some(epochfs_core::model::FileKind::File),
+            size: 5,
+            mode: 0o644,
+            content_hash: Some(h_prev),
+        },
+        after_state: epochfs_core::model::FileState {
+            exists: true,
+            kind: Some(epochfs_core::model::FileKind::File),
+            size: 6,
+            mode: 0o644,
+            content_hash: Some(h_curr),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: ConflictStatus::WriteWriteConflict {
+                base: None,
+                prev: Some(h_prev),
+                curr: Some(h_curr),
+            },
+            conflict: Some(epochfs_core::model::ConflictEventMeta {
+                conflict_id: Some("cfl-base-none-live".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(h_prev),
+                curr_hash: Some(h_curr),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(5),
+                curr_mode: Some(0o644),
+                curr_size: Some(6),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("agy-s1")),
+                sidecar_path: Some(RelPath::new("raced.txt.epochfs-conflict.s1.1").unwrap()),
+            }),
+            ..EventMeta::default()
+        },
+    };
+    shared.commit_events_errno(vec![raced_ev]).unwrap();
+    let ino_raced = v1.inodes.get_or_alloc(PathBuf::from("raced.txt"));
+    let (fh_raced, _) = v1
+        .open_existing(101, 1000, ino_raced, open_flags::O_RDWR)
+        .unwrap();
+    v1.write_handle(101, fh_raced, 0, b"dirty-raced").unwrap();
+
+    assert!(matches!(
+        shared.resolve_conflict_live(
+            "cfl-base-none-live",
+            ConflictKeepStrategy::Base,
+            false,
+            None,
+        ),
+        Err(epochfs_core::model::EpochError::Conflict(_))
+    ));
+    assert!(lower_dir.join("raced.txt").exists());
+
+    let rep_base = shared
+        .resolve_conflict_live("cfl-base-none-live", ConflictKeepStrategy::Base, true, None)
+        .unwrap();
+    assert!(rep_base.deleted_target);
+    assert_eq!(rep_base.detached_handles, 1);
+    assert!(!lower_dir.join("raced.txt").exists());
+    assert!(!lower_dir.join("raced.txt.epochfs-conflict.s1.1").exists());
+    assert_eq!(
+        v1.write_handle(101, fh_raced, 0, b"after-delete"),
+        Err(errno::ESTALE)
+    );
+    v1.release_handle(101, 1000, fh_raced).unwrap();
+    shared.flush_coalescer().unwrap();
+
+    let raced_evs = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().query_history_ext(&HistoryFilterExt {
+                path: Some(RelPath::new("raced.txt").unwrap()),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(
+        raced_evs.iter().all(|e| e.meta.concurrency.is_none()),
+        "detached handle release must discard staging without OrphanedWriteAfterUnlink: {raced_evs:?}"
+    );
+}
+
+#[test]
+fn last_writer_for_path_skips_orphaned_writes_and_outgoing_rename() {
+    use epochfs_core::model::{FileKind, FileState, InodeId, WorkspaceEvent};
+    use epochfs_core::version::TreeEntry;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let branch = BranchId::new("main");
+
+    let make_ev = |actor: &str,
+                   session: &str,
+                   op: OpKind,
+                   rel: &str,
+                   dst: Option<&str>,
+                   after_exists: bool| WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new(actor),
+        session_id: SessionId::new(session),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op,
+        branch_id: branch.clone(),
+        rel_path: RelPath::new(rel).unwrap(),
+        dst_path: dst.map(|d| RelPath::new(d).unwrap()),
+        inode_id: InodeId(10),
+        before_state: FileState::default(),
+        after_state: FileState {
+            exists: after_exists,
+            kind: after_exists.then_some(FileKind::File),
+            size: if after_exists { 5 } else { 0 },
+            mode: 0o644,
+            content_hash: after_exists.then(|| ContentHash::of(b"hello")),
+        },
+        meta: EventMeta::default(),
+    };
+
+    // 1. Writer 1 writes `a.rs` (seq 1); Writer 2 renames `a.rs -> b.rs` (seq 2);
+    //    then >20 `OrphanedWriteAfterUnlink` (`!after_state.exists`) events happen on `a.rs`.
+    journal
+        .commit(vec![make_ev(
+            "agent:w1",
+            "s1",
+            OpKind::Create,
+            "a.rs",
+            None,
+            true,
+        )])
+        .unwrap();
+    journal
+        .commit(vec![make_ev(
+            "agent:w2",
+            "s2",
+            OpKind::Rename,
+            "a.rs",
+            Some("b.rs"),
+            true,
+        )])
+        .unwrap();
+    for _ in 0..25 {
+        journal
+            .commit(vec![make_ev(
+                "agent:w3",
+                "s3",
+                OpKind::Write,
+                "a.rs",
+                None,
+                false,
+            )])
+            .unwrap();
+    }
+
+    // `a.rs` is not in `tree_entries`; fallback scan must skip the 25 orphaned writes and the
+    // outgoing Rename `a.rs -> b.rs`, finding `agent:w1/s1` at seq 1 (not `LIMIT 16` cutoff or `w2`).
+    let lw_a = journal
+        .db()
+        .last_writer_for_path(&branch, &RelPath::new("a.rs").unwrap())
+        .unwrap();
+    assert_eq!(
+        lw_a,
+        Some((ActorId::new("agent:w1"), SessionId::new("s1"), 1))
+    );
+
+    // `b.rs` IS live in `tree_entries` -> O(1) lookup returns `agent:w2/s2` at seq 2.
+    let lw_b = journal
+        .db()
+        .last_writer_for_path(&branch, &RelPath::new("b.rs").unwrap())
+        .unwrap();
+    assert_eq!(
+        lw_b,
+        Some((ActorId::new("agent:w2"), SessionId::new("s2"), 2))
+    );
+
+    // 2. Unlink stops scan and returns `None` even across >20 orphaned writes.
+    journal
+        .commit(vec![make_ev(
+            "agent:w1",
+            "s1",
+            OpKind::Create,
+            "c.rs",
+            None,
+            true,
+        )])
+        .unwrap();
+    journal
+        .commit(vec![make_ev(
+            "agent:w2",
+            "s2",
+            OpKind::Unlink,
+            "c.rs",
+            None,
+            false,
+        )])
+        .unwrap();
+    for _ in 0..25 {
+        journal
+            .commit(vec![make_ev(
+                "agent:w3",
+                "s3",
+                OpKind::Write,
+                "c.rs",
+                None,
+                false,
+            )])
+            .unwrap();
+    }
+    assert_eq!(
+        journal
+            .db()
+            .last_writer_for_path(&branch, &RelPath::new("c.rs").unwrap())
+            .unwrap(),
+        None
+    );
+
+    // 3. Seeded `tree_entries` row with `updated_seq == 0` returns `None`.
+    drop(journal);
+    let mut db = epochfs_core::wal_meta::MetaDb::open(state_dir.join("meta.db")).unwrap();
+    db.replace_baseline_entries(
+        &branch,
+        &[TreeEntry {
+            branch_id: branch.clone(),
+            rel_path: RelPath::new("seeded.rs").unwrap(),
+            kind: FileKind::File,
+            mode: 0o644,
+            size: 3,
+            content_hash: Some(ContentHash::of(b"abc")),
+            updated_seq: 0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        db.last_writer_for_path(&branch, &RelPath::new("seeded.rs").unwrap())
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn setattr_path_refresh_scopes_base_to_same_session() {
+    use epochfs_core::intercept::SetattrSpec;
+
+    struct PidSessionProbe;
+    impl AttributionProbe for PidSessionProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let session = if pid == 101 { "sess-a" } else { "sess-b" };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new(session),
+                tool: ToolContext {
+                    tool_name: "test-tool".to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "test-tool".to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let lower_dir = dir.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    let (journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir,
+            branch_id: BranchId::new("main"),
+            coalesce_window: Duration::from_millis(40),
+        },
+        Arc::new(PidSessionProbe),
+    )
+    .unwrap();
+
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let ino = create_and_seal(&mut view, 101, "scoped.txt", b"initial-v0");
+    shared.flush_coalescer().unwrap();
+
+    // Both session A (pid 101) and session B (pid 201) open `scoped.txt` in the same view.
+    let (fh_a, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+    let (fh_b, _) = view
+        .open_existing(201, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+
+    // Session A calls `truncate("scoped.txt", 0)` via path-based `setattr_op`.
+    view.setattr_op(
+        101,
+        1000,
+        ino,
+        SetattrSpec {
+            size: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Session A writes via `fh_a` and seals: same-session base was refreshed, so NO conflict.
+    view.write_handle(101, fh_a, 0, b"sess-a-after-trunc")
+        .unwrap();
+    view.release_handle(101, 1000, fh_a).unwrap();
+    assert!(
+        shared
+            .engine()
+            .with_journal_mut(false, |j| {
+                j.db().list_conflicts(None, ConflictStatusFilter::All, None)
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Session B writes via `fh_b` and seals: cross-session base (`initial-v0`) was preserved,
+    // so `WriteWriteConflict` IS detected!
+    view.write_handle(201, fh_b, 0, b"sess-b-writer").unwrap();
+    view.release_handle(201, 1000, fh_b).unwrap();
+    let conflicts = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db()
+                .list_conflicts(None, ConflictStatusFilter::Open, None)
+        })
+        .unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].base_hash, Some(ContentHash::of(b"initial-v0")));
 }

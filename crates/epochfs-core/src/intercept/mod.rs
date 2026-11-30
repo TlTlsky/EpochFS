@@ -423,16 +423,31 @@ impl SharedInterceptRuntime {
         Ok(report)
     }
 
-    /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, resolves an open
-    /// conflict on `self.branch_id`, and prunes invalidated sidecar/deleted path inodes.
+    /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, validates or detaches
+    /// overlapping active handles according to `force`, resolves an open conflict on `self.branch_id`,
+    /// and prunes invalidated sidecar/deleted path inodes.
     pub fn resolve_conflict_live(
         &self,
         conflict_selector: &str,
         strategy: ConflictKeepStrategy,
+        force: bool,
         actor: Option<(ActorId, SessionId)>,
     ) -> CoreResult<ConflictResolveReport> {
         let _barrier = self.write_restore_barrier();
-        let report = self.engine.with_journal_mut(true, |journal| {
+        let existing = self.engine.with_journal_mut(true, |j| {
+            j.db()
+                .get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)
+        })?;
+        if let Some(ref rec) = existing
+            && rec.status == "Open"
+        {
+            let overlapping =
+                self.overlapping_in_flight_handles(std::slice::from_ref(&rec.rel_path));
+            if !overlapping.is_empty() && !force {
+                return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+            }
+        }
+        let mut report = self.engine.with_journal_mut(true, |journal| {
             resolve_conflict_with_journal(
                 journal,
                 &self.lower_dir,
@@ -443,6 +458,10 @@ impl SharedInterceptRuntime {
                 actor,
             )
         })?;
+        if force {
+            report.detached_handles =
+                self.detach_overlapping_handles(std::slice::from_ref(&report.rel_path));
+        }
         self.concurrency
             .clear_tombstones_for_paths(&self.branch_id, std::slice::from_ref(&report.rel_path));
         let mut invalidated = Vec::new();

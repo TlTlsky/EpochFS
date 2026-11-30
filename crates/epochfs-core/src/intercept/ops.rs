@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::coalesce::{DraftEvent, PathRoute};
 use crate::concurrency::{
-    LockKey, TombstoneRecord, format_conflict_sidecar_rel, materialize_conflict_sidecar,
+    LockKey, MultiLockGuard, TombstoneRecord, format_conflict_sidecar_rel,
+    materialize_conflict_sidecar,
 };
 use crate::model::{
     ActorId, BranchId, ConcurrencyEventMeta, ConflictEventMeta, ConflictMode, ConflictStatus,
@@ -75,15 +76,30 @@ fn capture_runtime_tracked_state(
     )
 }
 
+enum OpenTrackedOutcome {
+    Opened(u64, u32),
+    RelChanged,
+}
+
 impl ViewSessionCore {
-    fn flush_tracked_before_create(&self, rel: &Path) -> std::result::Result<(), VfsErrno> {
-        if let Some(ctx) = self.intercept.as_ref() {
-            let (rel_path, route) = self.route_for(rel)?;
-            if matches!(route, PathRoute::Tracked) {
-                ctx.shared.flush_path_or_prefix_errno(&rel_path)?;
-            }
+    fn acquire_and_flush_tracked_create<'a>(
+        &self,
+        shared: Option<&'a SharedInterceptRuntime>,
+        rel: &Path,
+    ) -> std::result::Result<Option<MultiLockGuard<'a>>, VfsErrno> {
+        let Some(shared) = shared else {
+            return Ok(None);
+        };
+        let (rel_path, route) = self.route_for(rel)?;
+        if matches!(route, PathRoute::Tracked) {
+            let lock = shared
+                .concurrency
+                .acquire([LockKey::Path(rel_path.clone())]);
+            shared.flush_path_or_prefix_errno(&rel_path)?;
+            Ok(Some(lock))
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -270,7 +286,7 @@ impl ViewSessionCore {
         abs: &Path,
         rel_path: &RelPath,
         flags: i32,
-    ) -> std::result::Result<(u64, u32), VfsErrno> {
+    ) -> std::result::Result<OpenTrackedOutcome, VfsErrno> {
         let acc = flags & open_flags::O_ACCMODE;
         if acc == open_flags::O_RDONLY {
             let (file, committed_state, open_identity, active_cross_writers) = {
@@ -279,6 +295,12 @@ impl ViewSessionCore {
                     .shared
                     .concurrency
                     .acquire([LockKey::Path(rel_path.clone()), LockKey::Inode(ino)]);
+                let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                    return Err(errno::ENOENT);
+                };
+                if live_rel != Path::new(rel_path.as_str()) {
+                    return Ok(OpenTrackedOutcome::RelChanged);
+                }
                 ctx.on_external_access(rel_path, caller_pid, caller_uid)?;
                 let committed_state = capture_runtime_tracked_state(abs, rel_path, &ctx.shared)
                     .map_err(|e| io_errno(&e))?;
@@ -309,12 +331,21 @@ impl ViewSessionCore {
                     },
                 },
             );
-            Ok((fh, open_flags::VFS_FOPEN_DIRECT_IO))
+            Ok(OpenTrackedOutcome::Opened(
+                fh,
+                open_flags::VFS_FOPEN_DIRECT_IO,
+            ))
         } else {
             let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
             let _conc_lock = shared
                 .concurrency
                 .acquire([LockKey::Path(rel_path.clone()), LockKey::Inode(ino)]);
+            let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                return Err(errno::ENOENT);
+            };
+            if live_rel != Path::new(rel_path.as_str()) {
+                return Ok(OpenTrackedOutcome::RelChanged);
+            }
             let (before_state, open_identity) = {
                 let ctx = self.intercept.as_ref().expect("intercept checked");
                 let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
@@ -323,7 +354,7 @@ impl ViewSessionCore {
                     .map_err(|e| io_errno(&e))?;
                 (before_state, open_identity)
             };
-            self.open_tracked_writable_inner(
+            let (fh, reply_flags) = self.open_tracked_writable_inner(
                 ino,
                 abs,
                 flags,
@@ -331,7 +362,8 @@ impl ViewSessionCore {
                 before_state,
                 caller_pid,
                 open_identity,
-            )
+            )?;
+            Ok(OpenTrackedOutcome::Opened(fh, reply_flags))
         }
     }
 
@@ -1158,7 +1190,7 @@ impl ViewSessionCore {
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_child(parent, name)?;
         let eff_mode = (mode & !umask) & 0o7777;
-        self.flush_tracked_before_create(&rel)?;
+        let _conc_lock = self.acquire_and_flush_tracked_create(barrier.as_deref(), &rel)?;
         let meta = create_lower_dir_with_mode(&abs, eff_mode).map_err(|e| io_errno(&e))?;
         self.finish_created_node(
             caller_pid,
@@ -1186,7 +1218,7 @@ impl ViewSessionCore {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let (rel, abs) = self.resolve_child(parent, link_name)?;
-        self.flush_tracked_before_create(&rel)?;
+        let _conc_lock = self.acquire_and_flush_tracked_create(barrier.as_deref(), &rel)?;
         match &self.intercept {
             Some(ctx) => ctx
                 .shared
@@ -1622,52 +1654,75 @@ impl ViewSessionCore {
     ) -> std::result::Result<(u64, u32), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let (rel, abs) = self.resolve_abs(ino)?;
+        self.open_existing_inner(caller_pid, caller_uid, ino, flags)
+    }
 
-        if self.intercept.is_none() {
-            let fh = self.open_passthrough_handle(ino, &abs, flags)?;
-            return Ok((fh, 0));
-        }
+    fn open_existing_inner(
+        &mut self,
+        caller_pid: u32,
+        caller_uid: u32,
+        ino: u64,
+        flags: i32,
+    ) -> std::result::Result<(u64, u32), VfsErrno> {
+        const MAX_RENAME_RETRIES: usize = 64;
 
-        let (rel_path, route) = self.route_for(&rel)?;
-        match route {
-            PathRoute::GitProtected => {
+        for _ in 0..MAX_RENAME_RETRIES {
+            let (rel, abs) = self.resolve_abs(ino)?;
+
+            if self.intercept.is_none() {
                 let fh = self.open_passthrough_handle(ino, &abs, flags)?;
-                Ok((fh, 0))
+                return Ok((fh, 0));
             }
-            PathRoute::Bypassed {
-                matched_rule,
-                group_prefix,
-            } => {
-                let file = open_with_raw_flags(&abs, flags, None, 0).map_err(|e| io_errno(&e))?;
-                let dirty = (flags & open_flags::O_TRUNC) != 0;
-                let open_identity = self
-                    .intercept
-                    .as_ref()
-                    .expect("intercept checked")
-                    .resolve_caller(caller_pid, caller_uid);
-                let fh = self.alloc_fh();
-                self.insert_handle(
-                    fh,
-                    OpenHandle {
-                        ino,
-                        kind: HandleKind::Bypassed {
-                            file,
-                            matched_rule,
-                            group_prefix,
-                            dirty,
-                            owner_pid: caller_pid,
-                            writer_pids: Vec::new(),
-                            open_identity,
+
+            let (rel_path, route) = self.route_for(&rel)?;
+            match route {
+                PathRoute::GitProtected => {
+                    let fh = self.open_passthrough_handle(ino, &abs, flags)?;
+                    return Ok((fh, 0));
+                }
+                PathRoute::Bypassed {
+                    matched_rule,
+                    group_prefix,
+                } => {
+                    let file =
+                        open_with_raw_flags(&abs, flags, None, 0).map_err(|e| io_errno(&e))?;
+                    let dirty = (flags & open_flags::O_TRUNC) != 0;
+                    let open_identity = self
+                        .intercept
+                        .as_ref()
+                        .expect("intercept checked")
+                        .resolve_caller(caller_pid, caller_uid);
+                    let fh = self.alloc_fh();
+                    self.insert_handle(
+                        fh,
+                        OpenHandle {
+                            ino,
+                            kind: HandleKind::Bypassed {
+                                file,
+                                matched_rule,
+                                group_prefix,
+                                dirty,
+                                owner_pid: caller_pid,
+                                writer_pids: Vec::new(),
+                                open_identity,
+                            },
                         },
-                    },
-                );
-                Ok((fh, 0))
-            }
-            PathRoute::Tracked => {
-                self.open_existing_tracked_ino(caller_pid, caller_uid, ino, &abs, &rel_path, flags)
+                    );
+                    return Ok((fh, 0));
+                }
+                PathRoute::Tracked => {
+                    match self.open_existing_tracked_ino(
+                        caller_pid, caller_uid, ino, &abs, &rel_path, flags,
+                    )? {
+                        OpenTrackedOutcome::Opened(fh, reply_flags) => {
+                            return Ok((fh, reply_flags));
+                        }
+                        OpenTrackedOutcome::RelChanged => continue,
+                    }
+                }
             }
         }
+        Err(EAGAIN_ERRNO)
     }
 
     /// Creates or opens a file `(parent, name)` with `(mode & !umask) & 0o7777` and `flags`.
@@ -1874,9 +1929,18 @@ impl ViewSessionCore {
                         drop(conc_lock);
                         let ino = self.inodes.get_or_alloc(rel);
                         self.bump_nlookup(ino);
-                        let (fh, reply_flags) = match self.open_existing_tracked_ino(
+                        let opened = match self.open_existing_tracked_ino(
                             caller_pid, caller_uid, ino, &abs, &rel_path, flags,
                         ) {
+                            Ok(OpenTrackedOutcome::Opened(fh, reply_flags)) => {
+                                Ok((fh, reply_flags))
+                            }
+                            Ok(OpenTrackedOutcome::RelChanged) => {
+                                self.open_existing_inner(caller_pid, caller_uid, ino, flags)
+                            }
+                            Err(err) => Err(err),
+                        };
+                        let (fh, reply_flags) = match opened {
                             Ok(v) => v,
                             Err(err) => {
                                 self.undo_lookup(ino);
@@ -2576,10 +2640,16 @@ impl ViewSessionCore {
                             None
                         };
                         if mode.is_some() || size.is_some() || has_any_time {
+                            let caller_identity = self
+                                .intercept
+                                .as_ref()
+                                .expect("intercept checked")
+                                .resolve_caller(caller_pid, caller_uid);
                             self.refresh_open_handles_after_path_setattr(
                                 ino,
                                 &abs,
                                 &shared,
+                                &caller_identity,
                                 mode,
                                 size,
                                 atime,
@@ -2602,6 +2672,7 @@ impl ViewSessionCore {
         ino: u64,
         abs: &Path,
         shared: &SharedInterceptRuntime,
+        caller_identity: &AttributedIdentity,
         mode: Option<u32>,
         size: Option<u64>,
         atime: PendingFileTime,
@@ -2617,6 +2688,7 @@ impl ViewSessionCore {
                     dirty,
                     dirty_flag,
                     detached,
+                    open_identity,
                     before_state,
                     base_hash,
                     base_exists,
@@ -2629,7 +2701,9 @@ impl ViewSessionCore {
                 } = &mut h.kind
                 && !detached.load(Ordering::Acquire)
             {
-                if let Some(new_after) = updated_after_state {
+                let same_session = open_identity.actor_id == caller_identity.actor_id
+                    && open_identity.session_id == caller_identity.session_id;
+                if same_session && let Some(new_after) = updated_after_state {
                     *before_state = new_after.clone();
                     *base_hash = new_after.content_hash;
                     *base_exists = new_after.exists;

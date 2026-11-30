@@ -553,12 +553,38 @@ fn conc2_write_write_conflict_sidecar_and_reject_modes() {
         }
     );
 
-    // Live ResolveConflict(Prev) restores H1, removes sidecar, marks Resolved, and logs audit event.
+    // Active writable handle blocks non-force ResolveConflict; `force: true` detaches it with ESTALE.
+    let mut active_wr = OpenOptions::new()
+        .write(true)
+        .open(mnt_s1.join("shared.rs"))
+        .unwrap();
+    active_wr.write_all(b"// active-before-resolve\n").unwrap();
+
+    let refused_resp = send_daemon_request(
+        &state_dir,
+        &DaemonRequest::ResolveConflict {
+            conflict: cfl.conflict_id.clone(),
+            strategy: ConflictKeepStrategy::Prev,
+            force: false,
+            actor_id: Some(ActorId::new("user:local")),
+            session_id: Some(SessionId::new("human-resolve")),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(refused_resp, DaemonResponse::Error { .. }),
+        "expected Error for non-force ResolveConflict with active handle, got {refused_resp:?}"
+    );
+    assert_eq!(fs::read(daemon.mnt.join("shared.rs")).unwrap(), s2_bytes);
+    assert!(lower.join(sidecar_rel.as_str()).exists());
+
+    // Live ResolveConflict(Prev, force: true) restores H1, removes sidecar, detaches active handle, marks Resolved, and logs audit event.
     let resolve_resp = send_daemon_request(
         &state_dir,
         &DaemonRequest::ResolveConflict {
             conflict: cfl.conflict_id.clone(),
             strategy: ConflictKeepStrategy::Prev,
+            force: true,
             actor_id: Some(ActorId::new("user:local")),
             session_id: Some(SessionId::new("human-resolve")),
         },
@@ -572,6 +598,13 @@ fn conc2_write_write_conflict_sidecar_and_reject_modes() {
     assert_eq!(report.strategy, ConflictKeepStrategy::Prev);
     assert_eq!(report.kept_hash, Some(h1));
     assert_eq!(report.removed_sidecar, Some(sidecar_rel.clone()));
+    assert_eq!(report.detached_handles, 1);
+    let post_resolve_err = active_wr
+        .write_all(b"// after-force-resolve\n")
+        .unwrap_err();
+    assert_eq!(post_resolve_err.raw_os_error(), Some(libc::ESTALE));
+    drop(active_wr);
+    daemon.flush();
     assert_eq!(fs::read(daemon.mnt.join("shared.rs")).unwrap(), s1_bytes);
     assert!(!lower.join(sidecar_rel.as_str()).exists());
     assert!(!daemon.mnt.join(sidecar_rel.as_str()).exists());
@@ -1301,20 +1334,21 @@ fn conc4_live_checkpoint_and_restore_under_continuous_background_writes() {
 }
 
 fn find_branch_stage_dir(state_dir: &Path, branch: &str) -> PathBuf {
-    let direct = state_dir.join("staging").join(branch);
-    let scoped = state_dir
-        .join("staging")
-        .join("forks")
-        .join(branch)
-        .join("staging")
-        .join(branch);
-    if branch == "main" {
-        direct
-    } else if scoped.is_dir() {
-        scoped
-    } else {
-        direct
-    }
+    let dir = state_dir.join("staging").join(branch);
+    assert!(
+        dir.is_dir(),
+        "expected branch staging dir at {}",
+        dir.display()
+    );
+    assert!(
+        !state_dir
+            .join("staging")
+            .join("forks")
+            .join(branch)
+            .exists(),
+        "unexpected double-nested staging dir under staging/forks/{branch}"
+    );
+    dir
 }
 
 fn collect_stage_files(dir: &Path) -> Vec<PathBuf> {

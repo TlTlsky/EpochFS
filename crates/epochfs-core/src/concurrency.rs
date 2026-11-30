@@ -615,6 +615,7 @@ pub fn resolve_conflict_with_journal(
         kept_hash: target_hash,
         removed_sidecar,
         deleted_target: target_bytes.is_none(),
+        detached_handles: 0,
     })
 }
 

@@ -717,3 +717,56 @@ fn materialize_pending_skips_tx_already_materialized_by_external_writer() {
     assert_eq!(r3.seqs, vec![3]);
     assert_eq!(journal.db().event_count().unwrap(), 3);
 }
+
+#[test]
+fn legacy_day1_to_5_meta_db_read_only_compat() {
+    use epochfs_core::model::ConflictStatusFilter;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_meta.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "\
+        CREATE TABLE meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta_kv(key, value) VALUES ('schema_version', '1');
+        CREATE TABLE events (seq INTEGER PRIMARY KEY, tx_id INTEGER NOT NULL, timestamp_ns INTEGER NOT NULL, actor_id TEXT NOT NULL, session_id TEXT NOT NULL, tool_name TEXT NOT NULL, pid INTEGER, ppid INTEGER, exe_basename TEXT, trust_level TEXT NOT NULL, evidence TEXT NOT NULL, op TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, dst_path TEXT, inode_id INTEGER NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL, meta TEXT NOT NULL);
+        CREATE TABLE tree_entries (branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, size INTEGER NOT NULL, blake3 TEXT, updated_seq INTEGER NOT NULL, PRIMARY KEY(branch_id, rel_path));
+        CREATE TABLE checkpoints (cp_id INTEGER PRIMARY KEY, name TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, tree_root TEXT NOT NULL, in_flight_handles TEXT NOT NULL DEFAULT '[]', note TEXT, created_ns INTEGER NOT NULL, UNIQUE(branch_id, name));
+        CREATE TABLE branches (branch_id TEXT PRIMARY KEY, parent_branch TEXT, parent_seq INTEGER, fork_event_seq INTEGER NOT NULL, head_tree_root TEXT NOT NULL, created_ns INTEGER NOT NULL);
+        ",
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = MetaDb::open_read_only(&db_path).unwrap();
+    assert!(
+        db.list_conflicts(None, ConflictStatusFilter::All, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.get_conflict_by_id_or_seq(&BranchId::new("main"), "cfl-1")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_conflict_by_id_or_seq(&BranchId::new("main"), "@seq:1")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_conflict_by_id_or_seq(&BranchId::new("main"), "1")
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.list_readset(None, None).unwrap().is_empty());
+
+    assert!(matches!(
+        db.get_conflict_by_id_or_seq(&BranchId::new("main"), "  "),
+        Err(EpochError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        db.get_conflict_by_id_or_seq(&BranchId::new("main"), "@seq:notanumber"),
+        Err(EpochError::InvalidArgument(_))
+    ));
+}

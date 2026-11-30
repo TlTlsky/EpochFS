@@ -1080,6 +1080,8 @@ pub enum DaemonRequest {
         conflict: String,
         strategy: ConflictKeepStrategy,
         #[serde(default)]
+        force: bool,
+        #[serde(default)]
         actor_id: Option<ActorId>,
         #[serde(default)]
         session_id: Option<SessionId>,
@@ -1666,6 +1668,7 @@ mod tests {
             DaemonRequest::ResolveConflict {
                 conflict: "cfl-7".to_string(),
                 strategy: ConflictKeepStrategy::Prev,
+                force: true,
                 actor_id: Some(ActorId::new("user:local")),
                 session_id: Some(SessionId::new("human-main")),
             },
@@ -1688,6 +1691,7 @@ mod tests {
             kept_hash: Some(ContentHash::of(b"prev")),
             removed_sidecar: Some(RelPath::new("src/main.rs.epochfs-conflict.s1.123").unwrap()),
             deleted_target: false,
+            detached_handles: 0,
         };
         let responses = [
             DaemonResponse::Pong {

@@ -707,9 +707,10 @@ impl DaemonControlState {
             DaemonRequest::ResolveConflict {
                 conflict,
                 strategy,
+                force,
                 actor_id,
                 session_id,
-            } => self.handle_resolve_conflict(conflict, strategy, actor_id, session_id),
+            } => self.handle_resolve_conflict(conflict, strategy, force, actor_id, session_id),
         }
     }
 
@@ -795,6 +796,7 @@ impl DaemonControlState {
         &self,
         conflict: String,
         strategy: ConflictKeepStrategy,
+        force: bool,
         actor_id: Option<ActorId>,
         session_id: Option<SessionId>,
     ) -> DaemonResponse {
@@ -815,7 +817,7 @@ impl DaemonControlState {
         };
         match self
             .shared
-            .resolve_conflict_live(&conflict, strategy, actor)
+            .resolve_conflict_live(&conflict, strategy, force, actor)
         {
             Ok(report) => DaemonResponse::ConflictResolved { report },
             Err(err) => DaemonResponse::Error {
@@ -1310,16 +1312,7 @@ pub fn run_mount_multiview_with_conflict_mode(
         &branch_name,
     )?;
     ensure_private_dir(&state_dir, 0o700)?;
-    cfg.state_dir = if branch_name == "main" {
-        state_dir.clone()
-    } else {
-        // Scope per-branch staging directories under `<state_dir>/staging/forks/<branch>`
-        // so concurrent branch daemons never collide on `<fh>.stage` IDs or wipe each other's
-        // live staged files during `StagingManager::open`.
-        let branch_staging_root = state_dir.join("staging").join("forks").join(&branch_name);
-        ensure_private_dir(&branch_staging_root, 0o700)?;
-        branch_staging_root
-    };
+    cfg.state_dir = state_dir.clone();
 
     let sock_path = daemon_socket_for_branch(&state_dir, &branch_name);
     let sock_parent_dir = sock_path

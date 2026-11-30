@@ -292,7 +292,7 @@ pub fn print_conflict_record(c: &ConflictRecord) {
     );
 }
 
-pub fn print_conflict_resolve_report(report: &ConflictResolveReport) {
+pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool) {
     println!(
         "conflict_id: {}\nbranch: {}\nevent_seq: {}\npath: {}\nstrategy: {}\naudit_seq: {}\nkept_hash: {}\nremoved_sidecar: {}\ndeleted_target: {}",
         report.conflict_id,
@@ -311,6 +311,9 @@ pub fn print_conflict_resolve_report(report: &ConflictResolveReport) {
             .map_or_else(|| "(none)".to_string(), |p| p.to_string()),
         report.deleted_target,
     );
+    if force || report.detached_handles > 0 {
+        println!("detached_handles: {}", report.detached_handles);
+    }
 }
 
 #[cfg(test)]
@@ -465,7 +468,9 @@ mod tests {
             kept_hash: Some(h_prev),
             removed_sidecar: Some(RelPath::new("shared.txt.epochfs-conflict.agy-s1.1").unwrap()),
             deleted_target: false,
+            detached_handles: 0,
         };
-        print_conflict_resolve_report(&report);
+        print_conflict_resolve_report(&report, false);
+        print_conflict_resolve_report(&report, true);
     }
 }
