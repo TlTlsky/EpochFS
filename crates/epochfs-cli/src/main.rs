@@ -874,6 +874,8 @@ mod tests {
             "branch-a",
             "--status",
             "all",
+            "--path",
+            "src/shared.rs",
             "--json",
         ])
         .unwrap();
@@ -883,12 +885,14 @@ mod tests {
                     cmd_conflicts::ConflictsCommand::List {
                         branch,
                         status,
+                        path,
                         json,
                         ..
                     },
             } => {
                 assert_eq!(branch.as_deref(), Some("branch-a"));
                 assert_eq!(status, ConflictStatusFilter::All);
+                assert_eq!(path.as_deref(), Some("src/shared.rs"));
                 assert!(json);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -898,8 +902,11 @@ mod tests {
             Cli::try_parse_from(["epochfs", "conflicts", "list", "--mount", "/tmp/ws"]).unwrap();
         match c_list_default.command {
             Command::Conflicts {
-                action: cmd_conflicts::ConflictsCommand::List { status, .. },
-            } => assert_eq!(status, ConflictStatusFilter::Open),
+                action: cmd_conflicts::ConflictsCommand::List { status, path, .. },
+            } => {
+                assert_eq!(status, ConflictStatusFilter::Open);
+                assert!(path.is_none());
+            }
             other => panic!("unexpected command: {other:?}"),
         }
         assert!(
