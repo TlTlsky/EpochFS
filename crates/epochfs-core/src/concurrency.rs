@@ -564,16 +564,18 @@ pub fn resolve_conflict_with_journal(
         )));
     }
 
-    let (target_hash, target_mode, target_size_hint) = match strategy {
+    let (target_hash, target_mode, target_size_hint, target_mode_hint) = match strategy {
         ConflictKeepStrategy::Curr => (
             conflict.curr_hash,
             conflict.curr_mode.unwrap_or(0o644),
             conflict.curr_size,
+            conflict.curr_mode,
         ),
         ConflictKeepStrategy::Prev => (
             conflict.prev_hash,
             conflict.prev_mode.or(conflict.curr_mode).unwrap_or(0o644),
             conflict.prev_size,
+            conflict.prev_mode,
         ),
         ConflictKeepStrategy::Base => (
             conflict.base_hash,
@@ -583,10 +585,18 @@ pub fn resolve_conflict_with_journal(
                 .or(conflict.curr_mode)
                 .unwrap_or(0o644),
             conflict.base_size,
+            conflict.base_mode,
         ),
     };
 
-    let (target_bytes, target_size) = if let Some(hash) = target_hash {
+    let unavailable_err = || {
+        EpochError::Storage(format!(
+            "CAS payload unavailable for {strategy} version of '{}' (existed without content_hash)",
+            conflict.rel_path
+        ))
+    };
+
+    let (target_hash, target_bytes, target_size) = if let Some(hash) = target_hash {
         if !cas.verify(&hash)? {
             return Err(EpochError::Storage(format!(
                 "CAS object integrity verification failed for '{}' ({hash})",
@@ -595,9 +605,26 @@ pub fn resolve_conflict_with_journal(
         }
         let bytes = cas.get(&hash)?;
         let size = target_size_hint.unwrap_or(bytes.len() as u64);
-        (Some(bytes), size)
+        (Some(hash), Some(bytes), size)
+    } else if target_size_hint.is_none() && target_mode_hint.is_none() {
+        (None, None, 0)
+    } else if strategy == ConflictKeepStrategy::Prev
+        && let Some(ref sc_rel) = conflict.sidecar_path
+    {
+        preflight_resolve_paths(work_dir, &conflict.rel_path, Some(sc_rel), true)?;
+        let sc_abs = work_dir.join(sc_rel.as_str());
+        let sc_meta = fs::symlink_metadata(&sc_abs).map_err(|_| unavailable_err())?;
+        if sc_meta.file_type().is_symlink() || !sc_meta.is_file() {
+            return Err(unavailable_err());
+        }
+        let bytes = fs::read(&sc_abs).map_err(|_| unavailable_err())?;
+        let outcome = cas.put_bytes(&bytes)?;
+        if !outcome.stored {
+            return Err(unavailable_err());
+        }
+        (Some(outcome.hash), Some(bytes), outcome.size)
     } else {
-        (None, 0)
+        return Err(unavailable_err());
     };
 
     let current_entry = journal.db().get_tree_entry(branch_id, &conflict.rel_path)?;
