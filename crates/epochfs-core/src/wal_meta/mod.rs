@@ -5,8 +5,10 @@
 
 mod frame;
 mod journal;
+pub mod recovery;
 mod sqlite;
 
 pub use frame::*;
 pub use journal::*;
+pub use recovery::*;
 pub use sqlite::*;
