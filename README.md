@@ -51,6 +51,11 @@ epochfs conflicts list --mount ~/ws --status open --json
 epochfs conflicts inspect --mount ~/ws @seq:42 --json
 epochfs conflicts resolve --mount ~/ws @seq:42 --keep prev --json   # curr|prev|base (plus ours/theirs/latest/head/sidecar/displaced)
 
+# Crash recovery, consistency checking, and RecoverySync history (Day 7)
+epochfs fsck --workspace demo --json                    # offline repair when unmounted, online verify when mounted
+epochfs fsck --lower ~/ws_lower --check-only --verify-content
+epochfs history --workspace demo --op recoverysync
+
 # Remove an individual secondary view or unmount primary (automatically cascades remaining secondary views)
 epochfs view remove --workspace demo --dir ~/ws_agy_a
 epochfs unmount --mountpoint ~/ws_branch_a
@@ -69,6 +74,50 @@ Run the end-to-end mount + write-interception + multi-view attribution + Git + D
 ```bash
 bash scripts/smoke_mount.sh
 ```
+
+## Crash Recovery, `epochfs fsck`, and Fault Injection (Day 7)
+
+### `epochfs fsck`
+
+```bash
+epochfs fsck [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] [--json] [--check-only] [--verify-content]
+```
+
+- **Offline repair** (default when branch lock is free): replays committed WAL frames to `meta.db`, appends `Abort` frames for incomplete `Prepare`-only transactions, cleans/quarantines leftover temp files, verifies CAS reachability (`--verify-content` re-hashes CAS blobs), and converges uncommitted tracked changes in the branch work directory to the latest committed tree while recording an `OpKind::RecoverySync` event.
+- **Offline check** (`--check-only`): computes the full `FsckReport` without mutating WAL, CAS, or the work directory.
+- **Online verify** (when the branch is mounted): runs read-only verification (`online_verify`) and prints a note that repair requires unmounting.
+- **Exit codes**: `0` when `ok == true` (zero errors), `1` when errors (e.g., dangling CAS refs, invalid WAL txs, hash mismatches) are found.
+
+### Four-Phase Durability Contract (§5.6.1)
+
+| Phase | Guarantee | Non-Guarantee |
+| :--- | :--- | :--- |
+| **1. Unflushed writes** (`write`/`release`/`rename`/`unlink` before `fsync`) | Same-handle reads see staged bytes immediately; after `release`/`flush`/`rename`/`unlink`, `lower_dir` is updated for subsequent opens and the write intent enters the coalescer queue. | Unflushed `staging` or coalesced-in-memory writes are not guaranteed to survive immediate `kill -9` or power loss; crash recovery reverts them to the last WAL `Commit`. |
+| **2. Explicit durability** (`fsync`/`fdatasync` or `checkpoint create`) | Content is synced in CAS (`tmp -> fsync -> hard_link/rename`), `lower_dir` is updated, and events/checkpoints are appended to `wal.log` with `fsync` + SQLite WAL commit; 100% resilient to `kill -9` thereafter. | Cannot bypass lying host disk/virtual-disk write caches if the underlying hardware discards `fsync`. |
+| **3. Crash instant** (`kill -9`, `EPOCHFS_FAILPOINT`) | Committed WAL chains and CAS objects are never corrupted; partial `cas/tmp/*.part`, `staging/*.stage`, promote temps, and `Prepare`-only WAL txs leave unambiguous boundaries. | In-flight uncommitted txs and staged writes are not promoted as committed history. |
+| **4. Restart / recovery** (`epochfs mount` or `epochfs fsck`) | `wal.log` committed state is the sole source of truth: incomplete txs are aborted, temps are cleaned/quarantined, uncommitted tracked `lower_dir` drift is quarantined to `lost+found/` and reverted with `RecoverySync(reverted_uncommitted)`, leaving `dangling_refs == 0`. | Externally deleted CAS blobs cannot be reconstructed; `fsck` detects and reports missing hashes and affected checkpoints. |
+
+### `lost+found/` Quarantine Layout
+
+When crash recovery quarantines uncommitted tracked `lower_dir` edits, leftover staging files, or promote temp files, it creates `<state_dir>/lost+found/<recovery_id>/` (`<unix_ns>-<branch>`, directories `0700`, files `0600`):
+
+- `lower/<relpath>`: pre-revert dirty bytes from the branch work directory
+- `staging/<file>`: quarantined `*.stage` residue
+- `promote/<relpath>`: quarantined `.epochfs-promote.*` / restore temp files
+- `manifest.json`: atomic JSON array describing each quarantined item (`kind`, `original_path`, `branch`, `size`, `blake3`, `reason`, optional `tx_id`)
+
+### `EPOCHFS_FAILPOINT` Names and Aliases
+
+Set `EPOCHFS_FAILPOINT=<spec>` (comma-separated `name[@N]`, 1-based hit count `N` defaulting to `1`) on the `epochfs mount` or offline `epochfs` process to simulate `SIGKILL` (`kill -9`) at deterministic points:
+
+| Failpoint Name | Alias | Injection Point |
+| :--- | :--- | :--- |
+| `cas_tmp_partial` | `FI-1` | Top of `CasStore::finalize_tmp_file` (`.part` written, before `fsync` and link) |
+| `before_wal_commit` | `FI-2` | Inside `Journal::write_wal_frames` after `Prepare`/`Payload` frames, before `Commit` |
+| `checkpoint_mid_write` | `FI-3` | Same WAL spot as `before_wal_commit`, triggered only when batch contains `OpKind::Checkpoint` |
+| `restore_mid_apply` | `FI-4` | Inside `materialize_tree` after roughly half of planned entries are applied (under `RestoreIntent` `Prepare`) |
+| `after_wal_commit_before_sqlite` | — | After WAL `Commit` + `fsync`, before SQLite `meta.db` materialization |
 
 ## Current FUSE Limits
 
