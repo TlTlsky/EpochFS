@@ -4,6 +4,7 @@ pub mod attribution;
 pub mod cas;
 pub mod coalesce;
 pub mod concurrency;
+pub mod failpoint;
 mod fsutil;
 pub mod git_bridge;
 pub mod intercept;

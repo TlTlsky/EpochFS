@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cas::CasStore;
 use crate::coalesce::PathRouter;
+use crate::failpoint;
 use crate::fsutil;
-use crate::model::{BranchId, EpochError, RelPath, Result, Seq, TxId, WorkspaceEvent};
+use crate::model::{BranchId, EpochError, OpKind, RelPath, Result, Seq, TxId, WorkspaceEvent};
 use crate::runtime::validate_ws_id;
 use crate::version::seed_workspace_baseline;
 use crate::wal_meta::frame::{
@@ -200,13 +201,15 @@ impl Journal {
             payloads.push(encode_event(ev)?);
         }
 
+        let has_checkpoint = events.iter().any(|e| e.op == OpKind::Checkpoint);
         let pos = self.wal.position();
-        if let Err(err) = self.write_wal_frames(tx_id, &payloads) {
+        if let Err(err) = self.write_wal_frames(tx_id, &payloads, has_checkpoint) {
             self.wal.rollback(pos)?;
             return Err(err);
         }
         self.wal.sync()?;
         self.next_seq = new_next_seq;
+        failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
 
         let materialized = self.materialize_committed_tx(tx_id, events);
         Ok(CommitReceipt {
@@ -280,6 +283,7 @@ impl Journal {
         }
         self.wal.sync()?;
         self.next_seq = new_next_seq;
+        failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
 
         let materialized = self.materialize_committed_tx(tx_id, vec![ev]);
         Ok(CommitReceipt {
@@ -348,7 +352,7 @@ impl Journal {
         }
 
         let pos = self.wal.position();
-        if let Err(err) = self.write_wal_frames(tx_id, &[payload]) {
+        if let Err(err) = self.write_wal_frames(tx_id, &[payload], false) {
             let _ = self.wal.rollback(pos);
             cleanup_dir_best_effort(final_fork_dir);
             return Err(err);
@@ -358,6 +362,7 @@ impl Journal {
             return Err(err);
         }
         self.next_seq = new_next_seq;
+        failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
 
         let materialized = self.materialize_committed_tx(tx_id, vec![fork_event]);
         Ok(CommitReceipt {
@@ -367,7 +372,7 @@ impl Journal {
         })
     }
 
-    fn sync_with_external(&mut self) -> Result<()> {
+    pub(crate) fn sync_with_external(&mut self) -> Result<()> {
         if let Some(scan_report) = self.wal.sync_external_growth()? {
             let ext_next = compute_next_seq(&self.db, &scan_report)?;
             self.next_seq = self.next_seq.max(ext_next);
@@ -377,6 +382,10 @@ impl Journal {
             self.db.apply_committed(&scan_report)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn wal_mut(&mut self) -> &mut WalWriter {
+        &mut self.wal
     }
 
     fn materialize_committed_tx(&mut self, tx_id: TxId, events: Vec<WorkspaceEvent>) -> bool {
@@ -393,10 +402,23 @@ impl Journal {
         }
     }
 
-    fn write_wal_frames(&mut self, tx_id: TxId, payloads: &[Vec<u8>]) -> Result<()> {
+    fn write_wal_frames(
+        &mut self,
+        tx_id: TxId,
+        payloads: &[Vec<u8>],
+        has_checkpoint: bool,
+    ) -> Result<()> {
         self.wal.append(FrameKind::Prepare, tx_id, &[])?;
         for payload in payloads {
             self.wal.append(FrameKind::Payload, tx_id, payload)?;
+        }
+        if has_checkpoint && failpoint::armed(failpoint::CHECKPOINT_MID_WRITE) {
+            self.wal.sync()?;
+            failpoint::hit(failpoint::CHECKPOINT_MID_WRITE);
+        }
+        if failpoint::armed(failpoint::BEFORE_WAL_COMMIT) {
+            self.wal.sync()?;
+            failpoint::hit(failpoint::BEFORE_WAL_COMMIT);
         }
         self.wal.append(FrameKind::Commit, tx_id, &[])?;
         Ok(())
@@ -615,10 +637,13 @@ impl Drop for InodeLockGuard {
 }
 
 #[cfg(unix)]
-struct CommitLockGuard {
+pub(crate) struct CommitLockGuard {
     file: Option<File>,
     _in_proc_guard: InodeLockGuard,
 }
+
+#[cfg(not(unix))]
+pub(crate) struct CommitLockGuard;
 
 #[cfg(unix)]
 impl Drop for CommitLockGuard {
@@ -630,8 +655,13 @@ impl Drop for CommitLockGuard {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn acquire_commit_lock(_state_dir: &Path) -> Result<CommitLockGuard> {
+    Ok(CommitLockGuard)
+}
+
 #[cfg(unix)]
-fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let wal_dir = state_dir.join("wal");

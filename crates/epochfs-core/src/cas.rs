@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::failpoint;
 use crate::fsutil;
 use crate::model::{ContentHash, EpochError, Result};
 
@@ -109,6 +110,18 @@ impl CasStore {
             tmp_dir,
             cfg,
         })
+    }
+
+    /// Constructs a read-only [`CasStore`] view without creating or modifying directories.
+    #[must_use]
+    pub fn open_read_only(state_dir: impl AsRef<Path>, cfg: CasConfig) -> Self {
+        let cas_dir = state_dir.as_ref().join("cas");
+        let tmp_dir = cas_dir.join("tmp");
+        Self {
+            cas_dir,
+            tmp_dir,
+            cfg,
+        }
     }
 
     /// Returns the active store configuration.
@@ -290,6 +303,7 @@ impl CasStore {
         mut guard: TempPartGuard,
         hash: &ContentHash,
     ) -> Result<bool> {
+        failpoint::hit(failpoint::CAS_TMP_PARTIAL);
         fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
