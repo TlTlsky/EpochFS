@@ -5,6 +5,7 @@ use epochfs_core::model::{
     ContentHash, FileState, RestoreReport, SessionId, WorkspaceEvent,
 };
 use epochfs_core::version::WorkspaceStats;
+use epochfs_core::wal_meta::FsckReport;
 
 fn short_hash(state: &FileState) -> String {
     if !state.exists {
@@ -51,8 +52,29 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
             opt_short_digest(curr.as_ref()),
         ),
     };
+    let recovery = ev
+        .meta
+        .recovery
+        .as_ref()
+        .map(|r| {
+            let lf = r
+                .lost_found_dir
+                .as_deref()
+                .map(|d| format!(",lost_found={d}"))
+                .unwrap_or_default();
+            format!(
+                " RECOVERY(id={},aborted={},reverted={}{},quarantined={}{})",
+                r.recovery_id,
+                r.aborted_txs.len(),
+                r.reverted_paths.len(),
+                if r.reverted_paths_truncated { "+" } else { "" },
+                r.quarantined_count,
+                lf,
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "#{:<5} {:?} branch={} path={} actor={}/{} tool={}({}) trust={:?}({:?}) {}..{} ops={}{}{}",
+        "#{:<5} {:?} branch={} path={} actor={}/{} tool={}({}) trust={:?}({:?}) {}..{} ops={}{}{}{}",
         ev.seq,
         ev.op,
         ev.branch_id,
@@ -68,6 +90,7 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
         ev.meta.coalesced_count.max(1),
         reason,
         conflict,
+        recovery,
     )
 }
 
@@ -316,11 +339,75 @@ pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool
     }
 }
 
+pub fn print_fsck_report(report: &FsckReport) {
+    let ws = report.ws_id.as_deref().unwrap_or("(unknown)");
+    let status = if report.ok { "OK" } else { "FAILED" };
+    println!(
+        "fsck: {status} (mode={}, ws_id={ws}, branch={}, duration_ms={})\nstate_dir: {}\nwal: frames={} valid_len={} torn_tail_repaired={} committed={} replayed={} incomplete={} aborted={} invalid={}\ntemp: cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} skipped_live={} residue_remaining={}\ncas: referenced={} scanned={} verified={} mismatches={} dangling_refs={}\nlower_sync: triggered={} reason={} checked={} drifted={} reverted={} quarantined={} lost_found={} recovery_seq={}",
+        report.mode,
+        report.branch,
+        report.duration_ms,
+        report.state_dir,
+        report.wal.frames,
+        report.wal.valid_len,
+        report.wal.torn_tail_repaired,
+        report.wal.committed_txs,
+        report.wal.replayed_txs,
+        report.wal.incomplete_txs,
+        report.wal.aborted_txs,
+        report.wal.invalid_txs,
+        report.temp.cas_tmp_removed,
+        report.temp.staging_quarantined,
+        report.temp.promote_quarantined,
+        report.temp.state_tmp_removed,
+        report.temp.skipped_live,
+        report.temp.residue_remaining,
+        report.cas.referenced_hashes,
+        report.cas.objects_scanned,
+        report.cas.objects_verified,
+        report.cas.hash_mismatches,
+        report.dangling_refs,
+        report.lower_sync.triggered,
+        report.lower_sync.reason.as_deref().unwrap_or("-"),
+        report.lower_sync.checked_paths,
+        report.lower_sync.drifted_paths,
+        report.lower_sync.reverted_paths,
+        report.lower_sync.quarantined_paths,
+        report.lower_sync.lost_found_dir.as_deref().unwrap_or("-"),
+        report
+            .lower_sync
+            .recovery_event_seq
+            .map_or_else(|| "-".to_string(), |s| s.to_string()),
+    );
+    if !report.damaged_checkpoints.is_empty() {
+        println!(
+            "damaged_checkpoints: {}",
+            report.damaged_checkpoints.join(", ")
+        );
+    }
+    for d in &report.dangling {
+        println!(
+            "dangling: {} refs=[{}]",
+            d.hash.to_hex(),
+            d.references.join(", ")
+        );
+    }
+    for w in &report.warnings {
+        println!("warning: {w}");
+    }
+    for e in &report.errors {
+        println!("error: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use epochfs_core::model::{
         ActorId, BranchId, ConflictKeepStrategy, EventMeta, EvidenceSource, FileKind, InodeId,
-        OpKind, RelPath, SessionId, ToolContext, TrustLevel,
+        OpKind, RecoveryEventMeta, RelPath, SessionId, ToolContext, TrustLevel,
+    };
+    use epochfs_core::wal_meta::{
+        CasVerifyReport, DanglingRef, FsckMode, LowerSyncReport, TempCleanReport, WalCheckReport,
     };
 
     use super::*;
@@ -472,5 +559,105 @@ mod tests {
         };
         print_conflict_resolve_report(&report, false);
         print_conflict_resolve_report(&report, true);
+    }
+
+    #[test]
+    fn format_history_line_and_fsck_report_render_day7_fields() {
+        let ev = WorkspaceEvent {
+            seq: 21,
+            tx_id: 9,
+            timestamp_ns: 1_700_000_000_000_000_000,
+            actor_id: ActorId::new("system:epochfs"),
+            session_id: SessionId::new("recovery"),
+            tool: ToolContext {
+                tool_name: "epochfs".into(),
+                pid: 101,
+                ppid: 1,
+                exe_basename: "epochfs".into(),
+            },
+            trust_level: TrustLevel::L3,
+            evidence: EvidenceSource::MountView,
+            op: OpKind::RecoverySync,
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::root(),
+            dst_path: None,
+            inode_id: InodeId(0),
+            before_state: FileState::default(),
+            after_state: FileState::default(),
+            meta: EventMeta {
+                audit_reason: Some("RecoverySync(reverted_uncommitted)".to_string()),
+                recovery: Some(RecoveryEventMeta {
+                    recovery_id: "1700-main".to_string(),
+                    aborted_txs: vec![8],
+                    reverted_paths: vec![RelPath::new("a.txt").unwrap()],
+                    reverted_paths_truncated: false,
+                    quarantined_count: 1,
+                    lost_found_dir: Some("/tmp/state/lost+found/1700-main".to_string()),
+                }),
+                ..EventMeta::default()
+            },
+        };
+        let line = format_history_line(&ev);
+        assert!(line.contains("RecoverySync"), "{line}");
+        assert!(
+            line.contains("[RecoverySync(reverted_uncommitted)]"),
+            "{line}"
+        );
+        assert!(
+            line.contains("RECOVERY(id=1700-main,aborted=1,reverted=1,quarantined=1,lost_found=/tmp/state/lost+found/1700-main)"),
+            "{line}"
+        );
+
+        let report = FsckReport {
+            ws_id: Some("demo".to_string()),
+            state_dir: "/tmp/state".to_string(),
+            branch: "main".to_string(),
+            mode: FsckMode::OfflineRepair,
+            wal: WalCheckReport {
+                frames: 4,
+                valid_len: 512,
+                torn_tail_repaired: true,
+                committed_txs: 2,
+                replayed_txs: 1,
+                incomplete_txs: 1,
+                aborted_txs: 1,
+                invalid_txs: 0,
+            },
+            temp: TempCleanReport {
+                cas_tmp_removed: 1,
+                staging_quarantined: 1,
+                promote_quarantined: 0,
+                state_tmp_removed: 0,
+                skipped_live: 0,
+                residue_remaining: 0,
+            },
+            cas: CasVerifyReport {
+                referenced_hashes: 3,
+                objects_scanned: 3,
+                objects_verified: 3,
+                hash_mismatches: 0,
+            },
+            dangling_refs: 1,
+            dangling: vec![DanglingRef {
+                hash: ContentHash::of(b"missing"),
+                references: vec!["checkpoint:cp0".to_string()],
+            }],
+            damaged_checkpoints: vec!["cp0".to_string()],
+            lower_sync: LowerSyncReport {
+                triggered: true,
+                reason: Some("unclean_shutdown".to_string()),
+                checked_paths: 2,
+                drifted_paths: 1,
+                reverted_paths: 1,
+                quarantined_paths: 1,
+                lost_found_dir: Some("/tmp/state/lost+found/1700-main".to_string()),
+                recovery_event_seq: Some(21),
+            },
+            errors: vec!["dangling CAS ref".to_string()],
+            warnings: vec!["online coalesce lag".to_string()],
+            ok: false,
+            duration_ms: 12,
+        };
+        print_fsck_report(&report);
     }
 }

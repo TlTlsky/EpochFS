@@ -11,7 +11,9 @@ use epochfs_core::model::ConflictMode;
 #[cfg(target_os = "linux")]
 use epochfs_core::model::{BranchId, EpochError};
 #[cfg(target_os = "linux")]
-use epochfs_core::wal_meta::{Journal, MetaDb};
+use epochfs_core::wal_meta::{
+    FsckMode, Journal, MetaDb, RecoveryOptions, clear_mounted, mark_mounted, recover_branch,
+};
 #[cfg(target_os = "linux")]
 use epochfs_linux::fuse_fs::InterceptConfig;
 #[cfg(target_os = "linux")]
@@ -109,6 +111,40 @@ pub fn run_mount(
     let (mut journal, report) = Journal::open_for_branch(&state_dir, &branch_id)?;
     let cas = CasStore::open(&state_dir, CasConfig::default())?;
     let router = PathRouter::load(&canon_branch_lower)?;
+    let recovery_report = recover_branch(
+        &mut journal,
+        &report,
+        &state_dir,
+        &canon_branch_lower,
+        &branch_id,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+        },
+    )?;
+    eprintln!(
+        "epochfs: recovery branch={} ok={} aborted_txs={} cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} dangling_refs={} lower_reverted={} lower_quarantined={}",
+        recovery_report.branch,
+        recovery_report.ok,
+        recovery_report.wal.aborted_txs,
+        recovery_report.temp.cas_tmp_removed,
+        recovery_report.temp.staging_quarantined,
+        recovery_report.temp.promote_quarantined,
+        recovery_report.temp.state_tmp_removed,
+        recovery_report.dangling_refs,
+        recovery_report.lower_sync.reverted_paths,
+        recovery_report.lower_sync.quarantined_paths,
+    );
+    if !recovery_report.errors.is_empty() {
+        eprintln!(
+            "epochfs: recovery errors: {}",
+            recovery_report.errors.join("; ")
+        );
+    }
+    mark_mounted(&state_dir, &branch_id)?;
+
     let seeded = if branch == "main" {
         journal.ensure_baseline_seeded(&canon_branch_lower, &cas, &router, &branch_id)?
     } else {
@@ -135,8 +171,8 @@ pub fn run_mount(
     );
 
     let cfg = InterceptConfig {
-        state_dir,
-        branch_id,
+        state_dir: state_dir.clone(),
+        branch_id: branch_id.clone(),
         coalesce_window: Duration::from_millis(coalesce_ms),
     };
     run_mount_multiview_with_conflict_mode(
@@ -151,6 +187,7 @@ pub fn run_mount(
         callbacks,
         conflict_mode,
     )?;
+    clear_mounted(&state_dir, &branch_id)?;
     Ok(())
 }
 

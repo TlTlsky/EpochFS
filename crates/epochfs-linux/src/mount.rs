@@ -1799,22 +1799,29 @@ fn run_fusermount(flag: &str, mnt: &Path) -> Result<()> {
 }
 
 fn with_stale_recovery<T>(mnt: &Path, mut op: impl FnMut() -> io::Result<T>) -> Result<T> {
-    match op() {
-        Ok(val) => Ok(val),
-        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {
-            run_fusermount("-uz", mnt)?;
-            op().map_err(|err| {
-                EpochError::InvalidArgument(format!(
-                    "mountpoint '{}' inaccessible after stale cleanup: {err}",
+    let cleanup_target =
+        || normalize_mountpoint_lookup_path(mnt).unwrap_or_else(|| mnt.to_path_buf());
+    for attempt in 0..2 {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e) if attempt == 0 && e.raw_os_error() == Some(libc::ENOTCONN) => {
+                run_fusermount("-uz", &cleanup_target())?;
+            }
+            Err(e) if attempt > 0 => {
+                return Err(EpochError::InvalidArgument(format!(
+                    "mountpoint '{}' inaccessible after stale cleanup: {e}",
                     mnt.display()
-                ))
-            })
+                )));
+            }
+            Err(e) => {
+                return Err(EpochError::InvalidArgument(format!(
+                    "invalid mountpoint '{}': {e}",
+                    mnt.display()
+                )));
+            }
         }
-        Err(e) => Err(EpochError::InvalidArgument(format!(
-            "invalid mountpoint '{}': {e}",
-            mnt.display()
-        ))),
     }
+    unreachable!()
 }
 
 fn is_wsl_drvfs_path(path: &Path) -> bool {
