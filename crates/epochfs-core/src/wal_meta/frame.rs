@@ -430,6 +430,30 @@ impl WalWriter {
         Ok(())
     }
 
+    /// Appends a `FrameKind::Abort` record for an incomplete transaction discovered during recovery.
+    pub(crate) fn abort_incomplete_tx(&mut self, tx_id: TxId) -> Result<FrameSeq> {
+        if self.is_poisoned() {
+            return Err(poisoned_err());
+        }
+        let next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("WAL frame sequence overflow".into()))?;
+        let next_after_tx = tx_id
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("WAL transaction id overflow".into()))?;
+
+        let seq = self.next_seq;
+        let encoded = encode_frame(FrameKind::Abort, seq, tx_id, &[]);
+        self.file.write_all(&encoded)?;
+        self.write_offset += encoded.len() as u64;
+        self.next_seq = next_seq;
+        self.next_tx_id = self.next_tx_id.max(next_after_tx);
+        self.open_txs.remove(&tx_id);
+        self.reserved_tx_ids.remove(&tx_id);
+        Ok(seq)
+    }
+
     /// Writes `Prepare`, one `Payload` frame per entry, `Commit`, and calls `fsync`.
     pub fn append_tx(&mut self, payloads: &[Vec<u8>]) -> Result<TxId> {
         if self.is_poisoned() {

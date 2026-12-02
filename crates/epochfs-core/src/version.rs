@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cas::{CasConfig, CasStore};
 use crate::coalesce::{PathRoute, PathRouter};
+use crate::failpoint;
 use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, CheckpointEventMeta, ContentHash, EpochError, EventMeta, EvidenceSource,
@@ -1834,9 +1835,9 @@ pub fn fork_branch(
         .ok_or_else(|| EpochError::Storage("branch missing after fork commit".into()))
 }
 
-struct MaterializeOutcome {
-    skipped_git: bool,
-    skipped_bypass: bool,
+pub(crate) struct MaterializeOutcome {
+    pub skipped_git: bool,
+    pub skipped_bypass: bool,
 }
 
 fn check_git_locks(work_dir: &Path) -> Result<()> {
@@ -1889,8 +1890,50 @@ fn materialize_tree(
     target_entries: &[TreeEntry],
     paths_filter: &[RelPath],
 ) -> Result<MaterializeOutcome> {
+    let empty_skip = HashSet::new();
+    materialize_tree_inner(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        paths_filter,
+        &empty_skip,
+        true,
+    )
+}
+
+pub(crate) fn materialize_tree_for_recovery(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    skip_paths: &HashSet<RelPath>,
+) -> Result<MaterializeOutcome> {
+    materialize_tree_inner(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        &[],
+        skip_paths,
+        false,
+    )
+}
+
+fn materialize_tree_inner(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    paths_filter: &[RelPath],
+    skip_paths: &HashSet<RelPath>,
+    allow_failpoint: bool,
+) -> Result<MaterializeOutcome> {
     let mut target_map: BTreeMap<RelPath, &TreeEntry> = BTreeMap::new();
     for entry in target_entries {
+        if skip_paths.contains(&entry.rel_path) {
+            continue;
+        }
         match router.route(&entry.rel_path) {
             PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
             PathRoute::Tracked => {}
@@ -1903,6 +1946,7 @@ fn materialize_tree(
         skipped_git: false,
         skipped_bypass: false,
     };
+    let mut removed_count = 0usize;
 
     // 1. Prune tracked entries on disk that are absent from `target_map` or have a different FileKind.
     clean_work_dir_recursive(
@@ -1912,8 +1956,10 @@ fn materialize_tree(
         router,
         &target_map,
         paths_filter,
+        skip_paths,
         &mut dirs_to_restore,
         &mut outcome,
+        &mut removed_count,
     )?;
 
     // 2. Ensure parent directories and target directories exist top-down.
@@ -1943,8 +1989,48 @@ fn materialize_tree(
         }
     }
 
+    let armed_restore_fp = allow_failpoint && failpoint::armed(failpoint::RESTORE_MID_APPLY);
+    let planned_file_ops = if armed_restore_fp {
+        let mut count = 0usize;
+        for entry in target_map.values() {
+            match entry.kind {
+                FileKind::Dir => {}
+                FileKind::File => {
+                    let abs = work_dir.join(entry.rel_path.as_str());
+                    if let Some(hash) = entry.content_hash {
+                        let matches = file_matches_target(&abs, entry, &hash).unwrap_or(false)
+                            && fs::symlink_metadata(&abs)
+                                .map(|m| file_mode(&m) == (entry.mode & 0o7777))
+                                .unwrap_or(false);
+                        if !matches {
+                            count += 1;
+                        }
+                    }
+                }
+                FileKind::Symlink => {
+                    let abs = work_dir.join(entry.rel_path.as_str());
+                    if let Some(hash) = entry.content_hash
+                        && let Ok(bytes) = cas.get(&hash)
+                        && !symlink_matches_target(&abs, &bytes).unwrap_or(false)
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    } else {
+        0
+    };
+    if armed_restore_fp && planned_file_ops == 0 && removed_count > 0 {
+        failpoint::hit(failpoint::RESTORE_MID_APPLY);
+    }
+    let trigger_after = (planned_file_ops / 2).max(1);
+    let mut applied_file_ops = 0usize;
+
     // 3. Materialize Files and Symlinks atomically via temp file/symlink + fsync + rename.
     for entry in target_map.values() {
+        let mut mutated = false;
         match entry.kind {
             FileKind::Dir => {}
             FileKind::File => {
@@ -1960,11 +2046,12 @@ fn materialize_tree(
                         && file_mode(&meta) != (entry.mode & 0o7777)
                     {
                         fsutil::set_path_mode(&abs, entry.mode)?;
+                        mutated = true;
                     }
-                    continue;
+                } else {
+                    promote_cas_file_copy(cas, &hash, parent, &abs, entry.mode)?;
+                    mutated = true;
                 }
-
-                promote_cas_file_copy(cas, &hash, parent, &abs, entry.mode)?;
             }
             FileKind::Symlink => {
                 let abs = work_dir.join(entry.rel_path.as_str());
@@ -1974,10 +2061,16 @@ fn materialize_tree(
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
                 let target_bytes = cas.get(&hash)?;
-                if symlink_matches_target(&abs, &target_bytes)? {
-                    continue;
+                if !symlink_matches_target(&abs, &target_bytes)? {
+                    promote_symlink(parent, &abs, &target_bytes)?;
+                    mutated = true;
                 }
-                promote_symlink(parent, &abs, &target_bytes)?;
+            }
+        }
+        if armed_restore_fp && mutated {
+            applied_file_ops += 1;
+            if applied_file_ops >= trigger_after {
+                failpoint::hit(failpoint::RESTORE_MID_APPLY);
             }
         }
     }
@@ -2010,8 +2103,10 @@ fn clean_work_dir_recursive(
     router: &PathRouter,
     target_map: &BTreeMap<RelPath, &TreeEntry>,
     paths_filter: &[RelPath],
+    skip_paths: &HashSet<RelPath>,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
     outcome: &mut MaterializeOutcome,
+    removed_count: &mut usize,
 ) -> Result<bool> {
     let mut kept_any_child = false;
     let mut entries = Vec::new();
@@ -2035,6 +2130,10 @@ fn clean_work_dir_recursive(
             format!("{rel_prefix}/{name}")
         };
         let rel_path = RelPath::new(&rel_str)?;
+        if skip_paths.contains(&rel_path) {
+            kept_any_child = true;
+            continue;
+        }
         match router.route(&rel_path) {
             PathRoute::GitProtected => {
                 outcome.skipped_git = true;
@@ -2066,8 +2165,10 @@ fn clean_work_dir_recursive(
                 router,
                 target_map,
                 paths_filter,
+                skip_paths,
                 dirs_to_restore,
                 outcome,
+                removed_count,
             )?;
             let expected_dir = target_map
                 .get(&rel_path)
@@ -2103,6 +2204,7 @@ fn clean_work_dir_recursive(
             if !matches_kind {
                 ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
                 fs::remove_file(&abs_path)?;
+                *removed_count += 1;
             } else {
                 kept_any_child = true;
             }
