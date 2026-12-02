@@ -4,6 +4,7 @@ mod cmd_checkpoint;
 mod cmd_conflicts;
 mod cmd_diff;
 mod cmd_fork;
+mod cmd_fsck;
 mod cmd_history;
 mod cmd_mount;
 mod cmd_restore;
@@ -229,7 +230,19 @@ enum Command {
     /// Verify or generate a cross-agent handoff bundle (Day 8)
     Handoff,
     /// Verify and repair WAL/SQLite/CAS consistency (Day 7)
-    Fsck,
+    Fsck {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+        /// Target branch to check/repair (defaults to mounted branch or "main")
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        check_only: bool,
+        #[arg(long)]
+        verify_content: bool,
+    },
     /// Garbage-collect unreferenced CAS objects (Day 9)
     Gc,
     /// Physically purge a sensitive path from all history (Day 9)
@@ -251,7 +264,7 @@ impl Command {
             | Self::Fork { .. }
             | Self::Branches { .. } => 5,
             Self::Conflicts { .. } => 6,
-            Self::Fsck => 7,
+            Self::Fsck { .. } => 7,
             Self::Claim | Self::Readset | Self::Handoff => 8,
             Self::Gc | Self::Purge => 9,
         }
@@ -373,6 +386,17 @@ fn main() -> ExitCode {
         } => cmd_fork::run_fork(locator, rev, name, branch, actor, session, json),
         Command::Branches { locator, json } => cmd_fork::run_branches(locator, json),
         Command::Conflicts { action } => cmd_conflicts::run_conflicts(action),
+        Command::Fsck {
+            locator,
+            branch,
+            json,
+            check_only,
+            verify_content,
+        } => match cmd_fsck::run_fsck(locator, branch, json, check_only, verify_content) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => return ExitCode::from(1),
+            Err(err) => Err(err),
+        },
         other => {
             eprintln!("not implemented yet (Day {})", other.planned_day());
             return ExitCode::from(2);
@@ -1045,5 +1069,62 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn day7_fsck_and_history_recoverysync_parse_cleanly() {
+        assert!(Cli::try_parse_from(["epochfs", "fsck"]).is_err());
+        assert!(Cli::try_parse_from(["epochfs", "fsck", "--lower", "/tmp/l"]).is_ok());
+        assert!(Cli::try_parse_from(["epochfs", "fsck", "--state-dir", "/tmp/s"]).is_ok());
+        assert!(Cli::try_parse_from(["epochfs", "fsck", "--workspace", "demo"]).is_ok());
+        assert!(Cli::try_parse_from(["epochfs", "fsck", "--mount", "/tmp/m"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["epochfs", "fsck", "--lower", "/tmp/l", "--mount", "/tmp/m"])
+                .is_err()
+        );
+
+        let parsed = Cli::try_parse_from([
+            "epochfs",
+            "fsck",
+            "--workspace",
+            "demo",
+            "--branch",
+            "branch-a",
+            "--json",
+            "--check-only",
+            "--verify-content",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Fsck {
+                branch,
+                json,
+                check_only,
+                verify_content,
+                ..
+            } => {
+                assert_eq!(branch.as_deref(), Some("branch-a"));
+                assert!(json);
+                assert!(check_only);
+                assert!(verify_content);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let hist = Cli::try_parse_from([
+            "epochfs",
+            "history",
+            "--workspace",
+            "demo",
+            "--op",
+            "recoverysync",
+        ])
+        .unwrap();
+        match hist.command {
+            Command::History { op, .. } => {
+                assert_eq!(op, Some(OpKind::RecoverySync));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
