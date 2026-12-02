@@ -1314,7 +1314,7 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                 .map_err(storage_err)?;
             }
         }
-        OpKind::Read | OpKind::BypassWrite | OpKind::GitTransition => {}
+        OpKind::Read | OpKind::BypassWrite | OpKind::GitTransition | OpKind::RecoverySync => {}
     }
     if matches!(
         ev.meta.conflict_status,
@@ -1871,7 +1871,8 @@ fn unwind_tree_event(
         | OpKind::BypassWrite
         | OpKind::Checkpoint
         | OpKind::Fork
-        | OpKind::GitTransition => {}
+        | OpKind::GitTransition
+        | OpKind::RecoverySync => {}
     }
     Ok(())
 }

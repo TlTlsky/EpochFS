@@ -200,7 +200,7 @@ pub enum EvidenceSource {
     OpenHandle,
 }
 
-/// All 15 structured workspace operation kinds (§5.2.1).
+/// All 16 structured workspace operation kinds (§5.2.1, §5.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpKind {
     Create,
@@ -218,6 +218,7 @@ pub enum OpKind {
     Fork,
     GitTransition,
     BypassWrite,
+    RecoverySync,
 }
 
 /// Filesystem object kind recorded in before/after state snapshots.
@@ -598,6 +599,22 @@ pub struct RestoreReport {
     pub detached_handles: usize,
 }
 
+/// Crash-recovery metadata attached to an [`OpKind::RecoverySync`] event (§5.6).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoveryEventMeta {
+    pub recovery_id: String,
+    #[serde(default)]
+    pub aborted_txs: Vec<TxId>,
+    #[serde(default)]
+    pub reverted_paths: Vec<RelPath>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverted_paths_truncated: bool,
+    pub quarantined_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_found_dir: Option<String>,
+}
+
 /// Extended context metadata attached to a [`WorkspaceEvent`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -619,6 +636,8 @@ pub struct EventMeta {
     pub conflict_resolution: Option<ConflictResolutionMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<ConcurrencyEventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryEventMeta>,
 }
 
 /// Immutable structured workspace event (§5.2.1).
