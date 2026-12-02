@@ -264,7 +264,7 @@ pub fn recover_branch(
     )?;
 
     if repair && lower_sync_ok {
-        if needs_sync_exists && lower_sync.triggered {
+        if needs_sync_exists {
             remove_file_if_exists(&needs_sync_path)?;
         }
         if mounted_exists {

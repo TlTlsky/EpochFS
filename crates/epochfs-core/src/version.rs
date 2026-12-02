@@ -1790,7 +1790,7 @@ pub fn fork_branch(
     fsutil::ensure_private_dir(&tmp_fork_dir, 0o755)?;
     let mut guard = ForkTempDirGuard::new(tmp_fork_dir.clone());
 
-    materialize_tree(&tmp_fork_dir, &cas, &router, &entries, &[])?;
+    materialize_tree_for_recovery(&tmp_fork_dir, &cas, &router, &entries, &HashSet::new())?;
 
     let fork_ev = WorkspaceEvent {
         seq: 0,
