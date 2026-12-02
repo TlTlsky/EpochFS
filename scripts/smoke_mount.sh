@@ -40,6 +40,8 @@ DAY6_REJECT_VIEW_B="$WORKDIR/day6_reject_view_b"
 DAY6_BRANCH_A_MNT="$WORKDIR/day6_branch_a"
 DAY6_BRANCH_B_MNT="$WORKDIR/day6_branch_b"
 DAY6_REJECT_PID=""
+DAY7_MNT="$WORKDIR/day7_mnt"
+DAY7_PID=""
 
 is_mounted() {
     local target="$1"
@@ -71,7 +73,7 @@ cleanup() {
             wait "$holder_pid" 2>/dev/null || true
         fi
     done
-    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$DAY6_REJECT_PID" "$MOUNT_PID"; do
+    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$DAY6_REJECT_PID" "$DAY7_PID" "$MOUNT_PID"; do
         if [[ -n "$mpid" ]] && kill -0 "$mpid" 2>/dev/null; then
             kill -TERM "$mpid" 2>/dev/null || true
         fi
@@ -93,12 +95,13 @@ cleanup() {
         "$DAY6_MNT" \
         "$DAY6_REJECT_VIEW_A" \
         "$DAY6_REJECT_VIEW_B" \
-        "$DAY6_MNT_REJECT"; do
+        "$DAY6_MNT_REJECT" \
+        "$DAY7_MNT"; do
         if [[ -e "$mp" ]] && is_mounted "$mp"; then
             fusermount3 -uz "$mp" 2>/dev/null || true
         fi
     done
-    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$DAY6_REJECT_PID" "$MOUNT_PID"; do
+    for mpid in "$BRANCH_A_PID" "$BRANCH_B_PID" "$DAY6_REJECT_PID" "$DAY7_PID" "$MOUNT_PID"; do
         if [[ -n "$mpid" ]]; then
             wait "$mpid" 2>/dev/null || true
         fi
@@ -1067,6 +1070,83 @@ for mp in \
         exit 1
     fi
 done
+
+if grep -Fq "$WORKDIR" /proc/mounts; then
+    echo "error: leftover mount under $WORKDIR in /proc/mounts" >&2
+    exit 1
+fi
+
+echo "=== 11. Day 7 fsck & FI-2 before_wal_commit recovery smoke ==="
+DAY7_LOWER="$WORKDIR/day7_lower"
+DAY7_READY="$WORKDIR/day7_ready"
+mkdir -p "$DAY7_LOWER" "$DAY7_MNT"
+printf "day7-committed-v0\n" > "$DAY7_LOWER/a.txt"
+"$BIN" init --lower "$DAY7_LOWER" --name day7-smoke
+
+"$BIN" mount --lower "$DAY7_LOWER" --mountpoint "$DAY7_MNT" --ready-file "$DAY7_READY" --coalesce-ms 50 &
+DAY7_PID=$!
+wait_for_ready "$DAY7_READY" "$DAY7_PID"
+
+"$BIN" checkpoint create --mount "$DAY7_MNT" cp0 --json
+DAY7_ONLINE_FSCK="$("$BIN" fsck --mount "$DAY7_MNT" --json)"
+python3 - "$DAY7_ONLINE_FSCK" <<'PYEOF'
+import json, sys
+rep = json.loads(sys.argv[1])
+assert rep["ok"] is True, rep
+assert rep["mode"] == "online_verify", rep
+assert rep["dangling_refs"] == 0, rep
+PYEOF
+
+"$BIN" unmount --mountpoint "$DAY7_MNT"
+wait "$DAY7_PID"
+DAY7_PID=""
+
+rm -f "$DAY7_READY"
+EPOCHFS_FAILPOINT=before_wal_commit \
+    "$BIN" mount --lower "$DAY7_LOWER" --mountpoint "$DAY7_MNT" --ready-file "$DAY7_READY" --coalesce-ms 50 &
+DAY7_PID=$!
+wait_for_ready "$DAY7_READY" "$DAY7_PID"
+
+python3 - "$DAY7_MNT/a.txt" <<'PYEOF'
+import os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC)
+    try:
+        os.write(fd, b"day7-dirty-uncommitted\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+except OSError:
+    pass
+PYEOF
+
+set +e
+wait "$DAY7_PID"
+DAY7_CRASH_RC=$?
+set -e
+DAY7_PID=""
+if [[ "$DAY7_CRASH_RC" -eq 0 ]]; then
+    echo "error: expected daemon crash on EPOCHFS_FAILPOINT=before_wal_commit" >&2
+    exit 1
+fi
+fusermount3 -uz "$DAY7_MNT" 2>/dev/null || true
+
+DAY7_REPAIR_FSCK="$("$BIN" fsck --lower "$DAY7_LOWER" --json)"
+DAY7_RECOVERYSYNC_HIST="$("$BIN" history --lower "$DAY7_LOWER" --op recoverysync --json)"
+python3 - "$DAY7_REPAIR_FSCK" "$DAY7_RECOVERYSYNC_HIST" "$DAY7_LOWER/a.txt" <<'PYEOF'
+import json, pathlib, sys
+rep = json.loads(sys.argv[1])
+hist = json.loads(sys.argv[2])
+lower_a = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+assert rep["ok"] is True, rep
+assert rep["dangling_refs"] == 0, rep
+assert rep["wal"]["aborted_txs"] >= 1, rep
+assert rep["lower_sync"]["triggered"] is True, rep
+assert lower_a == "day7-committed-v0\n", repr(lower_a)
+lf_dir = pathlib.Path(rep["lower_sync"]["lost_found_dir"])
+assert (lf_dir / "lower" / "a.txt").read_bytes() == b"day7-dirty-uncommitted\n"
+assert any(ev["op"] == "RecoverySync" for ev in hist), hist
+PYEOF
 
 if grep -Fq "$WORKDIR" /proc/mounts; then
     echo "error: leftover mount under $WORKDIR in /proc/mounts" >&2
