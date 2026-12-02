@@ -11,7 +11,8 @@ REPORT_PATH="${FAULT_INJECTION_REPORT:-$REPO_ROOT/fault_injection_report.json}"
 BIN="${EPOCHFS_BIN:-}"
 
 if [[ -z "$BIN" ]]; then
-    if [[ -x "$REPO_ROOT/target/release/epochfs" ]]; then
+    if [[ "${EPOCHFS_PROFILE:-debug}" == "release" ]]; then
+        cargo build --release --bin epochfs --locked
         BIN="$REPO_ROOT/target/release/epochfs"
     else
         cargo build --bin epochfs --locked
