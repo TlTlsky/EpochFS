@@ -14,12 +14,13 @@ use crate::concurrency::{
 };
 use crate::model::{
     ActorId, BranchId, ConcurrencyEventMeta, ConflictEventMeta, ConflictMode, ConflictStatus,
-    ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath,
+    ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath, Seq,
     SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, BackingIo};
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{PendingFileTime, STAGE_COPY_BUF, file_read_at, is_internal_promote_name};
+use crate::wal_meta::Journal;
 
 use super::backing::{
     LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, apply_fd_utimens, apply_handle_setattr,
@@ -34,7 +35,7 @@ use super::handles::{
     ViewSessionCore, clear_writable_dirty_flags, ensure_writable_staged, path_to_relpath,
     promote_staged_and_refresh_lower, record_writer_pid,
 };
-use super::{SharedInterceptRuntime, now_timestamp_ms, now_timestamp_ns};
+use super::{SharedInterceptRuntime, ViewInterceptContext, now_timestamp_ms, now_timestamp_ns};
 
 #[cfg(unix)]
 const EAGAIN_ERRNO: VfsErrno = libc::EAGAIN;
@@ -74,6 +75,38 @@ fn capture_runtime_tracked_state(
         &shared.engine,
         &shared.branch_id,
     )
+}
+
+fn record_readset_in_journal(
+    ctx: &ViewInterceptContext,
+    journal: &mut Journal,
+    session_id: &SessionId,
+    rel_path: &RelPath,
+    hash: ContentHash,
+    seq: Seq,
+) -> crate::model::Result<()> {
+    if !ctx.shared.concurrency.is_readset_recorded(
+        session_id,
+        &ctx.shared.branch_id,
+        rel_path,
+        hash,
+    ) {
+        journal.db().upsert_readset_entry(
+            session_id,
+            &ctx.shared.branch_id,
+            rel_path,
+            &hash,
+            seq,
+            now_timestamp_ns(),
+        )?;
+        ctx.shared.concurrency.mark_readset_recorded(
+            session_id,
+            &ctx.shared.branch_id,
+            rel_path,
+            hash,
+        );
+    }
+    Ok(())
 }
 
 const MAX_CREATE_RETRIES: usize = 64;
@@ -2291,11 +2324,56 @@ impl ViewSessionCore {
                 staged: Some(st), ..
             } => st.read_at(offset as u64, size).map_err(|e| io_errno(&e)),
             HandleKind::TrackedWritable {
+                staged: None,
                 lower_file: Some(file),
+                dirty_flag,
+                had_trunc,
+                base_exists,
+                base_hash,
+                opened_rel_path,
+                open_identity,
                 ..
+            } => {
+                let bytes = read_up_to_at(file, offset as u64, size)?;
+                // Best-effort ReadSet capture on O_RDWR handles: O_RDWR is not opened with
+                // `FOPEN_DIRECT_IO` (reply_flags=0), so the kernel page cache may serve
+                // subsequent reads without invoking `read_handle`.
+                if !dirty_flag.load(Ordering::Acquire)
+                    && !*had_trunc
+                    && *base_exists
+                    && !opened_rel_path.is_root()
+                    && let Some(hash) = *base_hash
+                    && let Some(ctx) = self.intercept.as_ref()
+                    && !ctx.shared.concurrency.is_readset_recorded(
+                        &open_identity.session_id,
+                        &ctx.shared.branch_id,
+                        opened_rel_path,
+                        hash,
+                    )
+                {
+                    ctx.shared
+                        .engine
+                        .with_journal_mut(false, |journal| {
+                            let seq = journal
+                                .db()
+                                .max_seq_for_branch(&ctx.shared.branch_id)?
+                                .unwrap_or(0);
+                            record_readset_in_journal(
+                                ctx,
+                                journal,
+                                &open_identity.session_id,
+                                opened_rel_path,
+                                hash,
+                                seq,
+                            )
+                        })
+                        .map_err(|_| errno::EIO)?;
+                }
+                Ok(bytes)
             }
-            | HandleKind::Passthrough { file }
-            | HandleKind::Bypassed { file, .. } => read_up_to_at(file, offset as u64, size),
+            HandleKind::Passthrough { file } | HandleKind::Bypassed { file, .. } => {
+                read_up_to_at(file, offset as u64, size)
+            }
             HandleKind::TrackedReadOnly {
                 file,
                 rel_path,
@@ -2323,7 +2401,6 @@ impl ViewSessionCore {
                             hash,
                         );
                     if need_readset || need_read_ev {
-                        // Day 8 handoff: `readsets` WAL framing will align in Day 8 (`epochfs-core::readset`).
                         let journal_res = ctx.shared.engine.with_journal_mut(false, |journal| {
                             let emit_read_ev = need_read_ev
                                 && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
@@ -2373,28 +2450,15 @@ impl ViewSessionCore {
                                     .max_seq_for_branch(&ctx.shared.branch_id)?
                                     .unwrap_or(0)
                             };
-                            if need_readset
-                                && !ctx.shared.concurrency.is_readset_recorded(
+                            if need_readset {
+                                record_readset_in_journal(
+                                    ctx,
+                                    journal,
                                     &open_identity.session_id,
-                                    &ctx.shared.branch_id,
                                     rel_path,
                                     hash,
-                                )
-                            {
-                                journal.db().upsert_readset_entry(
-                                    &open_identity.session_id,
-                                    &ctx.shared.branch_id,
-                                    rel_path,
-                                    &hash,
                                     seq,
-                                    now_timestamp_ns(),
                                 )?;
-                                ctx.shared.concurrency.mark_readset_recorded(
-                                    &open_identity.session_id,
-                                    &ctx.shared.branch_id,
-                                    rel_path,
-                                    hash,
-                                );
                             }
                             Ok(())
                         });

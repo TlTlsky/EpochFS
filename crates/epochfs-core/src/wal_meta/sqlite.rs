@@ -22,6 +22,11 @@ use crate::model::{
     InFlightHandleInfo, InodeId, OpKind, ReadSetEntry, RelPath, Result, Seq, SessionId,
     ToolContext, TreeItemSnapshot, TxId, WorkspaceEvent,
 };
+use crate::readset::{
+    COVERAGE_NOTE, ClaimDependency, ClaimFilter, ClaimKind, ClaimRecord, ClaimStatus,
+    ClaimVerifyReport, CulpritInfo, RegisterClaim, StaleCause, StaleReason, build_stale_reason,
+    collapse_latest_per_path,
+};
 use crate::version::{HistoryFilter, HistoryFilterExt, TreeEntry};
 use crate::wal_meta::frame::{ScanReport, decode_event};
 
@@ -40,7 +45,8 @@ CREATE TABLE IF NOT EXISTS tree_entries (branch_id TEXT NOT NULL, rel_path TEXT 
 CREATE TABLE IF NOT EXISTS checkpoints (cp_id INTEGER PRIMARY KEY, name TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, tree_root TEXT NOT NULL, in_flight_handles TEXT NOT NULL DEFAULT '[]', note TEXT, created_ns INTEGER NOT NULL, UNIQUE(branch_id, name));
 CREATE TABLE IF NOT EXISTS branches (branch_id TEXT PRIMARY KEY, parent_branch TEXT, parent_seq INTEGER, fork_event_seq INTEGER NOT NULL, head_tree_root TEXT NOT NULL, created_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS readsets (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, content_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_read_ns INTEGER NOT NULL, PRIMARY KEY(session_id, branch_id, rel_path, content_hash));
-CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT);
+CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT, branch_id TEXT NOT NULL DEFAULT 'main', actor_id TEXT NOT NULL DEFAULT '', created_ns INTEGER NOT NULL DEFAULT 0, stale_seq INTEGER);
+CREATE TABLE IF NOT EXISTS claim_deps (claim_id INTEGER NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, bound_hash TEXT NOT NULL, bound_seq INTEGER NOT NULL, PRIMARY KEY(claim_id, rel_path));
 CREATE TABLE IF NOT EXISTS conflicts (conflict_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, rel_path TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Open','Resolved')), base_hash TEXT, prev_hash TEXT, curr_hash TEXT, base_mode INTEGER, base_size INTEGER, prev_mode INTEGER, prev_size INTEGER, curr_mode INTEGER, curr_size INTEGER, prev_actor TEXT, prev_session TEXT, curr_actor TEXT NOT NULL, curr_session TEXT NOT NULL, sidecar_path TEXT, created_ns INTEGER NOT NULL, resolved_seq INTEGER, resolved_strategy TEXT, resolved_ns INTEGER);
 CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);";
 
@@ -78,6 +84,7 @@ impl MetaDb {
         fsutil::set_path_mode(path, DB_FILE_MODE)?;
         conn.execute_batch(PRAGMAS_SQL).map_err(storage_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(storage_err)?;
+        migrate_day8(&conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION],
@@ -202,6 +209,7 @@ impl MetaDb {
         for ev in events {
             apply_tree_event(&tx, ev)?;
         }
+        mark_stale_claims_for_tx(&tx, events)?;
         let mut touched_branches: BTreeSet<String> = BTreeSet::new();
         for ev in events {
             if ev.branch_id.as_str() != "main" {
@@ -348,15 +356,7 @@ impl MetaDb {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Result<Option<TreeEntry>> {
-        self.conn
-            .query_row(
-                "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
-                params![branch_id.as_str(), rel_path.as_str()],
-                |r| Ok(decode_tree_entry_row(r)),
-            )
-            .optional()
-            .map_err(storage_err)?
-            .transpose()
+        get_tree_entry_conn(&self.conn, branch_id, rel_path)
     }
 
     /// Lists all materialized tree entries for `branch_id` ordered by `rel_path ASC`.
@@ -391,15 +391,7 @@ impl MetaDb {
 
     /// Returns the maximum `seq` in `events` for `branch_id`, or `None` if no events exist on that branch.
     pub fn max_seq_for_branch(&self, branch_id: &BranchId) -> Result<Option<Seq>> {
-        let val: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT MAX(seq) FROM events WHERE branch_id = ?1",
-                params![branch_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(storage_err)?;
-        val.map(|v| from_i64(v, "max_seq")).transpose()
+        max_seq_for_branch_conn(&self.conn, branch_id)
     }
 
     /// Fetches a checkpoint by `(branch_id, name)`.
@@ -678,80 +670,239 @@ impl MetaDb {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Result<Option<(ActorId, SessionId, Seq)>> {
-        if let Some(entry) = self.get_tree_entry(branch_id, rel_path)? {
-            if entry.updated_seq == 0 {
-                return Ok(None);
+        last_writer_for_path_conn(&self.conn, branch_id, rel_path)
+    }
+
+    /// Resolves the culprit event that invalidated `path` away from `bound_hash` after `bound_seq`.
+    pub fn find_culprit_for_dep(
+        &self,
+        branch_id: &BranchId,
+        path: &RelPath,
+        bound_hash: &ContentHash,
+        bound_seq: Seq,
+    ) -> Result<Option<CulpritInfo>> {
+        find_culprit_for_dep_conn(&self.conn, branch_id, path, bound_hash, bound_seq)
+    }
+
+    pub(crate) fn register_claim_tx(
+        &mut self,
+        req: &RegisterClaim,
+        normalized_paths: Option<&[RelPath]>,
+        created_ns: i64,
+    ) -> Result<ClaimRecord> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+
+        let readset_entries = list_readset_conn(&tx, Some(&req.session_id), Some(&req.branch_id))?;
+        let latest = collapse_latest_per_path(readset_entries);
+
+        let dependencies: Vec<ClaimDependency> = match normalized_paths {
+            None => {
+                if latest.is_empty() {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "session '{}' has an empty ReadSet on branch '{}'; read files through the mount first",
+                        req.session_id, req.branch_id
+                    )));
+                }
+                latest
+                    .into_values()
+                    .map(|e| ClaimDependency {
+                        rel_path: e.rel_path,
+                        bound_hash: e.content_hash,
+                        bound_seq: e.first_seq,
+                    })
+                    .collect()
             }
-            let row = self
-                .conn
-                .query_row(
-                    "SELECT actor_id, session_id, seq FROM events WHERE seq = ?1",
-                    params![to_i64(entry.updated_seq, "updated_seq")?],
-                    |r| {
-                        let actor_raw: String = r.get(0)?;
-                        let session_raw: String = r.get(1)?;
-                        let seq_raw: i64 = r.get(2)?;
-                        Ok((actor_raw, session_raw, seq_raw))
-                    },
-                )
-                .optional()
-                .map_err(storage_err)?;
-            return match row {
-                Some((actor_raw, session_raw, seq_raw)) => Ok(Some((
-                    ActorId::new(actor_raw),
-                    SessionId::new(session_raw),
-                    from_i64(seq_raw, "seq")?,
-                ))),
-                None => Ok(None),
-            };
+            Some(paths) => {
+                let mut deps = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let Some(entry) = latest.get(p) else {
+                        return Err(EpochError::InvalidArgument(format!(
+                            "path '{p}' is not in session ReadSet; read it through the mount first"
+                        )));
+                    };
+                    deps.push(ClaimDependency {
+                        rel_path: entry.rel_path.clone(),
+                        bound_hash: entry.content_hash,
+                        bound_seq: entry.first_seq,
+                    });
+                }
+                deps
+            }
+        };
+
+        let created_seq = max_seq_for_branch_conn(&tx, &req.branch_id)?.unwrap_or(0);
+        let mut stale_reasons = Vec::new();
+        for dep in &dependencies {
+            if let Some(reason) = check_dep_conn(
+                &tx,
+                &req.branch_id,
+                &dep.rel_path,
+                dep.bound_hash,
+                dep.bound_seq,
+            )? {
+                stale_reasons.push(reason);
+            }
         }
 
-        let rel_str = rel_path.as_str();
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT actor_id, session_id, seq, op, rel_path, dst_path, after_state, meta FROM events \
-                 WHERE branch_id = ?1 AND (rel_path = ?2 OR dst_path = ?2) \
-                 AND op IN ('Create', 'Write', 'Truncate', 'Rename', 'Chmod', 'Symlink', 'Restore', 'Unlink', 'Rmdir') \
-                 ORDER BY seq DESC",
+        let (status, stale_seq, stale_reason_json) = if stale_reasons.is_empty() {
+            (ClaimStatus::Fresh, None, None)
+        } else {
+            let s_seq = stale_reasons
+                .iter()
+                .filter_map(|r| r.changed_at_seq)
+                .max()
+                .unwrap_or(created_seq);
+            (
+                ClaimStatus::Stale,
+                Some(s_seq),
+                Some(serde_json::to_string(&stale_reasons)?),
             )
-            .map_err(storage_err)?;
-        let mut rows = stmt
-            .query(params![branch_id.as_str(), rel_str])
-            .map_err(storage_err)?;
-        while let Some(row) = rows.next().map_err(storage_err)? {
-            let actor_raw: String = row.get(0).map_err(storage_err)?;
-            let session_raw: String = row.get(1).map_err(storage_err)?;
-            let seq = from_i64(row.get(2).map_err(storage_err)?, "seq")?;
-            let op_raw: String = row.get(3).map_err(storage_err)?;
-            let row_rel_path: String = row.get(4).map_err(storage_err)?;
-            let dst_path: Option<String> = row.get(5).map_err(storage_err)?;
-            let after_raw: String = row.get(6).map_err(storage_err)?;
-            let meta_raw: String = row.get(7).map_err(storage_err)?;
+        };
 
-            if matches!(op_raw.as_str(), "Unlink" | "Rmdir") && row_rel_path == rel_str {
-                return Ok(None);
+        let deps_json = serde_json::to_string(&dependencies)?;
+        let actor_str = req.actor_id.as_ref().map_or("", ActorId::as_str);
+        tx.execute(
+            "INSERT INTO claims (session_id, kind, summary, deps, status, created_seq, stale_reason, branch_id, actor_id, created_ns, stale_seq) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                req.session_id.as_str(),
+                req.kind.as_str(),
+                req.summary.as_str(),
+                deps_json,
+                status.as_str(),
+                to_i64(created_seq, "created_seq")?,
+                stale_reason_json.as_deref(),
+                req.branch_id.as_str(),
+                actor_str,
+                created_ns,
+                stale_seq.map(|s| to_i64(s, "stale_seq")).transpose()?,
+            ],
+        )
+        .map_err(storage_err)?;
+        let claim_id = u64::try_from(tx.last_insert_rowid())
+            .map_err(|_| EpochError::Storage("negative claim_id".into()))?;
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO claim_deps (claim_id, branch_id, rel_path, bound_hash, bound_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(storage_err)?;
+            let cid_i64 = to_i64(claim_id, "claim_id")?;
+            for dep in &dependencies {
+                stmt.execute(params![
+                    cid_i64,
+                    req.branch_id.as_str(),
+                    dep.rel_path.as_str(),
+                    dep.bound_hash.to_hex(),
+                    to_i64(dep.bound_seq, "bound_seq")?,
+                ])
+                .map_err(storage_err)?;
             }
-            let after_state: FileState = serde_json::from_str(&after_raw)?;
-            if matches!(op_raw.as_str(), "Create" | "Write" | "Truncate") && !after_state.exists {
-                continue;
-            }
-            if op_raw == "Rename" {
-                let meta: EventMeta = serde_json::from_str(&meta_raw)?;
-                if row_rel_path == rel_str
-                    && dst_path.as_deref() != Some(rel_str)
-                    && meta.audit_reason.as_deref() != Some("rename_exchange")
-                {
-                    continue;
+        }
+
+        tx.commit().map_err(storage_err)?;
+        Ok(ClaimRecord {
+            claim_id,
+            display_id: format!("clm-{claim_id}"),
+            branch_id: req.branch_id.clone(),
+            session_id: req.session_id.clone(),
+            actor_id: req.actor_id.clone().filter(|a| !a.as_str().is_empty()),
+            kind: req.kind,
+            summary: req.summary.clone(),
+            dependencies,
+            status,
+            created_seq,
+            created_ns,
+            stale_seq,
+            stale_reasons,
+        })
+    }
+
+    pub(crate) fn verify_claims_tx(
+        &mut self,
+        filter: &ClaimFilter,
+    ) -> Result<Vec<ClaimVerifyReport>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+
+        let claims = list_claims_conn(&tx, filter)?;
+        if !filter.ids.is_empty() {
+            let found_ids: HashSet<u64> = claims.iter().map(|c| c.claim_id).collect();
+            for &id in &filter.ids {
+                if !found_ids.contains(&id) {
+                    return Err(EpochError::NotFound(format!("claim clm-{id} not found")));
                 }
             }
-            return Ok(Some((
-                ActorId::new(actor_raw),
-                SessionId::new(session_raw),
-                seq,
-            )));
         }
-        Ok(None)
+
+        let mut reports = Vec::with_capacity(claims.len());
+        for claim in claims {
+            let stored_status = claim.status;
+            let (status, stale_reasons) = if stored_status == ClaimStatus::Stale {
+                (ClaimStatus::Stale, claim.stale_reasons)
+            } else {
+                let mut reasons = Vec::new();
+                for dep in &claim.dependencies {
+                    if let Some(reason) = check_dep_conn(
+                        &tx,
+                        &claim.branch_id,
+                        &dep.rel_path,
+                        dep.bound_hash,
+                        dep.bound_seq,
+                    )? {
+                        reasons.push(reason);
+                    }
+                }
+                if reasons.is_empty() {
+                    (ClaimStatus::Fresh, Vec::new())
+                } else {
+                    let branch_max = max_seq_for_branch_conn(&tx, &claim.branch_id)?.unwrap_or(0);
+                    let stale_seq = reasons
+                        .iter()
+                        .filter_map(|r| r.changed_at_seq)
+                        .max()
+                        .unwrap_or(branch_max);
+                    let reasons_json = serde_json::to_string(&reasons)?;
+                    tx.execute(
+                        "UPDATE claims SET status = 'Stale', stale_seq = ?1, stale_reason = ?2 WHERE claim_id = ?3 AND status = 'Fresh'",
+                        params![
+                            to_i64(stale_seq, "stale_seq")?,
+                            reasons_json,
+                            to_i64(claim.claim_id, "claim_id")?,
+                        ],
+                    )
+                    .map_err(storage_err)?;
+                    (ClaimStatus::Stale, reasons)
+                }
+            };
+
+            reports.push(ClaimVerifyReport {
+                claim_id: claim.claim_id,
+                display_id: claim.display_id,
+                kind: claim.kind,
+                summary: claim.summary,
+                session_id: claim.session_id,
+                branch_id: claim.branch_id,
+                status,
+                stored_status,
+                covered_dependencies_count: claim.dependencies.len(),
+                stale_reasons,
+                coverage_note: COVERAGE_NOTE.to_string(),
+            });
+        }
+
+        tx.commit().map_err(storage_err)?;
+        Ok(reports)
+    }
+
+    pub(crate) fn list_claims_ro(&self, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {
+        list_claims_conn(&self.conn, filter)
     }
 
     /// Inserts or refreshes a `(session_id, branch_id, rel_path, content_hash)` entry in `readsets`.
@@ -789,45 +940,11 @@ impl MetaDb {
         session_id: Option<&SessionId>,
         branch_id: Option<&BranchId>,
     ) -> Result<Vec<ReadSetEntry>> {
-        if !self.table_exists("readsets")? {
-            return Ok(Vec::new());
-        }
-        let mut sql = String::from(
-            "SELECT session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns FROM readsets",
-        );
-        let mut clauses: Vec<String> = Vec::new();
-        let mut args: Vec<Value> = Vec::new();
-        if let Some(sess) = session_id {
-            args.push(Value::Text(sess.as_str().to_owned()));
-            clauses.push(format!("session_id = ?{}", args.len()));
-        }
-        if let Some(branch) = branch_id {
-            args.push(Value::Text(branch.as_str().to_owned()));
-            clauses.push(format!("branch_id = ?{}", args.len()));
-        }
-        if !clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&clauses.join(" AND "));
-        }
-        sql.push_str(" ORDER BY first_seq ASC, rel_path ASC, session_id ASC");
-
-        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params_from_iter(args.iter()), |r| Ok(decode_readset_row(r)))
-            .map_err(storage_err)?;
-        rows.map(|r| r.map_err(storage_err)?).collect()
+        list_readset_conn(&self.conn, session_id, branch_id)
     }
 
     fn table_exists(&self, table: &str) -> Result<bool> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                params![table],
-                |r| r.get(0),
-            )
-            .map_err(storage_err)?;
-        Ok(count > 0)
+        table_exists_conn(&self.conn, table)
     }
 
     fn get_kv(&self, key: &str) -> Result<Option<String>> {
@@ -1977,4 +2094,818 @@ fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
         first_seq,
         last_read_ns,
     })
+}
+
+fn table_exists_conn(conn: &Connection, table: &str) -> Result<bool> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )
+        .map_err(storage_err)?;
+    Ok(count > 0)
+}
+
+fn table_columns_conn(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+    if !table
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(EpochError::InvalidArgument(format!(
+            "invalid table name '{table}'"
+        )));
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(storage_err)?;
+    rows.map(|r| r.map_err(storage_err)).collect()
+}
+
+fn migrate_day8(conn: &Connection) -> Result<()> {
+    let cols = table_columns_conn(conn, "claims")?;
+    if !cols.contains("branch_id") {
+        conn.execute(
+            "ALTER TABLE claims ADD COLUMN branch_id TEXT NOT NULL DEFAULT 'main'",
+            [],
+        )
+        .map_err(storage_err)?;
+    }
+    if !cols.contains("actor_id") {
+        conn.execute(
+            "ALTER TABLE claims ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(storage_err)?;
+    }
+    if !cols.contains("created_ns") {
+        conn.execute(
+            "ALTER TABLE claims ADD COLUMN created_ns INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage_err)?;
+    }
+    if !cols.contains("stale_seq") {
+        conn.execute("ALTER TABLE claims ADD COLUMN stale_seq INTEGER", [])
+            .map_err(storage_err)?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS claim_deps (claim_id INTEGER NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, bound_hash TEXT NOT NULL, bound_seq INTEGER NOT NULL, PRIMARY KEY(claim_id, rel_path));
+         CREATE INDEX IF NOT EXISTS idx_claim_deps_branch_path ON claim_deps(branch_id, rel_path);
+         CREATE INDEX IF NOT EXISTS idx_claims_branch_status ON claims(branch_id, status);",
+    )
+    .map_err(storage_err)?;
+    backfill_claim_deps(conn)?;
+    Ok(())
+}
+
+fn backfill_claim_deps(conn: &Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.claim_id, c.branch_id, c.deps FROM claims c \
+             WHERE NOT EXISTS (SELECT 1 FROM claim_deps d WHERE d.claim_id = c.claim_id)",
+        )
+        .map_err(storage_err)?;
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(storage_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage_err)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut insert = conn
+        .prepare_cached(
+            "INSERT OR IGNORE INTO claim_deps (claim_id, branch_id, rel_path, bound_hash, bound_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(storage_err)?;
+    for (claim_id, branch_id, deps_raw) in rows {
+        if let Ok(deps) = serde_json::from_str::<Vec<ClaimDependency>>(&deps_raw) {
+            for dep in deps {
+                insert
+                    .execute(params![
+                        claim_id,
+                        branch_id,
+                        dep.rel_path.as_str(),
+                        dep.bound_hash.to_hex(),
+                        to_i64(dep.bound_seq, "bound_seq")?,
+                    ])
+                    .map_err(storage_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn get_tree_entry_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+) -> Result<Option<TreeEntry>> {
+    conn.query_row(
+        "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+        params![branch_id.as_str(), rel_path.as_str()],
+        |r| Ok(decode_tree_entry_row(r)),
+    )
+    .optional()
+    .map_err(storage_err)?
+    .transpose()
+}
+
+fn max_seq_for_branch_conn(conn: &Connection, branch_id: &BranchId) -> Result<Option<Seq>> {
+    let val: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(seq) FROM events WHERE branch_id = ?1",
+            params![branch_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(storage_err)?;
+    val.map(|v| from_i64(v, "max_seq")).transpose()
+}
+
+fn last_writer_for_path_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+) -> Result<Option<(ActorId, SessionId, Seq)>> {
+    if let Some(entry) = get_tree_entry_conn(conn, branch_id, rel_path)? {
+        if entry.updated_seq == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT actor_id, session_id, seq FROM events WHERE seq = ?1",
+                params![to_i64(entry.updated_seq, "updated_seq")?],
+                |r| {
+                    let actor_raw: String = r.get(0)?;
+                    let session_raw: String = r.get(1)?;
+                    let seq_raw: i64 = r.get(2)?;
+                    Ok((actor_raw, session_raw, seq_raw))
+                },
+            )
+            .optional()
+            .map_err(storage_err)?;
+        return match row {
+            Some((actor_raw, session_raw, seq_raw)) => Ok(Some((
+                ActorId::new(actor_raw),
+                SessionId::new(session_raw),
+                from_i64(seq_raw, "seq")?,
+            ))),
+            None => Ok(None),
+        };
+    }
+
+    let rel_str = rel_path.as_str();
+    let mut stmt = conn
+        .prepare(
+            "SELECT actor_id, session_id, seq, op, rel_path, dst_path, after_state, meta FROM events \
+             WHERE branch_id = ?1 AND (rel_path = ?2 OR dst_path = ?2) \
+             AND op IN ('Create', 'Write', 'Truncate', 'Rename', 'Chmod', 'Symlink', 'Restore', 'Unlink', 'Rmdir') \
+             ORDER BY seq DESC",
+        )
+        .map_err(storage_err)?;
+    let mut rows = stmt
+        .query(params![branch_id.as_str(), rel_str])
+        .map_err(storage_err)?;
+    while let Some(row) = rows.next().map_err(storage_err)? {
+        let actor_raw: String = row.get(0).map_err(storage_err)?;
+        let session_raw: String = row.get(1).map_err(storage_err)?;
+        let seq = from_i64(row.get(2).map_err(storage_err)?, "seq")?;
+        let op_raw: String = row.get(3).map_err(storage_err)?;
+        let row_rel_path: String = row.get(4).map_err(storage_err)?;
+        let dst_path: Option<String> = row.get(5).map_err(storage_err)?;
+        let after_raw: String = row.get(6).map_err(storage_err)?;
+        let meta_raw: String = row.get(7).map_err(storage_err)?;
+
+        if matches!(op_raw.as_str(), "Unlink" | "Rmdir") && row_rel_path == rel_str {
+            return Ok(None);
+        }
+        let after_state: FileState = serde_json::from_str(&after_raw)?;
+        if matches!(op_raw.as_str(), "Create" | "Write" | "Truncate") && !after_state.exists {
+            continue;
+        }
+        if op_raw == "Rename" {
+            let meta: EventMeta = serde_json::from_str(&meta_raw)?;
+            if row_rel_path == rel_str
+                && dst_path.as_deref() != Some(rel_str)
+                && meta.audit_reason.as_deref() != Some("rename_exchange")
+            {
+                continue;
+            }
+        }
+        return Ok(Some((
+            ActorId::new(actor_raw),
+            SessionId::new(session_raw),
+            seq,
+        )));
+    }
+    Ok(None)
+}
+
+fn list_readset_conn(
+    conn: &Connection,
+    session_id: Option<&SessionId>,
+    branch_id: Option<&BranchId>,
+) -> Result<Vec<ReadSetEntry>> {
+    if !table_exists_conn(conn, "readsets")? {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "SELECT session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns FROM readsets",
+    );
+    let mut clauses: Vec<String> = Vec::new();
+    let mut args: Vec<Value> = Vec::new();
+    if let Some(sess) = session_id {
+        args.push(Value::Text(sess.as_str().to_owned()));
+        clauses.push(format!("session_id = ?{}", args.len()));
+    }
+    if let Some(branch) = branch_id {
+        args.push(Value::Text(branch.as_str().to_owned()));
+        clauses.push(format!("branch_id = ?{}", args.len()));
+    }
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY first_seq ASC, rel_path ASC, session_id ASC");
+
+    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(args.iter()), |r| Ok(decode_readset_row(r)))
+        .map_err(storage_err)?;
+    rows.map(|r| r.map_err(storage_err)?).collect()
+}
+
+fn is_dir_ancestor(ancestor: &RelPath, path: &RelPath) -> bool {
+    !ancestor.is_root()
+        && path
+            .as_str()
+            .strip_prefix(ancestor.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_and_ancestors(path: &RelPath) -> Vec<String> {
+    let mut out = Vec::new();
+    if path.is_root() {
+        return out;
+    }
+    let s = path.as_str();
+    out.push(s.to_owned());
+    let mut cur = s;
+    while let Some(idx) = cur.rfind('/') {
+        cur = &cur[..idx];
+        if !cur.is_empty() {
+            out.push(cur.to_owned());
+        }
+    }
+    out
+}
+
+fn event_matches_dep_path(ev: &WorkspaceEvent, path: &RelPath) -> bool {
+    if ev.rel_path == *path || is_dir_ancestor(&ev.rel_path, path) {
+        return true;
+    }
+    if let Some(ref dst) = ev.dst_path
+        && (dst == path || is_dir_ancestor(dst, path))
+    {
+        return true;
+    }
+    if let Some(ref rm) = ev.meta.restore
+        && rm
+            .deltas
+            .iter()
+            .any(|d| d.rel_path == *path || is_dir_ancestor(&d.rel_path, path))
+    {
+        return true;
+    }
+    false
+}
+
+fn culprit_from_event(ev: &WorkspaceEvent) -> CulpritInfo {
+    CulpritInfo::from_parts(
+        ev.actor_id.clone(),
+        ev.session_id.clone(),
+        ev.tool.tool_name.clone(),
+        ev.seq,
+        ev.op,
+    )
+}
+
+fn classify_tree_entry_row(
+    te_kind: Option<String>,
+    te_blake3: Option<String>,
+    bound_hash: &ContentHash,
+) -> Result<Option<(StaleCause, Option<ContentHash>)>> {
+    let current_hash = te_blake3
+        .as_deref()
+        .map(ContentHash::from_str)
+        .transpose()?;
+    match te_kind.as_deref() {
+        None => Ok(Some((StaleCause::Deleted, None))),
+        Some("File") => {
+            if current_hash == Some(*bound_hash) {
+                Ok(None)
+            } else {
+                Ok(Some((StaleCause::Modified, current_hash)))
+            }
+        }
+        Some(_) => Ok(Some((StaleCause::NotAFile, current_hash))),
+    }
+}
+
+fn check_dep_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+    bound_hash: ContentHash,
+    bound_seq: Seq,
+) -> Result<Option<StaleReason>> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT kind, blake3 FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+            params![branch_id.as_str(), rel_path.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    let (te_kind, te_blake3) = match row {
+        Some((k, b)) => (Some(k), b),
+        None => (None, None),
+    };
+    let Some((cause, current_hash)) = classify_tree_entry_row(te_kind, te_blake3, &bound_hash)?
+    else {
+        return Ok(None);
+    };
+    let culprit = find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, bound_seq)?;
+    Ok(Some(build_stale_reason(
+        rel_path.clone(),
+        bound_hash,
+        current_hash,
+        cause,
+        culprit,
+    )))
+}
+
+fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> Result<()> {
+    let mut by_branch: BTreeMap<&str, Vec<&WorkspaceEvent>> = BTreeMap::new();
+    for ev in events {
+        by_branch.entry(ev.branch_id.as_str()).or_default().push(ev);
+    }
+
+    for (branch_str, branch_events) in by_branch {
+        let non_meta_events: Vec<&WorkspaceEvent> = branch_events
+            .iter()
+            .copied()
+            .filter(|ev| !matches!(ev.op, OpKind::Read | OpKind::Checkpoint))
+            .collect();
+        if non_meta_events.is_empty() {
+            continue;
+        }
+
+        let has_fresh: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM claims WHERE status = 'Fresh' AND branch_id = ?1 LIMIT 1",
+                params![branch_str],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        if has_fresh.is_none() {
+            continue;
+        }
+
+        let tx_max_seq = branch_events.iter().map(|e| e.seq).max().unwrap_or(0);
+        let stale_seq_i64 = to_i64(tx_max_seq, "stale_seq")?;
+
+        let mut stale_by_claim: BTreeMap<i64, Vec<StaleReason>> = BTreeMap::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT c.claim_id, d.rel_path, d.bound_hash, te.kind, te.blake3 \
+                     FROM claims c \
+                     JOIN claim_deps d ON c.claim_id = d.claim_id \
+                     LEFT JOIN tree_entries te ON te.branch_id = d.branch_id AND te.rel_path = d.rel_path \
+                     WHERE c.status = 'Fresh' AND c.branch_id = ?1 \
+                     ORDER BY c.claim_id ASC, d.rel_path ASC",
+                )
+                .map_err(storage_err)?;
+            let mut rows = stmt.query(params![branch_str]).map_err(storage_err)?;
+            while let Some(row) = rows.next().map_err(storage_err)? {
+                let claim_id: i64 = row.get(0).map_err(storage_err)?;
+                let rel_path_raw: String = row.get(1).map_err(storage_err)?;
+                let bound_hash_raw: String = row.get(2).map_err(storage_err)?;
+                let te_kind: Option<String> = row.get(3).map_err(storage_err)?;
+                let te_blake3: Option<String> = row.get(4).map_err(storage_err)?;
+
+                let bound_hash = ContentHash::from_str(&bound_hash_raw)?;
+                let Some((cause, current_hash)) =
+                    classify_tree_entry_row(te_kind, te_blake3, &bound_hash)?
+                else {
+                    continue;
+                };
+                let path = RelPath::new(&rel_path_raw)?;
+                let culprit = non_meta_events
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|ev| event_matches_dep_path(ev, &path))
+                    .or_else(|| non_meta_events.last().copied())
+                    .map(culprit_from_event);
+                stale_by_claim
+                    .entry(claim_id)
+                    .or_default()
+                    .push(build_stale_reason(
+                        path,
+                        bound_hash,
+                        current_hash,
+                        cause,
+                        culprit,
+                    ));
+            }
+        }
+
+        if !stale_by_claim.is_empty() {
+            let mut upd = tx
+                .prepare_cached(
+                    "UPDATE claims SET status = 'Stale', stale_seq = ?1, stale_reason = ?2 WHERE claim_id = ?3 AND status = 'Fresh'",
+                )
+                .map_err(storage_err)?;
+            for (claim_id, reasons) in stale_by_claim {
+                let reasons_json = serde_json::to_string(&reasons)?;
+                upd.execute(params![stale_seq_i64, reasons_json, claim_id])
+                    .map_err(storage_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_culprit_for_dep_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+    bound_seq: Seq,
+) -> Result<Option<CulpritInfo>> {
+    let candidates = path_and_ancestors(path);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let mut args: Vec<Value> = vec![
+        Value::Text(branch_id.as_str().to_owned()),
+        Value::Integer(to_i64(bound_seq, "bound_seq")?),
+    ];
+    let mut placeholders = Vec::with_capacity(candidates.len());
+    for c in &candidates {
+        args.push(Value::Text(c.clone()));
+        placeholders.push(format!("?{}", args.len()));
+    }
+    let in_list = placeholders.join(", ");
+    let sql = format!(
+        "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta \
+         FROM events \
+         WHERE branch_id = ?1 AND seq > ?2 AND op NOT IN ('Read', 'Checkpoint', 'Fork') \
+         AND (rel_path IN ({in_list}) OR dst_path IN ({in_list}) OR op = 'Restore') \
+         ORDER BY seq ASC"
+    );
+
+    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))
+        .map_err(storage_err)?;
+
+    let mut candidate: Option<WorkspaceEvent> = None;
+    for row in rows {
+        let ev = row.map_err(storage_err)??;
+        apply_event_to_culprit_state(&ev, path, bound_hash, &mut candidate);
+    }
+
+    if let Some(ev) = candidate {
+        return Ok(Some(culprit_from_event(&ev)));
+    }
+
+    if let Some((actor_id, session_id, seq)) = last_writer_for_path_conn(conn, branch_id, path)? {
+        let meta_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT tool_name, op FROM events WHERE seq = ?1",
+                params![to_i64(seq, "seq")?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        if let Some((tool_name, op_raw)) = meta_row {
+            let op: OpKind = str_to_enum(&op_raw)?;
+            return Ok(Some(CulpritInfo::from_parts(
+                actor_id, session_id, tool_name, seq, op,
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+fn apply_event_to_culprit_state(
+    ev: &WorkspaceEvent,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+    candidate: &mut Option<WorkspaceEvent>,
+) {
+    match ev.op {
+        OpKind::Create
+        | OpKind::Write
+        | OpKind::Truncate
+        | OpKind::Chmod
+        | OpKind::Mkdir
+        | OpKind::Symlink => {
+            if !ev.after_state.exists {
+                return;
+            }
+            let default_kind = match ev.op {
+                OpKind::Mkdir => FileKind::Dir,
+                OpKind::Symlink => FileKind::Symlink,
+                _ => FileKind::File,
+            };
+            let kind = ev.after_state.kind.unwrap_or(default_kind);
+            if ev.rel_path == *path {
+                if kind == FileKind::File && ev.after_state.content_hash == Some(*bound_hash) {
+                    *candidate = None;
+                } else if candidate.is_none() {
+                    *candidate = Some(ev.clone());
+                }
+            } else if is_dir_ancestor(&ev.rel_path, path)
+                && kind != FileKind::Dir
+                && candidate.is_none()
+            {
+                *candidate = Some(ev.clone());
+            }
+        }
+        OpKind::Unlink => {
+            if ev.rel_path == *path && candidate.is_none() {
+                *candidate = Some(ev.clone());
+            }
+        }
+        OpKind::Rmdir => {
+            if (ev.rel_path == *path || is_dir_ancestor(&ev.rel_path, path)) && candidate.is_none()
+            {
+                *candidate = Some(ev.clone());
+            }
+        }
+        OpKind::Rename => {
+            let is_exchange = ev.meta.audit_reason.as_deref() == Some("rename_exchange");
+            if is_exchange {
+                if ev.rel_path == *path {
+                    let kind = ev.before_state.kind.unwrap_or(FileKind::File);
+                    if ev.before_state.exists
+                        && kind == FileKind::File
+                        && ev.before_state.content_hash == Some(*bound_hash)
+                    {
+                        *candidate = None;
+                    } else if candidate.is_none() {
+                        *candidate = Some(ev.clone());
+                    }
+                } else if ev.dst_path.as_ref() == Some(path) {
+                    let kind = ev.after_state.kind.unwrap_or(FileKind::File);
+                    if ev.after_state.exists
+                        && kind == FileKind::File
+                        && ev.after_state.content_hash == Some(*bound_hash)
+                    {
+                        *candidate = None;
+                    } else if candidate.is_none() {
+                        *candidate = Some(ev.clone());
+                    }
+                } else if (is_dir_ancestor(&ev.rel_path, path)
+                    || ev
+                        .dst_path
+                        .as_ref()
+                        .is_some_and(|d| is_dir_ancestor(d, path)))
+                    && candidate.is_none()
+                {
+                    *candidate = Some(ev.clone());
+                }
+            } else if ev.dst_path.as_ref() == Some(path) {
+                let kind = ev.after_state.kind.unwrap_or(FileKind::File);
+                if ev.after_state.exists
+                    && kind == FileKind::File
+                    && ev.after_state.content_hash == Some(*bound_hash)
+                {
+                    *candidate = None;
+                } else if candidate.is_none() {
+                    *candidate = Some(ev.clone());
+                }
+            } else if (ev.rel_path == *path
+                || is_dir_ancestor(&ev.rel_path, path)
+                || ev
+                    .dst_path
+                    .as_ref()
+                    .is_some_and(|d| is_dir_ancestor(d, path)))
+                && candidate.is_none()
+            {
+                *candidate = Some(ev.clone());
+            }
+        }
+        OpKind::Restore => {
+            if let Some(ref rm) = ev.meta.restore {
+                if let Some(delta) = rm.deltas.iter().find(|d| d.rel_path == *path) {
+                    match &delta.after {
+                        Some(snap)
+                            if snap.kind == FileKind::File
+                                && snap.content_hash == Some(*bound_hash) =>
+                        {
+                            *candidate = None;
+                        }
+                        _ => {
+                            if candidate.is_none() {
+                                *candidate = Some(ev.clone());
+                            }
+                        }
+                    }
+                } else if rm.deltas.iter().any(|d| is_dir_ancestor(&d.rel_path, path))
+                    && candidate.is_none()
+                {
+                    *candidate = Some(ev.clone());
+                }
+            }
+        }
+        OpKind::BypassWrite | OpKind::GitTransition | OpKind::RecoverySync => {
+            if (ev.rel_path == *path || is_dir_ancestor(&ev.rel_path, path)) && candidate.is_none()
+            {
+                *candidate = Some(ev.clone());
+            }
+        }
+        OpKind::Read | OpKind::Checkpoint | OpKind::Fork => {}
+    }
+}
+
+fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {
+    if !table_exists_conn(conn, "claims")? {
+        return Ok(Vec::new());
+    }
+    let cols = table_columns_conn(conn, "claims")?;
+    let has_branch = cols.contains("branch_id");
+    let has_actor = cols.contains("actor_id");
+    let has_created_ns = cols.contains("created_ns");
+    let has_stale_seq = cols.contains("stale_seq");
+    let has_claim_deps = table_exists_conn(conn, "claim_deps")?;
+
+    let branch_expr = if has_branch {
+        "branch_id"
+    } else {
+        "'main' AS branch_id"
+    };
+    let actor_expr = if has_actor {
+        "actor_id"
+    } else {
+        "'' AS actor_id"
+    };
+    let created_ns_expr = if has_created_ns {
+        "created_ns"
+    } else {
+        "0 AS created_ns"
+    };
+    let stale_seq_expr = if has_stale_seq {
+        "stale_seq"
+    } else {
+        "NULL AS stale_seq"
+    };
+
+    let mut sql = format!(
+        "SELECT claim_id, session_id, kind, summary, deps, status, created_seq, stale_reason, \
+         {branch_expr}, {actor_expr}, {created_ns_expr}, {stale_seq_expr} FROM claims"
+    );
+    let mut clauses: Vec<String> = Vec::new();
+    let mut args: Vec<Value> = Vec::new();
+
+    if let Some(ref branch) = filter.branch_id {
+        if has_branch {
+            args.push(Value::Text(branch.as_str().to_owned()));
+            clauses.push(format!("branch_id = ?{}", args.len()));
+        } else if branch.as_str() != "main" {
+            clauses.push("1 = 0".to_string());
+        }
+    }
+    if let Some(ref session) = filter.session_id {
+        args.push(Value::Text(session.as_str().to_owned()));
+        clauses.push(format!("session_id = ?{}", args.len()));
+    }
+    if let Some(status) = filter.status {
+        args.push(Value::Text(status.as_str().to_owned()));
+        clauses.push(format!("status = ?{}", args.len()));
+    }
+    if !filter.ids.is_empty() {
+        let mut ph = Vec::with_capacity(filter.ids.len());
+        for &id in &filter.ids {
+            args.push(Value::Integer(to_i64(id, "claim_id")?));
+            ph.push(format!("?{}", args.len()));
+        }
+        clauses.push(format!("claim_id IN ({})", ph.join(", ")));
+    }
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY claim_id ASC");
+
+    struct RawClaimRow {
+        claim_id: i64,
+        session_id: String,
+        kind: String,
+        summary: String,
+        deps: String,
+        status: String,
+        created_seq: i64,
+        stale_reason: Option<String>,
+        branch_id: String,
+        actor_id: String,
+        created_ns: i64,
+        stale_seq: Option<i64>,
+    }
+
+    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
+    let raw_rows: Vec<RawClaimRow> = stmt
+        .query_map(params_from_iter(args.iter()), |r| {
+            Ok(RawClaimRow {
+                claim_id: r.get(0)?,
+                session_id: r.get(1)?,
+                kind: r.get(2)?,
+                summary: r.get(3)?,
+                deps: r.get(4)?,
+                status: r.get(5)?,
+                created_seq: r.get(6)?,
+                stale_reason: r.get(7)?,
+                branch_id: r.get(8)?,
+                actor_id: r.get(9)?,
+                created_ns: r.get(10)?,
+                stale_seq: r.get(11)?,
+            })
+        })
+        .map_err(storage_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage_err)?;
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let claim_id = from_i64(row.claim_id, "claim_id")?;
+        let dependencies = if has_claim_deps {
+            let mut dep_stmt = conn
+                .prepare_cached(
+                    "SELECT rel_path, bound_hash, bound_seq FROM claim_deps WHERE claim_id = ?1 ORDER BY rel_path ASC",
+                )
+                .map_err(storage_err)?;
+            let dep_rows = dep_stmt
+                .query_map(params![row.claim_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(storage_err)?;
+            let mut deps = Vec::new();
+            for dr in dep_rows {
+                let (p, h, s) = dr.map_err(storage_err)?;
+                deps.push(ClaimDependency {
+                    rel_path: RelPath::new(&p)?,
+                    bound_hash: ContentHash::from_str(&h)?,
+                    bound_seq: from_i64(s, "bound_seq")?,
+                });
+            }
+            if deps.is_empty() && !row.deps.trim().is_empty() {
+                serde_json::from_str::<Vec<ClaimDependency>>(&row.deps).unwrap_or_default()
+            } else {
+                deps
+            }
+        } else if !row.deps.trim().is_empty() {
+            serde_json::from_str::<Vec<ClaimDependency>>(&row.deps).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let stale_reasons = match row.stale_reason {
+            Some(ref s) if !s.trim().is_empty() => serde_json::from_str::<Vec<StaleReason>>(s)?,
+            _ => Vec::new(),
+        };
+
+        out.push(ClaimRecord {
+            claim_id,
+            display_id: format!("clm-{claim_id}"),
+            branch_id: BranchId::new(row.branch_id),
+            session_id: SessionId::new(row.session_id),
+            actor_id: (!row.actor_id.is_empty()).then(|| ActorId::new(row.actor_id)),
+            kind: ClaimKind::from_str(&row.kind)?,
+            summary: row.summary,
+            dependencies,
+            status: ClaimStatus::from_str(&row.status)?,
+            created_seq: from_i64(row.created_seq, "created_seq")?,
+            created_ns: row.created_ns,
+            stale_seq: row
+                .stale_seq
+                .map(|s| from_i64(s, "stale_seq"))
+                .transpose()?,
+            stale_reasons,
+        });
+    }
+    Ok(out)
 }
