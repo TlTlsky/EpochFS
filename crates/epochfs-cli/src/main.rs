@@ -1,12 +1,15 @@
 //! `epochfs` CLI entrypoint.
 
 mod cmd_checkpoint;
+mod cmd_claim;
 mod cmd_conflicts;
 mod cmd_diff;
 mod cmd_fork;
 mod cmd_fsck;
+mod cmd_handoff;
 mod cmd_history;
 mod cmd_mount;
+mod cmd_readset;
 mod cmd_restore;
 mod cmd_stats;
 mod cmd_view;
@@ -224,11 +227,20 @@ enum Command {
         action: cmd_conflicts::ConflictsCommand,
     },
     /// Manage ReadSet-bound derived claims and handoff verification (Day 8)
-    Claim,
-    /// Inspect or export session ReadSet dependencies (Day 8)
-    Readset,
-    /// Verify or generate a cross-agent handoff bundle (Day 8)
-    Handoff,
+    Claim {
+        #[command(subcommand)]
+        action: cmd_claim::ClaimCommand,
+    },
+    /// Inspect session ReadSet dependencies (Day 8)
+    Readset {
+        #[command(subcommand)]
+        action: cmd_readset::ReadsetCommand,
+    },
+    /// Export or verify a cross-agent handoff bundle (Day 8)
+    Handoff {
+        #[command(subcommand)]
+        action: cmd_handoff::HandoffCommand,
+    },
     /// Verify and repair WAL/SQLite/CAS consistency (Day 7)
     Fsck {
         #[command(flatten)]
@@ -265,7 +277,7 @@ impl Command {
             | Self::Branches { .. } => 5,
             Self::Conflicts { .. } => 6,
             Self::Fsck { .. } => 7,
-            Self::Claim | Self::Readset | Self::Handoff => 8,
+            Self::Claim { .. } | Self::Readset { .. } | Self::Handoff { .. } => 8,
             Self::Gc | Self::Purge => 9,
         }
     }
@@ -386,6 +398,15 @@ fn main() -> ExitCode {
         } => cmd_fork::run_fork(locator, rev, name, branch, actor, session, json),
         Command::Branches { locator, json } => cmd_fork::run_branches(locator, json),
         Command::Conflicts { action } => cmd_conflicts::run_conflicts(action),
+        Command::Claim { action } => match cmd_claim::run_claim(action) {
+            Ok(code) => return ExitCode::from(code),
+            Err(err) => Err(err),
+        },
+        Command::Readset { action } => cmd_readset::run_readset(action),
+        Command::Handoff { action } => match cmd_handoff::run_handoff(action) {
+            Ok(code) => return ExitCode::from(code),
+            Err(err) => Err(err),
+        },
         Command::Fsck {
             locator,
             branch,
@@ -1126,5 +1147,204 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn day8_readset_claim_and_handoff_subcommands_parse_cleanly() {
+        use epochfs_core::readset::{ClaimKind, ClaimStatus};
+
+        let rs = Cli::try_parse_from([
+            "epochfs",
+            "readset",
+            "show",
+            "--workspace",
+            "demo",
+            "--branch",
+            "branch-a",
+            "--session",
+            "agy-s1",
+            "--all-versions",
+            "--json",
+        ])
+        .unwrap();
+        match rs.command {
+            Command::Readset {
+                action:
+                    cmd_readset::ReadsetCommand::Show {
+                        branch,
+                        session,
+                        all_versions,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(branch.as_deref(), Some("branch-a"));
+                assert_eq!(session.as_deref(), Some("agy-s1"));
+                assert!(all_versions);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // claim add with comma-separated and repeated --paths, plus kebab-case --kind
+        let ca = Cli::try_parse_from([
+            "epochfs",
+            "claim",
+            "add",
+            "--mount",
+            "/tmp/ws",
+            "--session",
+            "agy-s1",
+            "--actor",
+            "agent:antigravity",
+            "--kind",
+            "test-result",
+            "--summary",
+            "unit tests pass",
+            "--paths",
+            "src/lib.rs,src/util.rs",
+            "--paths",
+            "README.md",
+            "--json",
+        ])
+        .unwrap();
+        match ca.command {
+            Command::Claim {
+                action:
+                    cmd_claim::ClaimCommand::Add {
+                        session,
+                        actor,
+                        kind,
+                        summary,
+                        paths,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(session, "agy-s1");
+                assert_eq!(actor.as_deref(), Some("agent:antigravity"));
+                assert_eq!(kind, ClaimKind::TestResult);
+                assert_eq!(summary, "unit tests pass");
+                assert_eq!(paths, vec!["src/lib.rs", "src/util.rs", "README.md"]);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cl = Cli::try_parse_from([
+            "epochfs",
+            "claim",
+            "list",
+            "--workspace",
+            "demo",
+            "--status",
+            "Stale",
+            "--json",
+        ])
+        .unwrap();
+        match cl.command {
+            Command::Claim {
+                action: cmd_claim::ClaimCommand::List { status, json, .. },
+            } => {
+                assert_eq!(status, Some(ClaimStatus::Stale));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cv = Cli::try_parse_from([
+            "epochfs",
+            "claim",
+            "verify",
+            "--workspace",
+            "demo",
+            "--session",
+            "agy-s1",
+            "clm-12",
+            "15",
+            "--json",
+        ])
+        .unwrap();
+        match cv.command {
+            Command::Claim {
+                action:
+                    cmd_claim::ClaimCommand::Verify {
+                        session,
+                        claim_ids,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(session.as_deref(), Some("agy-s1"));
+                assert_eq!(claim_ids, vec!["clm-12", "15"]);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let he = Cli::try_parse_from([
+            "epochfs",
+            "handoff",
+            "export",
+            "--workspace",
+            "demo",
+            "--session",
+            "agy-s1",
+            "--checkpoint",
+            "cp-init",
+            "--out",
+            "/tmp/handoff.json",
+            "--json",
+        ])
+        .unwrap();
+        match he.command {
+            Command::Handoff {
+                action:
+                    cmd_handoff::HandoffCommand::Export {
+                        session,
+                        checkpoint,
+                        out,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(session, "agy-s1");
+                assert_eq!(checkpoint.as_deref(), Some("cp-init"));
+                assert_eq!(out, Some(PathBuf::from("/tmp/handoff.json")));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let hv = Cli::try_parse_from([
+            "epochfs",
+            "handoff",
+            "verify",
+            "--workspace",
+            "demo",
+            "/tmp/handoff.json",
+            "--strict-tree",
+            "--json",
+        ])
+        .unwrap();
+        match hv.command {
+            Command::Handoff {
+                action:
+                    cmd_handoff::HandoffCommand::Verify {
+                        bundle,
+                        strict_tree,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(bundle, PathBuf::from("/tmp/handoff.json"));
+                assert!(strict_tree);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert_eq!(Command::Gc.planned_day(), 9);
+        assert_eq!(Command::Purge.planned_day(), 9);
     }
 }
