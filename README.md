@@ -56,6 +56,14 @@ epochfs fsck --workspace demo --json                    # offline repair when un
 epochfs fsck --lower ~/ws_lower --check-only --verify-content
 epochfs history --workspace demo --op recoverysync
 
+# ReadSets, derived claims, and cross-agent handoff verification (Day 8)
+epochfs readset show --mount ~/ws_agy_a --session agy-s1 --json
+epochfs claim add --mount ~/ws_agy_a --session agy-s1 --actor agent:antigravity --kind TestResult --summary "unit tests pass" --json
+epochfs claim list --workspace demo --session agy-s1 --status Fresh --json
+epochfs claim verify --workspace demo --session agy-s1 --json
+epochfs handoff export --workspace demo --session agy-s1 --out /tmp/handoff.json --json
+epochfs handoff verify --workspace demo /tmp/handoff.json --json
+
 # Remove an individual secondary view or unmount primary (automatically cascades remaining secondary views)
 epochfs view remove --workspace demo --dir ~/ws_agy_a
 epochfs unmount --mountpoint ~/ws_branch_a
@@ -118,6 +126,70 @@ Set `EPOCHFS_FAILPOINT=<spec>` (comma-separated `name[@N]`, 1-based hit count `N
 | `checkpoint_mid_write` | `FI-3` | Same WAL spot as `before_wal_commit`, triggered only when batch contains `OpKind::Checkpoint` |
 | `restore_mid_apply` | `FI-4` | Inside `materialize_tree` after roughly half of planned entries are applied (under `RestoreIntent` `Prepare`) |
 | `after_wal_commit_before_sqlite` | — | After WAL `Commit` + `fsync`, before SQLite `meta.db` materialization |
+
+## ReadSets, Derived Claims, and Handoff Verification (Day 8)
+
+EpochFS tracks per-session file reads through the FUSE mount (`readsets`) and binds derived claims (`Summary`, `RiskAnalysis`, `TestResult`, `CodeReview`) to the exact BLAKE3 content hashes observed at read time. Subsequent committed writes (from any session, including `Write`, `Truncate`, `Unlink`, `Rename`, `Restore`, or `RecoverySync`) automatically mark affected `Fresh` claims `Stale` and attribute the culprit (`changed_by_actor`, `changed_by_session`, `changed_at_seq`).
+
+### CLI Usage
+
+```bash
+# Inspect session ReadSet entries against the current branch tree
+epochfs readset show [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] [--session S] [--all-versions] [--json]
+
+# Register a claim bound to the session's latest ReadSet (all paths or --paths subset)
+epochfs claim add [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] --session S [--actor A] \
+  --kind <Summary|RiskAnalysis|TestResult|CodeReview> --summary TEXT \
+  [--paths P...] [--json]
+
+# List stored claims
+epochfs claim list [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] [--session S] [--status Fresh|Stale] [--json]
+
+# Live-verify matched claims (all or specified clm-N / N IDs)
+epochfs claim verify [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] [--session S] [CLAIM_ID...] [--json]
+
+# Export a self-contained handoff bundle (Fresh claims & matching ReadSet items only)
+epochfs handoff export [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] --session S [--checkpoint NAME] [--out FILE] [--json]
+
+# Verify a handoff bundle against the current workspace state
+epochfs handoff verify [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] BUNDLE [--strict-tree] [--json]
+```
+
+- `--kind` accepts PascalCase (`Summary`, `RiskAnalysis`, `TestResult`, `CodeReview`) as well as case-insensitive kebab/snake aliases (`summary`, `risk-analysis`, `test-result`, `code-review`).
+- `--paths` accepts repeated flags (`--paths a.rs --paths b.rs`) or comma-separated lists (`--paths a.rs,b.rs`). Every requested path must already be in the session's `latest_readset` on that branch; unread paths are refused to prevent forging dependencies.
+- `handoff export` without `--out` writes the `HandoffBundle` JSON to stdout; with `--out FILE`, it writes the bundle atomically (temp file + rename, mode `0600`) and prints an export summary.
+
+### JSON Output Shapes
+
+- `readset show --json`: JSON array of `ReadSetStatusEntry` (`session_id`, `branch_id`, `rel_path`, `content_hash`, `first_seq`, `last_read_ns`, `current_hash`, `status`: `"Fresh" | "Stale"`).
+- `claim add --json`: `ClaimRecord` (`claim_id`, `display_id` `"clm-<id>"`, `branch_id`, `session_id`, `actor_id`, `kind`, `summary`, `dependencies` `[{rel_path, bound_hash, bound_seq}]`, `status`, `created_seq`, `created_ns`, `stale_seq`, `stale_reasons`).
+- `claim list --json`: JSON array of `ClaimRecord`.
+- `claim verify --json`: `{ "status": "Fresh"|"Stale", "verified_count": N, "stale_count": M, "claims": [ClaimVerifyReport] }`, where each `ClaimVerifyReport` includes `claim_id`, `display_id`, `kind`, `summary`, `session_id`, `branch_id`, `status`, `stored_status`, `covered_dependencies_count`, `stale_reasons` (`path`, `bound_hash`, `current_hash`, `reason`, `changed_by`, `changed_by_actor`, `changed_by_session`, `changed_by_tool`, `changed_at_seq`, `op`), and `coverage_note`.
+- `handoff export`:
+  - Without `--out`: `HandoffBundle` (`format`: `"epochfs-handoff/v1"`, `workspace_id`, `branch_id`, `session_id`, `exported_seq`, `exported_ns`, `tree_root`, `checkpoint`, `readset`, `claims`, `excluded_stale_claims`, `export_warnings`, `coverage_note`, `bundle_digest`).
+  - With `--out FILE --json`: `{ "out", "bundle_digest", "claims", "readset", "excluded_stale_claims", "export_warnings" }`.
+- `handoff verify --json`: `HandoffVerifyReport` (`verdict`: `"Accept" | "Reject"`, `status`: `"Fresh" | "Stale"`, `integrity_ok`, `workspace_match`, `branch_id`, `tree_root_match`, `bundle_tree_root`, `current_tree_root`, `checkpoint_present`, `claims`, `readset_changes`, `covered_dependencies_count`, `reject_reasons`, `coverage_note`).
+
+### Exit Codes
+
+| Command | Exit `0` | Exit `3` | Exit `1` |
+| :--- | :--- | :--- | :--- |
+| `readset show` / `claim list` | Success | — | Operational or argument error |
+| `claim add` | Created (`Fresh` or `Stale`-at-birth; prints stderr warning if `Stale` at creation) | — | Empty/unread ReadSet, invalid summary/args, or storage error |
+| `claim verify` | All matched claims are `Fresh` | One or more matched claims are `Stale` | Operational error **or zero claims matched** |
+| `handoff export` | Exported successfully | — | Missing checkpoint, invalid args, or I/O/storage error |
+| `handoff verify` | `verdict == "Accept"` | `verdict == "Reject"` (tampered digest, workspace mismatch, stale claim/readset, or `--strict-tree` root mismatch) | Bundle file read/parse error or storage error |
+
+### Coverage Boundaries & SQLite-Only Durability
+
+- **Coverage boundaries**: ReadSet tracking and claim verification cover only controlled-workspace regular files read through the EpochFS FUSE mount by the attributed session. Reads outside the mount, bypassed paths (`.git/**` and `.epochfsignore` rules), and unregistered reasoning are not covered (`coverage_note` is embedded in verification reports and handoff bundles). Open-for-readwrite (`O_RDWR`) capture on unmodified backing files is best-effort because FUSE does not force `FOPEN_DIRECT_IO` and kernel page-cache hits may satisfy repeat reads without entering user space.
+- **SQLite-only durability**: ReadSets (`readsets`) and claims (`claims`, `claim_deps`) are stored exclusively in `meta.db` (SQLite WAL mode) rather than `wal.log` WAL frames; `SCHEMA_VERSION` remains `"1"` with additive migration in `MetaDb::open`. Write-driven stale transitions execute in the same SQLite transaction as `insert_tx` and WAL `apply_committed` replay, and `Stale` is sticky (reverting file bytes back to the original content does not restore `Fresh`). Uncommitted FUSE writes are flushed via `try_flush_branch_daemon` before CLI reads, registration, verification, and export.
 
 ## Current FUSE Limits
 

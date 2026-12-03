@@ -1,8 +1,14 @@
 //! Day 3–5 (§7.1): Terminal timeline rendering, JSONL export, and summary formatting.
 
+use std::path::Path;
+
 use epochfs_core::model::{
     ActorId, BranchRecord, CheckpointRecord, ConflictRecord, ConflictResolveReport, ConflictStatus,
     ContentHash, FileState, RestoreReport, SessionId, WorkspaceEvent,
+};
+use epochfs_core::readset::{
+    ClaimRecord, ClaimStatus, ClaimVerifyReport, HandoffBundle, HandoffVerifyReport,
+    ReadSetStatusEntry, StaleReason,
 };
 use epochfs_core::version::WorkspaceStats;
 use epochfs_core::wal_meta::FsckReport;
@@ -400,6 +406,213 @@ pub fn print_fsck_report(report: &FsckReport) {
     }
 }
 
+pub fn format_stale_reason(reason: &StaleReason) -> String {
+    let curr = opt_short_digest(reason.current_hash.as_ref());
+    let culprit = reason.changed_by.as_deref().unwrap_or("-");
+    let seq = reason
+        .changed_at_seq
+        .map_or_else(|| "-".to_string(), |s| format!("@seq:{s}"));
+    let op = reason
+        .op
+        .map_or_else(|| "-".to_string(), |o| format!("{o:?}"));
+    format!(
+        "{} ({:?}: bound={} curr={} by={} {} op={})",
+        reason.path,
+        reason.reason,
+        short_digest(&reason.bound_hash),
+        curr,
+        culprit,
+        seq,
+        op,
+    )
+}
+
+pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
+    if entries.is_empty() {
+        println!("no readset entries found");
+        return;
+    }
+    for entry in entries {
+        println!(
+            "{} [{:?}] branch={} session={} read={} curr={} first_seq={} last_read_ns={}",
+            entry.rel_path,
+            entry.status,
+            entry.branch_id,
+            entry.session_id,
+            short_digest(&entry.content_hash),
+            opt_short_digest(entry.current_hash.as_ref()),
+            entry.first_seq,
+            entry.last_read_ns,
+        );
+    }
+}
+
+pub fn print_claim_record(rec: &ClaimRecord) {
+    let actor = rec.actor_id.as_ref().map_or("(none)", ActorId::as_str);
+    println!(
+        "claim_id: {}\nstatus: {:?}\nkind: {:?}\nbranch: {}\nsession: {}\nactor: {}\ncreated_seq: {}\ncreated_ns: {}\nsummary: {}\ndependencies: {}",
+        rec.display_id,
+        rec.status,
+        rec.kind,
+        rec.branch_id,
+        rec.session_id,
+        actor,
+        rec.created_seq,
+        rec.created_ns,
+        rec.summary,
+        rec.dependencies.len(),
+    );
+    for dep in &rec.dependencies {
+        println!(
+            "  - {} bound={} bound_seq={}",
+            dep.rel_path,
+            short_digest(&dep.bound_hash),
+            dep.bound_seq
+        );
+    }
+    if let Some(stale_seq) = rec.stale_seq {
+        println!("stale_seq: {stale_seq}");
+    }
+    for reason in &rec.stale_reasons {
+        println!("  stale: {}", format_stale_reason(reason));
+    }
+}
+
+pub fn print_claims_list(claims: &[ClaimRecord]) {
+    if claims.is_empty() {
+        println!("no claims found");
+        return;
+    }
+    for rec in claims {
+        let actor = rec.actor_id.as_ref().map_or("-", ActorId::as_str);
+        let stale_note = rec
+            .stale_seq
+            .map_or_else(String::new, |s| format!(" stale_seq={s}"));
+        println!(
+            "{} [{:?}] kind={:?} branch={} session={} actor={} deps={} seq={}{} summary={:?}",
+            rec.display_id,
+            rec.status,
+            rec.kind,
+            rec.branch_id,
+            rec.session_id,
+            actor,
+            rec.dependencies.len(),
+            rec.created_seq,
+            stale_note,
+            rec.summary,
+        );
+    }
+}
+
+pub fn print_claim_verify_reports(reports: &[ClaimVerifyReport], overall_status: ClaimStatus) {
+    let stale_count = reports
+        .iter()
+        .filter(|r| r.status == ClaimStatus::Stale)
+        .count();
+    println!(
+        "claims: {:?} (verified={}, stale={})",
+        overall_status,
+        reports.len(),
+        stale_count,
+    );
+    for rep in reports {
+        println!(
+            "  {} [{:?}] (stored={:?}) kind={:?} branch={} session={} deps={} summary={:?}",
+            rep.display_id,
+            rep.status,
+            rep.stored_status,
+            rep.kind,
+            rep.branch_id,
+            rep.session_id,
+            rep.covered_dependencies_count,
+            rep.summary,
+        );
+        for reason in &rep.stale_reasons {
+            println!("    stale: {}", format_stale_reason(reason));
+        }
+    }
+    if let Some(first) = reports.first() {
+        println!("coverage_note: {}", first.coverage_note);
+    }
+}
+
+pub fn print_handoff_export_summary(out_path: &Path, bundle: &HandoffBundle) {
+    let excluded: Vec<String> = bundle
+        .excluded_stale_claims
+        .iter()
+        .map(|id| format!("clm-{id}"))
+        .collect();
+    println!(
+        "out: {}\nformat: {}\nworkspace_id: {}\nbranch: {}\nsession: {}\nexported_seq: {}\ntree_root: {}\nbundle_digest: {}\nclaims: {}\nreadset: {}\nexcluded_stale_claims: {}",
+        out_path.display(),
+        bundle.format,
+        bundle.workspace_id,
+        bundle.branch_id,
+        bundle.session_id,
+        bundle.exported_seq,
+        short_digest(&bundle.tree_root),
+        bundle.bundle_digest,
+        bundle.claims.len(),
+        bundle.readset.len(),
+        if excluded.is_empty() {
+            "(none)".to_string()
+        } else {
+            excluded.join(", ")
+        },
+    );
+    if let Some(cp) = &bundle.checkpoint {
+        println!(
+            "checkpoint: {} (seq={}, root={})",
+            cp.name,
+            cp.seq,
+            short_digest(&cp.tree_root)
+        );
+    }
+    for warn in &bundle.export_warnings {
+        println!("warning: {warn}");
+    }
+}
+
+pub fn print_handoff_verify_report(report: &HandoffVerifyReport) {
+    println!(
+        "verdict: {:?}\nstatus: {:?}\nintegrity_ok: {}\nworkspace_match: {}\nbranch: {}\ntree_root_match: {} (bundle={}, current={})\ncheckpoint_present: {}\ncovered_dependencies_count: {}\nclaims: {}\nreadset_changes: {}",
+        report.verdict,
+        report.status,
+        report.integrity_ok,
+        report.workspace_match,
+        report.branch_id,
+        report.tree_root_match,
+        short_digest(&report.bundle_tree_root),
+        short_digest(&report.current_tree_root),
+        report
+            .checkpoint_present
+            .map_or_else(|| "(none)".to_string(), |b| b.to_string()),
+        report.covered_dependencies_count,
+        report.claims.len(),
+        report.readset_changes.len(),
+    );
+    for claim in &report.claims {
+        println!(
+            "  claim {} [{:?}] kind={:?} deps={} summary={:?}",
+            claim.display_id,
+            claim.status,
+            claim.kind,
+            claim.covered_dependencies_count,
+            claim.summary,
+        );
+        for reason in &claim.stale_reasons {
+            println!("    stale: {}", format_stale_reason(reason));
+        }
+    }
+    for change in &report.readset_changes {
+        println!("  readset_stale: {}", format_stale_reason(change));
+    }
+    for reason in &report.reject_reasons {
+        println!("reject_reason: {reason}");
+    }
+    println!("coverage_note: {}", report.coverage_note);
+}
+
 #[cfg(test)]
 mod tests {
     use epochfs_core::model::{
@@ -659,5 +872,130 @@ mod tests {
             duration_ms: 12,
         };
         print_fsck_report(&report);
+    }
+
+    #[test]
+    fn day8_printers_cover_readset_claims_and_handoff() {
+        use epochfs_core::readset::{
+            COVERAGE_NOTE, ClaimDependency, ClaimKind, HandoffCheckpoint, HandoffReadSetItem,
+            HandoffVerdict, StaleCause,
+        };
+
+        let h1 = ContentHash::of(b"v1");
+        let h2 = ContentHash::of(b"v2");
+        let reason = StaleReason {
+            path: RelPath::new("src/lib.rs").unwrap(),
+            bound_hash: h1,
+            current_hash: Some(h2),
+            reason: StaleCause::Modified,
+            changed_by: Some("agent:antigravity/agy-s2".to_string()),
+            changed_by_actor: Some(ActorId::new("agent:antigravity")),
+            changed_by_session: Some(SessionId::new("agy-s2")),
+            changed_by_tool: Some("write_file".to_string()),
+            changed_at_seq: Some(9),
+            op: Some(OpKind::Write),
+        };
+        let formatted = format_stale_reason(&reason);
+        assert!(formatted.contains("src/lib.rs"), "{formatted}");
+        assert!(
+            formatted.contains("agent:antigravity/agy-s2"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("@seq:9"), "{formatted}");
+
+        let rs_entries = vec![ReadSetStatusEntry {
+            session_id: SessionId::new("agy-s1"),
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("src/lib.rs").unwrap(),
+            content_hash: h1,
+            first_seq: 1,
+            last_read_ns: 100,
+            current_hash: Some(h2),
+            status: ClaimStatus::Stale,
+        }];
+        print_readset_status(&[]);
+        print_readset_status(&rs_entries);
+
+        let rec = ClaimRecord {
+            claim_id: 1,
+            display_id: "clm-1".to_string(),
+            branch_id: BranchId::new("main"),
+            session_id: SessionId::new("agy-s1"),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::TestResult,
+            summary: "unit tests pass".to_string(),
+            dependencies: vec![ClaimDependency {
+                rel_path: RelPath::new("src/lib.rs").unwrap(),
+                bound_hash: h1,
+                bound_seq: 1,
+            }],
+            status: ClaimStatus::Stale,
+            created_seq: 2,
+            created_ns: 200,
+            stale_seq: Some(9),
+            stale_reasons: vec![reason.clone()],
+        };
+        print_claim_record(&rec);
+        print_claims_list(&[]);
+        print_claims_list(std::slice::from_ref(&rec));
+
+        let verify_rep = ClaimVerifyReport {
+            claim_id: 1,
+            display_id: "clm-1".to_string(),
+            kind: ClaimKind::TestResult,
+            summary: "unit tests pass".to_string(),
+            session_id: SessionId::new("agy-s1"),
+            branch_id: BranchId::new("main"),
+            status: ClaimStatus::Stale,
+            stored_status: ClaimStatus::Fresh,
+            covered_dependencies_count: 1,
+            stale_reasons: vec![reason.clone()],
+            coverage_note: COVERAGE_NOTE.to_string(),
+        };
+        print_claim_verify_reports(std::slice::from_ref(&verify_rep), ClaimStatus::Stale);
+
+        let bundle = HandoffBundle {
+            format: "epochfs-handoff/v1".to_string(),
+            workspace_id: "demo".to_string(),
+            branch_id: BranchId::new("main"),
+            session_id: SessionId::new("agy-s1"),
+            exported_seq: 5,
+            exported_ns: 500,
+            tree_root: h1,
+            checkpoint: Some(HandoffCheckpoint {
+                name: "cp-1".to_string(),
+                seq: 5,
+                tree_root: h1,
+            }),
+            readset: vec![HandoffReadSetItem {
+                rel_path: RelPath::new("src/lib.rs").unwrap(),
+                content_hash: h1,
+                first_seq: 1,
+            }],
+            claims: vec![rec],
+            excluded_stale_claims: vec![2],
+            export_warnings: vec!["excluded stale entry".to_string()],
+            coverage_note: COVERAGE_NOTE.to_string(),
+            bundle_digest: "deadbeef".to_string(),
+        };
+        print_handoff_export_summary(Path::new("/tmp/handoff.json"), &bundle);
+
+        let hv_rep = HandoffVerifyReport {
+            verdict: HandoffVerdict::Reject,
+            status: ClaimStatus::Stale,
+            integrity_ok: true,
+            workspace_match: true,
+            branch_id: BranchId::new("main"),
+            tree_root_match: false,
+            bundle_tree_root: h1,
+            current_tree_root: h2,
+            checkpoint_present: Some(true),
+            claims: vec![verify_rep],
+            readset_changes: vec![reason],
+            covered_dependencies_count: 1,
+            reject_reasons: vec!["claim clm-1 has 1 stale dependency(s)".to_string()],
+            coverage_note: COVERAGE_NOTE.to_string(),
+        };
+        print_handoff_verify_report(&hv_rep);
     }
 }
