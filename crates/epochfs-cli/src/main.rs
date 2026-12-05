@@ -6,9 +6,11 @@ mod cmd_conflicts;
 mod cmd_diff;
 mod cmd_fork;
 mod cmd_fsck;
+mod cmd_gc;
 mod cmd_handoff;
 mod cmd_history;
 mod cmd_mount;
+mod cmd_purge;
 mod cmd_readset;
 mod cmd_restore;
 mod cmd_stats;
@@ -256,12 +258,35 @@ enum Command {
         verify_content: bool,
     },
     /// Garbage-collect unreferenced CAS objects (Day 9)
-    Gc,
+    Gc {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value_t = 300)]
+        grace_secs: u64,
+        #[arg(long)]
+        keep_events: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Physically purge a sensitive path from all history (Day 9)
-    Purge,
+    Purge {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Command {
+    #[cfg(test)]
     const fn planned_day(&self) -> u8 {
         match self {
             Self::Init { .. } | Self::Mount { .. } | Self::Unmount { .. } | Self::Status { .. } => {
@@ -278,7 +303,7 @@ impl Command {
             Self::Conflicts { .. } => 6,
             Self::Fsck { .. } => 7,
             Self::Claim { .. } | Self::Readset { .. } | Self::Handoff { .. } => 8,
-            Self::Gc | Self::Purge => 9,
+            Self::Gc { .. } | Self::Purge { .. } => 9,
         }
     }
 }
@@ -418,10 +443,20 @@ fn main() -> ExitCode {
             Ok(false) => return ExitCode::from(1),
             Err(err) => Err(err),
         },
-        other => {
-            eprintln!("not implemented yet (Day {})", other.planned_day());
-            return ExitCode::from(2);
-        }
+        Command::Gc {
+            locator,
+            branch,
+            dry_run,
+            grace_secs,
+            keep_events,
+            json,
+        } => cmd_gc::run_gc(locator, branch, dry_run, grace_secs, keep_events, json),
+        Command::Purge {
+            locator,
+            path,
+            dry_run,
+            json,
+        } => cmd_purge::run_purge(locator, path, dry_run, json),
     };
     if let Err(err) = res {
         eprintln!("error: {err:#}");
@@ -1344,7 +1379,64 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        assert_eq!(Command::Gc.planned_day(), 9);
-        assert_eq!(Command::Purge.planned_day(), 9);
+        let gc_cmd = Cli::try_parse_from([
+            "epochfs",
+            "gc",
+            "--workspace",
+            "demo",
+            "--branch",
+            "main",
+            "--dry-run",
+            "--grace-secs",
+            "60",
+            "--keep-events",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(gc_cmd.command.planned_day(), 9);
+        match gc_cmd.command {
+            Command::Gc {
+                branch,
+                dry_run,
+                grace_secs,
+                keep_events,
+                json,
+                ..
+            } => {
+                assert_eq!(branch.as_deref(), Some("main"));
+                assert!(dry_run);
+                assert_eq!(grace_secs, 60);
+                assert_eq!(keep_events, Some(10));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let purge_cmd = Cli::try_parse_from([
+            "epochfs",
+            "purge",
+            "--workspace",
+            "demo",
+            "--path",
+            "secrets/token.txt",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(purge_cmd.command.planned_day(), 9);
+        match purge_cmd.command {
+            Command::Purge {
+                path,
+                dry_run,
+                json,
+                ..
+            } => {
+                assert_eq!(path, "secrets/token.txt");
+                assert!(dry_run);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

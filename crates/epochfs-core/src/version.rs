@@ -561,30 +561,48 @@ pub struct DiffResult {
     pub unified_text: String,
 }
 
-enum ByteSource {
-    Cas(PathBuf),
+enum ByteSource<'a> {
+    Cas {
+        cas_dir: PathBuf,
+        tombstones: &'a HashSet<ContentHash>,
+    },
     WorkDir(PathBuf),
 }
 
-impl ByteSource {
-    fn read_entry_bytes(&self, entry: &TreeEntry) -> Result<Vec<u8>> {
+enum EntryPayload {
+    Bytes(Vec<u8>),
+    Purged,
+}
+
+impl<'a> ByteSource<'a> {
+    fn read_entry_payload(&self, entry: &TreeEntry) -> Result<EntryPayload> {
         match self {
-            Self::Cas(cas_dir) => {
+            Self::Cas {
+                cas_dir,
+                tombstones,
+            } => {
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
-                read_cas_object_ro(cas_dir, &hash)
+                match read_cas_object_ro(cas_dir, &hash) {
+                    Ok(bytes) => Ok(EntryPayload::Bytes(bytes)),
+                    Err(EpochError::NotFound(_)) if tombstones.contains(&hash) => {
+                        Ok(EntryPayload::Purged)
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Self::WorkDir(work_dir) => {
                 let abs = work_dir.join(entry.rel_path.as_str());
-                match entry.kind {
-                    FileKind::File => read_regular_file_ro(&abs),
+                let bytes = match entry.kind {
+                    FileKind::File => read_regular_file_ro(&abs)?,
                     FileKind::Symlink => {
                         let target = fs::read_link(&abs)?;
-                        Ok(target.as_os_str().as_encoded_bytes().to_vec())
+                        target.as_os_str().as_encoded_bytes().to_vec()
                     }
-                    FileKind::Dir => Ok(Vec::new()),
-                }
+                    FileKind::Dir => Vec::new(),
+                };
+                Ok(EntryPayload::Bytes(bytes))
             }
         }
     }
@@ -627,6 +645,7 @@ pub fn diff_revisions_with_context(
     let from_spec = RevisionSpec::parse(from_rev)?;
     let to_spec = RevisionSpec::parse(to_rev)?;
     let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let tombstones = db.tombstoned_hash_set()?;
     let cas_dir = state_dir.join("cas");
 
     let (left_entries, left_src) = resolve_diff_side(
@@ -634,6 +653,7 @@ pub fn diff_revisions_with_context(
         state_dir,
         lower_dir,
         &cas_dir,
+        &tombstones,
         current_branch,
         &from_spec,
     )?;
@@ -642,6 +662,7 @@ pub fn diff_revisions_with_context(
         state_dir,
         lower_dir,
         &cas_dir,
+        &tombstones,
         current_branch,
         &to_spec,
     )?;
@@ -724,14 +745,15 @@ pub fn diff_revisions_with_context(
     })
 }
 
-fn resolve_diff_side(
+fn resolve_diff_side<'a>(
     db: &MetaDb,
     state_dir: &Path,
     lower_dir: &Path,
     cas_dir: &Path,
+    tombstones: &'a HashSet<ContentHash>,
     current_branch: &BranchId,
     spec: &RevisionSpec,
-) -> Result<(Vec<TreeEntry>, ByteSource)> {
+) -> Result<(Vec<TreeEntry>, ByteSource<'a>)> {
     let target_branch = spec.branch.as_ref().unwrap_or(current_branch);
     match &spec.target {
         RevisionTarget::Work => {
@@ -762,7 +784,13 @@ fn resolve_diff_side(
         _ => {
             let (_, _, mut entries) = resolve_db_revision(db, current_branch, spec)?;
             entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-            Ok((entries, ByteSource::Cas(cas_dir.to_path_buf())))
+            Ok((
+                entries,
+                ByteSource::Cas {
+                    cas_dir: cas_dir.to_path_buf(),
+                    tombstones,
+                },
+            ))
         }
     }
 }
@@ -974,41 +1002,48 @@ fn is_binary_payload(bytes: &[u8]) -> bool {
     prefix.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
-fn build_added_diff(r: &TreeEntry, right_src: &ByteSource) -> Result<FileDiff> {
+fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Result<FileDiff> {
     let p = r.rel_path.as_str();
-    let new_bytes = right_src.read_entry_bytes(r)?;
     let mut patch = String::new();
     let _ = writeln!(patch, "diff --git a/{p} b/{p}");
     let _ = writeln!(patch, "new file mode {:06o}", r.mode);
 
-    let is_binary = match r.kind {
-        FileKind::Symlink => {
-            let target = String::from_utf8_lossy(&new_bytes);
+    let is_binary = match right_src.read_entry_payload(r)? {
+        EntryPayload::Purged => {
             let _ = writeln!(patch, "--- /dev/null");
             let _ = writeln!(patch, "+++ b/{p}");
-            let _ = writeln!(patch, "@@ -0,0 +1 @@");
-            let _ = writeln!(patch, "+symlink -> {target}");
+            let _ = writeln!(patch, "[purged]");
             false
         }
-        FileKind::File => {
-            if is_binary_payload(&new_bytes) {
-                let _ = writeln!(patch, "Binary files /dev/null and b/{p} differ");
-                true
-            } else {
-                let text = std::str::from_utf8(&new_bytes).unwrap_or("");
-                let new_lines: Vec<&str> = text.lines().collect();
+        EntryPayload::Bytes(new_bytes) => match r.kind {
+            FileKind::Symlink => {
+                let target = String::from_utf8_lossy(&new_bytes);
                 let _ = writeln!(patch, "--- /dev/null");
                 let _ = writeln!(patch, "+++ b/{p}");
-                if !new_lines.is_empty() {
-                    let _ = writeln!(patch, "@@ -0,0 +1,{} @@", new_lines.len());
-                    for line in new_lines {
-                        let _ = writeln!(patch, "+{line}");
-                    }
-                }
+                let _ = writeln!(patch, "@@ -0,0 +1 @@");
+                let _ = writeln!(patch, "+symlink -> {target}");
                 false
             }
-        }
-        FileKind::Dir => false,
+            FileKind::File => {
+                if is_binary_payload(&new_bytes) {
+                    let _ = writeln!(patch, "Binary files /dev/null and b/{p} differ");
+                    true
+                } else {
+                    let text = std::str::from_utf8(&new_bytes).unwrap_or("");
+                    let new_lines: Vec<&str> = text.lines().collect();
+                    let _ = writeln!(patch, "--- /dev/null");
+                    let _ = writeln!(patch, "+++ b/{p}");
+                    if !new_lines.is_empty() {
+                        let _ = writeln!(patch, "@@ -0,0 +1,{} @@", new_lines.len());
+                        for line in new_lines {
+                            let _ = writeln!(patch, "+{line}");
+                        }
+                    }
+                    false
+                }
+            }
+            FileKind::Dir => false,
+        },
     };
 
     Ok(FileDiff {
@@ -1027,41 +1062,48 @@ fn build_added_diff(r: &TreeEntry, right_src: &ByteSource) -> Result<FileDiff> {
     })
 }
 
-fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource) -> Result<FileDiff> {
+fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Result<FileDiff> {
     let p = l.rel_path.as_str();
-    let old_bytes = left_src.read_entry_bytes(l)?;
     let mut patch = String::new();
     let _ = writeln!(patch, "diff --git a/{p} b/{p}");
     let _ = writeln!(patch, "deleted file mode {:06o}", l.mode);
 
-    let is_binary = match l.kind {
-        FileKind::Symlink => {
-            let target = String::from_utf8_lossy(&old_bytes);
+    let is_binary = match left_src.read_entry_payload(l)? {
+        EntryPayload::Purged => {
             let _ = writeln!(patch, "--- a/{p}");
             let _ = writeln!(patch, "+++ /dev/null");
-            let _ = writeln!(patch, "@@ -1 +0,0 @@");
-            let _ = writeln!(patch, "-symlink -> {target}");
+            let _ = writeln!(patch, "[purged]");
             false
         }
-        FileKind::File => {
-            if is_binary_payload(&old_bytes) {
-                let _ = writeln!(patch, "Binary files a/{p} and /dev/null differ");
-                true
-            } else {
-                let text = std::str::from_utf8(&old_bytes).unwrap_or("");
-                let old_lines: Vec<&str> = text.lines().collect();
+        EntryPayload::Bytes(old_bytes) => match l.kind {
+            FileKind::Symlink => {
+                let target = String::from_utf8_lossy(&old_bytes);
                 let _ = writeln!(patch, "--- a/{p}");
                 let _ = writeln!(patch, "+++ /dev/null");
-                if !old_lines.is_empty() {
-                    let _ = writeln!(patch, "@@ -1,{} +0,0 @@", old_lines.len());
-                    for line in old_lines {
-                        let _ = writeln!(patch, "-{line}");
-                    }
-                }
+                let _ = writeln!(patch, "@@ -1 +0,0 @@");
+                let _ = writeln!(patch, "-symlink -> {target}");
                 false
             }
-        }
-        FileKind::Dir => false,
+            FileKind::File => {
+                if is_binary_payload(&old_bytes) {
+                    let _ = writeln!(patch, "Binary files a/{p} and /dev/null differ");
+                    true
+                } else {
+                    let text = std::str::from_utf8(&old_bytes).unwrap_or("");
+                    let old_lines: Vec<&str> = text.lines().collect();
+                    let _ = writeln!(patch, "--- a/{p}");
+                    let _ = writeln!(patch, "+++ /dev/null");
+                    if !old_lines.is_empty() {
+                        let _ = writeln!(patch, "@@ -1,{} +0,0 @@", old_lines.len());
+                        for line in old_lines {
+                            let _ = writeln!(patch, "-{line}");
+                        }
+                    }
+                    false
+                }
+            }
+            FileKind::Dir => false,
+        },
     };
 
     Ok(FileDiff {
@@ -1083,8 +1125,8 @@ fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource) -> Result<FileDiff> 
 fn build_both_diff(
     l: &TreeEntry,
     r: &TreeEntry,
-    left_src: &ByteSource,
-    right_src: &ByteSource,
+    left_src: &ByteSource<'_>,
+    right_src: &ByteSource<'_>,
     context_lines: usize,
     summary: &mut DiffSummary,
 ) -> Result<Option<FileDiff>> {
@@ -1172,8 +1214,8 @@ fn build_both_diff(
         summary.mode_changes += 1;
     }
 
-    let old_bytes = left_src.read_entry_bytes(l)?;
-    let new_bytes = right_src.read_entry_bytes(r)?;
+    let old_payload = left_src.read_entry_payload(l)?;
+    let new_payload = right_src.read_entry_payload(r)?;
     let mut patch = String::new();
     let _ = writeln!(patch, "diff --git a/{p} b/{p}");
     if mode_changed {
@@ -1181,34 +1223,42 @@ fn build_both_diff(
         let _ = writeln!(patch, "new mode {:06o}", r.mode);
     }
 
-    let is_binary = match l.kind {
-        FileKind::Symlink => {
-            let old_target = String::from_utf8_lossy(&old_bytes);
-            let new_target = String::from_utf8_lossy(&new_bytes);
+    let is_binary = match (old_payload, new_payload) {
+        (EntryPayload::Purged, _) | (_, EntryPayload::Purged) => {
             let _ = writeln!(patch, "--- a/{p}");
             let _ = writeln!(patch, "+++ b/{p}");
-            let _ = writeln!(patch, "@@ -1 +1 @@");
-            let _ = writeln!(patch, "-symlink -> {old_target}");
-            let _ = writeln!(patch, "+symlink -> {new_target}");
+            let _ = writeln!(patch, "[purged]");
             false
         }
-        FileKind::File => {
-            if is_binary_payload(&old_bytes) || is_binary_payload(&new_bytes) {
-                let _ = writeln!(patch, "Binary files a/{p} and b/{p} differ");
-                true
-            } else {
-                let old_text = std::str::from_utf8(&old_bytes).unwrap_or("");
-                let new_text = std::str::from_utf8(&new_bytes).unwrap_or("");
-                let old_lines: Vec<&str> = old_text.lines().collect();
-                let new_lines: Vec<&str> = new_text.lines().collect();
+        (EntryPayload::Bytes(old_bytes), EntryPayload::Bytes(new_bytes)) => match l.kind {
+            FileKind::Symlink => {
+                let old_target = String::from_utf8_lossy(&old_bytes);
+                let new_target = String::from_utf8_lossy(&new_bytes);
                 let _ = writeln!(patch, "--- a/{p}");
                 let _ = writeln!(patch, "+++ b/{p}");
-                let ops = myers_diff_lines(&old_lines, &new_lines);
-                format_unified_hunks(&ops, context_lines, &mut patch);
+                let _ = writeln!(patch, "@@ -1 +1 @@");
+                let _ = writeln!(patch, "-symlink -> {old_target}");
+                let _ = writeln!(patch, "+symlink -> {new_target}");
                 false
             }
-        }
-        FileKind::Dir => false,
+            FileKind::File => {
+                if is_binary_payload(&old_bytes) || is_binary_payload(&new_bytes) {
+                    let _ = writeln!(patch, "Binary files a/{p} and b/{p} differ");
+                    true
+                } else {
+                    let old_text = std::str::from_utf8(&old_bytes).unwrap_or("");
+                    let new_text = std::str::from_utf8(&new_bytes).unwrap_or("");
+                    let old_lines: Vec<&str> = old_text.lines().collect();
+                    let new_lines: Vec<&str> = new_text.lines().collect();
+                    let _ = writeln!(patch, "--- a/{p}");
+                    let _ = writeln!(patch, "+++ b/{p}");
+                    let ops = myers_diff_lines(&old_lines, &new_lines);
+                    format_unified_hunks(&ops, context_lines, &mut patch);
+                    false
+                }
+            }
+            FileKind::Dir => false,
+        },
     };
 
     Ok(Some(FileDiff {
@@ -1586,6 +1636,32 @@ pub fn restore_with_journal(
         }
     }
 
+    let tombstones = journal.db().tombstoned_hash_set()?;
+    let tombstoned_paths: HashSet<RelPath> = target_map
+        .iter()
+        .filter_map(|(path, entry)| {
+            if matches!(entry.kind, FileKind::File | FileKind::Symlink)
+                && entry
+                    .content_hash
+                    .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h))
+            {
+                Some(path.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for path in &tombstoned_paths {
+        target_map.remove(path);
+    }
+    if !tombstoned_paths.is_empty() {
+        eprintln!(
+            "warning: skipping {} purged/tombstoned path(s) while restoring '{}'",
+            tombstoned_paths.len(),
+            opts.rev
+        );
+    }
+
     let target_list: Vec<TreeEntry> = target_map.values().cloned().collect();
     verify_cas_for_entries(cas, &target_list)?;
 
@@ -1601,6 +1677,9 @@ pub fn restore_with_journal(
     all_paths.dedup();
 
     for rel_path in all_paths {
+        if tombstoned_paths.contains(&rel_path) {
+            continue;
+        }
         match router.route(&rel_path) {
             PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
             PathRoute::Tracked => {}
@@ -1631,7 +1710,14 @@ pub fn restore_with_journal(
     let mut skipped_git = false;
     let mut skipped_bypass = false;
     let receipt = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
-        let mat = materialize_tree(work_dir, cas, router, &target_list, &opts.paths)?;
+        let mat = materialize_tree(
+            work_dir,
+            cas,
+            router,
+            &target_list,
+            &opts.paths,
+            &tombstoned_paths,
+        )?;
         skipped_git = mat.skipped_git;
         skipped_bypass = mat.skipped_bypass;
 
@@ -1639,6 +1725,15 @@ pub fn restore_with_journal(
             "rollback"
         } else {
             "restore"
+        };
+        let audit_reason = if tombstoned_paths.is_empty() {
+            format!("{verb} {}", opts.rev)
+        } else {
+            format!(
+                "{verb} {} (skipped_tombstoned={})",
+                opts.rev,
+                tombstoned_paths.len()
+            )
         };
         Ok(WorkspaceEvent {
             seq: audit_seq,
@@ -1664,7 +1759,7 @@ pub fn restore_with_journal(
             after_state: FileState::default(),
             meta: EventMeta {
                 coalesced_count: 1,
-                audit_reason: Some(format!("{verb} {}", opts.rev)),
+                audit_reason: Some(audit_reason),
                 restore: Some(RestoreEventMeta {
                     target_rev: opts.rev.clone(),
                     target_seq,
@@ -1778,9 +1873,16 @@ pub fn fork_branch(
         )));
     }
 
-    let (parent_branch, parent_seq, entries) =
+    let (parent_branch, parent_seq, mut entries) =
         resolve_db_revision(journal.db(), current_branch, &spec)?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
+    let tombstones = journal.db().tombstoned_hash_set()?;
+    entries.retain(|entry| {
+        !(matches!(entry.kind, FileKind::File | FileKind::Symlink)
+            && entry
+                .content_hash
+                .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h)))
+    });
     verify_cas_for_entries(&cas, &entries)?;
 
     let router = PathRouter::load(lower_dir)?;
@@ -1889,15 +1991,15 @@ fn materialize_tree(
     router: &PathRouter,
     target_entries: &[TreeEntry],
     paths_filter: &[RelPath],
+    skip_paths: &HashSet<RelPath>,
 ) -> Result<MaterializeOutcome> {
-    let empty_skip = HashSet::new();
     materialize_tree_inner(
         work_dir,
         cas,
         router,
         target_entries,
         paths_filter,
-        &empty_skip,
+        skip_paths,
         true,
     )
 }

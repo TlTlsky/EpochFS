@@ -33,8 +33,9 @@ pub fn parse_op_kind(raw: &str) -> std::result::Result<OpKind, String> {
         "gittransition" => Ok(OpKind::GitTransition),
         "bypasswrite" => Ok(OpKind::BypassWrite),
         "recoverysync" => Ok(OpKind::RecoverySync),
+        "purge" => Ok(OpKind::Purge),
         _ => Err(format!(
-            "unknown operation kind '{raw}'; expected one of: Create, Write, Truncate, Unlink, Rename, Mkdir, Rmdir, Symlink, Chmod, Read, Checkpoint, Restore, Fork, GitTransition, BypassWrite, RecoverySync"
+            "unknown operation kind '{raw}'; expected one of: Create, Write, Truncate, Unlink, Rename, Mkdir, Rmdir, Symlink, Chmod, Read, Checkpoint, Restore, Fork, GitTransition, BypassWrite, RecoverySync, Purge"
         )),
     }
 }
@@ -117,6 +118,8 @@ mod tests {
             parse_op_kind("recovery_sync").unwrap(),
             OpKind::RecoverySync
         );
+        assert_eq!(parse_op_kind("Purge").unwrap(), OpKind::Purge);
+        assert_eq!(parse_op_kind("purge").unwrap(), OpKind::Purge);
         assert!(parse_op_kind("unknown-op").is_err());
     }
 }
