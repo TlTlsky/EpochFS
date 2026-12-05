@@ -642,6 +642,8 @@ patterns = [
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "[REDACTED:github]"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "[REDACTED:openai]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED:aws]"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}"), "[REDACTED:google_api]"),
+    (re.compile(r"\bya29\.[0-9A-Za-z\-_]+"), "[REDACTED:google_oauth]"),
 ]
 for rx, repl in patterns:
     text = rx.sub(repl, text)

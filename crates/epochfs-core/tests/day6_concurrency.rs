@@ -3729,3 +3729,224 @@ fn conc6_bypassed_and_git_lookup_unlink_rename_no_zombie_inodes() {
         );
     }
 }
+
+#[test]
+fn conc7_bypassed_and_git_create_mkdir_symlink_vs_rename_unlink_no_zombie_inodes() {
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    fs::create_dir_all(lower_dir.join("target")).unwrap();
+    fs::create_dir_all(lower_dir.join(".git/refs/heads")).unwrap();
+
+    let mut v_create = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v_mut = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    let target_ino = v_create
+        .lookup_op(ROOT_INODE_ID, OsStr::new("target"))
+        .unwrap()
+        .ino;
+    let git_ino = v_create
+        .lookup_op(ROOT_INODE_ID, OsStr::new(".git"))
+        .unwrap()
+        .ino;
+    let refs_ino = v_create.lookup_op(git_ino, OsStr::new("refs")).unwrap().ino;
+    let heads_ino = v_create
+        .lookup_op(refs_ino, OsStr::new("heads"))
+        .unwrap()
+        .ino;
+
+    for r in 0..60usize {
+        let f_src = format!("c_file_{r}.o");
+        let f_dst = format!("c_file_{r}_mv.o");
+        let d_src = format!("c_dir_{r}");
+        let d_dst = format!("c_dir_{r}_mv");
+        let l_src = format!("c_link_{r}.o");
+        let l_dst = format!("c_link_{r}_mv.o");
+        let g_src = format!("c_ref_{r}");
+        let g_dst = format!("c_ref_{r}_mv");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let f_src_c = f_src.clone();
+        let d_src_c = d_src.clone();
+        let l_src_c = l_src.clone();
+        let g_src_c = g_src.clone();
+
+        let t_create = thread::spawn(move || {
+            b1.wait();
+            for _ in 0..4 {
+                if let Ok((_attr, fh, _)) = v_create.create_file(
+                    101,
+                    1000,
+                    target_ino,
+                    OsStr::new(&f_src_c),
+                    0o644,
+                    0,
+                    open_flags::O_WRONLY | open_flags::O_CREAT,
+                ) {
+                    let _ = v_create.release_handle(101, 1000, fh);
+                }
+                let _ = v_create.mkdir_op(101, 1000, target_ino, OsStr::new(&d_src_c), 0o755, 0);
+                let _ = v_create.symlink_op(
+                    101,
+                    1000,
+                    target_ino,
+                    OsStr::new(&l_src_c),
+                    std::path::Path::new("target_sym"),
+                );
+                if let Ok((_attr, fh, _)) = v_create.create_file(
+                    101,
+                    1000,
+                    heads_ino,
+                    OsStr::new(&g_src_c),
+                    0o644,
+                    0,
+                    open_flags::O_WRONLY | open_flags::O_CREAT,
+                ) {
+                    let _ = v_create.release_handle(101, 1000, fh);
+                }
+            }
+            v_create
+        });
+
+        let f_src_m = f_src.clone();
+        let f_dst_m = f_dst.clone();
+        let d_src_m = d_src.clone();
+        let d_dst_m = d_dst.clone();
+        let l_src_m = l_src.clone();
+        let l_dst_m = l_dst.clone();
+        let g_src_m = g_src.clone();
+        let g_dst_m = g_dst.clone();
+
+        let t_mut = thread::spawn(move || {
+            b2.wait();
+            for _ in 0..4 {
+                if v_mut
+                    .rename_op(
+                        201,
+                        1000,
+                        target_ino,
+                        OsStr::new(&f_src_m),
+                        target_ino,
+                        OsStr::new(&f_dst_m),
+                        0,
+                    )
+                    .is_ok()
+                {
+                    let _ =
+                        v_mut.remove_entry_op(201, 1000, target_ino, OsStr::new(&f_dst_m), false);
+                }
+                let _ = v_mut.remove_entry_op(201, 1000, target_ino, OsStr::new(&f_src_m), false);
+
+                if v_mut
+                    .rename_op(
+                        201,
+                        1000,
+                        target_ino,
+                        OsStr::new(&d_src_m),
+                        target_ino,
+                        OsStr::new(&d_dst_m),
+                        0,
+                    )
+                    .is_ok()
+                {
+                    let _ =
+                        v_mut.remove_entry_op(201, 1000, target_ino, OsStr::new(&d_dst_m), true);
+                }
+                let _ = v_mut.remove_entry_op(201, 1000, target_ino, OsStr::new(&d_src_m), true);
+
+                if v_mut
+                    .rename_op(
+                        201,
+                        1000,
+                        target_ino,
+                        OsStr::new(&l_src_m),
+                        target_ino,
+                        OsStr::new(&l_dst_m),
+                        0,
+                    )
+                    .is_ok()
+                {
+                    let _ =
+                        v_mut.remove_entry_op(201, 1000, target_ino, OsStr::new(&l_dst_m), false);
+                }
+                let _ = v_mut.remove_entry_op(201, 1000, target_ino, OsStr::new(&l_src_m), false);
+
+                if v_mut
+                    .rename_op(
+                        201,
+                        1000,
+                        heads_ino,
+                        OsStr::new(&g_src_m),
+                        heads_ino,
+                        OsStr::new(&g_dst_m),
+                        0,
+                    )
+                    .is_ok()
+                {
+                    let _ =
+                        v_mut.remove_entry_op(201, 1000, heads_ino, OsStr::new(&g_dst_m), false);
+                }
+                let _ = v_mut.remove_entry_op(201, 1000, heads_ino, OsStr::new(&g_src_m), false);
+            }
+            v_mut
+        });
+
+        v_create = t_create.join().unwrap();
+        v_mut = t_mut.join().unwrap();
+
+        // Clean up any entry that won the final race so we can assert both disk & inode table agree.
+        for (parent_ino, name, is_dir) in [
+            (target_ino, f_src.as_str(), false),
+            (target_ino, f_dst.as_str(), false),
+            (target_ino, d_src.as_str(), true),
+            (target_ino, d_dst.as_str(), true),
+            (target_ino, l_src.as_str(), false),
+            (target_ino, l_dst.as_str(), false),
+            (heads_ino, g_src.as_str(), false),
+            (heads_ino, g_dst.as_str(), false),
+        ] {
+            let _ = v_mut.remove_entry_op(201, 1000, parent_ino, OsStr::new(name), is_dir);
+        }
+
+        for rel in [
+            PathBuf::from("target").join(&f_src),
+            PathBuf::from("target").join(&f_dst),
+            PathBuf::from("target").join(&d_src),
+            PathBuf::from("target").join(&d_dst),
+            PathBuf::from("target").join(&l_src),
+            PathBuf::from("target").join(&l_dst),
+            PathBuf::from(".git/refs/heads").join(&g_src),
+            PathBuf::from(".git/refs/heads").join(&g_dst),
+        ] {
+            assert!(
+                fs::symlink_metadata(lower_dir.join(&rel)).is_err(),
+                "round {r}: backing entry unexpectedly remains: {}",
+                rel.display()
+            );
+            assert_eq!(
+                v_create.inodes.get_ino(&rel),
+                None,
+                "round {r}: zombie inode left for {}",
+                rel.display()
+            );
+        }
+    }
+
+    for (ino, rel) in v_create
+        .inodes
+        .collect_prefix_entries(std::path::Path::new("target"))
+        .into_iter()
+        .chain(
+            v_create
+                .inodes
+                .collect_prefix_entries(std::path::Path::new(".git")),
+        )
+    {
+        assert!(
+            fs::symlink_metadata(lower_dir.join(&rel)).is_ok(),
+            "zombie inode {ino} -> {} missing on disk",
+            rel.display()
+        );
+    }
+}

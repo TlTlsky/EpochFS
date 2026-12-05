@@ -125,7 +125,7 @@ enum OpenTrackedOutcome {
     RelChanged,
 }
 
-enum TrackedCreateLock<'a> {
+enum CreateLock<'a> {
     Acquired(MultiLockGuard<'a>),
     Retry,
 }
@@ -205,14 +205,15 @@ fn promote_non_tracked_staged(
 }
 
 impl ViewSessionCore {
-    fn acquire_tracked_create_lock<'a>(
+    fn acquire_create_lock<'a>(
         &self,
         shared: &'a SharedInterceptRuntime,
         parent: u64,
         name: &OsStr,
         rel: &Path,
         rel_path: &RelPath,
-    ) -> std::result::Result<TrackedCreateLock<'a>, VfsErrno> {
+        expected_route: &PathRoute,
+    ) -> std::result::Result<CreateLock<'a>, VfsErrno> {
         let lock = shared
             .concurrency
             .acquire(collect_create_lock_keys(parent, rel_path));
@@ -221,14 +222,18 @@ impl ViewSessionCore {
         };
         let current_rel = live_parent_rel.join(name);
         if current_rel != rel {
-            return Ok(TrackedCreateLock::Retry);
+            return Ok(CreateLock::Retry);
         }
         let (current_rel_path, current_route) = self.route_for(&current_rel)?;
-        if !matches!(current_route, PathRoute::Tracked) || current_rel_path != *rel_path {
-            return Ok(TrackedCreateLock::Retry);
+        let same_route =
+            std::mem::discriminant(&current_route) == std::mem::discriminant(expected_route);
+        if !same_route || current_rel_path != *rel_path {
+            return Ok(CreateLock::Retry);
         }
-        shared.flush_path_or_prefix_errno(rel_path)?;
-        Ok(TrackedCreateLock::Acquired(lock))
+        if matches!(expected_route, PathRoute::Tracked) {
+            shared.flush_path_or_prefix_errno(rel_path)?;
+        }
+        Ok(CreateLock::Acquired(lock))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1399,17 +1404,14 @@ impl ViewSessionCore {
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (rel, abs) = self.resolve_child(parent, name)?;
             let (rel_path, route) = self.route_for(&rel)?;
-            let _conc_lock = if matches!(route, PathRoute::Tracked) {
-                match self.acquire_tracked_create_lock(&shared, parent, name, &rel, &rel_path)? {
-                    TrackedCreateLock::Acquired(lock) => Some(lock),
-                    TrackedCreateLock::Retry => {
+            let _conc_lock =
+                match self.acquire_create_lock(&shared, parent, name, &rel, &rel_path, &route)? {
+                    CreateLock::Acquired(lock) => lock,
+                    CreateLock::Retry => {
                         std::thread::yield_now();
                         continue;
                     }
-                }
-            } else {
-                None
-            };
+                };
             let meta = create_lower_dir_with_mode(&abs, eff_mode).map_err(|e| io_errno(&e))?;
             return self.finish_created_node(
                 caller_pid,
@@ -1463,18 +1465,14 @@ impl ViewSessionCore {
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (rel, abs) = self.resolve_child(parent, link_name)?;
             let (rel_path, route) = self.route_for(&rel)?;
-            let _conc_lock = if matches!(route, PathRoute::Tracked) {
-                match self
-                    .acquire_tracked_create_lock(&shared, parent, link_name, &rel, &rel_path)?
-                {
-                    TrackedCreateLock::Acquired(lock) => Some(lock),
-                    TrackedCreateLock::Retry => {
-                        std::thread::yield_now();
-                        continue;
-                    }
+            let _conc_lock = match self
+                .acquire_create_lock(&shared, parent, link_name, &rel, &rel_path, &route)?
+            {
+                CreateLock::Acquired(lock) => lock,
+                CreateLock::Retry => {
+                    std::thread::yield_now();
+                    continue;
                 }
-            } else {
-                None
             };
             shared
                 .backing
@@ -2124,6 +2122,14 @@ impl ViewSessionCore {
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (rel, abs) = self.resolve_child(parent, name)?;
             let (rel_path, route) = self.route_for(&rel)?;
+            let conc_lock =
+                match self.acquire_create_lock(&shared, parent, name, &rel, &rel_path, &route)? {
+                    CreateLock::Acquired(lock) => lock,
+                    CreateLock::Retry => {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                };
             match route {
                 PathRoute::GitProtected => {
                     let (attr, fh, did_create) =
@@ -2141,6 +2147,7 @@ impl ViewSessionCore {
                             open_identity,
                         );
                     }
+                    drop(conc_lock);
                     return Ok((attr, fh, 0));
                 }
                 PathRoute::Bypassed {
@@ -2179,19 +2186,11 @@ impl ViewSessionCore {
                             },
                         },
                     );
+                    drop(conc_lock);
                     return Ok((metadata_to_vfs_attr(ino, &meta), fh, 0));
                 }
                 PathRoute::Tracked => {
                     let create_flags = flags & !open_flags::O_TRUNC;
-                    let conc_lock = match self
-                        .acquire_tracked_create_lock(&shared, parent, name, &rel, &rel_path)?
-                    {
-                        TrackedCreateLock::Acquired(lock) => lock,
-                        TrackedCreateLock::Retry => {
-                            std::thread::yield_now();
-                            continue;
-                        }
-                    };
 
                     match create_exclusive_with_mode(
                         &abs,
