@@ -491,6 +491,18 @@ impl EngineState {
         Ok(())
     }
 
+    /// Flushes any buffered coalescer drafts and commits an immediate [`OpKind::GitTransition`]
+    /// milestone event.
+    pub fn record_git_transition_event(&self, event: WorkspaceEvent) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let mut events = guard.coalescer.drain_all();
+        events.push(event);
+        guard.commit_checked(events)?;
+        self.cv.notify_one();
+        Ok(())
+    }
+
     /// Returns `true` if the write coalescer currently buffers a tracked write for `(branch_id, rel_path)`.
     #[must_use]
     pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {

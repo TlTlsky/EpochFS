@@ -5,6 +5,7 @@ pub mod backing;
 pub mod handles;
 pub mod ops;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -17,6 +18,7 @@ use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
 use crate::concurrency::{
     ConcurrencyManager, commit_prepared_conflict_resolve, prepare_conflict_resolve,
 };
+use crate::git_bridge::{GitHeadTracker, build_git_transition_event};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
     EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport, Result as CoreResult,
@@ -63,6 +65,12 @@ pub struct InterceptConfig {
     pub coalesce_window: Duration,
 }
 
+#[derive(Debug, Clone)]
+struct GitPassthroughHandle {
+    dirty: bool,
+    open_identity: AttributedIdentity,
+}
+
 /// Shared multi-view interception runtime hosting shared logical inodes, CAS, staging, router,
 /// WAL/SQLite engine, [`BackingIo`], and [`AttributionProbe`] (§4.2, §5.2.1).
 pub struct SharedInterceptRuntime {
@@ -77,6 +85,8 @@ pub struct SharedInterceptRuntime {
     pub(crate) backing: Arc<dyn BackingIo>,
     pub(crate) active_handles: ActiveHandleRegistry,
     pub(crate) concurrency: Arc<ConcurrencyManager>,
+    git_tracker: Mutex<GitHeadTracker>,
+    git_passthrough_handles: Mutex<HashMap<u64, GitPassthroughHandle>>,
     restore_barrier: RwLock<()>,
     flusher: Mutex<Option<JoinHandle<()>>>,
 }
@@ -126,6 +136,7 @@ impl SharedInterceptRuntime {
             &cfg.branch_id,
         )?);
         let router = RwLock::new(PathRouter::load(&lower_dir)?);
+        let git_tracker = Mutex::new(GitHeadTracker::new(&lower_dir));
         let (engine, flusher) = EngineState::spawn(journal, cfg.coalesce_window)?;
 
         Ok(Arc::new(Self {
@@ -140,6 +151,8 @@ impl SharedInterceptRuntime {
             backing,
             active_handles: ActiveHandleRegistry::new(),
             concurrency: Arc::new(ConcurrencyManager::default()),
+            git_tracker,
+            git_passthrough_handles: Mutex::new(HashMap::new()),
             restore_barrier: RwLock::new(()),
             flusher: Mutex::new(Some(flusher)),
         }))
@@ -523,6 +536,82 @@ impl SharedInterceptRuntime {
             .map_err(|_| errno::EIO)
     }
 
+    pub(crate) fn register_git_passthrough(
+        &self,
+        fh: u64,
+        dirty: bool,
+        open_identity: AttributedIdentity,
+    ) {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            fh,
+            GitPassthroughHandle {
+                dirty,
+                open_identity,
+            },
+        );
+    }
+
+    pub(crate) fn mark_git_passthrough_dirty(&self, fh: u64) {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&fh) {
+            entry.dirty = true;
+        }
+    }
+
+    pub(crate) fn take_dirty_git_passthrough(&self, fh: u64) -> Option<AttributedIdentity> {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(&fh)?;
+        if entry.dirty {
+            entry.dirty = false;
+            Some(entry.open_identity.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn unregister_git_passthrough(&self, fh: u64) {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&fh);
+    }
+
+    /// Checks `lower_dir/.git` under the shared tracker lock and emits an
+    /// [`OpKind::GitTransition`] event if `HEAD` changed outside an active rebase.
+    pub fn observe_git_change(
+        &self,
+        ident: AttributedIdentity,
+        is_rebase_dir_removal: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let mut guard = self.git_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(transition) = guard.check_transition(is_rebase_dir_removal) else {
+            return Ok(());
+        };
+        let after = transition.after.clone();
+        let ev = build_git_transition_event(
+            self.branch_id.clone(),
+            ident,
+            now_timestamp_ns(),
+            &transition,
+        );
+        self.engine
+            .record_git_transition_event(ev)
+            .map_err(|_| errno::EIO)?;
+        guard.mark_committed(after);
+        Ok(())
+    }
+
     /// Idempotently stops the background coalescer flusher and commits all buffered events to WAL/SQLite.
     pub fn shutdown(&self) {
         let handle = {
@@ -590,6 +679,19 @@ impl ViewInterceptContext {
                 matched_rule,
             )
             .map_err(|_| errno::EIO)
+    }
+
+    /// Observes potential `.git` milestone state changes and emits a `GitTransition` event if
+    /// `HEAD` changed outside an active rebase.
+    pub fn observe_git_change(
+        &self,
+        caller_pid: u32,
+        caller_uid: u32,
+        open_identity: Option<&AttributedIdentity>,
+        is_rebase_dir_removal: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let ident = self.resolve_with_handle(caller_pid, caller_uid, open_identity);
+        self.shared.observe_git_change(ident, is_rebase_dir_removal)
     }
 
     /// Flushes a pending coalesced write on `rel_path` if accessed by a different actor/session.
