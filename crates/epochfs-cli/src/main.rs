@@ -255,6 +255,11 @@ enum Command {
         #[arg(long)]
         verify_content: bool,
     },
+    /// Start synchronous stdio JSON-RPC 2.0 MCP server (Day 9)
+    Mcp {
+        #[command(flatten)]
+        locator: WorkspaceLocator,
+    },
     /// Garbage-collect unreferenced CAS objects (Day 9)
     Gc,
     /// Physically purge a sensitive path from all history (Day 9)
@@ -278,7 +283,7 @@ impl Command {
             Self::Conflicts { .. } => 6,
             Self::Fsck { .. } => 7,
             Self::Claim { .. } | Self::Readset { .. } | Self::Handoff { .. } => 8,
-            Self::Gc | Self::Purge => 9,
+            Self::Mcp { .. } | Self::Gc | Self::Purge => 9,
         }
     }
 }
@@ -418,6 +423,19 @@ fn main() -> ExitCode {
             Ok(false) => return ExitCode::from(1),
             Err(err) => Err(err),
         },
+        Command::Mcp { locator } => {
+            let locator_args = epochfs_mcp::build_locator_args(
+                locator.lower.as_deref(),
+                locator.state_dir.as_deref(),
+                locator.workspace.as_deref(),
+                locator.mount.as_deref(),
+            );
+            std::env::current_exe()
+                .map_err(anyhow::Error::from)
+                .and_then(|epochfs_bin| {
+                    epochfs_mcp::serve_stdio(epochfs_bin, locator_args).map_err(anyhow::Error::from)
+                })
+        }
         other => {
             eprintln!("not implemented yet (Day {})", other.planned_day());
             return ExitCode::from(2);
@@ -436,7 +454,7 @@ mod tests {
 
     #[test]
     fn workspace_locator_enforces_four_way_mutual_exclusion() {
-        for sub in ["status", "history", "stats", "branches"] {
+        for sub in ["status", "history", "stats", "branches", "mcp"] {
             assert!(Cli::try_parse_from(["epochfs", sub]).is_err());
             assert!(Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l"]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s"]).is_ok());
