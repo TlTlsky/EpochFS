@@ -303,6 +303,84 @@ Evidence exported in [`eval/raw_results/day10_antigravity_live/`](eval/raw_resul
 | `EpochFS-Default` | 1.780 | 1.771 | 0.036 | +1263.3 ms (+244.26%) | 9 | 27 | 181,330 |
 | `EpochFS-NoBypass` | 3.449 | 3.435 | 0.048 | +2931.8 ms (+566.88%) | 0 | 188 | 24,268,575 |
 
+## Day 11: Automated Evaluation Suite & Windows 11 Adapter
+
+Reproduce the full E2/E3/E4/E6 benchmark pipeline (`scripts/bench_attribution.py`, `scripts/bench_perf_storage.py`, `scripts/bench_scaling.py`, and pure-stdlib `scripts/calc_stats.py`) with one command:
+
+```bash
+# Full-scale run (N=5 for E3 micro/macro/OP-1, N=3 for MA-2/E2/E4/E6)
+bash scripts/eval_all.sh --run-id <id>
+
+# Fast smoke run
+bash scripts/eval_all.sh --run-id smoke_check --quick
+```
+
+Full archived run artifacts: [`eval/raw_results/day11_full_20261205/`](eval/raw_results/day11_full_20261205), [`eval/reports/day11_full_20261205/summary.md`](eval/reports/day11_full_20261205/summary.md), and [`eval/reports/day11_full_20261205/summary.json`](eval/reports/day11_full_20261205/summary.json) (WSL2 Ubuntu 22.04.5 LTS, kernel `6.18.33.2-microsoft-standard-WSL2`, native `ext4` / `ext2/ext3`, Intel i5-14500HX 20 cores, 7.61 GiB RAM).
+
+### E2: Multi-Actor Ground-Truth Attribution & ReadSet Probes
+
+| Scenario / Slice | GT (`M`) | Pred (`K`) | Matched | `FNR` | Actor Acc | Session Acc | Tool Acc |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `isolated_views` — Overall | 900 | 900 | 900 | 0.00% | 80.00% | 100.00% | 80.00% |
+| `isolated_views` — Mutations (`history`) | 720 | 720 | 720 | 0.00% | 100.00% | 100.00% | 100.00% |
+| `isolated_views` — Reads (`readset`) | 180 | 180 | 180 | 0.00% | 0.00% | 100.00% | 0.00% |
+| `shared_mount_boundary` — Overall | 150 | 150 | 150 | 0.00% | 79.33% | 100.00% | 79.33% |
+| `shared_mount_boundary` — Mutations (`history`) | 119 | 119 | 119 | 0.00% | 100.00% | 100.00% | 100.00% |
+
+- **ReadSet Stale-Detection Probes** (30 total: 15 `experiment`, 15 `control`): `Initial Fresh Rate = 100.00%`, `Stale_Detection_Recall = 100.00%` (`15/15` mutated paths identified), `False_Fresh_Rate = 0.00%`, `Control_Fresh_Specificity = 100.00%`, `False_Stale_Rate = 0.00%`.
+
+### E3: Three-Way Performance Comparison (Mean ± SD [95% *t*-CI], Warmup Excluded)
+
+| Workload | Metric (Unit) | `Baseline-0` | `Control-Passthrough` | `EpochFS-Default` | `EpochFS-NoBypass` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `MB-1` (128 MiB, `n=5`) | `write_throughput` (MB/s) | 1463.355 ± 303.281 | 827.827 ± 54.526 | 409.241 ± 46.147 | — |
+| `MB-1` (128 MiB, `n=5`) | `read_throughput` (MB/s) | 10398.282 ± 286.343 | 1741.281 ± 196.093 | 1008.880 ± 149.020 | — |
+| `MB-2` (1000×4 KiB, `n=5`) | `ops_per_sec` (ops/s) | 9469.075 ± 1182.603 | 2213.151 ± 61.083 | 294.945 ± 27.309 | — |
+| `MB-3` (2000 files, `n=5`) | `total_ms` (ms) | 14.512 ± 2.831 | 1425.769 ± 69.580 | 5087.627 ± 152.843 | — |
+| `MA-1` (2000-file git, `n=5`) | `total_ms` (ms) | 33.426 ± 4.011 | 2896.456 ± 121.832 | 6543.131 ± 115.289 | — |
+| `MA-2` (`agent_bugfix_repo`, `n=3`) | `total_s` (s) | 1.205 ± 0.249 | 3.445 ± 0.112 | 4.582 ± 0.361 | 9.065 ± 0.248 |
+| `MA-2` (`agent_bugfix_repo`, `n=3`) | `cargo_incremental_s` (s) | 0.359 ± 0.036 | 1.599 ± 0.090 | 2.261 ± 0.396 | 4.837 ± 0.210 |
+| `MA-3` (300 rounds, `n=5`) | `total_s` (s) | 0.245 ± 0.026 | 1.347 ± 0.067 | 7.560 ± 0.306 | — |
+
+- **`MA-2` `.epochfsignore` bypass speedup**: `9.065 s` (`EpochFS-NoBypass`) -> `4.582 s` (`EpochFS-Default`) = **1.98x** end-to-end speedup (`2.14x` on `cargo_incremental_s`).
+- **`OP-1` Time-Travel CLI Latency (`EpochFS-Default`, `n=5`)**:
+
+| Depth | `checkpoint` (ms) | `history` (ms) | `diff` (ms) | `fork` (ms) | `restore` (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `500` events | 9.455 ± 0.783 | 5.782 ± 1.532 | 7.368 ± 0.997 | 88.897 ± 3.858 | 96.229 ± 7.041 |
+| `2000` events | 19.315 ± 1.307 | 6.735 ± 1.790 | 10.534 ± 0.981 | 97.148 ± 13.982 | 90.165 ± 19.617 |
+
+### E4: Storage Efficiency, Coalescing & `epochfs gc` (`n=3`)
+
+| Workload (`Config`) | `DedupSaving` (%) | `DedupFactor` | `CoalescingRatio` | `StorageAmp` | `GC_ReclaimRate` (%) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `MA-3` (`EpochFS-Default`) | 96.584 ± 0.013 | 29.271x | 7.691x | 2.376x | 0.000 |
+| `fork-3way` (`EpochFS-Default`) | 86.875 ± 0.000 | 7.619x | 1.978x | 0.907x | 19.048 |
+| `MA-2` (`EpochFS-NoBypass`) | 46.444 ± 0.049 | 1.867x | 1.630x | 1.286x | 0.000 |
+| `MA-2` (`EpochFS-Default`) | -14252.308 ± 0.000 | 0.007x | 1.167x | 0.016x | 0.474 |
+
+### E6: Scaling Across Files, Concurrent Views, and History Depth (`n=3`)
+
+| Dimension | Tier | Key Metrics (Mean ± SD) |
+| :--- | :--- | :--- |
+| `files` | `1000` / `5000` / `20000` | `checkpoint_ms`: `7.870 ± 0.996` / `9.078 ± 1.356` / `20.534 ± 2.890`; `daemon_vm_hwm_mb`: `9.124` / `12.638` / `25.678` MB; `fork_ms`: `1631.0` / `7279.4` / `33197.0` ms |
+| `views` | `1` / `2` / `4` / `8` | `attribution_accuracy`: `1.000 ± 0.000` across all 4 tiers; `agg_throughput_ops_s`: `186.6` / `202.6` / `215.9` / `215.1` ops/s; `op_p95_ms`: `7.68` / `16.28` / `31.68` / `61.85` ms |
+| `history` | `100_10` / `1000_50` / `10000_200` | `history_limit20_ms`: `3.823` / `4.628` / `5.751` ms; `diff_nearest_ms`: `10.030` / `10.708` / `12.045` ms; `restore_ms`: `101.686` / `137.514` / `212.385` ms; `fsck_ms`: `92.312` / `489.363` / `5666.058` ms |
+
+### Windows 11 Platform Extension (`epochfs-win`)
+
+See [`docs/WINDOWS.md`](docs/WINDOWS.md) and [`eval/raw_results/day11_windows/demo.json`](eval/raw_results/day11_windows/demo.json) (built and verified via `./scripts/build_win.sh --check --test --demo`; 90.67% shared-core reuse ratio vs. the `epochfs-win` adapter library):
+- **Verified**: `x86_64-pc-windows-gnu` cross-compilation (`zig` + `cargo-zigbuild`); `WinFsDispatcher` on real Windows 11 NTFS via WSL2 interop (case-insensitive canonicalization, `FILE_SHARE_*` conflict enforcement -> `STATUS_SHARING_VIOLATION`, `delete_pending` / `FILE_DELETE_ON_CLOSE` -> `STATUS_DELETE_PENDING` + unlink on last close, checkpoint & restore); `WinJobLauncher` (`CREATE_SUSPENDED` + Job Object assignment + `ResumeThread`) + `WinAttributionProbe` (`L3` + `tool: "cmd"` via `IsProcessInJob`); `12/12` lib unit tests + `4/4` `tests/windows_ntfs.rs` Windows NTFS interop tests passing; `demo.json` `ok: true`.
+- **Not Verified**: Live WinFsp kernel-mounted drive letter (`Z:\`) over `winfsp-x64.dll` FFI, because the WinFsp MSI kernel driver requires Windows Administrator privileges and is not installed (`WinFspSessionHost` returns explicit `Unsupported` pointing to `docs/WINDOWS.md`).
+
+### Known Limits
+
+- **No WinFsp kernel drive mount**: WinFsp MSI is not installed without Windows admin privileges; Windows verification covers `WinFsDispatcher`, Job Object containment, and NTFS I/O in-process (`docs/WINDOWS.md`).
+- **Page cache not dropped**: Without `sudo`, Linux kernel page cache is not purged between E3/E6 benchmark iterations (`env_manifest.json` / `bench_params.json` disclose this explicitly).
+- **E6 `lock_wait_share` uninstrumented**: `epochfs` does not expose internal WAL/SQLite lock-wait timers, so `lock_wait_share` is omitted (`not_instrumented`) rather than estimated.
+- **`MA-2 EpochFS-Default` negative `dedup_saving_pct`**: `epochfs init` seeds ~148 KB of `agent_bugfix_repo` baseline files into `cas/` at `seq=0` without write events while `target/` is bypassed; under $V_{\text{naive}} = \sum \text{size}(e.\text{after\_state})$ over write events, only `src/lib.rs` (~1,040 B) enters `v_naive_bytes`, yielding `-14252.308%`.
+- **`readset` `actor`/`tool` fields**: `epochfs readset show --json` tracks `(session_id, rel_path, content_hash)` without `actor` or `tool`, so `readset` rows in `attribution_pred.jsonl` keep `actor=null, tool=null` (`<unreported>` in overall confusion matrices, while `session` scores `100.00%`).
+
 ## Current FUSE Limits
 
 The Day 2 FUSE pass-through adapter has the following intentional limits:
@@ -316,7 +394,7 @@ The Day 2 FUSE pass-through adapter has the following intentional limits:
 - `crates/epochfs-linux`: Linux adapter using pure-Rust `fuser` (`/dev/fuse`), `fusermount3`, cgroup v2 / subreaper / `/proc` attribution.
 - `crates/epochfs-cli`: `epochfs` CLI binary, per-session multi-view controller (`epochfs view`), and controlled session launcher (`epochfs run`).
 - `crates/epochfs-mcp`: Stdio JSON-RPC MCP server binary (`epochfs-mcp`) for coding agent integration.
-- `crates/epochfs-win` *(optional Day-11 work, not yet created)*: Planned Windows 11 WinFsp + Job Object adapter implementing the `epochfs-core` platform traits.
+- `crates/epochfs-win`: Windows 11 thin adapter (`WinFsDispatcher`, `FILE_SHARE_*` & `delete_pending` semantics, Job Object `WinJobLauncher`, Win32 `WinAttributionProbe`, and `WinFspSessionHost` absence guard) implementing `epochfs-core` platform traits (see [`docs/WINDOWS.md`](docs/WINDOWS.md)).
 
 ## License
 
