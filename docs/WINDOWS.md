@@ -120,8 +120,8 @@ Measured across production Rust source lines (lines before `#[cfg(test)]`, exclu
 | Component | Production LOC | Total LOC (incl. inline tests) | Role |
 | :--- | ---: | ---: | :--- |
 | `crates/epochfs-core/src/**` | 26,565 | 30,923 | Shared platform-independent engine (CAS, WAL, SQLite, coalescer, ReadSet, concurrency, Git bridge, `ViewSessionCore`) |
-| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 3,229 | 4,550 | Windows thin VFS/Job/Win32 adapter library |
+| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 3,228 | 4,549 | Windows thin VFS/Job/Win32 adapter library |
 | `crates/epochfs-win/src/main.rs` | 828 | 921 | `selftest` & `demo` CLI runner |
 
-- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,565 / (26,565 + 3,229) = 89.16%` (`10.84%` Windows-specific adapter).
-- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,565 / (26,565 + 3,229 + 828) = 86.75%`.
+- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,565 / (26,565 + 3,228) = 89.17%` (`10.83%` Windows-specific adapter).
+- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,565 / (26,565 + 3,228 + 828) = 86.75%`.

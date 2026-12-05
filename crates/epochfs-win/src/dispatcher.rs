@@ -322,7 +322,6 @@ struct LockHandleSlot {
     access: AccessRequested,
     share: SharePolicy,
     file_delete_on_close: bool,
-    is_dir: bool,
     dirty: bool,
 }
 
@@ -347,6 +346,16 @@ fn key_in_tree(key: &str, prefix: &str) -> bool {
         || (key.len() > prefix.len()
             && key.starts_with(prefix)
             && key.as_bytes()[prefix.len()] == b'/')
+}
+
+struct AcquireLockSpec<'a> {
+    view_id: &'a str,
+    case_key: &'a str,
+    granted_access: u32,
+    share_access: u32,
+    file_delete_on_close: bool,
+    dirty: bool,
+    check_access_override: Option<u32>,
 }
 
 /// Thread-safe share-mode (`FILE_SHARE_*`) and delete-pending coordinator shareable across
@@ -403,31 +412,21 @@ impl WinLockTable {
             .any(|(k, e)| !e.handles.is_empty() && key_in_tree(k, prefix))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_acquire(
-        &self,
-        view_id: &str,
-        case_key: &str,
-        granted_access: u32,
-        share_access: u32,
-        file_delete_on_close: bool,
-        is_dir: bool,
-        dirty: bool,
-        check_access_override: Option<u32>,
-    ) -> WinResult<u64> {
+    fn try_acquire(&self, spec: AcquireLockSpec<'_>) -> WinResult<u64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard
             .by_case_key
-            .get(case_key)
+            .get(spec.case_key)
             .is_some_and(|e| e.delete_pending)
         {
             return Err(ntstatus::STATUS_DELETE_PENDING);
         }
-        let check_req = AccessRequested::from_mask(check_access_override.unwrap_or(granted_access));
-        let stored_req = AccessRequested::from_mask(granted_access);
-        let new_share = SharePolicy::from_mask(share_access);
+        let check_req =
+            AccessRequested::from_mask(spec.check_access_override.unwrap_or(spec.granted_access));
+        let stored_req = AccessRequested::from_mask(spec.granted_access);
+        let new_share = SharePolicy::from_mask(spec.share_access);
 
-        if let Some(entry) = guard.by_case_key.get(case_key) {
+        if let Some(entry) = guard.by_case_key.get(spec.case_key) {
             for existing in &entry.handles {
                 let conflict = (check_req.read && !existing.share.read)
                     || (check_req.write && !existing.share.write)
@@ -443,17 +442,19 @@ impl WinLockTable {
 
         guard.next_lock_id = guard.next_lock_id.wrapping_add(1).max(1);
         let lock_id = guard.next_lock_id;
-        let entry = guard.by_case_key.entry(case_key.to_string()).or_default();
+        let entry = guard
+            .by_case_key
+            .entry(spec.case_key.to_string())
+            .or_default();
         entry.handles.push(LockHandleSlot {
             id: lock_id,
-            view_id: view_id.to_string(),
+            view_id: spec.view_id.to_string(),
             access: stored_req,
             share: new_share,
-            file_delete_on_close,
-            is_dir,
-            dirty,
+            file_delete_on_close: spec.file_delete_on_close,
+            dirty: spec.dirty,
         });
-        guard.id_to_key.insert(lock_id, case_key.to_string());
+        guard.id_to_key.insert(lock_id, spec.case_key.to_string());
         Ok(lock_id)
     }
 
@@ -882,16 +883,15 @@ impl WinFsDispatcher {
         if delete_on_close && !is_dir && (attr.perm & 0o200) == 0 {
             return Err(ntstatus::STATUS_CANNOT_DELETE);
         }
-        let lock_id = self.locks.try_acquire(
-            self.core.view_id(),
-            &case_key,
+        let lock_id = self.locks.try_acquire(AcquireLockSpec {
+            view_id: self.core.view_id(),
+            case_key: &case_key,
             granted_access,
             share_access,
-            delete_on_close,
-            is_dir,
-            truncate,
-            share_check_access,
-        )?;
+            file_delete_on_close: delete_on_close,
+            dirty: truncate,
+            check_access_override: share_check_access,
+        })?;
 
         let posix_flags = if is_dir {
             open_flags::O_RDONLY
@@ -1092,16 +1092,15 @@ impl WinFsDispatcher {
                     self.release_ino_pin(parent_ino);
                     return Err(ntstatus::STATUS_CANNOT_DELETE);
                 }
-                let lock_id = match self.locks.try_acquire(
-                    self.core.view_id(),
-                    &norm.case_key,
+                let lock_id = match self.locks.try_acquire(AcquireLockSpec {
+                    view_id: self.core.view_id(),
+                    case_key: &norm.case_key,
                     granted_access,
                     share_access,
-                    delete_on_close,
-                    is_dir,
-                    false,
-                    None,
-                ) {
+                    file_delete_on_close: delete_on_close,
+                    dirty: false,
+                    check_access_override: None,
+                }) {
                     Ok(id) => id,
                     Err(status) => {
                         self.release_ino_pin(parent_ino);
