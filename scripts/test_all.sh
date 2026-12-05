@@ -294,7 +294,7 @@ for m in re.finditer(
 
 assert rust_failed == 0, f"expected 0 Rust test failures, got {rust_failed}"
 assert rust_ignored == 0, f"expected 0 ignored Rust tests, got {rust_ignored}"
-assert rust_passed >= 331, f"expected >= 331 Rust tests passing, got {rust_passed}"
+assert rust_passed >= 332, f"expected >= 332 Rust tests passing, got {rust_passed}"
 
 m_py = re.search(r"^Ran\s+(\d+)\s+tests\s+in\s+([0-9.]+)s", py_log, flags=re.MULTILINE)
 assert m_py is not None, f"could not parse unittest count from:\n{py_log}"
@@ -304,7 +304,7 @@ m_skip = re.search(r"skipped=(\d+)", py_log)
 py_skipped = int(m_skip.group(1)) if m_skip else 0
 py_failed = 0 if py_ok else 1
 
-assert py_ok and py_failed == 0 and py_skipped == 0 and py_ran >= 1, (
+assert py_ok and py_failed == 0 and py_skipped == 0 and py_ran >= 25, (
     f"Python unittest check failed: ran={py_ran}, ok={py_ok}, skipped={py_skipped}"
 )
 

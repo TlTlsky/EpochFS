@@ -61,7 +61,7 @@
 
 > 全部工作区 Rust 依赖均为宽松开源许可证（`MIT`、`Apache-2.0`、`CC0-1.0`、`Apache-2.0 WITH LLVM-exception`）与 Public Domain（内置 SQLite），无 GPL 传染冲突；外部工具 `fusermount3`（`GPL-2.0`）仅作为独立系统子进程调用，未进行静态或动态链接。
 >
-> **Day 12 冻结状态说明**：全工作区 5 个 Crate（`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`）在 `cargo clippy --workspace --all-targets --locked -- -D warnings` 及 `x86_64-pc-windows-gnu` 交叉编译下均为 **0 warnings**。`scripts/eval_lib.py` 的 `env_manifest.json` 采集通过 `git status --porcelain=v1 -z -uall` 仅过滤当前正在写入的 `eval/raw_results/<run_id>/` 目录本身，对任何其他受控/未跟踪改动如实标记 `git_dirty: true` 并输出 `git_dirty_paths`，同时累积跨阶段 `stage_snapshots` 与 `provenance_consistent` 校验标记。
+> **Day 12 冻结状态说明**：全工作区 5 个 Crate（`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`）在 Linux 宿主 `cargo clippy --workspace --all-targets --locked -- -D warnings` 下为 **0 warnings**，且 `x86_64-pc-windows-gnu` 交叉编译（`cargo zigbuild`）为 **0 compiler warnings**。`scripts/eval_lib.py` 的 `env_manifest.json` 采集通过 `git status --porcelain=v1 -z -uall` 仅过滤当前正在写入的 `eval/raw_results/<run_id>/` 目录本身，对任何其他受控/未跟踪改动如实标记 `git_dirty: true` 并输出 `git_dirty_paths`，同时累积跨阶段启动快照 `stage_snapshots` 与 `provenance_consistent` 校验标记。
 
 ---
 
