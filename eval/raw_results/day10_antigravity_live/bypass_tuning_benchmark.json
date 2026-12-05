@@ -1,5 +1,6 @@
 {
   "benchmark": "day10_bypass_tuning",
+  "git_commit": "68b9d2dc8069dd8bbb63f4a0d0c1d1b511f7ad85",
   "workload": "rm -rf target && cargo build && cargo test (fixed-bug agent_bugfix_repo, 4 integration tests)",
   "schedule": "1 warmup + 3 measured rounds per configuration",
   "binary": "/home/titi/competition_operatingsystem/target/release/epochfs",
@@ -10,18 +11,18 @@
     "Baseline-ext4": {
       "mode": "bare",
       "warmup_s": [
-        0.525413
+        0.562797
       ],
       "rounds_s": [
-        0.481028,
-        0.47611,
-        0.512321
+        0.512153,
+        0.541329,
+        0.498039
       ],
-      "mean_s": 0.48982,
-      "median_s": 0.481028,
-      "stddev_s": 0.019641,
-      "min_s": 0.47611,
-      "max_s": 0.512321,
+      "mean_s": 0.517174,
+      "median_s": 0.512153,
+      "stddev_s": 0.022077,
+      "min_s": 0.498039,
+      "max_s": 0.541329,
       "bypass_write_count": 0,
       "tree_entries": null,
       "cas_bytes": 0,
@@ -34,42 +35,42 @@
     "Control-Passthrough": {
       "mode": "passthrough",
       "warmup_s": [
-        1.567738
+        1.573678
       ],
       "rounds_s": [
-        1.544109,
-        1.510883,
-        1.589737
+        1.610656,
+        1.595894,
+        1.618647
       ],
-      "mean_s": 1.548243,
-      "median_s": 1.544109,
-      "stddev_s": 0.039589,
-      "min_s": 1.510883,
-      "max_s": 1.589737,
+      "mean_s": 1.608399,
+      "median_s": 1.610656,
+      "stddev_s": 0.011543,
+      "min_s": 1.595894,
+      "max_s": 1.618647,
       "bypass_write_count": 0,
       "tree_entries": null,
       "cas_bytes": 0,
       "sqlite_bytes": 0,
       "wal_log_bytes": 0,
       "state_dir_bytes": 0,
-      "overhead_vs_baseline_ms": 1058.423,
-      "overhead_vs_baseline_pct": 216.08
+      "overhead_vs_baseline_ms": 1091.225,
+      "overhead_vs_baseline_pct": 211.0
     },
     "EpochFS-Default": {
       "mode": "default",
       "warmup_s": [
-        1.806985
+        1.962421
       ],
       "rounds_s": [
-        1.659539,
-        1.72149,
-        1.624615
+        1.77097,
+        1.819888,
+        1.750454
       ],
-      "mean_s": 1.668548,
-      "median_s": 1.659539,
-      "stddev_s": 0.049062,
-      "min_s": 1.624615,
-      "max_s": 1.72149,
+      "mean_s": 1.780437,
+      "median_s": 1.77097,
+      "stddev_s": 0.035672,
+      "min_s": 1.750454,
+      "max_s": 1.819888,
       "bypass_write_count": 9,
       "bypass_raw_ops": 2519,
       "write_events": 8,
@@ -80,38 +81,38 @@
       "sqlite_bytes": 155648,
       "cas_plus_sqlite_bytes": 181330,
       "wal_log_bytes": 0,
-      "state_dir_bytes": 202721,
-      "overhead_vs_baseline_ms": 1178.728,
-      "overhead_vs_baseline_pct": 240.65
+      "state_dir_bytes": 202722,
+      "overhead_vs_baseline_ms": 1263.263,
+      "overhead_vs_baseline_pct": 244.26
     },
     "EpochFS-NoBypass": {
       "mode": "no_bypass",
       "warmup_s": [
-        3.690381
+        3.999743
       ],
       "rounds_s": [
-        3.338194,
-        3.472573,
-        3.240504
+        3.409409,
+        3.435115,
+        3.502276
       ],
-      "mean_s": 3.350424,
-      "median_s": 3.338194,
-      "stddev_s": 0.116517,
-      "min_s": 3.240504,
-      "max_s": 3.472573,
+      "mean_s": 3.448933,
+      "median_s": 3.435115,
+      "stddev_s": 0.047951,
+      "min_s": 3.409409,
+      "max_s": 3.502276,
       "bypass_write_count": 0,
       "bypass_raw_ops": 0,
       "write_events": 1392,
       "tree_entries": 188,
       "cas_objects": 169,
-      "cas_physical_bytes": 21434141,
-      "cas_bytes": 21434141,
-      "sqlite_bytes": 2826240,
-      "cas_plus_sqlite_bytes": 24260381,
+      "cas_physical_bytes": 21434143,
+      "cas_bytes": 21434143,
+      "sqlite_bytes": 2834432,
+      "cas_plus_sqlite_bytes": 24268575,
       "wal_log_bytes": 0,
-      "state_dir_bytes": 26892917,
-      "overhead_vs_baseline_ms": 2860.604,
-      "overhead_vs_baseline_pct": 584.01
+      "state_dir_bytes": 26902464,
+      "overhead_vs_baseline_ms": 2931.759,
+      "overhead_vs_baseline_pct": 566.88
     }
   }
 }
