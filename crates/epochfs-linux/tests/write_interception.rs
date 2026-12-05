@@ -368,8 +368,20 @@ fn test4_git_protection_and_epochfsignore_bypass() {
     assert!(
         !all_events
             .iter()
-            .any(|e| e.rel_path.as_str().starts_with(".git")),
-        ".git/** must never appear in events"
+            .any(|e| e.op != OpKind::GitTransition && e.rel_path.as_str().starts_with(".git")),
+        "non-GitTransition .git/** events must never appear in events"
+    );
+    assert!(
+        all_events.iter().any(|e| {
+            e.op == OpKind::GitTransition
+                && e.rel_path.as_str() == ".git/HEAD"
+                && e.meta.git_head_before.is_none()
+                && e.meta.git_head_after.is_some()
+                && e.meta.audit_reason.as_deref().is_some_and(|r| {
+                    r.starts_with("git_op=Commit;branch_before=none;branch_after=")
+                })
+        }),
+        "expected GitTransition Commit event for .git/HEAD, got {all_events:?}"
     );
 
     let stats = collect_workspace_stats(&state_dir, &BranchId::new("main")).unwrap();

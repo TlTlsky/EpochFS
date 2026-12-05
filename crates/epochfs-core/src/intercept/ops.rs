@@ -12,6 +12,9 @@ use crate::concurrency::{
     LockKey, MultiLockGuard, TombstoneRecord, format_conflict_sidecar_rel,
     materialize_conflict_sidecar,
 };
+use crate::git_bridge::{
+    classify_relevant_git_removal, classify_relevant_git_rename, is_relevant_git_file,
+};
 use crate::model::{
     ActorId, BranchId, ConcurrencyEventMeta, ConflictEventMeta, ConflictMode, ConflictStatus,
     ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath, Seq,
@@ -388,8 +391,8 @@ impl ViewSessionCore {
         abs: &Path,
         flags: i32,
         eff_mode: u32,
-    ) -> std::result::Result<(VfsAttr, u64), VfsErrno> {
-        let (file, meta, _) =
+    ) -> std::result::Result<(VfsAttr, u64, bool), VfsErrno> {
+        let (file, meta, did_create) =
             open_or_create_untracked(abs, flags, eff_mode).map_err(|e| io_errno(&e))?;
         let ino = self.inodes.get_or_alloc(rel);
         self.bump_nlookup(ino);
@@ -401,7 +404,7 @@ impl ViewSessionCore {
                 kind: HandleKind::Passthrough { file },
             },
         );
-        Ok((metadata_to_vfs_attr(ino, &meta), fh))
+        Ok((metadata_to_vfs_attr(ino, &meta), fh, did_create))
     }
 
     fn open_existing_tracked_ino(
@@ -708,6 +711,9 @@ impl ViewSessionCore {
                 group_prefix: RelPath,
                 open_identity: AttributedIdentity,
             },
+            GitObserve {
+                open_identity: AttributedIdentity,
+            },
             CommitImmediate(Box<WorkspaceEvent>),
         }
 
@@ -718,7 +724,16 @@ impl ViewSessionCore {
                 let ino_is_live = self.inodes.is_live(ino);
 
                 let resolved = match &mut handle.kind {
-                    HandleKind::Passthrough { .. } => SealAction::None,
+                    HandleKind::Passthrough { file } => {
+                        if fsync_requested {
+                            file.sync_all().map_err(|e| io_errno(&e))?;
+                        }
+                        if let Some(open_identity) = shared.take_dirty_git_passthrough(fh) {
+                            SealAction::GitObserve { open_identity }
+                        } else {
+                            SealAction::None
+                        }
+                    }
                     HandleKind::TrackedReadOnly { file, .. } => {
                         if fsync_requested {
                             file.sync_all().map_err(|e| io_errno(&e))?;
@@ -1267,6 +1282,9 @@ impl ViewSessionCore {
                 Some(&open_identity),
                 &matched_rule,
             ),
+            SealAction::GitObserve { open_identity } => {
+                ctx.observe_git_change(caller_pid, caller_uid, Some(&open_identity), false)
+            }
             SealAction::CommitImmediate(ev) => shared.commit_events_errno(vec![*ev]),
         }
     }
@@ -1550,6 +1568,12 @@ impl ViewSessionCore {
             PathRoute::GitProtected => {
                 remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
                 self.inodes.remove_path(&rel);
+                if let Some(ctx) = self.intercept.as_ref()
+                    && let Some(is_rebase_dir_removal) =
+                        classify_relevant_git_removal(&rel_path, is_dir)
+                {
+                    ctx.observe_git_change(caller_pid, caller_uid, None, is_rebase_dir_removal)?;
+                }
                 Ok(())
             }
             PathRoute::Bypassed {
@@ -1780,6 +1804,14 @@ impl ViewSessionCore {
             let ctx = self.intercept.as_ref().expect("intercept checked");
             let shared = &ctx.shared;
             let ident = ctx.resolve_caller(caller_pid, caller_uid);
+            let git_rename = if matches!(old_route, PathRoute::GitProtected)
+                || matches!(new_route, PathRoute::GitProtected)
+            {
+                classify_relevant_git_rename(&old_rel_path, &new_rel_path)
+            } else {
+                None
+            };
+            let git_ident = git_rename.map(|_| ident.clone());
             let AttributedIdentity {
                 actor_id,
                 session_id,
@@ -1948,6 +1980,9 @@ impl ViewSessionCore {
             for (matched_rule, group_prefix) in bypass_ops {
                 ctx.record_bypass_write(group_prefix, caller_pid, caller_uid, None, &matched_rule)?;
             }
+            if let (Some(is_rebase_dir_removal), Some(ident)) = (git_rename, git_ident) {
+                shared.observe_git_change(ident, is_rebase_dir_removal)?;
+            }
         }
 
         if (old_rel_path.as_str() == ".epochfsignore" || new_rel_path.as_str() == ".epochfsignore")
@@ -1993,6 +2028,18 @@ impl ViewSessionCore {
             match route {
                 PathRoute::GitProtected => {
                     let fh = self.open_passthrough_handle(ino, &abs, flags)?;
+                    if let Some(ctx) = self.intercept.as_ref()
+                        && is_relevant_git_file(&rel_path)
+                        && ((flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY
+                            || (flags & open_flags::O_TRUNC) != 0)
+                    {
+                        let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
+                        ctx.shared.register_git_passthrough(
+                            fh,
+                            (flags & open_flags::O_TRUNC) != 0,
+                            open_identity,
+                        );
+                    }
                     return Ok((fh, 0));
                 }
                 PathRoute::Bypassed {
@@ -2064,7 +2111,7 @@ impl ViewSessionCore {
 
         let Some(shared) = barrier.as_ref().map(Arc::clone) else {
             let (rel, abs) = self.resolve_child(parent, name)?;
-            let (attr, fh) = self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
+            let (attr, fh, _) = self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
             return Ok((attr, fh, 0));
         };
 
@@ -2073,7 +2120,21 @@ impl ViewSessionCore {
             let (rel_path, route) = self.route_for(&rel)?;
             match route {
                 PathRoute::GitProtected => {
-                    let (attr, fh) = self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
+                    let (attr, fh, did_create) =
+                        self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
+                    if let Some(ctx) = self.intercept.as_ref()
+                        && is_relevant_git_file(&rel_path)
+                        && (did_create
+                            || (flags & open_flags::O_TRUNC) != 0
+                            || (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY)
+                    {
+                        let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
+                        ctx.shared.register_git_passthrough(
+                            fh,
+                            did_create || (flags & open_flags::O_TRUNC) != 0,
+                            open_identity,
+                        );
+                    }
                     return Ok((attr, fh, 0));
                 }
                 PathRoute::Bypassed {
@@ -2494,7 +2555,13 @@ impl ViewSessionCore {
         };
         let ino_is_live = self.inodes.is_live(handle.ino);
         match &mut handle.kind {
-            HandleKind::Passthrough { file } => write_all_at(file, offset as u64, data),
+            HandleKind::Passthrough { file } => {
+                let written = write_all_at(file, offset as u64, data)?;
+                if let Some(ctx) = self.intercept.as_ref() {
+                    ctx.shared.mark_git_passthrough_dirty(fh);
+                }
+                Ok(written)
+            }
             HandleKind::Bypassed {
                 file,
                 dirty,
@@ -2609,6 +2676,9 @@ impl ViewSessionCore {
         }
         let seal_res = self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, true);
         self.remove_handle(fh);
+        if let Some(ctx) = self.intercept.as_ref() {
+            ctx.shared.unregister_git_passthrough(fh);
+        }
         seal_res
     }
 
@@ -2889,20 +2959,32 @@ impl ViewSessionCore {
                         }
                         Err(err) => return Err(err),
                     };
-                    if let PathRoute::Bypassed {
-                        matched_rule,
-                        group_prefix,
-                    } = route
-                        && (mode.is_some() || size.is_some())
-                        && let Some(ctx) = self.intercept.as_ref()
-                    {
-                        ctx.record_bypass_write(
+                    match route {
+                        PathRoute::Bypassed {
+                            matched_rule,
                             group_prefix,
-                            caller_pid,
-                            caller_uid,
-                            None,
-                            &matched_rule,
-                        )?;
+                        } => {
+                            if (mode.is_some() || size.is_some())
+                                && let Some(ctx) = self.intercept.as_ref()
+                            {
+                                ctx.record_bypass_write(
+                                    group_prefix,
+                                    caller_pid,
+                                    caller_uid,
+                                    None,
+                                    &matched_rule,
+                                )?;
+                            }
+                        }
+                        PathRoute::GitProtected => {
+                            if size.is_some()
+                                && is_relevant_git_file(&rel_path)
+                                && let Some(ctx) = self.intercept.as_ref()
+                            {
+                                ctx.observe_git_change(caller_pid, caller_uid, None, false)?;
+                            }
+                        }
+                        PathRoute::Tracked => unreachable!("handled in outer match"),
                     }
                     return Ok(metadata_to_vfs_attr(ino, &meta));
                 }
@@ -2969,6 +3051,11 @@ impl ViewSessionCore {
             match &mut handle.kind {
                 HandleKind::Passthrough { file } => {
                     apply_handle_setattr(file, mode, size, atime, mtime)?;
+                    if size.is_some()
+                        && let Some(ctx) = self.intercept.as_ref()
+                    {
+                        ctx.shared.mark_git_passthrough_dirty(id);
+                    }
                 }
                 HandleKind::Bypassed {
                     file,
