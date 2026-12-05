@@ -821,10 +821,10 @@ pub fn commit_prepared_conflict_resolve(
             after_state,
             meta: EventMeta {
                 coalesced_count: 1,
-                audit_reason: Some(format!(
+                audit_reason: Some(crate::security_gc::redact::redact_str(&format!(
                     "resolve conflict {} keeping {} ({})",
                     prepared.conflict_id, prepared.strategy, prepared.rel_path
-                )),
+                ))),
                 restore: Some(RestoreEventMeta {
                     target_rev: format!("conflict:{}", prepared.conflict_id),
                     target_seq: prepared.event_seq,

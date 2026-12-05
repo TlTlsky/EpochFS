@@ -110,6 +110,8 @@ enum Command {
         #[command(flatten)]
         locator: WorkspaceLocator,
         #[arg(long)]
+        security: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Query workspace event history (Day 3-5)
@@ -331,7 +333,11 @@ fn main() -> ExitCode {
             Ok(code) => return ExitCode::from(code.clamp(0, 255) as u8),
             Err(err) => Err(err),
         },
-        Command::Status { locator, json } => cmd_workspace::run_status(locator, json),
+        Command::Status {
+            locator,
+            security,
+            json,
+        } => cmd_workspace::run_status(locator, security, json),
         Command::History {
             locator,
             branch,
@@ -1364,5 +1370,22 @@ mod tests {
 
         assert_eq!(Command::Gc.planned_day(), 9);
         assert_eq!(Command::Purge.planned_day(), 9);
+
+        let sec_status = Cli::try_parse_from([
+            "epochfs",
+            "status",
+            "--workspace",
+            "demo",
+            "--security",
+            "--json",
+        ])
+        .unwrap();
+        match sec_status.command {
+            Command::Status { security, json, .. } => {
+                assert!(security);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

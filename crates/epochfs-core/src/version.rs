@@ -23,6 +23,7 @@ use crate::model::{
 };
 pub use crate::model::{BranchRecord, CheckpointRecord, RestoreReport};
 use crate::runtime::validate_ws_id;
+use crate::security_gc::redact::redact_str;
 use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
 
 const PROMOTE_TMP_PREFIX: &str = ".epochfs-promote.";
@@ -1478,10 +1479,10 @@ pub fn create_checkpoint_with_journal(
         after_state: FileState::default(),
         meta: EventMeta {
             coalesced_count: 1,
-            audit_reason: Some(format!("checkpoint {}", opts.name)),
+            audit_reason: Some(redact_str(&format!("checkpoint {}", opts.name))),
             checkpoint: Some(CheckpointEventMeta {
                 name: opts.name.clone(),
-                note: opts.note.clone(),
+                note: opts.note.as_deref().map(redact_str),
                 in_flight_handles: opts.in_flight_handles.clone(),
             }),
             ..EventMeta::default()
@@ -1664,7 +1665,7 @@ pub fn restore_with_journal(
             after_state: FileState::default(),
             meta: EventMeta {
                 coalesced_count: 1,
-                audit_reason: Some(format!("{verb} {}", opts.rev)),
+                audit_reason: Some(redact_str(&format!("{verb} {}", opts.rev))),
                 restore: Some(RestoreEventMeta {
                     target_rev: opts.rev.clone(),
                     target_seq,
@@ -1816,7 +1817,7 @@ pub fn fork_branch(
         after_state: FileState::default(),
         meta: EventMeta {
             coalesced_count: 1,
-            audit_reason: Some(format!("fork {}", opts.source_rev)),
+            audit_reason: Some(redact_str(&format!("fork {}", opts.source_rev))),
             fork: Some(ForkEventMeta {
                 parent_branch,
                 parent_seq,
