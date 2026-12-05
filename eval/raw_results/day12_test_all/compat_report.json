@@ -1,0 +1,246 @@
+{
+  "schema_version": "1",
+  "generated_at_utc": "2026-12-05T19:15:44Z",
+  "mode": "full",
+  "all_passed": true,
+  "elapsed_ms": 4780.925,
+  "stage1_unit_and_integration_tests": {
+    "pass": true,
+    "elapsed_ms": 35211.943,
+    "rust": {
+      "test_binaries": 29,
+      "test_result_blocks": 33,
+      "passed": 331,
+      "failed": 0,
+      "ignored": 0
+    },
+    "python_unittest": {
+      "total": 22,
+      "passed": 22,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "e1_1_compatibility_suites": {
+    "posix_semantics": {
+      "pass": true,
+      "elapsed_ms": 104.724,
+      "checks": {
+        "open_creat_excl_eexist": true,
+        "open_trunc_append": true,
+        "read_write_pread_pwrite": true,
+        "truncate_shrink_and_extend": true,
+        "mkdir_rmdir_rename_overwrite": true,
+        "symlink_readlink_unlink": true,
+        "chmod_utimensat": true,
+        "readdir": true
+      },
+      "hardlink_errno": "EPERM",
+      "cross_view_rename_errno": "EXDEV",
+      "recorded_ops": [
+        "Chmod",
+        "Create",
+        "Mkdir",
+        "Rename",
+        "Rmdir",
+        "Symlink",
+        "Truncate",
+        "Unlink",
+        "Write"
+      ]
+    },
+    "static_binary": {
+      "pass": true,
+      "elapsed_ms": 281.547,
+      "elf_static_no_pt_interp": true,
+      "events_captured": 2,
+      "tool_name_exact_rate": 1.0,
+      "verified_events": [
+        {
+          "seq": 16,
+          "tx_id": 16,
+          "op": "Create",
+          "branch_id": "main",
+          "rel_path": "static_patched.txt",
+          "dst_path": null,
+          "actor_id": "agent:antigravity",
+          "session_id": "agy-s1",
+          "trust_level": "L3",
+          "evidence": "MountView",
+          "tool_name": "static_patcher",
+          "pid": 132022,
+          "pre_exists": false,
+          "pre_blake3": null,
+          "post_exists": true,
+          "post_blake3": "ad5c39ad4f21856b3921c210f82b11c86ef9287e7be686f82c8da53a4b5f6ee9",
+          "coalesced_count": 4,
+          "conflict_status": "None",
+          "audit_reason": null,
+          "concurrency": null
+        },
+        {
+          "seq": 17,
+          "tx_id": 17,
+          "op": "Write",
+          "branch_id": "main",
+          "rel_path": "static_patched.txt",
+          "dst_path": null,
+          "actor_id": "agent:antigravity",
+          "session_id": "agy-s1",
+          "trust_level": "L3",
+          "evidence": "MountView",
+          "tool_name": "static_patcher",
+          "pid": 132023,
+          "pre_exists": true,
+          "pre_blake3": "ad5c39ad4f21856b3921c210f82b11c86ef9287e7be686f82c8da53a4b5f6ee9",
+          "post_exists": true,
+          "post_blake3": "ba93210186efe750fd84ab387686c6ca2fa6d236a49c715c58a3b6f9d663ec34",
+          "coalesced_count": 3,
+          "conflict_status": "None",
+          "audit_reason": null,
+          "concurrency": null
+        }
+      ]
+    },
+    "shell_subprocess_chain": {
+      "pass": true,
+      "elapsed_ms": 250.631,
+      "nested_view_trust": "L3(MountView)",
+      "epochfs_run_default_trust": "L3(CgroupScope)",
+      "epochfs_run_subreaper_trust": "L2(ProcLineage)",
+      "short_lived_probes": {
+        "total": 12,
+        "sub_5ms_samples": 12,
+        "median_duration_ms": 3.305,
+        "min_duration_ms": 2.331,
+        "session_attribution_accuracy": 1.0,
+        "tool_name_recognized": 12,
+        "tool_name_recognition_rate": 1.0
+      }
+    },
+    "toolchain_integration": {
+      "pass": true,
+      "elapsed_ms": 2541.911,
+      "cargo_build_exit": 0,
+      "cargo_test_exit": 0,
+      "pytest_command": [
+        "/home/titi/.local/share/uv/tools/pytest/bin/python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "pytest_exit": 0,
+      "bypass_events_count": 9,
+      "bypass_group_paths": [
+        ".pytest_cache",
+        "py_audit/__pycache__",
+        "target",
+        "tests/__pycache__"
+      ],
+      "bypass_audit_reasons": [
+        "bypass:**/.pytest_cache/**",
+        "bypass:**/__pycache__/**",
+        "bypass:**/target/**"
+      ],
+      "leaked_bypass_in_tree_entries": 0,
+      "tracked_source_edits_verified": [
+        "py_audit/shared_core.py",
+        "src/quota.rs"
+      ]
+    },
+    "git_coexistence": {
+      "pass": true,
+      "elapsed_ms": 1131.029,
+      "commands_executed": 19,
+      "git_coexist_log": "/home/titi/competition_operatingsystem/eval/raw_results/day12_test_all/git_coexist.log",
+      "git_fsck_strict_exit": 0,
+      "draft_rescued_by_epochfs_restore": true,
+      "git_dir_untouched_by_restore": true,
+      "git_transition_counts": {
+        "Commit": 3,
+        "Switch": 3,
+        "Rebase": 1,
+        "Reset": 1
+      },
+      "git_transition_reasons": [
+        "git_op=Reset;branch_before=feature;branch_after=feature",
+        "git_op=Rebase;branch_before=feature;branch_after=feature",
+        "git_op=Switch;branch_before=main;branch_after=feature",
+        "git_op=Commit;branch_before=main;branch_after=main",
+        "git_op=Switch;branch_before=feature;branch_after=main",
+        "git_op=Commit;branch_before=feature;branch_after=feature",
+        "git_op=Switch;branch_before=main;branch_after=feature",
+        "git_op=Commit;branch_before=none;branch_after=main"
+      ]
+    },
+    "boundary_probes": {
+      "pass": true,
+      "elapsed_ms": 285.912,
+      "mmap_shared_probe": {
+        "events_before_msync": 0,
+        "events_after_msync_while_open": 1,
+        "events_after_close": 1,
+        "post_blake3_matches": true,
+        "observed_actor_id": "agent:antigravity",
+        "observed_session_id": "agy-s1",
+        "observed_trust_level": "L3",
+        "observed_evidence": "MountView",
+        "observed_tool_name": "python3"
+      },
+      "direct_lower_bypass_probe": {
+        "fuse_events_captured_on_direct_lower_write": 0,
+        "status_tail_while_mounted": "clean",
+        "online_fsck_ok": true,
+        "online_fsck_drifted_paths_detected": 2,
+        "online_fsck_warnings": [
+          "online lower work tree differs from committed metadata on 2 path(s) (may reflect active coalesce window)"
+        ],
+        "offline_fsck_ok": true,
+        "offline_fsck_dangling_refs": 0
+      }
+    }
+  },
+  "boundary_disclosures": [
+    {
+      "boundary_id": "BND-MMAP-SHARED",
+      "surface": "mmap(PROT_READ|PROT_WRITE, MAP_SHARED)",
+      "observed_behavior": "Dirty mapped pages remain isolated in per-handle staging while open (events_before_msync=0, events_after_msync_while_open=1) and seal deterministically into CAS/WAL on handle flush/close (events_after_close=1, trust=L3/MountView, actor=agent:antigravity, session=agy-s1, tool=python3).",
+      "probe_metrics": {
+        "events_before_msync": 0,
+        "events_after_msync_while_open": 1,
+        "events_after_close": 1,
+        "post_blake3_matches": true,
+        "observed_actor_id": "agent:antigravity",
+        "observed_session_id": "agy-s1",
+        "observed_trust_level": "L3",
+        "observed_evidence": "MountView",
+        "observed_tool_name": "python3"
+      }
+    },
+    {
+      "boundary_id": "BND-DIRECT-LOWER-BYPASS",
+      "surface": "Direct out-of-band writes to backing lower_dir",
+      "observed_behavior": "Mutations applied directly to lower_dir bypass /dev/fuse VFS interception (fuse_events_captured=0), but `epochfs fsck --mount` detects tree drift (drifted_paths=2) and emits warnings without corrupting CAS/WAL invariants (dangling_refs=0).",
+      "probe_metrics": {
+        "fuse_events_captured_on_direct_lower_write": 0,
+        "status_tail_while_mounted": "clean",
+        "online_fsck_ok": true,
+        "online_fsck_drifted_paths_detected": 2,
+        "online_fsck_warnings": [
+          "online lower work tree differs from committed metadata on 2 path(s) (may reflect active coalesce window)"
+        ],
+        "offline_fsck_ok": true,
+        "offline_fsck_dangling_refs": 0
+      }
+    },
+    {
+      "boundary_id": "BND-POSIX-LINK-AND-CROSS-VIEW-RENAME",
+      "surface": "Hard links (`link(2)`) and cross-view `rename(2)`",
+      "observed_behavior": "Hard links inside EpochFS return EPERM by design so per-path logical tree tracking stays unambiguous; `rename(2)` across distinct FUSE mount views returns POSIX EXDEV at the VFS superblock boundary.",
+      "probe_metrics": {
+        "isolated_views_count": 1,
+        "shared_mount_pid_note": "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs."
+      }
+    }
+  ]
+}

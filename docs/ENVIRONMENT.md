@@ -1,8 +1,8 @@
 # EpochFS 环境与依赖确认报告
 
-> **确认日期**：2026-11-28（UTC）/ 2026-11-29（UTC+9）  
+> **确认日期**：2026-11-28（UTC）初建 / 2026-12-06（UTC+9，Day 12 代码冻结复核）  
 > **基准分支**：`feat/v2-restart`  
-> **对应基线**：`Cargo.lock`（共锁定 84 个 package，含 4 个工作区 crate 与 80 个外部依赖）及 [方案规划书.md](file:///home/titi/competition_operatingsystem/docs/方案规划书.md) §3.2、§6.1.2、§8.2、§8.3.1、§9.2
+> **对应基线**：`Cargo.lock`（共锁定 81 个 package，含 5 个工作区 crate：`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`，以及 76 个外部依赖）及 [方案规划书.md](file:///home/titi/competition_operatingsystem/docs/方案规划书.md) §3.2、§6.1.2、§8.2、§8.3.1、§9.2
 
 ---
 
@@ -32,6 +32,7 @@
 | **`python3`** | **必需**（`>= 3.10`） | `Python 3.10.12`（`/usr/bin/python3`） | `PASS` | 生成 `env_manifest.json` 及运行评测/统计脚本 |
 | **`pytest`** | 可选（缺失仅 `WARN`） | `pytest 9.2.0`（位于 `~/.local/bin/pytest` 等） | `PASS` | 仅用于后续 Python 评测辅助测试 |
 | **`systemd-run --user`** | 可选（缺失仅 `WARN`） | `usable`（`systemd-run --user --scope true` 成功） | `PASS` | 可选 L3 cgroup v2 scope 启动路径；不可用时退回独立视图 + `subreaper` |
+| **`zig` / `cargo-zigbuild`** | 可选（仅 `epochfs-win` 交叉编译需要） | `zig 0.17.1` / `cargo-zigbuild 0.24.1`（`x86_64-pc-windows-gnu`） | `PASS` | 用户态无 `sudo` 交叉编译 Windows 11 适配层并经 WSL2 Interop 运行 NTFS 原生测试 |
 | **`pkg-config` / `libfuse3-dev`** | **不需要** | `absent` / `absent` | `INFO` | 无需安装（见第 5 节说明） |
 
 ---
@@ -48,18 +49,19 @@
 | **`blake3`** | `1.8.8` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | `1.5.x` / `1.8.x`（`CC0-1.0 OR Apache-2.0`） | **版本一致，许可证字段补充**：`1.8.8` 元数据附带 `OR Apache-2.0 WITH LLVM-exception` 宽松选项 |
 | **`crc32c`** | `0.6.9` | `MIT OR Apache-2.0` | §8.3.1 表格未单列（§5.6/§9.1 指定用于 `wal.log` 校验） | **增补记录**：用于 `wal_meta.rs` CRC32C 帧校验 |
 | **`clap`** | `4.6.10` | `MIT OR Apache-2.0` | `4.6.x`（`MIT OR Apache-2.0`） | **一致**（`features = ["derive"]`） |
-| **`tokio`** | `1.54.1` | `MIT` | `1.4x.x`（`MIT`） | **小版本前移（1.4x -> 1.54.1）**：向后兼容，许可证保持 `MIT`，仅启用 `rt/macros/io-std/io-util/sync/time` |
+| **`tokio`** | 未引入（`0` 异步运行时开销） | — | `1.4x.x`（`MIT`，规划用于 `epochfs-mcp`） | **精简优化**：`epochfs-mcp` 采用标准库同步 `std::io` 实现完整 Stdio JSON-RPC 2.0 8 工具服务，省去异步运行时依赖 |
 | **`serde`** | `1.0.229` | `MIT OR Apache-2.0` | `1.0.x`（`MIT OR Apache-2.0`） | **一致**（`features = ["derive"]`） |
 | **`serde_json`** | `1.0.154` | `MIT OR Apache-2.0` | `1.0.x`（`MIT OR Apache-2.0`） | **一致** |
 | **`nix`** | `0.29.0` | `MIT` | `0.29.x+`（`MIT`） | **一致**（`features = ["process", "fs", "signal", "mount"]`） |
 | **`libc`** | `0.2.191` | `MIT OR Apache-2.0` | `0.2.x`（`MIT OR Apache-2.0`） | **一致** |
-| **`thiserror`** | `2.0.21` | `MIT OR Apache-2.0` | §8.3.1 未单列（核心错误类型基础库） | **增补记录**：`epochfs-core` 错误枚举定义 |
-| **`anyhow`** | `1.0.105` | `MIT OR Apache-2.0` | §8.3.1 未单列（CLI 错误传播基础库） | **增补记录**：`epochfs-cli` 入口错误处理 |
-| **`tempfile`** | `3.27.0` | `MIT OR Apache-2.0` | §8.3.1 未单列（仅 `dev-dependencies` 测试） | **增补记录**：`epochfs-core` 单元测试临时目录隔离 |
+| **`windows-sys`** | `0.61.2` | `MIT OR Apache-2.0` | §8.3.1 可选 Windows 11 适配依赖 | **仅 `cfg(windows)` 启用**：隔离于 `epochfs-win`（Win32 Job Object / ToolHelp / FileSystem FFI），不影响 Linux 主编译 |
+| **`thiserror`** | `2.0.21` | `MIT OR Apache-2.0` | §8.3.1 未单列（核心错误类型基础库） | **增补记录**：`epochfs-core` / `epochfs-win` 错误枚举定义 |
+| **`anyhow`** | `1.0.105` | `MIT OR Apache-2.0` | §8.3.1 未单列（CLI 错误传播基础库） | **增补记录**：`epochfs-cli` / `epochfs-win` 入口错误处理 |
+| **`tempfile`** | `3.27.0` | `MIT OR Apache-2.0` | §8.3.1 未单列（仅 `dev-dependencies` 测试） | **增补记录**：各 Crate 单元测试临时目录隔离 |
 
 > 全部工作区 Rust 依赖均为宽松开源许可证（`MIT`、`Apache-2.0`、`CC0-1.0`、`Apache-2.0 WITH LLVM-exception`）与 Public Domain（内置 SQLite），无 GPL 传染冲突；外部工具 `fusermount3`（`GPL-2.0`）仅作为独立系统子进程调用，未进行静态或动态链接。
 >
-> **Day 2 依赖清理说明**：已完成 `epochfs-core`（`rusqlite`）、`epochfs-linux`（`epochfs-core`）、`epochfs-cli`（`anyhow`、`epochfs-linux`）接线，并暂时移除 `crates/epochfs-mcp/Cargo.toml` 中尚未使用的 `serde` / `serde_json`（将于 Day 9 实现 MCP 时重新接入）。工作区 `unused_dependencies` 告警已清零（expected 0 after Day 2）。
+> **Day 12 冻结状态说明**：全工作区 5 个 Crate（`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`）在 `cargo clippy --workspace --all-targets --locked -- -D warnings` 及 `x86_64-pc-windows-gnu` 交叉编译下均为 **0 warnings**。`scripts/eval_lib.py` 的 `env_manifest.json` 采集通过 `git status --porcelain=v1 -z -uall` 仅过滤当前正在写入的 `eval/raw_results/<run_id>/` 目录本身，对任何其他受控/未跟踪改动如实标记 `git_dirty: true` 并输出 `git_dirty_paths`，同时累积跨阶段 `stage_snapshots` 与 `provenance_consistent` 校验标记。
 
 ---
 
@@ -132,5 +134,16 @@ epochfs unmount --mountpoint ~/ws
 ```
 
 说明：
-- **状态目录互斥锁**：`epochfs mount` 在整个挂载生命周期内对 `<state_dir>/lock` 持有排他非阻塞 `flock`；同一工作区的第二次 `mount` 会在建立 FUSE 会话前立即返回冲突错误。
+- **状态目录互斥锁**：`epochfs mount` 在整个挂载生命周期内对 `<state_dir>/lock` 持有排他非阻塞 `flock`；同一工作区的第二次 `mount` 会在建立 FUSE 会话前立即返回冲突错误。在 Windows 端（`epochfs-win`），`epochfs-core::wal_meta::acquire_commit_lock` 通过标准库 `File::lock()`（Win32 `LockFileEx`）锁定 `<state_dir>/wal/commit.lock` 保障多线程与跨进程 WAL 提交互斥。
 - **只读状态查询**：`epochfs status` 仅执行只读检查（`Journal::inspect`），不获取状态目录锁，不截断或重放 WAL，也不创建或修改目录/文件权限，并输出 `locked`、`unmaterialized_txs`、`tail` 与 `wal_file_len` 等字段。
+
+### 6.4 Day 12 全量回归、评测复现与端到端验收一键命令
+
+```bash
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+bash scripts/build.sh --release
+bash scripts/test_all.sh --full
+bash scripts/demo_e2e.sh --agent replay
+bash scripts/eval_all.sh --run-id day12_repro_full
+bash scripts/build_win.sh --check --test --demo
+```

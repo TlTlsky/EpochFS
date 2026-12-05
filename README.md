@@ -85,13 +85,39 @@ epochfs unmount --mountpoint ~/ws
 epochfs history --lower ~/ws_lower --path patched.txt
 ```
 
-Run the end-to-end mount + write-interception + multi-view attribution + Git + Day 5 time-travel/multi-branch + Day 6 concurrency/conflicts smoke test:
+Run the unified full regression harness (`scripts/test_all.sh`) or individual Day 3–9 smoke/demo scripts:
 
 ```bash
+# Unified Day 12 regression entrypoint (Stage 1 Rust/Python tests + E1.1 + E5.1 + E5.2)
+bash scripts/test_all.sh --quick                              # fast 1-round verification
+bash scripts/test_all.sh --full                               # full >=3-round concurrency & fault injection -> eval/raw_results/day12_test_all/
+bash scripts/test_all.sh --quick --output-dir /tmp/verify_run # custom ext4 output directory
+
+# Standalone smoke & feature demos
 bash scripts/smoke_mount.sh
 bash scripts/demo_day8.sh
 bash scripts/demo_day9.sh
+bash scripts/demo_e2e.sh --agent replay
 ```
+
+## Unified Regression Suite (`scripts/test_all.sh`) — E1.1 & E5.1/E5.2 (Day 12)
+
+[`scripts/test_all.sh`](scripts/test_all.sh) (backed by stdlib-only [`scripts/e1_e5_runner.py`](scripts/e1_e5_runner.py) and [`scripts/fault_injection.sh`](scripts/fault_injection.sh)) validates native `ext4` (rejecting `/mnt/*` `9p`/`v9fs`/`drvfs`), installs an `EXIT/INT/TERM` `fusermount3 -uz` cleanup trap with `/proc/mounts` leak checks, and sequentially produces four verification artifacts in [`eval/raw_results/day12_test_all/`](eval/raw_results/day12_test_all) (or `--output-dir <dir>`):
+
+1. **Stage 1 — Workspace Unit & Integration Suites**:
+   - `cargo test --workspace --locked`: **29** Rust test binaries (**33** result blocks), **331 passed, 0 failed, 0 ignored**.
+   - `python3 -m unittest discover -s scripts/tests -v`: **22 passed, 0 failed, 0 skipped** (covering `calc_stats.py`, `eval_lib.py` honest `git_dirty` / `stage_snapshots` / non-blocking mount logs, and `test_all.sh` CLI guards).
+2. **Stage 2 — E1.1 Compatibility & Git Coexistence** ([`compat_report.json`](eval/raw_results/day12_test_all/compat_report.json), [`git_coexist.log`](eval/raw_results/day12_test_all/git_coexist.log)):
+   - `posix_semantics`: `8/8` checks pass (`O_CREAT|O_EXCL`, `O_TRUNC`/`O_APPEND`, `read`/`write`/`pread`/`pwrite`, `truncate`, cross-dir & overwrite `rename`, `symlink`/`readlink`/`unlink`, `chmod`/`utimensat`, `readdir`); verifies `link` -> `EPERM` and cross-view `rename` -> `EXDEV`.
+   - `static_binary`: ELF static `static_patcher` (`no PT_INTERP`) captures `2/2` events (`Create` `coalesced_count=4`, `Write` `coalesced_count=3`) with `100.00%` exact `tool_name="static_patcher"` and BLAKE3 hashes at `L3(MountView)`.
+   - `shell_subprocess_chain`: verifies nested `bash -c "sh -c ..."` attribution across `L3(MountView)`, `L3(CgroupScope)`, and `L2(ProcLineage)`, plus `12/12` `<5 ms` short-lived subprocesses (median `3.305 ms`, min `2.331 ms`) at `100.00%` session and tool recognition.
+   - `toolchain_integration`: runs `cargo build`, `cargo test`, and `pytest` inside a mounted `agent_bugfix_repo` workspace (all exit `0`); records `9` `BypassWrite` events across `.pytest_cache`, `__pycache__`, and `target` with `0` leaked bypass entries in `tree_entries` while tracking source edits (`py_audit/shared_core.py`, `src/quota.rs`).
+   - `git_coexistence`: executes `19` commands across `git init` -> `commit` -> `switch -c` -> `commit` -> `switch main` -> `commit` -> `rebase` -> `reset --hard` -> `epochfs restore` working-tree draft rescue (`.git/**` untouched) -> `git fsck --full --strict` (exit `0`), capturing `8` `GitTransition` events (`Commit: 3`, `Switch: 3`, `Rebase: 1`, `Reset: 1`).
+   - `boundary_probes`: exercises `mmap(PROT_READ|PROT_WRITE, MAP_SHARED)` (`events_before_msync=0`, `events_after_msync_while_open=1`, `events_after_close=1`, `post_blake3_matches=true`) and out-of-band `lower_dir` writes (`fuse_events_captured=0`, online `fsck` detects `2` drifted paths, offline `fsck` `ok=true`, `dangling_refs=0`).
+3. **Stage 3 — E5.1 Five-Scenario Concurrency Matrix** ([`concurrency_trace.json`](eval/raw_results/day12_test_all/concurrency_trace.json)):
+   - `--full` executes `3` rounds × `5` live multi-view/multi-branch scenarios (`CONC-1`..`CONC-5`) = **15/15 passed** (`CONC-1` `torn_reads=0`, exact ReadSet BLAKE3, `concurrent_active_writer=true`; `CONC-2` `Sidecar` `.epochfs-conflict.*` + `conflicts resolve` & `Reject` `EAGAIN`; `CONC-3` `OrphanedWriteAfterUnlink`, `PathTombstone`, `InodeMovedTo`, `ENOENT`; `CONC-4` live `checkpoint` `in_flight_handles` + live `restore` safety block & `--force` `ESTALE` + `Restore` audit event; `CONC-5` parallel `fork` + simultaneously mounted branches with isolated histories and CAS deduplication) plus Rust `day6_concurrency_e5_1` **6/6 passed**.
+4. **Stage 4 — E5.2 Fault Injection & `kill -9` Recovery** ([`fault_injection_report.json`](eval/raw_results/day12_test_all/fault_injection_report.json)):
+   - `--full` executes `3` rounds × `5` crash/kill scenarios (`FI-1` `cas_tmp_partial`, `FI-2` `before_wal_commit`, `FI-3` `checkpoint_mid_write`, `FI-4` `restore_mid_apply`, `FI-5` `SIGKILL` `kill -9`) = **15/15 passed**, confirming `fsck` `ok=true`, `dangling_refs=0`, `residue_remaining=0` (`100%` orphan `.tmp`/`.part`/`staging` cleanup), uncommitted dirty writes quarantined to `lost+found/` (`manifest.json` BLAKE3 verified), and clean post-recovery remount + write + checkpoint + `git status`.
 
 ## Crash Recovery, `epochfs fsck`, and Fault Injection (Day 7)
 
@@ -303,7 +329,7 @@ Evidence exported in [`eval/raw_results/day10_antigravity_live/`](eval/raw_resul
 | `EpochFS-Default` | 1.780 | 1.771 | 0.036 | +1263.3 ms (+244.26%) | 9 | 27 | 181,330 |
 | `EpochFS-NoBypass` | 3.449 | 3.435 | 0.048 | +2931.8 ms (+566.88%) | 0 | 188 | 24,268,575 |
 
-## Day 11: Automated Evaluation Suite & Windows 11 Adapter
+## Day 11 & Day 12: Automated Evaluation Suite, Independent Reproduction & Windows 11 Adapter
 
 Reproduce the full E2/E3/E4/E6 benchmark pipeline (`scripts/bench_attribution.py`, `scripts/bench_perf_storage.py`, `scripts/bench_scaling.py`, and pure-stdlib `scripts/calc_stats.py`) with one command:
 
@@ -315,70 +341,90 @@ bash scripts/eval_all.sh --run-id <id>
 bash scripts/eval_all.sh --run-id smoke_check --quick
 ```
 
-Full archived run artifacts: [`eval/raw_results/day11_full_20261205/`](eval/raw_results/day11_full_20261205), [`eval/reports/day11_full_20261205/summary.md`](eval/reports/day11_full_20261205/summary.md), and [`eval/reports/day11_full_20261205/summary.json`](eval/reports/day11_full_20261205/summary.json) (WSL2 Ubuntu 22.04.5 LTS, kernel `6.18.33.2-microsoft-standard-WSL2`, native `ext4` / `ext2/ext3`, Intel i5-14500HX 20 cores, 7.61 GiB RAM).
+Two independent full-scale evaluation runs are archived in-tree on WSL2 Ubuntu 22.04.5 LTS (kernel `6.18.33.2-microsoft-standard-WSL2`, native `ext4` / `ext2/ext3`, Intel i5-14500HX 20 cores, 7.61 GiB RAM):
+- **Round 1 (`day11_full_20261205`)**: [`eval/raw_results/day11_full_20261205/`](eval/raw_results/day11_full_20261205), [`eval/reports/day11_full_20261205/summary.md`](eval/reports/day11_full_20261205/summary.md), [`eval/reports/day11_full_20261205/summary.json`](eval/reports/day11_full_20261205/summary.json).
+- **Round 2 (`day12_repro_full`, quiet post-audit freeze run)**: [`eval/raw_results/day12_repro_full/`](eval/raw_results/day12_repro_full), [`eval/reports/day12_repro_full/summary.md`](eval/reports/day12_repro_full/summary.md), [`eval/reports/day12_repro_full/summary.json`](eval/reports/day12_repro_full/summary.json) (`git_commit: d268271fce03da10f3006b3ed54f0d898838be2a`, `git_dirty: false`, `git_dirty_paths: []`, `provenance_consistent: true` across all 3 stages).
 
-### E2: Multi-Actor Ground-Truth Attribution & ReadSet Probes
+### Cross-Round Reproducibility Comparison (`day11_full_20261205` vs. `day12_repro_full`)
+
+| Category / Metric | `day11_full_20261205` | `day12_repro_full` (Quiet Freeze) | Consistency Assessment |
+| :--- | ---: | ---: | :--- |
+| **E2 `isolated_views` Mutations (`history`)** | `720/720` (`100.00%` Actor/Session/Tool, `0.00%` FNR) | `720/720` (`100.00%` Actor/Session/Tool, `0.00%` FNR) | Exact `100.00%` match |
+| **E2 `isolated_views` Overall (`900` ops)** | Session `100.00%`, Actor/Tool `80.00%` | Session `100.00%`, Actor/Tool `80.00%` | Exact match (`180` reads have `<unreported>` actor/tool) |
+| **E2 `shared_mount_boundary` Mutations** | `119/119` (`100.00%` Actor/Session/Tool) | `120/120` (`100.00%` Actor/Session/Tool) | Exact `100.00%` mutation & session accuracy (`150/150`) |
+| **E2 ReadSet Stale-Detection Probes (`30`)** | Recall `100.00%` (`15/15`), False Fresh/Stale `0.00%` | Recall `100.00%` (`15/15`), False Fresh/Stale `0.00%` | Exact `100.00%` match |
+| **E3 `MA-2` Cold Build (`cargo_cold_s`, `n=3`)** | Default `2.010 ± 0.126 s` vs NoBypass `3.860 ± 0.062 s` (`1.92x`) | Default `1.815 ± 0.109 s` vs NoBypass `4.116 ± 0.571 s` (`2.27x`) | Stable ~`2x` cold-build bypass speedup |
+| **E3 `MA-2` Incremental (`cargo_incremental_s`)** | Default `2.261 ± 0.396 s` vs NoBypass `4.837 ± 0.210 s` (`2.14x`) | Default `1.806 ± 0.020 s` vs NoBypass `4.687 ± 0.686 s` (`2.60x`) | Tighter SD (`0.020 s`) & stable >`2x` speedup |
+| **E3 `MA-2` End-to-End (`total_s`, `n=3`)** | Default `4.582 ± 0.361 s` vs NoBypass `9.065 ± 0.248 s` (`1.98x`) | Default `3.916 ± 0.133 s` vs NoBypass `9.154 ± 1.218 s` (`2.34x`) | Consistent `1.98x–2.34x` `.epochfsignore` speedup |
+| **E3 `MB-1` 128 MiB `EpochFS-Default` (`n=5`)** | Write `409.241 ± 46.147` / Read `1008.880 ± 149.020 MB/s` | Write `462.447 ± 19.634` / Read `1163.621 ± 55.842 MB/s` | Higher throughput & lower variance on quiet run |
+| **E4 `MA-3` Dedup & Coalescing (`n=3`)** | Dedup `96.584%` (`29.271x`), Coalesce `7.691x` | Dedup `96.565%` (`29.116x`), Coalesce `7.732x` | Within `<0.02%` dedup saving delta |
+| **E4 `fork-3way` Dedup & GC (`n=3`)** | Dedup `86.875%` (`7.619x`), GC Reclaim `19.048%` | Dedup `86.875%` (`7.619x`), GC Reclaim `19.048%` | Byte-exact deterministic match |
+| **E6 `views` `1 -> 2 -> 4 -> 8` (`n=3`)** | Accuracy `1.000` all tiers; `186.6 -> 215.1 ops/s` | Accuracy `1.000` all tiers; `267.9 -> 296.2 ops/s` | `100.00%` 8-view L3 accuracy; pipe-safe daemon boosts ops/s |
+| **E6 `history` `10000_200` (`n=3`)** | `history_limit20`: `5.751 ms`; `restore`: `212.385 ± 141.609 ms` | `history_limit20`: `5.543 ms`; `restore`: `123.423 ± 13.299 ms` | O(log N) `<6 ms` query; quiet run eliminates Day 11 `restore` spike |
+
+### E2: Multi-Actor Ground-Truth Attribution & ReadSet Probes (`day12_repro_full`)
 
 | Scenario / Slice | GT (`M`) | Pred (`K`) | Matched | `FNR` | Actor Acc | Session Acc | Tool Acc |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `isolated_views` — Overall | 900 | 900 | 900 | 0.00% | 80.00% | 100.00% | 80.00% |
 | `isolated_views` — Mutations (`history`) | 720 | 720 | 720 | 0.00% | 100.00% | 100.00% | 100.00% |
 | `isolated_views` — Reads (`readset`) | 180 | 180 | 180 | 0.00% | 0.00% | 100.00% | 0.00% |
-| `shared_mount_boundary` — Overall | 150 | 150 | 150 | 0.00% | 79.33% | 100.00% | 79.33% |
-| `shared_mount_boundary` — Mutations (`history`) | 119 | 119 | 119 | 0.00% | 100.00% | 100.00% | 100.00% |
+| `shared_mount_boundary` — Overall | 150 | 150 | 150 | 0.00% | 80.00% | 100.00% | 80.00% |
+| `shared_mount_boundary` — Mutations (`history`) | 120 | 120 | 120 | 0.00% | 100.00% | 100.00% | 100.00% |
 
 - **ReadSet Stale-Detection Probes** (30 total: 15 `experiment`, 15 `control`): `Initial Fresh Rate = 100.00%`, `Stale_Detection_Recall = 100.00%` (`15/15` mutated paths identified), `False_Fresh_Rate = 0.00%`, `Control_Fresh_Specificity = 100.00%`, `False_Stale_Rate = 0.00%`.
 
-### E3: Three-Way Performance Comparison (Mean ± SD [95% *t*-CI], Warmup Excluded)
+### E3: Three-Way Performance Comparison (`day12_repro_full`, Mean ± SD, Warmup Excluded)
 
 | Workload | Metric (Unit) | `Baseline-0` | `Control-Passthrough` | `EpochFS-Default` | `EpochFS-NoBypass` |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `MB-1` (128 MiB, `n=5`) | `write_throughput` (MB/s) | 1463.355 ± 303.281 | 827.827 ± 54.526 | 409.241 ± 46.147 | — |
-| `MB-1` (128 MiB, `n=5`) | `read_throughput` (MB/s) | 10398.282 ± 286.343 | 1741.281 ± 196.093 | 1008.880 ± 149.020 | — |
-| `MB-2` (1000×4 KiB, `n=5`) | `ops_per_sec` (ops/s) | 9469.075 ± 1182.603 | 2213.151 ± 61.083 | 294.945 ± 27.309 | — |
-| `MB-3` (2000 files, `n=5`) | `total_ms` (ms) | 14.512 ± 2.831 | 1425.769 ± 69.580 | 5087.627 ± 152.843 | — |
-| `MA-1` (2000-file git, `n=5`) | `total_ms` (ms) | 33.426 ± 4.011 | 2896.456 ± 121.832 | 6543.131 ± 115.289 | — |
-| `MA-2` (`agent_bugfix_repo`, `n=3`) | `total_s` (s) | 1.205 ± 0.249 | 3.445 ± 0.112 | 4.582 ± 0.361 | 9.065 ± 0.248 |
-| `MA-2` (`agent_bugfix_repo`, `n=3`) | `cargo_incremental_s` (s) | 0.359 ± 0.036 | 1.599 ± 0.090 | 2.261 ± 0.396 | 4.837 ± 0.210 |
-| `MA-3` (300 rounds, `n=5`) | `total_s` (s) | 0.245 ± 0.026 | 1.347 ± 0.067 | 7.560 ± 0.306 | — |
+| `MB-1` (128 MiB, `n=5`) | `write_throughput` (MB/s) | 2124.166 ± 230.668 | 1098.199 ± 92.168 | 462.447 ± 19.634 | — |
+| `MB-1` (128 MiB, `n=5`) | `read_throughput` (MB/s) | 10031.196 ± 839.306 | 1713.218 ± 177.293 | 1163.621 ± 55.842 | — |
+| `MB-2` (1000×4 KiB, `n=5`) | `ops_per_sec` (ops/s) | 8787.324 ± 1192.085 | 2179.302 ± 69.547 | 313.931 ± 9.982 | — |
+| `MB-3` (2000 files, `n=5`) | `total_ms` (ms) | 11.386 ± 1.002 | 1350.120 ± 59.915 | 5176.784 ± 562.284 | — |
+| `MA-1` (2000-file git, `n=5`) | `total_ms` (ms) | 36.086 ± 0.700 | 3367.504 ± 329.429 | 7023.122 ± 578.903 | — |
+| `MA-2` (`agent_bugfix_repo`, `n=3`) | `cargo_cold_s` (s) | 0.467 ± 0.023 | 1.681 ± 0.036 | 1.815 ± 0.109 | 4.116 ± 0.571 |
+| `MA-2` (`agent_bugfix_repo`, `n=3`) | `cargo_incremental_s` (s) | 0.347 ± 0.006 | 1.659 ± 0.061 | 1.806 ± 0.020 | 4.687 ± 0.686 |
+| `MA-2` (`agent_bugfix_repo`, `n=3`) | `total_s` (s) | 1.017 ± 0.009 | 3.575 ± 0.072 | 3.916 ± 0.133 | 9.154 ± 1.218 |
+| `MA-3` (300 rounds, `n=5`) | `total_s` (s) | 0.218 ± 0.010 | 1.251 ± 0.057 | 6.609 ± 0.071 | — |
 
-- **`MA-2` `.epochfsignore` bypass speedup**: `9.065 s` (`EpochFS-NoBypass`) -> `4.582 s` (`EpochFS-Default`) = **1.98x** end-to-end speedup (`2.14x` on `cargo_incremental_s`).
-- **`OP-1` Time-Travel CLI Latency (`EpochFS-Default`, `n=5`)**:
+- **`MA-2` `.epochfsignore` bypass speedup (`day12_repro_full`)**: `9.154 s` (`EpochFS-NoBypass`) -> `3.916 s` (`EpochFS-Default`) = **2.34x** end-to-end speedup (`2.27x` on `cargo_cold_s`, `2.60x` on `cargo_incremental_s`; Round 1 `day11_full_20261205`: `9.065 s` -> `4.582 s` = **1.98x**).
+- **`OP-1` Time-Travel CLI Latency (`EpochFS-Default`, `day12_repro_full`, `n=5`)**:
 
 | Depth | `checkpoint` (ms) | `history` (ms) | `diff` (ms) | `fork` (ms) | `restore` (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `500` events | 9.455 ± 0.783 | 5.782 ± 1.532 | 7.368 ± 0.997 | 88.897 ± 3.858 | 96.229 ± 7.041 |
-| `2000` events | 19.315 ± 1.307 | 6.735 ± 1.790 | 10.534 ± 0.981 | 97.148 ± 13.982 | 90.165 ± 19.617 |
+| `500` events | 11.919 ± 2.575 | 7.642 ± 1.406 | 8.194 ± 0.513 | 120.458 ± 26.150 | 106.838 ± 17.188 |
+| `2000` events | 21.191 ± 1.740 | 7.148 ± 2.229 | 10.975 ± 1.612 | 107.226 ± 19.111 | 100.229 ± 16.881 |
 
-### E4: Storage Efficiency, Coalescing & `epochfs gc` (`n=3`)
+### E4: Storage Efficiency, Coalescing & `epochfs gc` (`day12_repro_full`, `n=3`)
 
 | Workload (`Config`) | `DedupSaving` (%) | `DedupFactor` | `CoalescingRatio` | `StorageAmp` | `GC_ReclaimRate` (%) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `MA-3` (`EpochFS-Default`) | 96.584 ± 0.013 | 29.271x | 7.691x | 2.376x | 0.000 |
-| `fork-3way` (`EpochFS-Default`) | 86.875 ± 0.000 | 7.619x | 1.978x | 0.907x | 19.048 |
-| `MA-2` (`EpochFS-NoBypass`) | 46.444 ± 0.049 | 1.867x | 1.630x | 1.286x | 0.000 |
+| `MA-3` (`EpochFS-Default`) | 96.565 ± 0.011 | 29.116x | 7.732x | 2.365x | 0.000 |
+| `fork-3way` (`EpochFS-Default`) | 86.875 ± 0.000 | 7.619x | 2.000x | 0.901x | 19.048 |
+| `MA-2` (`EpochFS-NoBypass`) | 46.489 ± 0.025 | 1.869x | 1.630x | 1.285x | 0.000 |
 | `MA-2` (`EpochFS-Default`) | -14252.308 ± 0.000 | 0.007x | 1.167x | 0.016x | 0.474 |
 
-### E6: Scaling Across Files, Concurrent Views, and History Depth (`n=3`)
+### E6: Scaling Across Files, Concurrent Views, and History Depth (`day12_repro_full`, `n=3`)
 
 | Dimension | Tier | Key Metrics (Mean ± SD) |
 | :--- | :--- | :--- |
-| `files` | `1000` / `5000` / `20000` | `checkpoint_ms`: `7.870 ± 0.996` / `9.078 ± 1.356` / `20.534 ± 2.890`; `daemon_vm_hwm_mb`: `9.124` / `12.638` / `25.678` MB; `fork_ms`: `1631.0` / `7279.4` / `33197.0` ms |
-| `views` | `1` / `2` / `4` / `8` | `attribution_accuracy`: `1.000 ± 0.000` across all 4 tiers; `agg_throughput_ops_s`: `186.6` / `202.6` / `215.9` / `215.1` ops/s; `op_p95_ms`: `7.68` / `16.28` / `31.68` / `61.85` ms |
-| `history` | `100_10` / `1000_50` / `10000_200` | `history_limit20_ms`: `3.823` / `4.628` / `5.751` ms; `diff_nearest_ms`: `10.030` / `10.708` / `12.045` ms; `restore_ms`: `101.686` / `137.514` / `212.385` ms; `fsck_ms`: `92.312` / `489.363` / `5666.058` ms |
+| `files` | `1000` / `5000` / `20000` | `mount_startup_ms`: `25.246` / `66.123` / `173.957` ms; `checkpoint_ms`: `5.981 ± 0.477` / `10.850 ± 0.218` / `17.264 ± 1.536`; `daemon_vm_hwm_mb`: `9.104` / `12.599` / `25.779` MB; `fork_ms`: `1446.942` / `8172.075` / `25622.293` ms |
+| `views` | `1` / `2` / `4` / `8` | `attribution_accuracy`: `1.000 ± 0.000` across all 4 tiers; `agg_throughput_ops_s`: `267.861` / `290.904` / `318.371` / `296.223` ops/s; `op_p95_ms`: `5.712` / `11.469` / `21.000` / `46.980` ms |
+| `history` | `100_10` / `1000_50` / `10000_200` | `history_limit20_ms`: `2.847` / `3.145` / `5.543` ms; `diff_nearest_ms`: `7.967` / `8.302` / `11.197` ms; `restore_ms`: `75.739` / `95.373` / `123.423` ms; `fsck_ms`: `77.024` / `343.101` / `5004.605` ms |
 
 ### Windows 11 Platform Extension (`epochfs-win`)
 
-See [`docs/WINDOWS.md`](docs/WINDOWS.md) and [`eval/raw_results/day11_windows/demo.json`](eval/raw_results/day11_windows/demo.json) (built and verified via `./scripts/build_win.sh --check --test --demo`; 90.67% shared-core reuse ratio vs. the `epochfs-win` adapter library):
-- **Verified**: `x86_64-pc-windows-gnu` cross-compilation (`zig` + `cargo-zigbuild`); `WinFsDispatcher` on real Windows 11 NTFS via WSL2 interop (case-insensitive canonicalization, `FILE_SHARE_*` conflict enforcement -> `STATUS_SHARING_VIOLATION`, `delete_pending` / `FILE_DELETE_ON_CLOSE` -> `STATUS_DELETE_PENDING` + unlink on last close, checkpoint & restore); `WinJobLauncher` (`CREATE_SUSPENDED` + Job Object assignment + `ResumeThread`) + `WinAttributionProbe` (`L3` + `tool: "cmd"` via `IsProcessInJob`); `12/12` lib unit tests + `4/4` `tests/windows_ntfs.rs` Windows NTFS interop tests passing; `demo.json` `ok: true`.
-- **Not Verified**: Live WinFsp kernel-mounted drive letter (`Z:\`) over `winfsp-x64.dll` FFI, because the WinFsp MSI kernel driver requires Windows Administrator privileges and is not installed (`WinFspSessionHost` returns explicit `Unsupported` pointing to `docs/WINDOWS.md`).
+See [`docs/WINDOWS.md`](docs/WINDOWS.md) and [`eval/raw_results/day11_windows/demo.json`](eval/raw_results/day11_windows/demo.json) (built and verified via `./scripts/build_win.sh --check --test --demo` with **0 compiler warnings**; **89.82%** shared-core reuse ratio vs. the `epochfs-win` adapter library, **87.37%** including the `epochfs-win` CLI binary):
+- **Verified**: `x86_64-pc-windows-gnu` cross-compilation (`zig 0.17.1` + `cargo-zigbuild 0.24.1`); Windows WAL commit locking (`<state_dir>/wal/commit.lock` via stdlib `File::lock()` / Win32 `LockFileEx`); `WinFsDispatcher` on real Windows 11 NTFS (`10.0.22631.6199`) via WSL2 interop (case-insensitive canonicalization, `FILE_SHARE_*` conflict enforcement -> `STATUS_SHARING_VIOLATION`, directory rename subtree lock validation & open-handle migration, read-only deletion refusal -> `STATUS_CANNOT_DELETE`, `delete_pending` / `FILE_DELETE_ON_CLOSE` -> `STATUS_DELETE_PENDING` + unlink on last close, `.epochfs-win-demo` marker guard on `demo --root`, checkpoint & restore); `WinJobLauncher` (`CREATE_SUSPENDED` + Job Object assignment + `ResumeThread`, including 3-level grandchild inheritance) + `WinAttributionProbe` (`L3` + `tool: "cmd"` via `IsProcessInJob`); **23/23** Windows tests passing (`14` lib unit tests + `2` `main.rs` unit tests + `7` `tests/windows_ntfs.rs` NTFS integration tests, `0 failed, 0 ignored`); `demo.json` `ok: true`.
+- **Not Verified & Honest I/O Mode Disclosure**: Live WinFsp kernel-mounted drive letter (`Z:\`) over `winfsp-x64.dll` FFI is not verified because the WinFsp MSI kernel driver requires Windows Administrator privileges and is not installed (`WinFspSessionHost` returns explicit `Unsupported` pointing to `docs/WINDOWS.md`). In `demo.json`, `WinJobLauncher` spawns a real Windows `cmd.exe` inside a Job Object and `WinAttributionProbe` resolves `L3` via Win32 `IsProcessInJob`, while `\job_child.txt` is dispatched in-process using `WinCallerContext::new(child_pid)` (`caller_pid_injected: true`, `io_dispatch_mode: "in_process_dispatcher_with_live_job_pid"`).
 
 ### Known Limits
 
-- **No WinFsp kernel drive mount**: WinFsp MSI is not installed without Windows admin privileges; Windows verification covers `WinFsDispatcher`, Job Object containment, and NTFS I/O in-process (`docs/WINDOWS.md`).
+- **No WinFsp kernel drive mount**: WinFsp MSI is not installed without Windows admin privileges; Windows verification covers `WinFsDispatcher`, `LockFileEx` WAL locking, Job Object containment, and NTFS I/O in-process (`caller_pid_injected: true` in `demo.json`, see `docs/WINDOWS.md`).
 - **Page cache not dropped**: Without `sudo`, Linux kernel page cache is not purged between E3/E6 benchmark iterations (`env_manifest.json` / `bench_params.json` disclose this explicitly).
 - **E6 `lock_wait_share` uninstrumented**: `epochfs` does not expose internal WAL/SQLite lock-wait timers, so `lock_wait_share` is omitted (`not_instrumented`) rather than estimated.
-- **`MA-2 EpochFS-Default` negative `dedup_saving_pct`**: `epochfs init` seeds ~148 KB of `agent_bugfix_repo` baseline files into `cas/` at `seq=0` without write events while `target/` is bypassed; under $V_{\text{naive}} = \sum \text{size}(e.\text{after\_state})$ over write events, only `src/lib.rs` (~1,040 B) enters `v_naive_bytes`, yielding `-14252.308%`.
+- **`MA-2 EpochFS-Default` negative `dedup_saving_pct` and `0.016x` `storage_amp`**: `epochfs init` seeds ~148 KB of `agent_bugfix_repo` baseline files into `cas/` at `seq=0` without write events while `target/` (~19.48 MB included in `v_head_bytes`) is bypassed; under $V_{\text{naive}} = \sum \text{size}(e.\text{after\_state})$ over write events, only `src/lib.rs` (`1,040` B) enters `v_naive_bytes`, yielding `-14252.308%` `dedup_saving_pct` and `0.016x` `storage_amp`.
 - **`readset` `actor`/`tool` fields**: `epochfs readset show --json` tracks `(session_id, rel_path, content_hash)` without `actor` or `tool`, so `readset` rows in `attribution_pred.jsonl` keep `actor=null, tool=null` (`<unreported>` in overall confusion matrices, while `session` scores `100.00%`).
 
 ## Current FUSE Limits
@@ -388,13 +434,19 @@ The Day 2 FUSE pass-through adapter has the following intentional limits:
 - Special device nodes and FIFOs (`mknod` / `mkfifo`) are unsupported (`ENOSYS`).
 - Extended attributes (`xattr`) and POSIX ACLs are not passed through, and directory ACL default masks are not applied.
 
-## Crate Layout
+## Crate Layout & Measured Code Reuse (Day 12 Freeze)
 
-- `crates/epochfs-core`: Platform-independent domain model, platform traits, CAS, WAL/SQLite metadata, write coalescing, versioning, concurrency policies, ReadSet/claims, GC/privacy, and Git bridge.
-- `crates/epochfs-linux`: Linux adapter using pure-Rust `fuser` (`/dev/fuse`), `fusermount3`, cgroup v2 / subreaper / `/proc` attribution.
-- `crates/epochfs-cli`: `epochfs` CLI binary, per-session multi-view controller (`epochfs view`), and controlled session launcher (`epochfs run`).
-- `crates/epochfs-mcp`: Stdio JSON-RPC MCP server binary (`epochfs-mcp`) for coding agent integration.
-- `crates/epochfs-win`: Windows 11 thin adapter (`WinFsDispatcher`, `FILE_SHARE_*` & `delete_pending` semantics, Job Object `WinJobLauncher`, Win32 `WinAttributionProbe`, and `WinFspSessionHost` absence guard) implementing `epochfs-core` platform traits (see [`docs/WINDOWS.md`](docs/WINDOWS.md)).
+Measured across Rust source files (`Production LOC` = lines preceding `#[cfg(test)]`; `Inline Tests` = lines inside `#[cfg(test)]`; `Integration Tests` = `crates/*/tests/*.rs`):
+
+| Crate / Directory | Production LOC | Inline Test LOC | `tests/` LOC | Platform Scope & Role |
+| :--- | ---: | ---: | ---: | :--- |
+| `crates/epochfs-core` | 26,565 | 4,358 | 13,179 | **100% platform-independent**: domain model, traits, BLAKE3 CAS, CRC32C WAL + SQLite `meta.db`, `fsck`, coalescer, time-travel, 5-scenario concurrency, ReadSet/claims/handoff, security/GC/purge, Git bridge, `ViewSessionCore` |
+| `crates/epochfs-linux` | 2,233 | 3,086 | 7,258 | **Linux adapter**: pure-Rust `fuser` (`/dev/fuse`), `fusermount3` multi-view host, cgroup v2 / `subreaper` / `/proc` attribution |
+| `crates/epochfs-cli` | 4,197 | 3,438 | 3,578 | **CLI & launcher**: `epochfs` subcommands, multi-view controller (`epochfs view`), controlled launcher (`epochfs run`, `launcher.rs` = 45 LOC) |
+| `crates/epochfs-mcp` | 1,052 | 0 | 415 | **100% platform-independent**: synchronous stdio JSON-RPC 2.0 MCP server (`epochfs-mcp`, 8 agent tools) |
+| `crates/epochfs-win` | 3,839 | 1,290 | 770 | **Windows 11 thin adapter**: `3,011` LOC adapter library (`WinFsDispatcher`, `FILE_SHARE_*` & `delete_pending`, `WinJobLauncher`, `WinAttributionProbe`, `WinFspSessionHost`) + `828` LOC `selftest`/`demo` CLI (`docs/WINDOWS.md`) |
+| **Workspace Rust Total** | **37,886** | **12,172** | **25,200** | **Linux stack (`34,047` prod LOC): `81.11%` in `core+mcp` (`93.31%` incl. shared CLI); Core vs. `epochfs-win` lib: `89.82%`** |
+| `scripts/` (`*.py`, `*.sh`, `tests/`) | 13,174 | — | 999 | `6` Python benchmark/runner/stats scripts (`8,454` LOC) + `10` Bash build/test/demo/eval scripts (`4,720` LOC) + `3` Python `unittest` modules (`999` LOC) |
 
 ## License
 
