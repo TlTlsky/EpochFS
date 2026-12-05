@@ -1,0 +1,126 @@
+# EpochFS Windows 11 Adapter (`epochfs-win`)
+
+`epochfs-win` is the Windows 11 thin platform adapter for EpochFS. It mirrors `epochfs-linux` by delegating all versioning, content-addressed storage (CAS), WAL/SQLite journaling, write coalescing, concurrency conflict detection, ReadSet tracking, and Git transition tracking to `epochfs-core`, while confining Windows-specific semantics (WinFsp callbacks, NTFS path rules, `FILE_SHARE_*` / delete-pending state, Job Object process containment, and Win32 process inspection) to `crates/epochfs-win`.
+
+---
+
+## 1. FUSE (`epochfs-linux`) -> WinFsp (`epochfs-win`) Callback Mapping
+
+`WinFsDispatcher` (`crates/epochfs-win/src/dispatcher.rs`) exposes callbacks shaped like WinFsp's `FileSystemInterface`, translating Windows path-based operations, `CreateDisposition` / `CreateOptions`, `FILE_SHARE_*` share modes, and delete-pending semantics onto `epochfs_core::intercept::ViewSessionCore`:
+
+| Linux FUSE (`EpochFuseFs`) | WinFsp Callback (`WinFsDispatcher`) | `epochfs-core` (`ViewSessionCore`) & Windows Semantics |
+| :--- | :--- | :--- |
+| `lookup` + `open` | `open(file_name, create_options, granted_access, share_access)` | Normalizes Windows path (`\` -> `/`, case-insensitive canonicalization), rejects `STATUS_DELETE_PENDING`, checks `FILE_SHARE_*` (`STATUS_SHARING_VIOLATION`), resolves path components via `lookup_op` / `read_dir_entries`, calls `open_existing` or `opendir_op`. |
+| `create` / `mkdir` / `open(O_TRUNC)` | `create(file_name, create_disposition, create_options, granted_access, file_attributes, share_access)` | Implements `Create`, `Open`, `OpenIf`, `Overwrite`, `OverwriteIf`, `Supersede` and `FILE_DIRECTORY_FILE` / `FILE_NON_DIRECTORY_FILE` / `FILE_DELETE_ON_CLOSE` via `mkdir_op`, `create_file`, and `open_existing`. |
+| `read` | `read(fh, offset, length)` | Calls `read_handle`; returns `STATUS_END_OF_FILE` when reading 0 bytes at or past EOF. |
+| `write` | `write(fh, offset, data, write_to_eof, constrained_io)` | Supports `write_to_eof` (`offset == u64::MAX`), `constrained_io` (cannot extend EOF beyond current file size), and normal offset writes via `write_handle`. |
+| `flush` / `fsync` | `flush(fh)` | Calls `flush_handle` to seal dirty staged/bypassed writes to CAS, `lower_dir`, and WAL coalescer. |
+| `getattr` | `get_file_info(fh)` | Calls `getattr_op(pid, ino, Some(fh))` and converts `VfsAttr` -> `WinFileInfo` (attributes, allocation size, FILETIME). |
+| `setattr` (times/mode) | `set_basic_info(fh, attrs, crtime, atime, mtime, ctime)` | Maps `FILE_ATTRIBUTE_READONLY` and Windows FILETIMEs (`0` = omit, `u64::MAX` = now) into `SetattrSpec` -> `setattr_op`. |
+| `setattr` (size) | `set_file_size(fh, new_size, set_allocation_size)` | Calls `setattr_op` with `size: Some(new_size)` for EOF changes (or truncates allocation if smaller than EOF). |
+| `opendir` + `readdir` | `read_directory(fh, marker)` | Calls `read_dir_entries` / `lookup_op` and supports WinFsp resume `marker` pagination. |
+| `rename` | `rename(old_name, new_name, replace_if_exists)` | Enforces `ReplaceIfExists` (`STATUS_OBJECT_NAME_COLLISION`), rejects renaming over open handles (`STATUS_SHARING_VIOLATION`), supports case-only renames, and delegates to `rename_op`. |
+| `unlink` / `rmdir` (pre-check) | `can_delete(fh)` | Verifies non-empty directory (`STATUS_DIRECTORY_NOT_EMPTY`) and `FILE_SHARE_DELETE` compatibility across active handles. |
+| `unlink` / `rmdir` (disposition) | `set_delete(fh, delete_file)` | Marks/clears `delete_pending` in `WinLockTable` so subsequent opens fail with `STATUS_DELETE_PENDING` until the last handle closes. |
+| `flush` (close) | `cleanup(fh, flags)` | Handles `FSP_CLEANUP_DELETE`, releases OS handles prior to NTFS unlink when last handle closes with delete-pending, or flushes dirty writes. |
+| `release` / `releasedir` | `close(fh)` | Calls `release_handle` / `releasedir_op`, releases `WinLockTable` slot, and unlinks via `remove_entry_op` if last handle had delete-pending. |
+
+`VfsErrno` codes from `epochfs-core` are mapped deterministically to `NTSTATUS` via `errno_to_ntstatus` (`ENOENT` -> `STATUS_OBJECT_NAME_NOT_FOUND`, `EEXIST` -> `STATUS_OBJECT_NAME_COLLISION`, `EACCES`/`EPERM` -> `STATUS_ACCESS_DENIED`, `ENOTEMPTY` -> `STATUS_DIRECTORY_NOT_EMPTY`, `EISDIR` -> `STATUS_FILE_IS_A_DIRECTORY`, `ENOTDIR` -> `STATUS_NOT_A_DIRECTORY`, `EINVAL` -> `STATUS_INVALID_PARAMETER`, `ENOSYS`/`EOPNOTSUPP` -> `STATUS_NOT_SUPPORTED`).
+
+---
+
+## 2. Windows Path Semantics (`path.rs`)
+
+- **UTF-16 Round-Trip & Separator Normalization**: Validates UTF-16 encoding/decoding (`utf16_roundtrip`, `decode_utf16`) and normalizes WinFsp root-relative backslashes (`\src\main.rs` -> `src/main.rs`) into `epochfs_core::model::RelPath`.
+- **Forbidden Path Forms Rejected (`STATUS_OBJECT_NAME_INVALID`)**:
+  - Drive prefixes (`C:\...`, `c:foo`)
+  - UNC paths (`\\server\share`, `//server/share`)
+  - Parent directory traversal (`..`)
+  - Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, case-insensitive, with or without extension)
+  - Trailing `.` or space on any segment
+  - Alternate Data Streams (`:stream`) and invalid Windows filename characters (`< > " | ? *` and `< 0x20`)
+- **Configurable Case-Insensitivity**: `WinPathOptions { case_insensitive: bool }` (default `true` for NTFS) yields case-folded keys with `CaseCollisionTracker` collision detection (`STATUS_OBJECT_NAME_COLLISION`).
+
+---
+
+## 3. Attribution & Controlled Session Launcher Mapping
+
+| Concept | Linux (`epochfs-linux`) | Windows (`epochfs-win`) | Trust / Evidence |
+| :--- | :--- | :--- | :--- |
+| **Per-view mount isolation** | Separate FUSE mount per view (`view-a`, `view-b`) | Separate `WinFsDispatcher` / drive view (`X:\`, `Y:\`) | `TrustLevel::L3`, `EvidenceSource::MountView` |
+| **Controlled container** | `systemd` transient `cgroup v2` `.scope` (`epochfs run`) | Windows Job Object (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) | `TrustLevel::L3`, `EvidenceSource::CgroupScope` (kernel job membership via `IsProcessInJob`) |
+| **Race-free spawn** | `fork` + `PR_SET_PDEATHSIG` + cgroup attach | `CREATE_SUSPENDED` + `AssignProcessToJobObject` + `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` + `ResumeThread` | Child cannot spawn unattributed descendants before Job attachment |
+| **Lineage fallback** | `/proc/<pid>/stat` PPID chain + `subreaper` | `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` `th32ParentProcessID` chain | `TrustLevel::L2`, `EvidenceSource::ProcLineage` |
+| **Process image -> tool** | `/proc/<pid>/exe` + `cmdline` | `OpenProcess` + `QueryFullProcessImageNameW` (`git.exe` -> `git`, `cmd.exe` -> `cmd`) | `ToolContext` |
+| **Session env vars** | `EPOCHFS_ACTOR`, `EPOCHFS_SESSION`, `EPOCHFS_SESSION_TOKEN` | `EPOCHFS_ACTOR`, `EPOCHFS_SESSION` | Environment binding |
+
+OS inspection is abstracted behind `epochfs_win::attribution::ProcessInspector`:
+- `#[cfg(windows)] Win32ProcessInspector`: live Win32 APIs (`OpenProcess`, `QueryFullProcessImageNameW`, `CreateToolhelp32Snapshot`, `IsProcessInJob`).
+- `FakeProcessInspector`: deterministic in-memory process/job table for Linux unit tests.
+
+---
+
+## 4. Verified vs. Not-Verified Matrix
+
+| Capability | Status | Details & Evidence |
+| :--- | :--- | :--- |
+| **Cross-compilation (`x86_64-pc-windows-gnu`)** | **Verified** | `cargo zigbuild -p epochfs-core -p epochfs-win --target x86_64-pc-windows-gnu --locked` compiles `rusqlite` (bundled SQLite C), `blake3`, `epochfs-core`, and `epochfs-win.exe` using `zig` (`0.17.1`) + `cargo-zigbuild` (`0.24.1`). |
+| **Linux workspace build, tests, clippy** | **Verified** | `cargo build --workspace --locked`, `cargo test -p epochfs-win -p epochfs-core --locked`, and `cargo clippy -p epochfs-win --all-targets -- -D warnings` pass. |
+| **In-process `WinFsDispatcher` on real NTFS** | **Verified** | Executed on Windows 11 NTFS via WSL2 interop (`scripts/win_runner.sh`): multi-view (`view-a`, `view-b`) writes, case-insensitive lookup (`\SRC\HELLO.TXT`), `FILE_SHARE_*` sharing violation (`STATUS_SHARING_VIOLATION`), delete-pending (`STATUS_DELETE_PENDING` + unlink on last close), checkpoint & restore round-trip (`eval/raw_results/day11_windows/demo.json`, `ok: true`). |
+| **Windows Job Object launch & attribution** | **Verified** | `WinJobLauncher` spawns `cmd.exe /c` suspended, assigns to Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), resumes main thread, passes `EPOCHFS_ACTOR`/`EPOCHFS_SESSION`, and `WinAttributionProbe` resolves `TrustLevel::L3` + `tool: "cmd"` via `IsProcessInJob` + `QueryFullProcessImageNameW` (`eval/raw_results/day11_windows/windows_test_output.txt`). |
+| **WinFsp absence guard (`WinFspSessionHost`)** | **Verified** | Probes `C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll` (and sibling paths); returns `io::ErrorKind::Unsupported` pointing to `docs/WINDOWS.md` when absent. |
+| **Kernel-mounted WinFsp drive letter (`Z:\`)** | **Not Verified** | WinFsp MSI kernel driver requires Windows Administrator privileges and is **not installed** in this environment; live Explorer/Win32 kernel drive mounting over `winfsp-x64.dll` FFI is therefore unverified and intentionally omitted. |
+
+---
+
+## 5. Build & Run Commands
+
+### User-Level Cross Toolchain Prerequisites
+```bash
+rustup target add x86_64-pc-windows-gnu
+uv tool install ziglang
+ln -sf ~/.local/share/uv/tools/ziglang/lib/python3.13/site-packages/ziglang/zig ~/.local/bin/zig
+cargo install cargo-zigbuild
+```
+
+### Linux Checks
+```bash
+cargo build --workspace --locked
+cargo test -p epochfs-win -p epochfs-core --locked
+cargo clippy -p epochfs-win --all-targets -- -D warnings
+```
+
+### Windows Cross-Build, NTFS Tests, and Demo (via WSL2 Interop)
+```bash
+# Check toolchain & cross-compile epochfs-core + epochfs-win
+./scripts/build_win.sh --check
+
+# Run epochfs-win unit + Windows NTFS integration tests via scripts/win_runner.sh
+./scripts/build_win.sh --test
+
+# Run selftest + end-to-end NTFS demo and save artifacts to eval/raw_results/day11_windows/
+./scripts/build_win.sh --demo
+
+# Or run all three stages in one invocation:
+./scripts/build_win.sh --check --test --demo
+```
+
+Generated artifacts live in `eval/raw_results/day11_windows/`:
+- `demo.json`
+- `env_manifest.json`
+- `windows_test_output.txt`
+
+---
+
+## 6. Code Reuse Ratio (`epochfs-core` vs. `epochfs-win`)
+
+Measured across production Rust source lines (lines before `#[cfg(test)]`, excluding `tests/`):
+
+| Component | Production LOC | Total LOC (incl. inline tests) | Role |
+| :--- | ---: | ---: | :--- |
+| `crates/epochfs-core/src/**` | 26,522 | 30,840 | Shared platform-independent engine (CAS, WAL, SQLite, coalescer, ReadSet, concurrency, Git bridge, `ViewSessionCore`) |
+| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 2,609 | 3,179 | Windows thin VFS/Job/Win32 adapter library |
+| `crates/epochfs-win/src/main.rs` | 765 | 765 | `selftest` & `demo` CLI runner |
+
+- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,522 / (26,522 + 2,609) = 91.04%` (`8.96%` Windows-specific adapter).
+- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,522 / (26,522 + 2,609 + 765) = 88.71%`.

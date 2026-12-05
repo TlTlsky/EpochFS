@@ -226,6 +226,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "epochfs-win"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "epochfs-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "windows-sys",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

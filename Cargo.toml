@@ -5,6 +5,7 @@ members = [
     "crates/epochfs-linux",
     "crates/epochfs-cli",
     "crates/epochfs-mcp",
+    "crates/epochfs-win",
 ]
 exclude = ["fixtures/agent_bugfix_repo"]
 
