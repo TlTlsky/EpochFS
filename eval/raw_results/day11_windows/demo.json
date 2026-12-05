@@ -1,14 +1,14 @@
 {
   "ok": true,
   "platform": "windows",
-  "root": "C:\\Users\\SKYWU~1\\AppData\\Local\\Temp\\epochfs-win\\demo-0gdW6d\\ws",
+  "root": "C:\\Users\\SKYWU~1\\AppData\\Local\\Temp\\epochfs-win\\demo-NVnO0T\\ws",
   "winfsp_installed": false,
   "winfsp_mount_status": "i/o error: WinFsp is not installed (winfsp-x64.dll not found); cannot mount. See docs/WINDOWS.md for WinFsp setup and in-process dispatcher usage.",
   "job_attribution": {
     "launched_live_child": true,
     "caller_pid_injected": true,
     "io_dispatch_mode": "in_process_dispatcher_with_live_job_pid",
-    "child_pid": 381656,
+    "child_pid": 390148,
     "exit_code": 0,
     "actor": "agent:win-job",
     "session": "job-run-1",
