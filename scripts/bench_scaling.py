@@ -188,9 +188,49 @@ def _row(
     }
 
 
-def _write_file_full(path: Path, data: bytes) -> None:
-    with open(path, "wb") as fh:
-        fh.write(data)
+def _fixed_overwrite_payload(header: str, target_bytes: int = FILE_SIZE_MIN) -> bytes:
+    """Build a deterministic fixed-length payload (default 4096 B) for O_WRONLY overwrites."""
+    line = f"{header}\n".encode("ascii")
+    if len(line) >= target_bytes:
+        out = line[:target_bytes]
+        if target_bytes > 0 and not out.endswith(b"\n"):
+            out = out[:-1] + b"\n"
+        return out
+    pad_line = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+    rem = target_bytes - len(line)
+    repeats = (rem // len(pad_line)) + 1
+    out = line + (pad_line * repeats)[:rem]
+    if target_bytes > 0 and not out.endswith(b"\n"):
+        out = out[:-1] + b"\n"
+    return out
+
+
+def _write_fd_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short os.write returned 0 bytes")
+        written += n
+
+
+def _create_file_full(path: Path, data: bytes) -> None:
+    """Create a new file via O_CREAT|O_EXCL and write `data` (Create + Write at coalesce_ms=0)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        _write_fd_all(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _overwrite_file_no_trunc(path: Path, data: bytes) -> None:
+    """Overwrite an existing file without O_TRUNC so `--coalesce-ms 0` emits 1 Write event."""
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        _write_fd_all(fd, data)
+    finally:
+        os.close(fd)
 
 
 def _read_file_full(path: Path) -> bytes:
@@ -253,10 +293,23 @@ def run_dimension_files(
                     target_count = min(10, len(rel_paths))
                     for step in range(history_depth):
                         rel = rel_paths[step % target_count]
-                        payload = f"history-seed step={step} val={rng.randint(0, 999999)}\n".encode(
-                            "ascii"
+                        payload = _fixed_overwrite_payload(
+                            f"history-seed step={step} val={rng.randint(0, 999999)}",
+                            size_min,
                         )
-                        _write_file_full(mountpoint / rel, payload)
+                        _overwrite_file_no_trunc(mountpoint / rel, payload)
+
+                    setup_stats = eval_lib.run_cli(
+                        ["stats", "--mount", str(mountpoint), "--json"],
+                        bin_path=bin_path,
+                        parse_json=True,
+                        timeout_s=60.0,
+                    )
+                    if setup_stats.get("total_events") != history_depth:
+                        raise RuntimeError(
+                            f"files setup expected total_events={history_depth}, "
+                            f"got {setup_stats.get('total_events')}"
+                        )
 
                 # Measure steady-state mount startup latency with N files + history_depth events.
                 t_mount_start = eval_lib.now_ns()
@@ -367,7 +420,7 @@ def _run_view_worker(
     owned_files: list[Path] = []
     for k in range(4):
         p = work_subdir / f"owned_{k:02d}.txt"
-        _write_file_full(p, _deterministic_text_payload(k, 4096, rng))
+        _create_file_full(p, _deterministic_text_payload(k, FILE_SIZE_MIN, rng))
         owned_files.append(p)
 
     ephemeral_files: list[Path] = []
@@ -381,19 +434,22 @@ def _run_view_worker(
         mod = step % 5
         op_t0 = eval_lib.now_ns()
         if mod in (0, 1):
-            # Write to view-owned file
+            # Write to view-owned file without O_TRUNC (emits 1 Write event)
             target = owned_files[step % len(owned_files)]
-            payload = f"v{view_idx} step={step} rnd={rng.randint(0, 1_000_000)}\n".encode("ascii") * 64
-            _write_file_full(target, payload)
+            payload = _fixed_overwrite_payload(
+                f"v{view_idx} step={step} rnd={rng.randint(0, 1_000_000)}",
+                FILE_SIZE_MIN,
+            )
+            _overwrite_file_no_trunc(target, payload)
             expected_mutating_ops += 1
         elif mod == 2:
-            # Create a fresh file
+            # Create a fresh file with data (under --coalesce-ms 0: 1 Create + 1 Write)
             new_path = work_subdir / f"ephem_{create_seq:04d}.txt"
             create_seq += 1
-            payload = f"v{view_idx} create step={step}\n".encode("ascii") * 32
-            _write_file_full(new_path, payload)
+            payload = _fixed_overwrite_payload(f"v{view_idx} create step={step}", 1024)
+            _create_file_full(new_path, payload)
             ephemeral_files.append(new_path)
-            expected_mutating_ops += 1
+            expected_mutating_ops += 2
         elif mod == 3:
             # Delete an ephemeral file if present, otherwise update an owned file
             if ephemeral_files:
@@ -401,8 +457,11 @@ def _run_view_worker(
                 del_path.unlink()
             else:
                 target = owned_files[step % len(owned_files)]
-                payload = f"v{view_idx} upd step={step}\n".encode("ascii") * 64
-                _write_file_full(target, payload)
+                payload = _fixed_overwrite_payload(
+                    f"v{view_idx} upd step={step} rnd={rng.randint(0, 1_000_000)}",
+                    FILE_SIZE_MIN,
+                )
+                _overwrite_file_no_trunc(target, payload)
             expected_mutating_ops += 1
         else:
             # Read a baseline file
@@ -533,8 +592,8 @@ def run_dimension_views(
                     max_end_ns = max(r["end_ns"] for r in results)
                     for r in results:
                         all_latencies.extend(r["latencies_ms"])
-                        # Each worker also pre-seeded 4 files before the barrier.
-                        expected_mutating_total += r["expected_mutating_ops"] + 4
+                        # Each worker also pre-seeded 4 files via _create_file_full (2 events each at coalesce_ms=0).
+                        expected_mutating_total += r["expected_mutating_ops"] + 8
 
                     wall_s = max((max_end_ns - min_start_ns) / 1_000_000_000.0, 1e-9)
                     total_ops = n_views * ops_per_view
@@ -558,6 +617,11 @@ def run_dimension_views(
                     accuracy, correct_cnt, observed_cnt = _evaluate_view_attribution(
                         events, n_views, expected_mutating_total
                     )
+                    if observed_cnt != expected_mutating_total:
+                        raise RuntimeError(
+                            f"views tier={tier_label} expected exactly {expected_mutating_total} "
+                            f"mutating events, observed {observed_cnt}"
+                        )
 
                 rows = [
                     _row(
@@ -662,10 +726,11 @@ def run_dimension_history(
                 ):
                     for step in range(1, write_events + 1):
                         rel = rel_paths[(step - 1) % hot_count]
-                        payload = (
-                            f"hist_tier={tier_label} step={step} val={rng.randint(0, 9_999_999)}\n"
-                        ).encode("ascii") * 16
-                        _write_file_full(mountpoint / rel, payload)
+                        payload = _fixed_overwrite_payload(
+                            f"hist_tier={tier_label} step={step} val={rng.randint(0, 9_999_999)}",
+                            FILE_SIZE_MIN,
+                        )
+                        _overwrite_file_no_trunc(mountpoint / rel, payload)
 
                         if step in cp_schedule:
                             cp_name = f"cp-{len(cp_names) + 1:04d}"
@@ -683,6 +748,18 @@ def run_dimension_history(
                                 timeout_s=120.0,
                             )
                             cp_names.append(cp_name)
+
+                    hist_stats = eval_lib.run_cli(
+                        ["stats", "--mount", str(mountpoint), "--json"],
+                        bin_path=bin_path,
+                        parse_json=True,
+                        timeout_s=60.0,
+                    )
+                    if hist_stats.get("total_events") != target_events:
+                        raise RuntimeError(
+                            f"history tier={tier_label} expected total_events={target_events}, "
+                            f"got {hist_stats.get('total_events')}"
+                        )
 
                     prev_cp = cp_names[-2]
                     last_cp = cp_names[-1]
@@ -875,8 +952,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "population_strategy": (
                     "Populate lower_dir directly on native ext4 before `epochfs init` for baseline "
                     "seeding; commit baseline git repository prior to `epochfs init` in `files` "
-                    "dimension; mount with `--coalesce-ms 0` so each write operation produces a "
-                    "distinct history event."
+                    "dimension; mount with `--coalesce-ms 0` and overwrite existing files via "
+                    "os.O_WRONLY without O_TRUNC on fixed-length payloads (1 Write event per "
+                    "overwrite; 2 events [Create+Write] per O_CREAT|O_EXCL+write; 1 Unlink per "
+                    "delete; 1 Checkpoint per checkpoint), verified via epochfs stats/history."
                 ),
                 "p95_method": "linear_interpolation",
                 "state_dir_size_metric": "state_dir_bytes uses disk allocated bytes (du -s --block-size=1); state_dir_apparent_bytes uses apparent bytes (du -sb)",
