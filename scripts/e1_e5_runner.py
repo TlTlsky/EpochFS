@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import errno
+import hashlib
 import json
 import mmap
 import os
@@ -39,8 +40,78 @@ import eval_lib  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+_ALLOWED_OUTPUT_FS_TYPES: frozenset[str] = frozenset({"ext2/ext3", "ext4", "tmpfs"})
+_FORBIDDEN_OUTPUT_FS_TYPES: frozenset[str] = frozenset({"9p", "v9fs", "drvfs"})
+_ALLOWED_CONC3_RACE_ERRNOS: frozenset[int] = frozenset(
+    {errno.ENOENT, errno.EEXIST, errno.ENOTEMPTY}
+)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_output_dir_fs(path: Path) -> str:
+    """Validate `--output-dir`: allow native Linux ext4 or tmpfs; forbid /mnt/* & 9p/v9fs/drvfs."""
+    resolved = Path(path).expanduser().resolve()
+    resolved_str = str(resolved)
+    if re.match(r"^/mnt/[a-zA-Z](/|$)", resolved_str) or resolved_str.startswith("/mnt/"):
+        fs_type = eval_lib.get_fs_type(resolved)
+        raise RuntimeError(
+            f"Output path {resolved} resides under /mnt ({fs_type!r}); "
+            "must be native Linux ext4 or tmpfs (never /mnt/c)."
+        )
+    fs_type = eval_lib.get_fs_type(resolved)
+    if fs_type in _FORBIDDEN_OUTPUT_FS_TYPES or fs_type not in _ALLOWED_OUTPUT_FS_TYPES:
+        raise RuntimeError(
+            f"Output path {resolved} has disallowed filesystem {fs_type!r}; "
+            "expected native Linux ext4 ('ext2/ext3') or 'tmpfs'."
+        )
+    return fs_type
+
+
+def collect_provenance(
+    output_dir: Path,
+    bin_path: Path,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Collect live repository & binary provenance excluding `output_dir` self-artifacts."""
+    repo = Path(repo_root if repo_root is not None else eval_lib.REPO_ROOT).expanduser().resolve()
+    out_resolved = Path(output_dir).expanduser().resolve()
+    git_dirty, git_dirty_paths, git_err = eval_lib.collect_git_dirty_status(
+        repo_root=repo,
+        run_dir=out_resolved,
+    )
+    git_commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    git_branch = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    exe_resolved = Path(bin_path).expanduser().resolve()
+    exe_sha256 = (
+        hashlib.sha256(exe_resolved.read_bytes()).hexdigest()
+        if exe_resolved.is_file()
+        else ""
+    )
+    prov: dict[str, Any] = {
+        "collected_at_utc": _utc_now(),
+        "git_commit": git_commit,
+        "git_branch": git_branch,
+        "git_dirty": git_dirty,
+        "git_dirty_paths": git_dirty_paths,
+        "epochfs_bin": str(exe_resolved),
+        "epochfs_sha256": exe_sha256,
+    }
+    if git_err is not None:
+        prov["git_status_error"] = git_err
+    return prov
 
 
 def _isolated_env(state_home: Path, runtime_dir: Path) -> dict[str, str]:
@@ -749,6 +820,7 @@ def _run_e1_git_coexistence(
     workdir: Path,
     bin_path: Path,
     git_log_path: Path,
+    provenance: dict[str, Any],
 ) -> dict[str, Any]:
     with eval_lib.Timer() as timer:
         box, lower, ws, ws_a, _ws_b, env = _new_env_box(workdir, "e1_git_coexist")
@@ -756,6 +828,7 @@ def _run_e1_git_coexistence(
         eval_lib.run_cli(["init", "--lower", str(lower), "--name", ws_name], bin_path=bin_path, env=env)
 
         log_lines: list[str] = [
+            f"# provenance: {json.dumps(provenance, sort_keys=True)}",
             f"# EpochFS E1.1 Git Coexistence & Audit Rescue Log ({_utc_now()})",
             "",
         ]
@@ -878,8 +951,10 @@ def _run_e1_git_coexistence(
                     ws,
                     env,
                 )
-                assert (ws / "app.txt").read_text(encoding="utf-8") == draft_app
-                assert (ws / "feature.txt").read_text(encoding="utf-8") == draft_feat
+                rescued_app = (ws / "app.txt").read_text(encoding="utf-8")
+                rescued_feat = (ws / "feature.txt").read_text(encoding="utf-8")
+                draft_rescued = (rescued_app == draft_app) and (rescued_feat == draft_feat)
+                assert draft_rescued, (rescued_app, rescued_feat)
                 head_after_restore = run_logged([*git_base, "rev-parse", "HEAD"], ws, g_env).stdout.strip()
                 assert head_after_restore == sha_main_c2, (head_after_restore, sha_main_c2)
 
@@ -896,6 +971,12 @@ def _run_e1_git_coexistence(
                     if ".epochfs-conflict." in p.name
                 ]
                 assert sidecars == [], f"unexpected conflict sidecars in git workflow: {sidecars}"
+                git_untouched = (
+                    head_after_restore == sha_main_c2
+                    and fsck_mnt.returncode == 0
+                    and fsck_lower.returncode == 0
+                    and len(sidecars) == 0
+                )
 
                 # 8. Query `epochfs history --op GitTransition --json`
                 tr_proc = run_logged(
@@ -933,13 +1014,13 @@ def _run_e1_git_coexistence(
         git_log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
     return {
-        "pass": True,
+        "pass": bool(draft_rescued and git_untouched),
         "elapsed_ms": round(timer.elapsed_ms, 3),
         "commands_executed": git_cmd_count,
         "git_coexist_log": str(git_log_path),
-        "git_fsck_strict_exit": 0,
-        "draft_rescued_by_epochfs_restore": True,
-        "git_dir_untouched_by_restore": True,
+        "git_fsck_strict_exit": fsck_mnt.returncode,
+        "draft_rescued_by_epochfs_restore": draft_rescued,
+        "git_dir_untouched_by_restore": git_untouched,
         "git_transition_counts": op_counts,
         "git_transition_reasons": reasons,
     }
@@ -948,6 +1029,7 @@ def _run_e1_git_coexistence(
 def _run_e1_boundary_probes(
     workdir: Path,
     bin_path: Path,
+    posix_res: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     with eval_lib.Timer() as timer:
         box, lower, ws, ws_a, _ws_b, env = _new_env_box(workdir, "e1_boundaries")
@@ -1013,15 +1095,15 @@ def _run_e1_boundary_probes(
                 assert (ws / "mmap_target.bin").read_bytes() == mmap_payload
                 assert len(evs_after_close) >= 1, evs_after_close
                 latest_mmap_ev = max(evs_after_close, key=lambda e: e["seq"])
-                assert (
-                    latest_mmap_ev["after_state"]["content_hash"] == expected_mmap_b3
-                ), latest_mmap_ev
+                actual_mmap_b3 = (latest_mmap_ev.get("after_state") or {}).get("content_hash")
+                post_b3_matches = actual_mmap_b3 == expected_mmap_b3
+                assert post_b3_matches, latest_mmap_ev
 
                 mmap_probe = {
                     "events_before_msync": len(evs_before_msync),
                     "events_after_msync_while_open": len(evs_after_msync),
                     "events_after_close": len(evs_after_close),
-                    "post_blake3_matches": True,
+                    "post_blake3_matches": post_b3_matches,
                     "observed_actor_id": latest_mmap_ev["actor_id"],
                     "observed_session_id": latest_mmap_ev["session_id"],
                     "observed_trust_level": latest_mmap_ev["trust_level"],
@@ -1076,20 +1158,39 @@ def _run_e1_boundary_probes(
         "offline_fsck_dangling_refs": fsck_offline["dangling_refs"],
     }
 
+    if mmap_probe["events_after_msync_while_open"] >= 1:
+        mmap_behavior = (
+            f"In-memory MAP_SHARED writes emit {mmap_probe['events_before_msync']} events prior to msync; "
+            f"invoking msync(MS_SYNC) flushes dirty kernel pages through FUSE and seals "
+            f"{mmap_probe['events_after_msync_while_open']} event(s) while the file descriptor is still open; "
+            f"closing the handle with no further writes keeps total events at {mmap_probe['events_after_close']} "
+            f"(post_blake3_matches={mmap_probe['post_blake3_matches']}, "
+            f"trust={mmap_probe['observed_trust_level']}/{mmap_probe['observed_evidence']}, "
+            f"actor={mmap_probe['observed_actor_id']}, session={mmap_probe['observed_session_id']}, "
+            f"tool={mmap_probe['observed_tool_name']})."
+        )
+    else:
+        mmap_behavior = (
+            f"In-memory MAP_SHARED writes emit {mmap_probe['events_before_msync']} events prior to msync "
+            f"and {mmap_probe['events_after_msync_while_open']} while open, sealing "
+            f"{mmap_probe['events_after_close']} event(s) on handle close "
+            f"(post_blake3_matches={mmap_probe['post_blake3_matches']}, "
+            f"trust={mmap_probe['observed_trust_level']}/{mmap_probe['observed_evidence']}, "
+            f"actor={mmap_probe['observed_actor_id']}, session={mmap_probe['observed_session_id']}, "
+            f"tool={mmap_probe['observed_tool_name']})."
+        )
+
+    posix_link_metrics = {
+        "hardlink_errno": posix_res["hardlink_errno"],
+        "cross_view_rename_errno": posix_res["cross_view_rename_errno"],
+    }
+    attr_boundary = status_online.get("attribution_boundary") or {}
+
     disclosures = [
         {
             "boundary_id": "BND-MMAP-SHARED",
             "surface": "mmap(PROT_READ|PROT_WRITE, MAP_SHARED)",
-            "observed_behavior": (
-                f"Dirty mapped pages remain isolated in per-handle staging while open "
-                f"(events_before_msync={mmap_probe['events_before_msync']}, "
-                f"events_after_msync_while_open={mmap_probe['events_after_msync_while_open']}) "
-                f"and seal deterministically into CAS/WAL on handle flush/close "
-                f"(events_after_close={mmap_probe['events_after_close']}, "
-                f"trust={mmap_probe['observed_trust_level']}/{mmap_probe['observed_evidence']}, "
-                f"actor={mmap_probe['observed_actor_id']}, session={mmap_probe['observed_session_id']}, "
-                f"tool={mmap_probe['observed_tool_name']})."
-            ),
+            "observed_behavior": mmap_behavior,
             "probe_metrics": mmap_probe,
         },
         {
@@ -1100,7 +1201,7 @@ def _run_e1_boundary_probes(
                 f"(fuse_events_captured={oob_probe['fuse_events_captured_on_direct_lower_write']}), "
                 f"but `epochfs fsck --mount` detects tree drift "
                 f"(drifted_paths={oob_probe['online_fsck_drifted_paths_detected']}) and emits warnings "
-                "without corrupting CAS/WAL invariants (dangling_refs=0)."
+                f"without corrupting CAS/WAL invariants (dangling_refs={oob_probe['offline_fsck_dangling_refs']})."
             ),
             "probe_metrics": oob_probe,
         },
@@ -1108,20 +1209,31 @@ def _run_e1_boundary_probes(
             "boundary_id": "BND-POSIX-LINK-AND-CROSS-VIEW-RENAME",
             "surface": "Hard links (`link(2)`) and cross-view `rename(2)`",
             "observed_behavior": (
-                "Hard links inside EpochFS return EPERM by design so per-path logical tree "
-                "tracking stays unambiguous; `rename(2)` across distinct FUSE mount views "
-                "returns POSIX EXDEV at the VFS superblock boundary."
+                f"Measured `os.link` inside EpochFS returns {posix_link_metrics['hardlink_errno']} "
+                "so per-path logical tree tracking stays unambiguous; measured `os.rename` across "
+                f"distinct FUSE mount views returns {posix_link_metrics['cross_view_rename_errno']} "
+                "at the VFS superblock boundary."
             ),
-            "probe_metrics": status_online.get("attribution_boundary", {}),
+            "probe_metrics": posix_link_metrics,
+        },
+        {
+            "boundary_id": "BND-SHARED-MOUNT-PID",
+            "surface": "Shared single-mountpoint multi-session daemon PID",
+            "observed_behavior": (
+                f"Active isolated L3 views={attr_boundary.get('isolated_views_count', 0)}; "
+                f"{attr_boundary.get('shared_mount_pid_note', '')}"
+            ),
+            "probe_metrics": attr_boundary,
         },
     ]
 
     return (
         {
-            "pass": True,
+            "pass": bool(mmap_probe["post_blake3_matches"] and oob_probe["offline_fsck_ok"]),
             "elapsed_ms": round(timer.elapsed_ms, 3),
             "mmap_shared_probe": mmap_probe,
             "direct_lower_bypass_probe": oob_probe,
+            "posix_boundary_probe": posix_link_metrics,
         },
         disclosures,
     )
@@ -1135,10 +1247,11 @@ def run_stage_e1(args: argparse.Namespace) -> int:
     stage1_summary = json.loads(Path(args.stage1_json).read_text(encoding="utf-8"))
 
     eval_lib.check_ext4(workdir)
-    eval_lib.check_ext4(out_dir)
+    check_output_dir_fs(out_dir)
 
     git_log_path = out_dir / "git_coexist.log"
     compat_report_path = out_dir / "compat_report.json"
+    initial_prov = collect_provenance(out_dir, bin_path)
 
     with eval_lib.Timer() as total_timer:
         box, lower, ws, ws_a, ws_b, env = _new_env_box(workdir, "e1_main_views")
@@ -1172,10 +1285,10 @@ def run_stage_e1(args: argparse.Namespace) -> int:
         toolchain_res = _run_e1_toolchain_integration(workdir, bin_path)
 
         print("  [E1.1 5/6] git_coexistence (init/commit/switch/rebase/reset/restore/fsck) ...")
-        git_res = _run_e1_git_coexistence(workdir, bin_path, git_log_path)
+        git_res = _run_e1_git_coexistence(workdir, bin_path, git_log_path, initial_prov)
 
         print("  [E1.1 6/6] boundary_probes (mmap MAP_SHARED + direct lower_dir) ...")
-        boundary_res, disclosures = _run_e1_boundary_probes(workdir, bin_path)
+        boundary_res, disclosures = _run_e1_boundary_probes(workdir, bin_path, posix_res)
 
     suites = {
         "posix_semantics": posix_res,
@@ -1187,10 +1300,12 @@ def run_stage_e1(args: argparse.Namespace) -> int:
     }
     all_e1_passed = all(s["pass"] for s in suites.values())
     stage1_passed = bool(stage1_summary.get("pass", False))
+    final_prov = collect_provenance(out_dir, bin_path)
 
     report = {
         "schema_version": "1",
         "generated_at_utc": _utc_now(),
+        "provenance": final_prov,
         "mode": args.mode,
         "all_passed": stage1_passed and all_e1_passed,
         "elapsed_ms": round(total_timer.elapsed_ms, 3),
@@ -1566,37 +1681,47 @@ def _conc3_round(round_idx: int, workdir: Path, bin_path: Path) -> dict[str, Any
                     parse_json=True,
                 )
 
-                assert any(
-                    ((e.get("meta") or {}).get("concurrency") or {}).get(
+                orphan_evs = [
+                    e
+                    for e in doc_hist
+                    if ((e.get("meta") or {}).get("concurrency") or {}).get(
                         "orphaned_write_after_unlink"
                     )
                     is True
+                ]
+                reincarnated_evs = [
+                    e
                     for e in doc_hist
-                ), doc_hist
-                assert any(
-                    ((e.get("meta") or {}).get("concurrency") or {}).get(
+                    if ((e.get("meta") or {}).get("concurrency") or {}).get(
                         "reincarnated_after_unlink"
                     )
                     is True
-                    for e in doc_hist
-                ), doc_hist
-                assert any(
-                    ((e.get("meta") or {}).get("concurrency") or {}).get("moved_from_path")
+                ]
+                moved_evs = [
+                    e
+                    for e in moved_hist
+                    if ((e.get("meta") or {}).get("concurrency") or {}).get("moved_from_path")
                     == "old_name.rs"
                     and ((e.get("meta") or {}).get("concurrency") or {}).get("moved_to_path")
                     == "new_name.rs"
-                    for e in moved_hist
-                ), moved_hist
+                ]
+                assert len(orphan_evs) >= 1, doc_hist
+                assert len(reincarnated_evs) >= 1, doc_hist
+                assert len(moved_evs) >= 1, moved_hist
 
                 # C: Multi-thread cyclic rename/unlink/write stress across 3 views
                 views = [ws, ws_a, ws_b]
                 bar = threading.Barrier(6)
 
-                def stress_worker(tid: int) -> int:
+                def stress_worker(tid: int) -> tuple[int, int, int, dict[str, int]]:
                     v = views[tid % 3]
                     bar.wait(timeout=10.0)
-                    ops = 0
+                    attempted = 0
+                    succeeded = 0
+                    expected_race = 0
+                    errno_counts: dict[str, int] = {}
                     for step in range(25):
+                        attempted += 1
                         s_path = v / f"slot_{(tid + step) % 6}.rs"
                         d_path = v / f"slot_{(tid + step + 1) % 6}.rs"
                         try:
@@ -1610,18 +1735,65 @@ def _conc3_round(round_idx: int, workdir: Path, bin_path: Path) -> dict[str, Any
                                     os.close(fd_s)
                             else:
                                 os.unlink(s_path)
-                        except OSError:
-                            pass
-                        ops += 1
-                    return ops
+                            succeeded += 1
+                        except OSError as exc:
+                            if exc.errno not in _ALLOWED_CONC3_RACE_ERRNOS:
+                                raise RuntimeError(
+                                    f"unexpected CONC-3 stress OSError (errno={exc.errno} "
+                                    f"{errno.errorcode.get(exc.errno, '')}): {exc}"
+                                ) from exc
+                            expected_race += 1
+                            ename = errno.errorcode.get(exc.errno, str(exc.errno))
+                            errno_counts[ename] = errno_counts.get(ename, 0) + 1
+                    return attempted, succeeded, expected_race, errno_counts
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                    total_stress_ops = sum(pool.map(stress_worker, range(6)))
+                    worker_stats = list(pool.map(stress_worker, range(6)))
+
+                stress_attempted = sum(w[0] for w in worker_stats)
+                stress_succeeded = sum(w[1] for w in worker_stats)
+                stress_race_errors = sum(w[2] for w in worker_stats)
+                stress_errno_breakdown: dict[str, int] = {}
+                for _, _, _, ec in worker_stats:
+                    for k, v_cnt in ec.items():
+                        stress_errno_breakdown[k] = stress_errno_breakdown.get(k, 0) + v_cnt
+
+                assert stress_succeeded > 0, (stress_attempted, stress_succeeded, stress_race_errors)
+                assert stress_attempted == stress_succeeded + stress_race_errors, (
+                    stress_attempted,
+                    stress_succeeded,
+                    stress_race_errors,
+                )
+
+                # Flush post-stress coalescer window, then verify online fsck invariants
+                time.sleep(0.12)
+                eval_lib.run_cli(["stats", "--mount", str(ws), "--json"], bin_path=bin_path, env=env)
+                online_fsck = eval_lib.run_cli(
+                    ["fsck", "--mount", str(ws), "--json"],
+                    bin_path=bin_path,
+                    env=env,
+                    parse_json=True,
+                )
+                assert online_fsck["ok"] is True and online_fsck["dangling_refs"] == 0, online_fsck
 
                 combined_evs = sorted(
                     {e["seq"]: e for e in [*doc_hist, *moved_hist]}.values(),
                     key=lambda x: x["seq"],
                 )
+
+            # Verify offline read-only + content-hash fsck invariants after clean unmount
+            offline_fsck = eval_lib.run_cli(
+                ["fsck", "--lower", str(lower), "--check-only", "--verify-content", "--json"],
+                bin_path=bin_path,
+                env=env,
+                parse_json=True,
+            )
+            assert (
+                offline_fsck["ok"] is True
+                and offline_fsck["dangling_refs"] == 0
+                and offline_fsck["cas"]["hash_mismatches"] == 0
+                and offline_fsck["temp"]["residue_remaining"] == 0
+            ), offline_fsck
         finally:
             eval_lib.assert_no_stale_mounts(box)
             shutil.rmtree(box, ignore_errors=True)
@@ -1629,13 +1801,35 @@ def _conc3_round(round_idx: int, workdir: Path, bin_path: Path) -> dict[str, Any
     return {
         "round": round_idx,
         "scenario": "CONC-3",
-        "pass": True,
+        "pass": bool(
+            stress_succeeded > 0
+            and online_fsck["ok"]
+            and offline_fsck["ok"]
+            and len(orphan_evs) >= 1
+            and len(reincarnated_evs) >= 1
+            and len(moved_evs) >= 1
+        ),
         "elapsed_ms": round(timer.elapsed_ms, 3),
         "stress_threads": 6,
-        "stress_ops_completed": total_stress_ops,
-        "orphaned_write_verified": True,
-        "reincarnated_after_unlink_verified": True,
-        "inode_moved_to_verified": True,
+        "stress_ops_attempted": stress_attempted,
+        "stress_ops_succeeded": stress_succeeded,
+        "stress_expected_race_errors": stress_race_errors,
+        "stress_race_errno_breakdown": stress_errno_breakdown,
+        "orphaned_write_events": len(orphan_evs),
+        "reincarnated_after_unlink_events": len(reincarnated_evs),
+        "inode_moved_to_events": len(moved_evs),
+        "online_fsck": {
+            "ok": online_fsck["ok"],
+            "dangling_refs": online_fsck["dangling_refs"],
+            "drifted_paths": online_fsck["lower_sync"]["drifted_paths"],
+        },
+        "offline_fsck": {
+            "ok": offline_fsck["ok"],
+            "dangling_refs": offline_fsck["dangling_refs"],
+            "objects_verified": offline_fsck["cas"]["objects_verified"],
+            "hash_mismatches": offline_fsck["cas"]["hash_mismatches"],
+            "residue_remaining": offline_fsck["temp"]["residue_remaining"],
+        },
         "events": [_summarize_event(e) for e in combined_evs],
     }
 
@@ -1986,7 +2180,7 @@ def run_stage_e5(args: argparse.Namespace) -> int:
     rounds = int(args.rounds)
 
     eval_lib.check_ext4(workdir)
-    eval_lib.check_ext4(out_dir)
+    check_output_dir_fs(out_dir)
 
     scenarios = [
         ("CONC-1", _conc1_round),
@@ -2032,9 +2226,11 @@ def run_stage_e5(args: argparse.Namespace) -> int:
     all_passed = rust_e5_1["pass"] and all(
         s["pass"] and s["rounds_run"] == rounds for s in scenario_summary.values()
     )
+    provenance = collect_provenance(out_dir, bin_path)
     trace_doc = {
         "schema_version": "1",
         "generated_at_utc": _utc_now(),
+        "provenance": provenance,
         "mode": args.mode,
         "rounds": rounds,
         "all_passed": all_passed,

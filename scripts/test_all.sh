@@ -128,13 +128,41 @@ check_native_ext4() {
     fi
 }
 
+check_output_fs() {
+    local label="$1"
+    local raw_path="$2"
+    local resolved probe fs_type
+    if [[ -e "$raw_path" ]]; then
+        resolved="$(realpath -e -- "$raw_path")"
+    else
+        resolved="$(realpath -m -- "$raw_path")"
+    fi
+    if [[ "$resolved" =~ ^/mnt/[a-zA-Z](/|$) || "$resolved" == /mnt/* ]]; then
+        echo "error: $label path '$resolved' resides under /mnt; native Linux ext4 or tmpfs required" >&2
+        exit 1
+    fi
+    probe="$resolved"
+    while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+        probe="$(dirname "$probe")"
+    done
+    fs_type="$(stat -f -c %T -- "$probe" 2>/dev/null || echo "unknown")"
+    if [[ "$fs_type" == "9p" || "$fs_type" == "v9fs" || "$fs_type" == "drvfs" ]]; then
+        echo "error: $label path '$resolved' is on forbidden filesystem '$fs_type'; native Linux ext4 or tmpfs required" >&2
+        exit 1
+    fi
+    if [[ "$fs_type" != "ext2/ext3" && "$fs_type" != "ext4" && "$fs_type" != "tmpfs" ]]; then
+        echo "error: $label path '$resolved' has filesystem '$fs_type', expected native Linux ext4 ('ext2/ext3') or 'tmpfs'" >&2
+        exit 1
+    fi
+}
+
 WORKDIR="$HOME/.cache/epochfs-eval/test_all_$$"
 
 # Preflight native ext4 checks BEFORE creating directories or running builds
 check_native_ext4 "repo_root" "$REPO_ROOT"
 check_native_ext4 "home" "$HOME"
 check_native_ext4 "workdir" "$WORKDIR"
-check_native_ext4 "output_dir" "$OUTPUT_DIR"
+check_output_fs "output_dir" "$OUTPUT_DIR"
 
 if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
     echo "error: /dev/fuse character device must be readable and writable" >&2
@@ -266,7 +294,7 @@ for m in re.finditer(
 
 assert rust_failed == 0, f"expected 0 Rust test failures, got {rust_failed}"
 assert rust_ignored == 0, f"expected 0 ignored Rust tests, got {rust_ignored}"
-assert rust_passed >= 326, f"expected >= 326 Rust tests passing, got {rust_passed}"
+assert rust_passed >= 331, f"expected >= 331 Rust tests passing, got {rust_passed}"
 
 m_py = re.search(r"^Ran\s+(\d+)\s+tests\s+in\s+([0-9.]+)s", py_log, flags=re.MULTILINE)
 assert m_py is not None, f"could not parse unittest count from:\n{py_log}"
@@ -352,6 +380,7 @@ for name in required:
 
 compat = json.loads((out_dir / "compat_report.json").read_text(encoding="utf-8"))
 assert compat["all_passed"] is True, compat
+assert isinstance(compat.get("provenance"), dict) and compat["provenance"].get("git_commit"), compat
 for k in (
     "posix_semantics",
     "static_binary",
@@ -361,20 +390,27 @@ for k in (
     "boundary_probes",
 ):
     assert compat["e1_1_compatibility_suites"][k]["pass"] is True, (k, compat)
-assert len(compat.get("boundary_disclosures", [])) >= 2, compat
+assert len(compat.get("boundary_disclosures", [])) >= 4, compat
 
 git_log = (out_dir / "git_coexist.log").read_text(encoding="utf-8")
+first_line = git_log.splitlines()[0] if git_log.splitlines() else ""
+assert first_line.startswith("# provenance: "), f"git_coexist.log missing provenance header: {first_line}"
+log_prov = json.loads(first_line[len("# provenance: ") :])
+assert log_prov.get("git_commit") and isinstance(log_prov.get("git_dirty"), bool), log_prov
 assert "fsck --full --strict" in git_log and "exit_code=0" in git_log, "git_coexist.log incomplete"
 
 conc = json.loads((out_dir / "concurrency_trace.json").read_text(encoding="utf-8"))
 assert conc["all_passed"] is True and conc["rounds"] == expected_rounds, conc
+assert isinstance(conc.get("provenance"), dict) and conc["provenance"].get("git_commit"), conc
 assert len(conc["round_traces"]) == expected_rounds, conc
 
 fi = json.loads((out_dir / "fault_injection_report.json").read_text(encoding="utf-8"))
 assert fi["all_passed"] is True and fi["rounds"] == expected_rounds, fi
+assert isinstance(fi.get("provenance"), dict) and fi["provenance"].get("git_commit"), fi
 assert len(fi["scenarios"]) == 5, fi
 for s in fi["scenarios"]:
     assert s["pass"] is True and s["rounds_passed"] == expected_rounds, s
+    assert s["manifest_status"] in {"verified", "not_applicable"}, s
     assert s["fsck"]["ok"] is True, s
     assert s["fsck"]["dangling_refs"] == 0, s
     assert s["fsck"]["residue_remaining"] == 0, s
