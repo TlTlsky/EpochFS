@@ -6,6 +6,7 @@ members = [
     "crates/epochfs-cli",
     "crates/epochfs-mcp",
 ]
+exclude = ["fixtures/agent_bugfix_repo"]
 
 [workspace.package]
 version = "0.1.0"

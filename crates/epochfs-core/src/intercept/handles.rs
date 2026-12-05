@@ -36,7 +36,7 @@ pub enum HandleKind {
         dirty: bool,
         owner_pid: u32,
         writer_pids: Vec<u32>,
-        open_identity: AttributedIdentity,
+        open_identity: Option<AttributedIdentity>,
     },
     TrackedReadOnly {
         file: File,

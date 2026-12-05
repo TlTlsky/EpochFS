@@ -215,6 +215,19 @@ impl SharedInterceptRuntime {
         }
     }
 
+    /// Configures rule-based bypass routing across all views sharing this runtime.
+    pub fn set_bypass_enabled(&self, enabled: bool) -> CoreResult<()> {
+        let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
+        guard.set_bypass_enabled(&self.lower_dir, enabled)
+    }
+
+    /// Returns `true` when rule-based bypass routing is enabled.
+    #[must_use]
+    pub fn bypass_enabled(&self) -> bool {
+        let guard = self.router.read().unwrap_or_else(|e| e.into_inner());
+        guard.bypass_enabled()
+    }
+
     /// Returns the shared registry of open `TrackedWritable` handles across all views.
     #[must_use]
     pub fn active_handles(&self) -> &ActiveHandleRegistry {
@@ -668,7 +681,16 @@ impl ViewInterceptContext {
         open_identity: Option<&AttributedIdentity>,
         matched_rule: &str,
     ) -> std::result::Result<(), VfsErrno> {
-        let ident = self.resolve_with_handle(caller_pid, caller_uid, open_identity);
+        let ident = match open_identity {
+            Some(open_id)
+                if caller_pid != 0
+                    && open_id.tool.tool_name != "unknown"
+                    && caller_pid == open_id.tool.pid =>
+            {
+                open_id.clone()
+            }
+            _ => self.resolve_with_handle(caller_pid, caller_uid, open_identity),
+        };
         self.shared
             .engine
             .record_bypass_event(

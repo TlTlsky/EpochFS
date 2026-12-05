@@ -1296,10 +1296,40 @@ pub fn run_mount_multiview_with_conflict_mode(
     ready_file: Option<&Path>,
     journal: Journal,
     cas: CasStore,
+    cfg: InterceptConfig,
+    probe: Arc<dyn AttributionProbe>,
+    callbacks: MultiViewCallbacks,
+    conflict_mode: ConflictMode,
+) -> Result<()> {
+    run_mount_multiview_with_options(
+        lower,
+        mnt,
+        ws_id,
+        ready_file,
+        journal,
+        cas,
+        cfg,
+        probe,
+        callbacks,
+        conflict_mode,
+        true,
+    )
+}
+
+/// Mounts the primary write-intercepted view at `mnt` with explicit [`ConflictMode`] and bypass policy.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mount_multiview_with_options(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
     mut cfg: InterceptConfig,
     probe: Arc<dyn AttributionProbe>,
     callbacks: MultiViewCallbacks,
     conflict_mode: ConflictMode,
+    bypass_enabled: bool,
 ) -> Result<()> {
     validate_ws_id(ws_id)?;
     let branch_name = cfg.branch_id.as_str().to_string();
@@ -1343,6 +1373,11 @@ pub fn run_mount_multiview_with_conflict_mode(
             return Err(err);
         }
     };
+    if let Err(err) = shared.set_bypass_enabled(bypass_enabled) {
+        shared.shutdown();
+        let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+        return Err(err);
+    }
     shared.set_conflict_mode(conflict_mode);
 
     // Resolve view-level static registration (`pid = 0`) so a shared primary view always

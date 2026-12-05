@@ -18,6 +18,8 @@ use crate::security_gc::policy::{
 
 const MAX_WINDOW_MULTIPLIER: u32 = 5;
 
+const INTERNAL_SIDECAR_RULES: &[&str] = &["*.epochfs-conflict.*", ".epochfs-conflict.*"];
+
 /// Routing decision for a workspace-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathRoute {
@@ -32,11 +34,89 @@ pub enum PathRoute {
     },
 }
 
+#[derive(Debug, Clone)]
+enum CompiledRule {
+    AnyDepthDir { raw: String, seg: String },
+    Extension { raw: String, dot_ext: String },
+    Generic { raw: String },
+}
+
+impl CompiledRule {
+    fn compile(rule: &str) -> Self {
+        let pat = normalize_rule(rule);
+        if let Some(seg) = pat.strip_prefix("**/").and_then(|s| s.strip_suffix("/**"))
+            && !seg.is_empty()
+            && !seg.contains('/')
+            && !seg.contains('*')
+            && !seg.contains('?')
+        {
+            return Self::AnyDepthDir {
+                raw: rule.to_owned(),
+                seg: seg.to_owned(),
+            };
+        }
+        if let Some(ext) = pat.strip_prefix("*.")
+            && !ext.contains('/')
+            && !ext.contains('*')
+            && !ext.contains('?')
+        {
+            return Self::Extension {
+                raw: rule.to_owned(),
+                dot_ext: format!(".{ext}"),
+            };
+        }
+        Self::Generic {
+            raw: rule.to_owned(),
+        }
+    }
+
+    fn match_route(&self, rel_path: &str) -> Option<PathRoute> {
+        match self {
+            Self::AnyDepthDir { raw, seg } => {
+                let prefix = find_first_matching_segment_prefix(rel_path, seg)?;
+                let group_prefix = RelPath::new(prefix).unwrap_or_else(|_| RelPath::root());
+                Some(PathRoute::Bypassed {
+                    matched_rule: raw.clone(),
+                    group_prefix,
+                })
+            }
+            Self::Extension { raw, dot_ext } => {
+                if rel_path
+                    .split('/')
+                    .any(|seg| seg.ends_with(dot_ext.as_str()))
+                {
+                    let first_seg = rel_path.split('/').next().unwrap_or(rel_path);
+                    let group_prefix = RelPath::new(first_seg).unwrap_or_else(|_| RelPath::root());
+                    Some(PathRoute::Bypassed {
+                        matched_rule: raw.clone(),
+                        group_prefix,
+                    })
+                } else {
+                    None
+                }
+            }
+            Self::Generic { raw } => {
+                if rule_matches(raw, rel_path) {
+                    let group_prefix = bypass_group_prefix(raw, rel_path);
+                    Some(PathRoute::Bypassed {
+                        matched_rule: raw.clone(),
+                        group_prefix,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Evaluates whether a path is tracked, `.git`-protected, sensitive-excluded, or bypassed by default/`.epochfsignore` rules.
 #[derive(Debug, Clone)]
 pub struct PathRouter {
     rules: Vec<String>,
+    compiled_rules: Vec<CompiledRule>,
     sensitive_rules: Vec<String>,
+    bypass_enabled: bool,
 }
 
 impl PathRouter {
@@ -54,17 +134,45 @@ impl PathRouter {
 
     /// Loads default bypass rules, default sensitive rules, plus `<lower_dir>/.epochfsignore` (if present).
     pub fn load(lower_dir: &Path) -> Result<Self> {
+        Self::load_with_bypass(lower_dir, true)
+    }
+
+    /// Loads routing policy with explicit rule-based `bypass_enabled` control.
+    ///
+    /// When `bypass_enabled == false`, build/cache defaults and non-`secret:` `.epochfsignore`
+    /// rules are disabled while `.git` protection, sensitive-path exclusions (`secret:`),
+    /// and internal conflict sidecar exclusions remain active.
+    pub fn load_with_bypass(lower_dir: &Path, bypass_enabled: bool) -> Result<Self> {
         let mut router = Self {
-            rules: default_rules(),
-            sensitive_rules: default_sensitive_rules(),
+            rules: Vec::new(),
+            compiled_rules: Vec::new(),
+            sensitive_rules: Vec::new(),
+            bypass_enabled,
         };
         router.reload(lower_dir)?;
         Ok(router)
     }
 
-    /// Reloads default bypass rules, default sensitive rules, and `<lower_dir>/.epochfsignore`.
+    /// Updates `bypass_enabled` and reloads `<lower_dir>/.epochfsignore`.
+    pub fn set_bypass_enabled(&mut self, lower_dir: &Path, bypass_enabled: bool) -> Result<()> {
+        self.bypass_enabled = bypass_enabled;
+        self.reload(lower_dir)
+    }
+
+    /// Returns `true` when rule-based bypass rules (build/cache defaults and non-`secret:` ignores) are enabled.
+    #[must_use]
+    pub const fn bypass_enabled(&self) -> bool {
+        self.bypass_enabled
+    }
+
+    /// Reloads default bypass rules, default sensitive rules, and `<lower_dir>/.epochfsignore`,
+    /// preserving `self.bypass_enabled`.
     pub fn reload(&mut self, lower_dir: &Path) -> Result<()> {
-        let mut rules = default_rules();
+        let mut rules = if self.bypass_enabled {
+            default_rules()
+        } else {
+            internal_sidecar_rules()
+        };
         let mut sensitive_rules = default_sensitive_rules();
         let ignore_path = lower_dir.join(".epochfsignore");
         match fs::symlink_metadata(&ignore_path) {
@@ -89,7 +197,8 @@ impl PathRouter {
                             sensitive_rules.push(pat.to_owned());
                         }
                         Some(IgnoreLine::Bypass(pat))
-                            if !rules.iter().any(|existing| existing == pat) =>
+                            if self.bypass_enabled
+                                && !rules.iter().any(|existing| existing == pat) =>
                         {
                             rules.push(pat.to_owned());
                         }
@@ -100,6 +209,7 @@ impl PathRouter {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(EpochError::Io(err)),
         }
+        self.compiled_rules = rules.iter().map(|r| CompiledRule::compile(r)).collect();
         self.rules = rules;
         self.sensitive_rules = sensitive_rules;
         Ok(())
@@ -127,13 +237,9 @@ impl PathRouter {
                 };
             }
         }
-        for rule in &self.rules {
-            if rule_matches(rule, s) {
-                let group_prefix = bypass_group_prefix(rule, s);
-                return PathRoute::Bypassed {
-                    matched_rule: rule.clone(),
-                    group_prefix,
-                };
+        for compiled in &self.compiled_rules {
+            if let Some(route) = compiled.match_route(s) {
+                return route;
             }
         }
         PathRoute::Tracked
@@ -157,6 +263,27 @@ fn default_rules() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_owned())
         .collect()
+}
+
+fn internal_sidecar_rules() -> Vec<String> {
+    INTERNAL_SIDECAR_RULES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn find_first_matching_segment_prefix<'a>(rel_path: &'a str, target_seg: &str) -> Option<&'a str> {
+    let mut start = 0usize;
+    for (end, _) in rel_path.match_indices('/') {
+        if &rel_path[start..end] == target_seg {
+            return Some(&rel_path[..end]);
+        }
+        start = end + 1;
+    }
+    if &rel_path[start..] == target_seg {
+        return Some(rel_path);
+    }
+    None
 }
 
 fn bypass_group_prefix(rule: &str, rel_path: &str) -> RelPath {
