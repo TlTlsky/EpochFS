@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "epochfs": {
+      "command": "/path/to/epochfs",
+      "args": [
+        "mcp",
+        "--workspace",
+        "demo"
+      ]
+    }
+  }
+}

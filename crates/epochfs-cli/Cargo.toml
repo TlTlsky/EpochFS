@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 epochfs-core.workspace = true
+epochfs-mcp.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
