@@ -344,7 +344,27 @@ pub(crate) fn path_to_relpath(rel: &Path) -> std::result::Result<RelPath, VfsErr
     if rel.as_os_str().is_empty() {
         return Ok(RelPath::root());
     }
+    #[cfg(unix)]
     let s = rel.to_str().ok_or(errno::EINVAL)?;
+    #[cfg(not(unix))]
+    let owned = {
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    parts.push(seg.to_str().ok_or(errno::EINVAL)?);
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err(errno::EINVAL),
+            }
+        }
+        if parts.is_empty() {
+            return Ok(RelPath::root());
+        }
+        parts.join("/")
+    };
+    #[cfg(not(unix))]
+    let s = owned.as_str();
     RelPath::new(s).map_err(|_| errno::EINVAL)
 }
 
