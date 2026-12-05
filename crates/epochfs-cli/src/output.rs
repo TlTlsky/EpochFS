@@ -404,7 +404,7 @@ pub fn print_fsck_report(report: &FsckReport) {
     let ws = report.ws_id.as_deref().unwrap_or("(unknown)");
     let status = if report.ok { "OK" } else { "FAILED" };
     println!(
-        "fsck: {status} (mode={}, ws_id={ws}, branch={}, duration_ms={})\nstate_dir: {}\nwal: frames={} valid_len={} torn_tail_repaired={} committed={} replayed={} incomplete={} aborted={} invalid={}\ntemp: cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} skipped_live={} residue_remaining={}\ncas: referenced={} scanned={} verified={} mismatches={} dangling_refs={}\nlower_sync: triggered={} reason={} checked={} drifted={} reverted={} quarantined={} lost_found={} recovery_seq={}",
+        "fsck: {status} (mode={}, ws_id={ws}, branch={}, duration_ms={})\nstate_dir: {}\nwal: frames={} valid_len={} torn_tail_repaired={} committed={} replayed={} incomplete={} aborted={} invalid={}\ntemp: cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} skipped_live={} residue_remaining={}\ncas: referenced={} scanned={} verified={} mismatches={} dangling_refs={} tombstoned_refs={}\nlower_sync: triggered={} reason={} checked={} drifted={} reverted={} quarantined={} lost_found={} recovery_seq={}",
         report.mode,
         report.branch,
         report.duration_ms,
@@ -428,6 +428,7 @@ pub fn print_fsck_report(report: &FsckReport) {
         report.cas.objects_verified,
         report.cas.hash_mismatches,
         report.dangling_refs,
+        report.tombstoned_refs,
         report.lower_sync.triggered,
         report.lower_sync.reason.as_deref().unwrap_or("-"),
         report.lower_sync.checked_paths,
@@ -906,6 +907,7 @@ mod tests {
                 hash_mismatches: 0,
             },
             dangling_refs: 1,
+            tombstoned_refs: 0,
             dangling: vec![DanglingRef {
                 hash: ContentHash::of(b"missing"),
                 references: vec!["checkpoint:cp0".to_string()],

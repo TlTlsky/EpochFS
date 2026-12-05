@@ -200,7 +200,7 @@ pub enum EvidenceSource {
     OpenHandle,
 }
 
-/// All 16 structured workspace operation kinds (§5.2.1, §5.6).
+/// All 17 structured workspace operation kinds (§5.2.1, §5.6, §5.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpKind {
     Create,
@@ -219,6 +219,7 @@ pub enum OpKind {
     GitTransition,
     BypassWrite,
     RecoverySync,
+    Purge,
 }
 
 /// Filesystem object kind recorded in before/after state snapshots.

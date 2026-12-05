@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    fmt,
     fs::{self, OpenOptions},
     io::ErrorKind,
     path::Path,
@@ -13,7 +14,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
     params_from_iter, types::Value,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::fsutil;
 use crate::model::{
@@ -48,7 +49,57 @@ CREATE TABLE IF NOT EXISTS readsets (session_id TEXT NOT NULL, branch_id TEXT NO
 CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT, branch_id TEXT NOT NULL DEFAULT 'main', actor_id TEXT NOT NULL DEFAULT '', created_ns INTEGER NOT NULL DEFAULT 0, stale_seq INTEGER);
 CREATE TABLE IF NOT EXISTS claim_deps (claim_id INTEGER NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, bound_hash TEXT NOT NULL, bound_seq INTEGER NOT NULL, PRIMARY KEY(claim_id, rel_path));
 CREATE TABLE IF NOT EXISTS conflicts (conflict_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, rel_path TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Open','Resolved')), base_hash TEXT, prev_hash TEXT, curr_hash TEXT, base_mode INTEGER, base_size INTEGER, prev_mode INTEGER, prev_size INTEGER, curr_mode INTEGER, curr_size INTEGER, prev_actor TEXT, prev_session TEXT, curr_actor TEXT NOT NULL, curr_session TEXT NOT NULL, sidecar_path TEXT, created_ns INTEGER NOT NULL, resolved_seq INTEGER, resolved_strategy TEXT, resolved_ns INTEGER);
-CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);";
+CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);
+CREATE TABLE IF NOT EXISTS cas_tombstones (hash TEXT PRIMARY KEY, reason TEXT NOT NULL CHECK(reason IN ('gc','purge')), rel_path TEXT, seq INTEGER, created_ns INTEGER NOT NULL);";
+
+/// Reason a CAS object was removed and recorded in `cas_tombstones`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TombstoneReason {
+    Gc,
+    Purge,
+}
+
+impl TombstoneReason {
+    /// Returns the canonical lowercase string (`"gc"` or `"purge"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gc => "gc",
+            Self::Purge => "purge",
+        }
+    }
+}
+
+impl fmt::Display for TombstoneReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TombstoneReason {
+    type Err = EpochError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "gc" => Ok(Self::Gc),
+            "purge" => Ok(Self::Purge),
+            other => Err(EpochError::Storage(format!(
+                "invalid cas_tombstones reason '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Tombstone record stored in `cas_tombstones` for objects removed by `gc` or `purge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CasTombstone {
+    pub hash: ContentHash,
+    pub reason: TombstoneReason,
+    pub rel_path: Option<String>,
+    pub seq: Option<Seq>,
+    pub created_ns: i64,
+}
 
 const INSERT_EVENT_SQL: &str = "INSERT INTO events (seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)";
 const SELECT_EVENTS_SQL: &str = "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
@@ -943,6 +994,178 @@ impl MetaDb {
         list_readset_conn(&self.conn, session_id, branch_id)
     }
 
+    /// Inserts or updates a `cas_tombstones` entry (preserving `'purge'` precedence over `'gc'`).
+    pub fn insert_tombstone(
+        &self,
+        hash: &ContentHash,
+        reason: TombstoneReason,
+        rel_path: Option<&RelPath>,
+        seq: Option<Seq>,
+        created_ns: i64,
+    ) -> Result<()> {
+        let rel_str = rel_path.map(RelPath::as_str);
+        let seq_i64 = seq.map(|s| to_i64(s, "seq")).transpose()?;
+        self.conn
+            .execute(
+                "INSERT INTO cas_tombstones (hash, reason, rel_path, seq, created_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(hash) DO UPDATE SET \
+                   reason = CASE WHEN cas_tombstones.reason = 'purge' THEN 'purge' ELSE excluded.reason END, \
+                   rel_path = COALESCE(excluded.rel_path, cas_tombstones.rel_path), \
+                   seq = COALESCE(excluded.seq, cas_tombstones.seq), \
+                   created_ns = excluded.created_ns",
+                params![hash.to_hex(), reason.as_str(), rel_str, seq_i64, created_ns],
+            )
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Returns `true` if `hash` is recorded in `cas_tombstones`.
+    pub fn is_tombstoned(&self, hash: &ContentHash) -> Result<bool> {
+        if !self.table_exists("cas_tombstones")? {
+            return Ok(false);
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM cas_tombstones WHERE hash = ?1 LIMIT 1",
+                params![hash.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        Ok(found.is_some())
+    }
+
+    /// Fetches a single `cas_tombstones` row by `hash`.
+    pub fn get_tombstone(&self, hash: &ContentHash) -> Result<Option<CasTombstone>> {
+        if !self.table_exists("cas_tombstones")? {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT hash, reason, rel_path, seq, created_ns FROM cas_tombstones WHERE hash = ?1",
+                params![hash.to_hex()],
+                |r| Ok(decode_tombstone_row(r)),
+            )
+            .optional()
+            .map_err(storage_err)?
+            .transpose()
+    }
+
+    /// Lists all `cas_tombstones` rows ordered by `created_ns ASC, hash ASC`.
+    pub fn list_tombstones(&self) -> Result<Vec<CasTombstone>> {
+        if !self.table_exists("cas_tombstones")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT hash, reason, rel_path, seq, created_ns FROM cas_tombstones ORDER BY created_ns ASC, hash ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok(decode_tombstone_row(r)))
+            .map_err(storage_err)?;
+        rows.map(|r| r.map_err(storage_err)?).collect()
+    }
+
+    /// Returns the set of all tombstoned `ContentHash`es in `cas_tombstones`.
+    pub fn tombstoned_hash_set(&self) -> Result<HashSet<ContentHash>> {
+        if !self.table_exists("cas_tombstones")? {
+            return Ok(HashSet::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT hash FROM cas_tombstones")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(storage_err)?;
+        let mut set = HashSet::new();
+        for row in rows {
+            let hex = row.map_err(storage_err)?;
+            set.insert(ContentHash::from_str(&hex)?);
+        }
+        Ok(set)
+    }
+
+    /// Lists all `(rel_path, bound_hash)` pairs recorded in `claim_deps`.
+    pub fn list_all_claim_dep_hashes(&self) -> Result<Vec<(String, ContentHash)>> {
+        if !self.table_exists("claim_deps")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, bound_hash FROM claim_deps")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let rel: String = r.get(0)?;
+                let hex: String = r.get(1)?;
+                Ok((rel, hex))
+            })
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rel, hex) = row.map_err(storage_err)?;
+            out.push((rel, ContentHash::from_str(&hex)?));
+        }
+        Ok(out)
+    }
+
+    /// Scrubs `meta.audit_reason` on `events` referencing `rel_path` (with `PRAGMA secure_delete = ON`)
+    /// and removes `readsets` rows for `rel_path`, returning the number of event rows scrubbed.
+    pub fn scrub_purged_path(&self, rel_path: &RelPath) -> Result<usize> {
+        self.conn
+            .execute_batch("PRAGMA secure_delete = ON;")
+            .map_err(storage_err)?;
+        let tx = self.conn.unchecked_transaction().map_err(storage_err)?;
+        let path_str = rel_path.as_str();
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT seq, meta FROM events WHERE rel_path = ?1 OR dst_path = ?1")
+                .map_err(storage_err)?;
+            let mapped = stmt
+                .query_map(params![path_str], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(storage_err)?;
+            mapped
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage_err)?
+        };
+        let mut scrubbed = 0usize;
+        {
+            let mut upd = tx
+                .prepare_cached("UPDATE events SET meta = ?1 WHERE seq = ?2")
+                .map_err(storage_err)?;
+            for (seq, meta_raw) in rows {
+                let mut meta: EventMeta = serde_json::from_str(&meta_raw)?;
+                meta.audit_reason = Some("[PURGED]".to_string());
+                let new_meta = serde_json::to_string(&meta)?;
+                upd.execute(params![new_meta, seq]).map_err(storage_err)?;
+                scrubbed += 1;
+            }
+        }
+        if table_exists_conn(&tx, "readsets")? {
+            tx.execute(
+                "DELETE FROM readsets WHERE rel_path = ?1",
+                params![path_str],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(scrubbed)
+    }
+
+    /// Physically overwrites freed SQLite pages via `secure_delete = ON`, `VACUUM`, and
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` so deleted/scrubbed strings do not linger in `meta.db` or its WAL.
+    pub fn secure_vacuum_and_checkpoint(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
     fn table_exists(&self, table: &str) -> Result<bool> {
         table_exists_conn(&self.conn, table)
     }
@@ -1431,7 +1654,11 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                 .map_err(storage_err)?;
             }
         }
-        OpKind::Read | OpKind::BypassWrite | OpKind::GitTransition | OpKind::RecoverySync => {}
+        OpKind::Read
+        | OpKind::BypassWrite
+        | OpKind::GitTransition
+        | OpKind::RecoverySync
+        | OpKind::Purge => {}
     }
     if matches!(
         ev.meta.conflict_status,
@@ -1989,7 +2216,8 @@ fn unwind_tree_event(
         | OpKind::Checkpoint
         | OpKind::Fork
         | OpKind::GitTransition
-        | OpKind::RecoverySync => {}
+        | OpKind::RecoverySync
+        | OpKind::Purge => {}
     }
     Ok(())
 }
@@ -2093,6 +2321,21 @@ fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
         content_hash: ContentHash::from_str(&hash_hex)?,
         first_seq,
         last_read_ns,
+    })
+}
+
+fn decode_tombstone_row(row: &Row<'_>) -> Result<CasTombstone> {
+    let hash_hex: String = row.get(0).map_err(storage_err)?;
+    let reason_raw: String = row.get(1).map_err(storage_err)?;
+    let rel_path: Option<String> = row.get(2).map_err(storage_err)?;
+    let seq_raw: Option<i64> = row.get(3).map_err(storage_err)?;
+    let created_ns: i64 = row.get(4).map_err(storage_err)?;
+    Ok(CasTombstone {
+        hash: ContentHash::from_str(&hash_hex)?,
+        reason: TombstoneReason::from_str(&reason_raw)?,
+        rel_path,
+        seq: seq_raw.map(|v| from_i64(v, "seq")).transpose()?,
+        created_ns,
     })
 }
 
@@ -2735,7 +2978,7 @@ fn apply_event_to_culprit_state(
                 *candidate = Some(ev.clone());
             }
         }
-        OpKind::Read | OpKind::Checkpoint | OpKind::Fork => {}
+        OpKind::Read | OpKind::Checkpoint | OpKind::Fork | OpKind::Purge => {}
     }
 }
 

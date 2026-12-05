@@ -11,7 +11,7 @@
 //! - Day 6 `conflicts` records (`base_hash`, `prev_hash`, `curr_hash` with `size <= threshold`)
 //!
 //! Excluded from CAS existence checks: `BypassWrite`, `GitTransition`, `Read`, `Mkdir`, `Rmdir`,
-//! `Checkpoint`, `Fork`, `RecoverySync`, oversized (`> large_file_threshold`) metadata-only entries,
+//! `Checkpoint`, `Fork`, `RecoverySync`, `Purge`, oversized (`> large_file_threshold`) metadata-only entries,
 //! and `readsets` (which may hold hashes of unsealed `O_RDWR` staging buffers).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -153,6 +153,8 @@ pub struct FsckReport {
     pub temp: TempCleanReport,
     pub cas: CasVerifyReport,
     pub dangling_refs: usize,
+    #[serde(default)]
+    pub tombstoned_refs: usize,
     pub dangling: Vec<DanglingRef>,
     pub damaged_checkpoints: Vec<String>,
     pub lower_sync: LowerSyncReport,
@@ -282,6 +284,7 @@ pub fn recover_branch(
         temp,
         cas: cas_phase.report,
         dangling_refs: cas_phase.dangling.len(),
+        tombstoned_refs: cas_phase.tombstoned_refs,
         dangling: cas_phase.dangling,
         damaged_checkpoints: cas_phase.damaged_checkpoints,
         lower_sync,
@@ -370,6 +373,7 @@ pub fn verify_online(
         temp,
         cas: cas_phase.report,
         dangling_refs: cas_phase.dangling.len(),
+        tombstoned_refs: cas_phase.tombstoned_refs,
         dangling: cas_phase.dangling,
         damaged_checkpoints: cas_phase.damaged_checkpoints,
         lower_sync,
@@ -960,14 +964,24 @@ fn scan_promote_temps_recursive(
     Ok(())
 }
 
-#[derive(Default)]
-struct RefInfo {
-    references: BTreeSet<String>,
-    checkpoints: BTreeSet<String>,
+/// Reference provenance collected for a single [`ContentHash`] across workspace metadata.
+#[derive(Debug, Default)]
+pub struct CasRefInfo {
+    pub references: BTreeSet<String>,
+    pub checkpoints: BTreeSet<String>,
+}
+
+/// Aggregated CAS hash references and metadata integrity errors collected from `meta.db`.
+#[derive(Debug, Default)]
+pub struct CollectedCasRefs {
+    pub ref_map: BTreeMap<ContentHash, CasRefInfo>,
+    pub damaged_checkpoints: BTreeSet<String>,
+    pub errors: Vec<String>,
 }
 
 struct CasPhaseResult {
     report: CasVerifyReport,
+    tombstoned_refs: usize,
     dangling: Vec<DanglingRef>,
     damaged_checkpoints: Vec<String>,
     errors: Vec<String>,
@@ -977,6 +991,7 @@ impl CasPhaseResult {
     fn empty() -> Self {
         Self {
             report: CasVerifyReport::default(),
+            tombstoned_refs: 0,
             dangling: Vec::new(),
             damaged_checkpoints: Vec::new(),
             errors: Vec::new(),
@@ -984,13 +999,14 @@ impl CasPhaseResult {
     }
 }
 
-fn verify_cas_references(
+/// Collects all CAS hashes referenced by `tree_entries`, reconstructed `checkpoints`,
+/// `conflicts`, and optionally `events` across ALL branches in `db`.
+pub fn collect_cas_references(
     db: &MetaDb,
-    cas: &CasStore,
-    verify_content: bool,
-) -> Result<CasPhaseResult> {
-    let threshold = cas.config().large_file_threshold;
-    let mut ref_map: BTreeMap<ContentHash, RefInfo> = BTreeMap::new();
+    threshold: u64,
+    include_events: bool,
+) -> Result<CollectedCasRefs> {
+    let mut ref_map: BTreeMap<ContentHash, CasRefInfo> = BTreeMap::new();
     let mut damaged_cps: BTreeSet<String> = BTreeSet::new();
     let mut errors = Vec::new();
 
@@ -1092,18 +1108,20 @@ fn verify_cas_references(
     }
 
     // 3. Committed events needed for `@seq` restore/diff.
-    let mut after_seq = 0;
-    loop {
-        let batch = db.events_after(after_seq, HISTORY_PAGE_SIZE)?;
-        if batch.is_empty() {
-            break;
-        }
-        for ev in &batch {
-            after_seq = ev.seq;
-            collect_event_cas_refs(ev, threshold, &mut ref_map);
-        }
-        if batch.len() < HISTORY_PAGE_SIZE {
-            break;
+    if include_events {
+        let mut after_seq = 0;
+        loop {
+            let batch = db.events_after(after_seq, HISTORY_PAGE_SIZE)?;
+            if batch.is_empty() {
+                break;
+            }
+            for ev in &batch {
+                after_seq = ev.seq;
+                collect_event_cas_refs(ev, threshold, &mut ref_map);
+            }
+            if batch.len() < HISTORY_PAGE_SIZE {
+                break;
+            }
         }
     }
 
@@ -1135,25 +1153,49 @@ fn verify_cas_references(
         }
     }
 
+    Ok(CollectedCasRefs {
+        ref_map,
+        damaged_checkpoints: damaged_cps,
+        errors,
+    })
+}
+
+fn verify_cas_references(
+    db: &MetaDb,
+    cas: &CasStore,
+    verify_content: bool,
+) -> Result<CasPhaseResult> {
+    let CollectedCasRefs {
+        ref_map,
+        damaged_checkpoints: mut damaged_cps,
+        mut errors,
+    } = collect_cas_references(db, cas.config().large_file_threshold, true)?;
+    let tombstones = db.tombstoned_hash_set()?;
+
     let objects_scanned = count_cas_objects_on_disk(cas.cas_dir())?;
     let mut objects_verified = 0usize;
     let mut hash_mismatches = 0usize;
+    let mut tombstoned_refs = 0usize;
     let mut dangling = Vec::new();
 
     for (hash, info) in &ref_map {
         if !cas.contains(hash) {
-            for cp in &info.checkpoints {
-                damaged_cps.insert(cp.clone());
+            if tombstones.contains(hash) {
+                tombstoned_refs += 1;
+            } else {
+                for cp in &info.checkpoints {
+                    damaged_cps.insert(cp.clone());
+                }
+                let refs: Vec<String> = info.references.iter().cloned().collect();
+                errors.push(format!(
+                    "dangling CAS object {hash} referenced by {}",
+                    refs.join(", ")
+                ));
+                dangling.push(DanglingRef {
+                    hash: *hash,
+                    references: refs,
+                });
             }
-            let refs: Vec<String> = info.references.iter().cloned().collect();
-            errors.push(format!(
-                "dangling CAS object {hash} referenced by {}",
-                refs.join(", ")
-            ));
-            dangling.push(DanglingRef {
-                hash: *hash,
-                references: refs,
-            });
         } else if verify_content {
             objects_verified += 1;
             match cas.verify(hash) {
@@ -1183,16 +1225,24 @@ fn verify_cas_references(
             objects_verified,
             hash_mismatches,
         },
+        tombstoned_refs,
         dangling,
         damaged_checkpoints: damaged_cps.into_iter().collect(),
         errors,
     })
 }
 
+/// Extracts all CAS [`ContentHash`]es referenced by `ev` within `threshold` (reusable by `fsck` and `gc`).
+pub fn collect_event_cas_hashes(ev: &WorkspaceEvent, threshold: u64) -> Vec<ContentHash> {
+    let mut map = BTreeMap::new();
+    collect_event_cas_refs(ev, threshold, &mut map);
+    map.into_keys().collect()
+}
+
 fn collect_event_cas_refs(
     ev: &WorkspaceEvent,
     threshold: u64,
-    ref_map: &mut BTreeMap<ContentHash, RefInfo>,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
 ) {
     match ev.op {
         OpKind::Create
@@ -1253,7 +1303,8 @@ fn collect_event_cas_refs(
         | OpKind::Rmdir
         | OpKind::Checkpoint
         | OpKind::Fork
-        | OpKind::RecoverySync => {}
+        | OpKind::RecoverySync
+        | OpKind::Purge => {}
     }
 }
 
@@ -1261,7 +1312,7 @@ fn record_file_state_ref<F: FnOnce() -> String>(
     state: &FileState,
     threshold: u64,
     label_fn: F,
-    ref_map: &mut BTreeMap<ContentHash, RefInfo>,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
 ) {
     if matches!(state.kind, Some(FileKind::File | FileKind::Symlink))
         && (state.kind == Some(FileKind::Symlink) || state.size <= threshold)
