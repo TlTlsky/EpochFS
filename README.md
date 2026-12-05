@@ -61,8 +61,16 @@ epochfs readset show --mount ~/ws_agy_a --session agy-s1 --json
 epochfs claim add --mount ~/ws_agy_a --session agy-s1 --actor agent:antigravity --kind TestResult --summary "unit tests pass" --json
 epochfs claim list --workspace demo --session agy-s1 --status Fresh --json
 epochfs claim verify --workspace demo --session agy-s1 --json
+# Handoff verification (Day 8)
 epochfs handoff export --workspace demo --session agy-s1 --out /tmp/handoff.json --json
 epochfs handoff verify --workspace demo /tmp/handoff.json --json
+
+# Git coexistence, security audit, GC/purge, and MCP server (Day 9)
+epochfs history --mount ~/ws --op GitTransition --json
+epochfs status --workspace demo --security --json
+epochfs gc --workspace demo --dry-run --json
+epochfs purge --workspace demo --path secrets/leaked.txt --json
+epochfs mcp --workspace demo
 
 # Remove an individual secondary view or unmount primary (automatically cascades remaining secondary views)
 epochfs view remove --workspace demo --dir ~/ws_agy_a
@@ -81,6 +89,8 @@ Run the end-to-end mount + write-interception + multi-view attribution + Git + D
 
 ```bash
 bash scripts/smoke_mount.sh
+bash scripts/demo_day8.sh
+bash scripts/demo_day9.sh
 ```
 
 ## Crash Recovery, `epochfs fsck`, and Fault Injection (Day 7)
@@ -190,6 +200,72 @@ epochfs handoff verify [--lower P | --state-dir P | --workspace NAME | --mount P
 
 - **Coverage boundaries**: ReadSet tracking and claim verification cover only controlled-workspace regular files read through the EpochFS FUSE mount by the attributed session. Reads outside the mount, bypassed paths (`.git/**` and `.epochfsignore` rules), and unregistered reasoning are not covered (`coverage_note` is embedded in verification reports and handoff bundles). Open-for-readwrite (`O_RDWR`) capture on unmodified backing files is best-effort because FUSE does not force `FOPEN_DIRECT_IO` and kernel page-cache hits may satisfy repeat reads without entering user space.
 - **SQLite-only durability**: ReadSets (`readsets`) and claims (`claims`, `claim_deps`) are stored exclusively in `meta.db` (SQLite WAL mode) rather than `wal.log` WAL frames; `SCHEMA_VERSION` remains `"1"` with additive migration in `MetaDb::open`. Write-driven stale transitions execute in the same SQLite transaction as `insert_tx` and WAL `apply_committed` replay, and `Stale` is sticky (reverting file bytes back to the original content does not restore `Fresh`). Uncommitted FUSE writes are flushed via `try_flush_branch_daemon` before CLI reads, registration, verification, and export.
+
+## Git Coexistence, Security, GC/Purge, and MCP (Day 9)
+
+### CLI Usage
+
+```bash
+# Inspect GitTransition milestone events (Commit, Switch, Reset, Rebase, Merge, Other)
+epochfs history [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  --op GitTransition [--limit 50] [--json]
+
+# Audit active sensitive-path rules, redaction rules, state_dir/meta.db permissions, and limits
+epochfs status [--lower P | --state-dir P | --workspace NAME | --mount P] --security [--json]
+
+# Reference-counted CAS garbage collection (offline; --dry-run also allowed when mounted)
+epochfs gc [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  [--branch B] [--dry-run] [--grace-secs 300] [--keep-events N] [--json]
+
+# Physically wipe unshared CAS objects, lost+found entries, staging files, and metadata for a deleted path
+epochfs purge [--lower P | --state-dir P | --workspace NAME | --mount P] \
+  --path REL_PATH [--dry-run] [--json]
+
+# Run synchronous stdio JSON-RPC 2.0 MCP server for Antigravity / MCP clients
+epochfs mcp [--lower P | --state-dir P | --workspace NAME | --mount P]
+```
+
+### JSON Output Shapes
+
+- `history --op GitTransition --json`: array of `WorkspaceEvent` entries with `op: "GitTransition"`, `rel_path: ".git/HEAD"`, `meta.git_head_before`, `meta.git_head_after`, and `meta.audit_reason` formatted as `"git_op=<Commit|Switch|Reset|Rebase|Merge|Other>;branch_before=<name|detached|none>;branch_after=<name|detached|none>"`.
+- `status --security --json`: `{ "sensitive_rules": [...], "redaction_rules": ["openai", "github", "aws", "bearer", "private_key"], "redaction_rule_count": 5, "state_dir": { "path", "mode", "mode_ok" }, "meta_db_mode_ok": bool, "large_file_threshold_bytes": 67108864, "env_capture": "whitelist:EPOCHFS_SESSION_TOKEN" }`.
+- `gc --json`: `GcReport` (`dry_run`, `objects_scanned`, `live_objects`, `deleted_objects`, `deleted_bytes`, `skipped_recent`, `tombstoned`).
+- `purge --json`: `PurgeReport` (`path`, `dry_run`, `purged_objects`, `shared_objects_kept`, `events_scrubbed`, `lost_found_removed`, `checkpoints_affected`, `purge_event_seq`).
+- `epochfs mcp` (`tools/call`): returns `{ "content": [{"type": "text", "text": "..."}], "structuredContent": <object_with_exit_code_or_data_wrapper>, "isError": bool }` across 8 tools (`workspace_status`, `workspace_history`, `workspace_diff`, `workspace_checkpoint`, `workspace_readset`, `claim_register`, `claim_check`, `handoff_verify`). Array outputs (`workspace_history`, `workspace_diff`, `workspace_readset`) are wrapped as `{ "data": [...], "exit_code": N }`.
+
+### Exit Codes
+
+| Command / Call | Exit `0` (`isError: false`) | Exit `3` (`isError: false` in MCP) | Exit `1` / JSON-RPC Error |
+| :--- | :--- | :--- | :--- |
+| `status --security` | Success | — | Workspace resolution or argument error |
+| `gc` / `purge` (non-`--dry-run`) | Completed cleanly | — | Mounted/locked workspace, target path still exists (`purge`), or storage error |
+| `epochfs mcp` (`claim_check` / `handoff_verify`) | `Fresh` / `Accept` (`exit_code: 0`) | `Stale` / `Reject` (`exit_code: 3`, `isError: false`) | Operational failure (`isError: true`) or JSON-RPC `-32700`/`-32600`/`-32601`/`-32602` |
+
+### Coverage Boundaries
+
+- **`.git/**` is not time-travelled**: `.git/**` passes directly through to `lower_dir` (preserving `O_EXCL` lockfiles, `0444` loose objects, and atomic renames) with zero CAS writes and zero `.epochfs-conflict.*` sidecars. `epochfs restore` / `rollback` explicitly skip `.git/**`, leaving Git `HEAD` and objects intact (`git fsck --full` clean). `.git` gitdir files (worktrees/submodules) are not tracked for `GitTransition` events.
+- **Sensitive path rules**: Default exclusions (`.env`, `.env.*`, `*.pem`, `*.key`, `*credentials*`, `id_rsa*`) plus custom `secret:<glob>` lines in `.epochfsignore` are emitted as `BypassWrite` metadata (`bypass:secret:<rule>`, `content_hash: null`) and never enter CAS or `readsets`. `epochfs restore` leaves sensitive files untouched.
+- **Redaction limitations**: Built-in regex-free scanners (`openai`, `github`, `aws`, `bearer`, `private_key`) redact `claim` summaries, checkpoint `note`s, `handoff` exports, and `audit_reason`s to `[REDACTED:<rule>]`, and attribution only whitelists `EPOCHFS_SESSION_TOKEN` from `/proc/<pid>/environ`. Unmatched custom tokens written into tracked source files still enter local `0700` CAS storage until deleted and erased with `epochfs purge --path <file>`.
+- **Large files (`>64 MiB`)**: Files exceeding `67108864` bytes (`64 MiB`) degrade to metadata-only event tracking and are not copied into CAS.
+
+### Antigravity `mcp_config.json` Snippet
+
+See [docs/mcp_config.example.json](docs/mcp_config.example.json) for a ready-to-adapt MCP server entry (never modifies your local Antigravity config automatically):
+
+```json
+{
+  "mcpServers": {
+    "epochfs": {
+      "command": "/path/to/epochfs",
+      "args": [
+        "mcp",
+        "--workspace",
+        "demo"
+      ]
+    }
+  }
+}
+```
 
 ## Current FUSE Limits
 
