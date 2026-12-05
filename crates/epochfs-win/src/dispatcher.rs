@@ -507,8 +507,7 @@ impl WinLockTable {
                     if !h.share.delete {
                         return Err(ntstatus::STATUS_SHARING_VIOLATION);
                     }
-                    if (is_dir_rename || is_descendant)
-                        && (h.view_id != caller_view_id || h.is_dir || h.dirty)
+                    if (is_dir_rename || is_descendant) && (h.view_id != caller_view_id || h.dirty)
                     {
                         return Err(ntstatus::STATUS_SHARING_VIOLATION);
                     }
@@ -1621,7 +1620,7 @@ impl WinFsDispatcher {
             && self
                 .open_handles
                 .values()
-                .any(|h| key_in_tree(&h.case_key, &old_norm.case_key) && (h.is_dir || h.dirty))
+                .any(|h| key_in_tree(&h.case_key, &old_norm.case_key) && h.dirty)
         {
             return Err(ntstatus::STATUS_SHARING_VIOLATION);
         }
@@ -3014,6 +3013,24 @@ mod tests {
         );
         disp_b.cleanup(caller, reopened_b.fh, 0).unwrap();
         disp_b.close(caller, reopened_b.fh).unwrap();
+
+        // 4. Same-view open directory handle with FILE_SHARE_ALL (standard WinFsp/Win32 rename
+        //    pattern) allows renaming \DirB -> \DirC while open and keeps read_directory working.
+        let open_dir_h = disp_a
+            .open(
+                caller,
+                r"\DirB",
+                create_options::FILE_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a.rename(caller, r"\DirB", r"\DirC", false).unwrap();
+        let entries = disp_a.read_directory(caller, open_dir_h.fh, None).unwrap();
+        assert!(entries.iter().any(|e| e.file_name == "child.txt"));
+        disp_a.cleanup(caller, open_dir_h.fh, 0).unwrap();
+        disp_a.close(caller, open_dir_h.fh).unwrap();
+        assert!(lower_dir.join("DirC").join("child.txt").is_file());
 
         drop(disp_a);
         drop(disp_b);

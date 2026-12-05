@@ -623,6 +623,25 @@ fn windows_ntfs_directory_rename_subtree_locks_and_readonly_cannot_delete() {
     disp_b.cleanup(caller, view_b_reopen.fh, 0).unwrap();
     disp_b.close(caller, view_b_reopen.fh).unwrap();
 
+    // 5. Same-view open directory handle with FILE_SHARE_ALL permits renaming \DirC -> \DirD on NTFS.
+    let dir_handle_a = disp_a
+        .open(
+            caller,
+            r"\DirC",
+            create_options::FILE_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::DELETE,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    disp_a.rename(caller, r"\DirC", r"\DirD", false).unwrap();
+    let dir_entries = disp_a
+        .read_directory(caller, dir_handle_a.fh, None)
+        .unwrap();
+    assert!(dir_entries.iter().any(|e| e.file_name == "cross_child.txt"));
+    disp_a.cleanup(caller, dir_handle_a.fh, 0).unwrap();
+    disp_a.close(caller, dir_handle_a.fh).unwrap();
+    assert!(lower_dir.join("DirD").join("cross_child.txt").is_file());
+
     drop(disp_a);
     drop(disp_b);
     shared.shutdown();

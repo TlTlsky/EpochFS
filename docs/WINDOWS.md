@@ -19,7 +19,7 @@
 | `setattr` (times/mode) | `set_basic_info(fh, attrs, crtime, atime, mtime, ctime)` | Maps `FILE_ATTRIBUTE_READONLY` (persisted on NTFS backing files) and Windows FILETIMEs (`0` = omit, `u64::MAX` = now) into `SetattrSpec` -> `setattr_op`. |
 | `setattr` (size) | `set_file_size(fh, new_size, set_allocation_size)` | Calls `setattr_op` with `size: Some(new_size)` for EOF changes (or truncates allocation if smaller than EOF). |
 | `opendir` + `readdir` | `read_directory(fh, marker)` | Calls `read_dir_entries` / `lookup_op` and supports WinFsp resume `marker` pagination. |
-| `rename` | `rename(old_name, new_name, replace_if_exists)` | Enforces `ReplaceIfExists` (`STATUS_OBJECT_NAME_COLLISION`), validates subtree `delete_pending` (`is_tree_delete_pending`), rejects cross-view/directory/dirty subtree handles and missing `FILE_SHARE_DELETE` (`can_rename_tree_for_view` -> `STATUS_SHARING_VIOLATION`), rejects replacing target subtrees with open handles (`has_any_open_in_tree`), supports case-only renames, rolls back `rename_op` if same-view child handle reopen fails, migrates subtree locks (`rename_tree`), and delegates to `rename_op`. |
+| `rename` | `rename(old_name, new_name, replace_if_exists)` | Enforces `ReplaceIfExists` (`STATUS_OBJECT_NAME_COLLISION`), validates subtree `delete_pending` (`is_tree_delete_pending`), rejects cross-view/dirty subtree handles and missing `FILE_SHARE_DELETE` (`can_rename_tree_for_view` -> `STATUS_SHARING_VIOLATION`) while permitting same-view `FILE_SHARE_ALL` directory handles, rejects replacing target subtrees with open handles (`has_any_open_in_tree`), supports case-only renames, rolls back `rename_op` if same-view child handle reopen fails, migrates subtree locks (`rename_tree`), and delegates to `rename_op`. |
 | `unlink` / `rmdir` (pre-check) | `can_delete(fh)` | Rejects read-only files (`FILE_ATTRIBUTE_READONLY` -> `STATUS_CANNOT_DELETE`), non-empty directories (`STATUS_DIRECTORY_NOT_EMPTY`), and `FILE_SHARE_DELETE` conflicts across active handles. |
 | `unlink` / `rmdir` (disposition) | `set_delete(fh, delete_file)` | Enforces read-only check (`STATUS_CANNOT_DELETE`) and marks/clears `delete_pending` in `WinLockTable` so subsequent opens fail with `STATUS_DELETE_PENDING` until the last handle closes. |
 | `flush` (close) | `cleanup(fh, flags)` | Handles `FSP_CLEANUP_DELETE` via `set_delete` and flushes dirty writes while keeping handles and share locks alive until `close`. |
@@ -120,8 +120,8 @@ Measured across production Rust source lines (lines before `#[cfg(test)]`, exclu
 | Component | Production LOC | Total LOC (incl. inline tests) | Role |
 | :--- | ---: | ---: | :--- |
 | `crates/epochfs-core/src/**` | 26,565 | 30,923 | Shared platform-independent engine (CAS, WAL, SQLite, coalescer, ReadSet, concurrency, Git bridge, `ViewSessionCore`) |
-| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 3,230 | 4,533 | Windows thin VFS/Job/Win32 adapter library |
+| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 3,229 | 4,550 | Windows thin VFS/Job/Win32 adapter library |
 | `crates/epochfs-win/src/main.rs` | 828 | 921 | `selftest` & `demo` CLI runner |
 
-- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,565 / (26,565 + 3,230) = 89.16%` (`10.84%` Windows-specific adapter).
-- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,565 / (26,565 + 3,230 + 828) = 86.75%`.
+- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,565 / (26,565 + 3,229) = 89.16%` (`10.84%` Windows-specific adapter).
+- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,565 / (26,565 + 3,229 + 828) = 86.75%`.
