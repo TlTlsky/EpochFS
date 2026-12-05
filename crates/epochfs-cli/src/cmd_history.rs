@@ -1,5 +1,6 @@
 use anyhow::Result;
 use epochfs_core::model::{OpKind, RelPath};
+use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::HistoryFilterExt;
 use epochfs_core::wal_meta::MetaDb;
 
@@ -82,7 +83,17 @@ pub fn run_history(
         limit,
     };
     let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
-    let events = db.query_history_ext(&filter)?;
+    let mut events = db.query_history_ext(&filter)?;
+    for ev in &mut events {
+        if let Some(ref mut reason) = ev.meta.audit_reason {
+            *reason = redact_str(reason);
+        }
+        if let Some(ref mut cp) = ev.meta.checkpoint
+            && let Some(ref mut note) = cp.note
+        {
+            *note = redact_str(note);
+        }
+    }
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&events)?);

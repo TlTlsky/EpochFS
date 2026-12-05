@@ -10,8 +10,63 @@ use epochfs_core::readset::{
     ClaimRecord, ClaimStatus, ClaimVerifyReport, HandoffBundle, HandoffVerifyReport,
     ReadSetStatusEntry, StaleReason,
 };
+use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::WorkspaceStats;
 use epochfs_core::wal_meta::FsckReport;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityStateDirReport {
+    pub path: String,
+    pub mode: String,
+    pub mode_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityStatusReport {
+    pub sensitive_rules: Vec<String>,
+    pub redaction_rules: Vec<&'static str>,
+    pub redaction_rule_count: usize,
+    pub state_dir: SecurityStateDirReport,
+    pub meta_db_mode_ok: bool,
+    pub large_file_threshold_bytes: u64,
+    pub env_capture: &'static str,
+}
+
+impl SecurityStatusReport {
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "sensitive_rules": self.sensitive_rules,
+            "redaction_rules": self.redaction_rules,
+            "redaction_rule_count": self.redaction_rule_count,
+            "state_dir": {
+                "path": self.state_dir.path,
+                "mode": self.state_dir.mode,
+                "mode_ok": self.state_dir.mode_ok,
+            },
+            "meta_db_mode_ok": self.meta_db_mode_ok,
+            "large_file_threshold_bytes": self.large_file_threshold_bytes,
+            "env_capture": self.env_capture,
+        })
+    }
+}
+
+pub fn print_security_status(report: &SecurityStatusReport) {
+    println!(
+        "state_dir: {} (mode={}, mode_ok={})\nmeta_db_mode_ok: {}\nlarge_file_threshold_bytes: {}\nenv_capture: {}\nsensitive_rules ({}): {}\nredaction_rules ({}): {}",
+        report.state_dir.path,
+        report.state_dir.mode,
+        report.state_dir.mode_ok,
+        report.meta_db_mode_ok,
+        report.large_file_threshold_bytes,
+        report.env_capture,
+        report.sensitive_rules.len(),
+        report.sensitive_rules.join(", "),
+        report.redaction_rule_count,
+        report.redaction_rules.join(", "),
+    );
+}
 
 fn short_hash(state: &FileState) -> String {
     if !state.exists {
@@ -47,7 +102,7 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
         .meta
         .audit_reason
         .as_deref()
-        .map(|r| format!(" [{r}]"))
+        .map(|r| format!(" [{}]", redact_str(r)))
         .unwrap_or_default();
     let conflict = match &ev.meta.conflict_status {
         ConflictStatus::None => String::new(),

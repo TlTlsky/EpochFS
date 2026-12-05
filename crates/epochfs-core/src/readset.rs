@@ -11,6 +11,7 @@ use crate::model::{
     ActorId, BranchId, ContentHash, EpochError, FileKind, OpKind, ReadSetEntry, RelPath, Result,
     Seq, SessionId,
 };
+use crate::security_gc::redact::redact_str;
 use crate::wal_meta::MetaDb;
 
 /// Canonical handoff bundle format identifier.
@@ -404,13 +405,14 @@ pub fn readset_status(
 }
 
 /// Registers a new claim bound to the session's live ReadSet inside a single `BEGIN IMMEDIATE` transaction.
-pub fn register_claim(db: &mut MetaDb, req: RegisterClaim) -> Result<ClaimRecord> {
+pub fn register_claim(db: &mut MetaDb, mut req: RegisterClaim) -> Result<ClaimRecord> {
     if req.session_id.as_str().trim().is_empty() {
         return Err(EpochError::InvalidArgument(
             "session_id must not be empty".into(),
         ));
     }
     validate_claim_summary(&req.summary)?;
+    req.summary = redact_str(&req.summary);
 
     let normalized_paths = req
         .paths
@@ -539,7 +541,21 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
         coverage_note: COVERAGE_NOTE.to_string(),
         bundle_digest: String::new(),
     };
-    // Day 9: redact
+    for claim in &mut bundle.claims {
+        claim.summary = redact_str(&claim.summary);
+        for reason in &mut claim.stale_reasons {
+            if let Some(ref mut by) = reason.changed_by {
+                *by = redact_str(by);
+            }
+            if let Some(ref mut tool) = reason.changed_by_tool {
+                *tool = redact_str(tool);
+            }
+        }
+    }
+    for warn in &mut bundle.export_warnings {
+        *warn = redact_str(warn);
+    }
+    bundle.coverage_note = redact_str(&bundle.coverage_note);
     bundle.bundle_digest = compute_bundle_digest(&bundle);
     Ok(bundle)
 }

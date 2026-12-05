@@ -353,10 +353,20 @@ impl EngineInner {
         Ok(())
     }
 
-    fn commit_checked(&mut self, events: Vec<WorkspaceEvent>) -> Result<()> {
+    fn commit_checked(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<()> {
         self.check_healthy()?;
         if events.is_empty() {
             return Ok(());
+        }
+        for ev in &mut events {
+            if let Some(ref mut reason) = ev.meta.audit_reason {
+                *reason = crate::security_gc::redact::redact_str(reason);
+            }
+            if let Some(ref mut cp) = ev.meta.checkpoint
+                && let Some(ref mut note) = cp.note
+            {
+                *note = crate::security_gc::redact::redact_str(note);
+            }
         }
         if let Err(err) = self.journal.commit(events) {
             let msg = err.to_string();

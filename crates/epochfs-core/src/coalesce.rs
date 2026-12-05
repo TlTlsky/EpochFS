@@ -11,6 +11,10 @@ use crate::model::{
     FileState, InodeId, OpKind, RelPath, Result, SessionId, ToolContext, TrustLevel,
     WorkspaceEvent,
 };
+use crate::security_gc::policy::{
+    IgnoreLine, default_sensitive_rules, glob_match_segment, match_segments, normalize_rule,
+    parse_ignore_line, sensitive_rule_matches,
+};
 
 const MAX_WINDOW_MULTIPLIER: u32 = 5;
 
@@ -28,10 +32,11 @@ pub enum PathRoute {
     },
 }
 
-/// Evaluates whether a path is tracked, `.git`-protected, or bypassed by default/`.epochfsignore` rules.
+/// Evaluates whether a path is tracked, `.git`-protected, sensitive-excluded, or bypassed by default/`.epochfsignore` rules.
 #[derive(Debug, Clone)]
 pub struct PathRouter {
     rules: Vec<String>,
+    sensitive_rules: Vec<String>,
 }
 
 impl PathRouter {
@@ -47,18 +52,20 @@ impl PathRouter {
         ".epochfs-conflict.*",
     ];
 
-    /// Loads default bypass rules plus `<lower_dir>/.epochfsignore` (if present).
+    /// Loads default bypass rules, default sensitive rules, plus `<lower_dir>/.epochfsignore` (if present).
     pub fn load(lower_dir: &Path) -> Result<Self> {
         let mut router = Self {
             rules: default_rules(),
+            sensitive_rules: default_sensitive_rules(),
         };
         router.reload(lower_dir)?;
         Ok(router)
     }
 
-    /// Reloads default bypass rules and `<lower_dir>/.epochfsignore`.
+    /// Reloads default bypass rules, default sensitive rules, and `<lower_dir>/.epochfsignore`.
     pub fn reload(&mut self, lower_dir: &Path) -> Result<()> {
         let mut rules = default_rules();
+        let mut sensitive_rules = default_sensitive_rules();
         let ignore_path = lower_dir.join(".epochfsignore");
         match fs::symlink_metadata(&ignore_path) {
             Ok(meta) => {
@@ -75,12 +82,18 @@ impl PathRouter {
                 let mut raw = String::new();
                 file.read_to_string(&mut raw)?;
                 for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() || trimmed.starts_with('#') {
-                        continue;
-                    }
-                    if !rules.iter().any(|existing| existing == trimmed) {
-                        rules.push(trimmed.to_owned());
+                    match parse_ignore_line(line) {
+                        Some(IgnoreLine::Sensitive(pat))
+                            if !sensitive_rules.iter().any(|existing| existing == pat) =>
+                        {
+                            sensitive_rules.push(pat.to_owned());
+                        }
+                        Some(IgnoreLine::Bypass(pat))
+                            if !rules.iter().any(|existing| existing == pat) =>
+                        {
+                            rules.push(pat.to_owned());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -88,6 +101,7 @@ impl PathRouter {
             Err(err) => return Err(EpochError::Io(err)),
         }
         self.rules = rules;
+        self.sensitive_rules = sensitive_rules;
         Ok(())
     }
 
@@ -104,6 +118,14 @@ impl PathRouter {
         // `.epochfsignore` itself is always tracked so ignore-rule edits stay versioned.
         if s == ".epochfsignore" {
             return PathRoute::Tracked;
+        }
+        for rule in &self.sensitive_rules {
+            if sensitive_rule_matches(rule, s) {
+                return PathRoute::Bypassed {
+                    matched_rule: format!("secret:{rule}"),
+                    group_prefix: rel.clone(),
+                };
+            }
         }
         for rule in &self.rules {
             if rule_matches(rule, s) {
@@ -122,6 +144,12 @@ impl PathRouter {
     pub fn rules(&self) -> &[String] {
         &self.rules
     }
+
+    /// Returns the ordered list of active sensitive-path exclusion rules.
+    #[must_use]
+    pub fn sensitive_rules(&self) -> &[String] {
+        &self.sensitive_rules
+    }
 }
 
 fn default_rules() -> Vec<String> {
@@ -129,12 +157,6 @@ fn default_rules() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_owned())
         .collect()
-}
-
-fn normalize_rule(rule: &str) -> &str {
-    rule.strip_prefix("./")
-        .unwrap_or(rule)
-        .trim_start_matches('/')
 }
 
 fn bypass_group_prefix(rule: &str, rel_path: &str) -> RelPath {
@@ -196,55 +218,6 @@ fn rule_matches(rule: &str, rel_path: &str) -> bool {
     let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
     let path_segs: Vec<&str> = rel_path.split('/').collect();
     match_segments(&pat_segs, &path_segs)
-}
-
-fn match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
-    if pat_segs.is_empty() {
-        return path_segs.is_empty();
-    }
-    if pat_segs[0] == "**" {
-        if pat_segs.len() == 1 {
-            return true;
-        }
-        for i in 0..=path_segs.len() {
-            if match_segments(&pat_segs[1..], &path_segs[i..]) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if path_segs.is_empty() {
-        return false;
-    }
-    glob_match_segment(pat_segs[0], path_segs[0]) && match_segments(&pat_segs[1..], &path_segs[1..])
-}
-
-fn glob_match_segment(pat: &str, text: &str) -> bool {
-    let p = pat.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 /// Uncommitted workspace event candidate submitted to [`WriteCoalescer`].

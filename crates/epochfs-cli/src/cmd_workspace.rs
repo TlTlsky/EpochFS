@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use epochfs_core::cas::DEFAULT_LARGE_FILE_THRESHOLD;
 #[cfg(any(target_os = "linux", test))]
 use epochfs_core::cas::{CasConfig, CasStore};
 #[cfg(any(target_os = "linux", test))]
@@ -18,6 +19,9 @@ use epochfs_core::model::{ActorId, BranchId, RelPath, SessionId, TrustLevel};
 use epochfs_core::runtime::ActiveViewInfo;
 #[cfg(any(target_os = "linux", test))]
 use epochfs_core::runtime::parse_epochfs_mountinfo;
+use epochfs_core::security_gc::{
+    policy::active_sensitive_rules_or_default, redact::RULE_NAMES as REDACTION_RULE_NAMES,
+};
 use epochfs_core::wal_meta::{Journal, JournalStatus};
 use epochfs_core::workspace as ws_core;
 #[cfg(target_os = "linux")]
@@ -34,6 +38,8 @@ use epochfs_linux::mount::{
     validate_lower_dir, validate_state_dir_placement,
 };
 use serde_json::{Value, json};
+
+use crate::output::{SecurityStateDirReport, SecurityStatusReport, print_security_status};
 
 pub const SHARED_MOUNT_PID_NOTE: &str = "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.";
 
@@ -534,7 +540,51 @@ pub fn view_to_json(view: &ActiveViewInfo) -> Value {
     })
 }
 
-pub fn run_status(locator: WorkspaceLocator, json_out: bool) -> Result<()> {
+#[cfg(unix)]
+fn inspect_unix_mode(path: &Path, expect_dir: bool) -> (String, bool) {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if !meta.file_type().is_symlink()
+                && if expect_dir {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                } =>
+        {
+            let bits = meta.permissions().mode() & 0o777;
+            let expected = if expect_dir { 0o700 } else { 0o600 };
+            (format!("{bits:04o}"), bits == expected)
+        }
+        _ => ("unknown".to_string(), false),
+    }
+}
+
+#[cfg(not(unix))]
+fn inspect_unix_mode(_path: &Path, _expect_dir: bool) -> (String, bool) {
+    ("unknown".to_string(), false)
+}
+
+pub fn build_security_status_report(state_dir: &Path, lower_dir: &Path) -> SecurityStatusReport {
+    let sensitive_rules = active_sensitive_rules_or_default(Some(lower_dir));
+    let (state_mode, state_mode_ok) = inspect_unix_mode(state_dir, true);
+    let (_db_mode, meta_db_mode_ok) = inspect_unix_mode(&state_dir.join("meta.db"), false);
+    SecurityStatusReport {
+        sensitive_rules,
+        redaction_rules: REDACTION_RULE_NAMES.to_vec(),
+        redaction_rule_count: REDACTION_RULE_NAMES.len(),
+        state_dir: SecurityStateDirReport {
+            path: state_dir.to_string_lossy().into_owned(),
+            mode: state_mode,
+            mode_ok: state_mode_ok,
+        },
+        meta_db_mode_ok,
+        large_file_threshold_bytes: DEFAULT_LARGE_FILE_THRESHOLD,
+        env_capture: "whitelist:EPOCHFS_SESSION_TOKEN",
+    }
+}
+
+pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> Result<()> {
     let (state_dir, meta) = resolve_workspace(&locator)?;
     let ws_id = meta
         .get("ws_id")
@@ -547,6 +597,16 @@ pub fn run_status(locator: WorkspaceLocator, json_out: bool) -> Result<()> {
         .and_then(Value::as_str)
         .context("workspace.json missing lower_dir")?
         .to_string();
+
+    if security {
+        let report = build_security_status_report(&state_dir, Path::new(&lower_dir));
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+        } else {
+            print_security_status(&report);
+        }
+        return Ok(());
+    }
 
     let status: JournalStatus = Journal::inspect(&state_dir)?;
     let mounts = find_mounts_for_ws(&ws_id)?;
@@ -1175,5 +1235,49 @@ mod tests {
             msg.contains("lock is held without a reachable daemon socket"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn day9_security_status_report_checks_modes_rules_and_thresholds() {
+        let dir = TestDir::new("day9_sec_status");
+        let base_dir = dir.0.join("state_root");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("ws_state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(
+            lower.join(".epochfsignore"),
+            "secret:*.p12\nsecret:secrets/**\n",
+        )
+        .unwrap();
+        let canon_lower = fs::canonicalize(&lower).unwrap();
+
+        init_workspace_in(&base_dir, &canon_lower, &state, true, Some("sec-ws")).unwrap();
+        let report = build_security_status_report(&state, &canon_lower);
+        let json = report.to_json();
+        assert_eq!(json["redaction_rule_count"], 5);
+        assert_eq!(json["env_capture"], "whitelist:EPOCHFS_SESSION_TOKEN");
+        assert_eq!(
+            json["large_file_threshold_bytes"],
+            epochfs_core::cas::DEFAULT_LARGE_FILE_THRESHOLD
+        );
+        assert!(report.sensitive_rules.iter().any(|r| r == "*.p12"));
+        assert!(report.sensitive_rules.iter().any(|r| r == "secrets/**"));
+        #[cfg(unix)]
+        {
+            assert_eq!(report.state_dir.mode, "0700");
+            assert!(report.state_dir.mode_ok);
+            assert!(report.meta_db_mode_ok);
+
+            // Loosening permissions must flip mode_ok / meta_db_mode_ok to false.
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(state.join("meta.db"), fs::Permissions::from_mode(0o644)).unwrap();
+            let degraded = build_security_status_report(&state, &canon_lower);
+            assert_eq!(degraded.state_dir.mode, "0755");
+            assert!(!degraded.state_dir.mode_ok);
+            assert!(!degraded.meta_db_mode_ok);
+
+            // Restore 0700 so TestDir Drop cleanup succeeds cleanly.
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 }
