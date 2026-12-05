@@ -1,0 +1,4429 @@
+{
+  "bench_params": {
+    "data": {
+      "e2": {
+        "alignment_rule": "Mount with --coalesce-ms 50; per-(rel_path, session) ops are spaced >= 75ms so each Open-Write-Seal emits exactly 1 history event, create folds Create+Seal into 1 Create event, and reads are recorded in readset (--all-versions) once per unique (session, path, hash).",
+        "boundary_ops_per_run": 50,
+        "coalesce_ms": 50,
+        "op_types": [
+          "create",
+          "write",
+          "delete",
+          "rename",
+          "read"
+        ],
+        "ops_per_run": 300,
+        "probes_per_run": 10,
+        "quick": false,
+        "runs": 3,
+        "same_key_spacing_ms": 75,
+        "seed": 20261128,
+        "tools": [
+          "python3",
+          "bash",
+          "git",
+          "static_patcher",
+          "touch",
+          "rm",
+          "mv",
+          "cat"
+        ],
+        "views": [
+          {
+            "actor": "user:local",
+            "session": "user-main",
+            "view": "ws"
+          },
+          {
+            "actor": "agent:antigravity",
+            "session": "agy-s1",
+            "view": "ws_agy_a"
+          },
+          {
+            "actor": "agent:antigravity",
+            "session": "agy-s2",
+            "view": "ws_agy_b"
+          }
+        ]
+      },
+      "e3_e4": {
+        "coalesce_ms_default": 200,
+        "e4_runs": 3,
+        "fork3_base_files": 40,
+        "fork3_branch_edits": 10,
+        "fork3_file_bytes": 16384,
+        "fork3_main_updates": 20,
+        "gc_grace_secs": 0,
+        "gc_keep_events": 1,
+        "include_passthrough": true,
+        "limits_disclosed": [
+          "Linux page cache is not dropped between iterations (no sudo).",
+          "MA-2 patches the 2 preset fixture bugs (TC-FAIL-1, TC-FAIL-2) in scratch copies so cargo test and pytest exit 0.",
+          "E4 CAS directory is <state_dir>/cas (EpochFS implementation path) and WAL/SQLite includes <state_dir>/wal/wal.log + meta.db*.",
+          "E4 raw_write_syscalls is counted directly in Python for MA-3/fork-3way and taken from FUSE stats (raw_write_ops, excluding bypass_raw_ops) for external cargo/pytest in MA-2 so coalescing_ratio reflects tracked writes only.",
+          "In MA-2 EpochFS-Default, epochfs init seeds ~148 KB of agent_bugfix_repo baseline files into cas/ at seq=0 without write events while target/ is bypassed; under V_naive = sum(after_state.size over write events), only src/lib.rs (~1 KB) is counted in v_naive_bytes, yielding negative dedup_saving_pct."
+        ],
+        "ma1_files": 2000,
+        "ma1_modify_files": 20,
+        "ma2_patch_preset_bugs": true,
+        "ma2_runs": 3,
+        "ma3_edits_per_round": 4,
+        "ma3_file_bytes": 16384,
+        "ma3_files": 20,
+        "ma3_reads_per_round": 5,
+        "ma3_rounds": 300,
+        "mb1_chunk_bytes": 1048576,
+        "mb1_size_bytes": 134217728,
+        "mb2_file_bytes": 4096,
+        "mb2_files": 1000,
+        "mb2_updates_per_file": 3,
+        "mb3_file_bytes": 4096,
+        "mb3_files": 2000,
+        "mb3_read_bytes": 512,
+        "op1_base_files": 50,
+        "op1_depths": [
+          500,
+          2000
+        ],
+        "quick": false,
+        "runs": 5,
+        "seed": 20261128,
+        "selected_targets": [
+          "E4",
+          "MA-1",
+          "MA-2",
+          "MA-3",
+          "MB-1",
+          "MB-2",
+          "MB-3",
+          "OP-1"
+        ]
+      },
+      "e6_scaling": {
+        "bypass_rules_default": true,
+        "coalesce_ms": 0,
+        "dimensions": [
+          "files",
+          "views",
+          "history"
+        ],
+        "lock_wait_share": {
+          "instrumented": false,
+          "reason": "epochfs daemon does not expose WAL/SQLite lock-wait timers; omitted rather than estimated"
+        },
+        "p95_method": "linear_interpolation",
+        "population_strategy": "Populate lower_dir directly on native ext4 before `epochfs init` for baseline seeding; commit baseline git repository prior to `epochfs init` in `files` dimension; mount with `--coalesce-ms 0` and overwrite existing files via os.O_WRONLY without O_TRUNC on fixed-length payloads (1 Write event per overwrite; 2 events [Create+Write] per O_CREAT|O_EXCL+write; 1 Unlink per delete; 1 Checkpoint per checkpoint), verified via epochfs stats/history.",
+        "quick": false,
+        "runs": 3,
+        "seed": 20261128,
+        "state_dir_size_metric": "state_dir_bytes uses disk allocated bytes (du -s --block-size=1); state_dir_apparent_bytes uses apparent bytes (du -sb)",
+        "tiers": {
+          "files": {
+            "file_counts": [
+              1000,
+              5000,
+              20000
+            ],
+            "file_size_max": 16384,
+            "file_size_min": 4096,
+            "history_depth": 100
+          },
+          "history": {
+            "num_files": 2000,
+            "pairs": [
+              [
+                100,
+                10
+              ],
+              [
+                1000,
+                50
+              ],
+              [
+                10000,
+                200
+              ]
+            ]
+          },
+          "views": {
+            "num_files": 2000,
+            "ops_per_view": 200,
+            "view_counts": [
+              1,
+              2,
+              4,
+              8
+            ]
+          }
+        }
+      },
+      "seed": 20261128
+    },
+    "status": "present"
+  },
+  "e2_attribution": {
+    "gt_count": 1050,
+    "gt_path": "eval/raw_results/day11_full_20261205/attribution_gt.jsonl",
+    "pred_count": 1050,
+    "pred_path": "eval/raw_results/day11_full_20261205/attribution_pred.jsonl",
+    "scenarios": {
+      "isolated_views": {
+        "ambiguous_spurious_split": false,
+        "by_op_type": {
+          "create": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 180,
+            "M_gt": 180,
+            "Matched": 180,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "agent:antigravity": {
+                    "agent:antigravity": 120
+                  },
+                  "user:local": {
+                    "user:local": 60
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "agy-s1": {
+                    "agy-s1": 60
+                  },
+                  "agy-s2": {
+                    "agy-s2": 60
+                  },
+                  "user-main": {
+                    "user-main": 60
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "bash": {
+                    "bash": 47
+                  },
+                  "python3": {
+                    "python3": 42
+                  },
+                  "static_patcher": {
+                    "static_patcher": 45
+                  },
+                  "touch": {
+                    "touch": 46
+                  }
+                }
+              }
+            }
+          },
+          "delete": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 90,
+            "M_gt": 90,
+            "Matched": 90,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 90,
+                "confusion_matrix": {
+                  "agent:antigravity": {
+                    "agent:antigravity": 60
+                  },
+                  "user:local": {
+                    "user:local": 30
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 90,
+                "confusion_matrix": {
+                  "agy-s1": {
+                    "agy-s1": 30
+                  },
+                  "agy-s2": {
+                    "agy-s2": 30
+                  },
+                  "user-main": {
+                    "user-main": 30
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 90,
+                "confusion_matrix": {
+                  "python3": {
+                    "python3": 45
+                  },
+                  "rm": {
+                    "rm": 45
+                  }
+                }
+              }
+            }
+          },
+          "read": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 180,
+            "M_gt": 180,
+            "Matched": 180,
+            "levels": {
+              "actor": {
+                "Accuracy": 0.0,
+                "CondAcc": 0.0,
+                "FPR": 1.0,
+                "FP_misattr": 180,
+                "TP": 0,
+                "confusion_matrix": {
+                  "agent:antigravity": {
+                    "<unreported>": 120
+                  },
+                  "user:local": {
+                    "<unreported>": 60
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "agy-s1": {
+                    "agy-s1": 60
+                  },
+                  "agy-s2": {
+                    "agy-s2": 60
+                  },
+                  "user-main": {
+                    "user-main": 60
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 0.0,
+                "CondAcc": 0.0,
+                "FPR": 1.0,
+                "FP_misattr": 180,
+                "TP": 0,
+                "confusion_matrix": {
+                  "bash": {
+                    "<unreported>": 64
+                  },
+                  "cat": {
+                    "<unreported>": 61
+                  },
+                  "git": {
+                    "<unreported>": 7
+                  },
+                  "python3": {
+                    "<unreported>": 48
+                  }
+                }
+              }
+            }
+          },
+          "rename": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 180,
+            "M_gt": 180,
+            "Matched": 180,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "agent:antigravity": {
+                    "agent:antigravity": 120
+                  },
+                  "user:local": {
+                    "user:local": 60
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "agy-s1": {
+                    "agy-s1": 60
+                  },
+                  "agy-s2": {
+                    "agy-s2": 60
+                  },
+                  "user-main": {
+                    "user-main": 60
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 180,
+                "confusion_matrix": {
+                  "git": {
+                    "git": 69
+                  },
+                  "mv": {
+                    "mv": 57
+                  },
+                  "python3": {
+                    "python3": 54
+                  }
+                }
+              }
+            }
+          },
+          "write": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 270,
+            "M_gt": 270,
+            "Matched": 270,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 270,
+                "confusion_matrix": {
+                  "agent:antigravity": {
+                    "agent:antigravity": 180
+                  },
+                  "user:local": {
+                    "user:local": 90
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 270,
+                "confusion_matrix": {
+                  "agy-s1": {
+                    "agy-s1": 90
+                  },
+                  "agy-s2": {
+                    "agy-s2": 90
+                  },
+                  "user-main": {
+                    "user-main": 90
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 270,
+                "confusion_matrix": {
+                  "bash": {
+                    "bash": 93
+                  },
+                  "python3": {
+                    "python3": 93
+                  },
+                  "static_patcher": {
+                    "static_patcher": 84
+                  }
+                }
+              }
+            }
+          }
+        },
+        "mutations_only": {
+          "FN": 0,
+          "FNR": 0.0,
+          "FP_spurious": 0,
+          "K_pred": 720,
+          "M_gt": 720,
+          "Matched": 720,
+          "levels": {
+            "actor": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 720,
+              "confusion_matrix": {
+                "agent:antigravity": {
+                  "agent:antigravity": 480
+                },
+                "user:local": {
+                  "user:local": 240
+                }
+              }
+            },
+            "session": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 720,
+              "confusion_matrix": {
+                "agy-s1": {
+                  "agy-s1": 240
+                },
+                "agy-s2": {
+                  "agy-s2": 240
+                },
+                "user-main": {
+                  "user-main": 240
+                }
+              }
+            },
+            "tool": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 720,
+              "confusion_matrix": {
+                "bash": {
+                  "bash": 140
+                },
+                "git": {
+                  "git": 69
+                },
+                "mv": {
+                  "mv": 57
+                },
+                "python3": {
+                  "python3": 234
+                },
+                "rm": {
+                  "rm": 45
+                },
+                "static_patcher": {
+                  "static_patcher": 129
+                },
+                "touch": {
+                  "touch": 46
+                }
+              }
+            }
+          }
+        },
+        "overall": {
+          "FN": 0,
+          "FNR": 0.0,
+          "FP_spurious": 0,
+          "K_pred": 900,
+          "M_gt": 900,
+          "Matched": 900,
+          "levels": {
+            "actor": {
+              "Accuracy": 0.8,
+              "CondAcc": 0.8,
+              "FPR": 0.2,
+              "FP_misattr": 180,
+              "TP": 720,
+              "confusion_matrix": {
+                "agent:antigravity": {
+                  "<unreported>": 120,
+                  "agent:antigravity": 480
+                },
+                "user:local": {
+                  "<unreported>": 60,
+                  "user:local": 240
+                }
+              }
+            },
+            "session": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 900,
+              "confusion_matrix": {
+                "agy-s1": {
+                  "agy-s1": 300
+                },
+                "agy-s2": {
+                  "agy-s2": 300
+                },
+                "user-main": {
+                  "user-main": 300
+                }
+              }
+            },
+            "tool": {
+              "Accuracy": 0.8,
+              "CondAcc": 0.8,
+              "FPR": 0.2,
+              "FP_misattr": 180,
+              "TP": 720,
+              "confusion_matrix": {
+                "bash": {
+                  "<unreported>": 64,
+                  "bash": 140
+                },
+                "cat": {
+                  "<unreported>": 61
+                },
+                "git": {
+                  "<unreported>": 7,
+                  "git": 69
+                },
+                "mv": {
+                  "mv": 57
+                },
+                "python3": {
+                  "<unreported>": 48,
+                  "python3": 234
+                },
+                "rm": {
+                  "rm": 45
+                },
+                "static_patcher": {
+                  "static_patcher": 129
+                },
+                "touch": {
+                  "touch": 46
+                }
+              }
+            }
+          }
+        },
+        "reads_only": {
+          "FN": 0,
+          "FNR": 0.0,
+          "FP_spurious": 0,
+          "K_pred": 180,
+          "M_gt": 180,
+          "Matched": 180,
+          "levels": {
+            "actor": {
+              "Accuracy": 0.0,
+              "CondAcc": 0.0,
+              "FPR": 1.0,
+              "FP_misattr": 180,
+              "TP": 0,
+              "confusion_matrix": {
+                "agent:antigravity": {
+                  "<unreported>": 120
+                },
+                "user:local": {
+                  "<unreported>": 60
+                }
+              }
+            },
+            "session": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 180,
+              "confusion_matrix": {
+                "agy-s1": {
+                  "agy-s1": 60
+                },
+                "agy-s2": {
+                  "agy-s2": 60
+                },
+                "user-main": {
+                  "user-main": 60
+                }
+              }
+            },
+            "tool": {
+              "Accuracy": 0.0,
+              "CondAcc": 0.0,
+              "FPR": 1.0,
+              "FP_misattr": 180,
+              "TP": 0,
+              "confusion_matrix": {
+                "bash": {
+                  "<unreported>": 64
+                },
+                "cat": {
+                  "<unreported>": 61
+                },
+                "git": {
+                  "<unreported>": 7
+                },
+                "python3": {
+                  "<unreported>": 48
+                }
+              }
+            }
+          }
+        },
+        "runs": [
+          "r1_isolated",
+          "r2_isolated",
+          "r3_isolated"
+        ]
+      },
+      "shared_mount_boundary": {
+        "ambiguous_spurious_split": false,
+        "by_op_type": {
+          "create": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 31,
+            "M_gt": 31,
+            "Matched": 31,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "user:local": {
+                    "user:local": 31
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "user-main": {
+                    "user-main": 31
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "bash": {
+                    "bash": 6
+                  },
+                  "python3": {
+                    "python3": 9
+                  },
+                  "static_patcher": {
+                    "static_patcher": 11
+                  },
+                  "touch": {
+                    "touch": 5
+                  }
+                }
+              }
+            }
+          },
+          "delete": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 27,
+            "M_gt": 27,
+            "Matched": 27,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 27,
+                "confusion_matrix": {
+                  "user:local": {
+                    "user:local": 27
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 27,
+                "confusion_matrix": {
+                  "user-main": {
+                    "user-main": 27
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 27,
+                "confusion_matrix": {
+                  "python3": {
+                    "python3": 11
+                  },
+                  "rm": {
+                    "rm": 16
+                  }
+                }
+              }
+            }
+          },
+          "read": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 31,
+            "M_gt": 31,
+            "Matched": 31,
+            "levels": {
+              "actor": {
+                "Accuracy": 0.0,
+                "CondAcc": 0.0,
+                "FPR": 1.0,
+                "FP_misattr": 31,
+                "TP": 0,
+                "confusion_matrix": {
+                  "user:local": {
+                    "<unreported>": 31
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "user-main": {
+                    "user-main": 31
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 0.0,
+                "CondAcc": 0.0,
+                "FPR": 1.0,
+                "FP_misattr": 31,
+                "TP": 0,
+                "confusion_matrix": {
+                  "bash": {
+                    "<unreported>": 10
+                  },
+                  "cat": {
+                    "<unreported>": 13
+                  },
+                  "python3": {
+                    "<unreported>": 8
+                  }
+                }
+              }
+            }
+          },
+          "rename": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 31,
+            "M_gt": 31,
+            "Matched": 31,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "user:local": {
+                    "user:local": 31
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "user-main": {
+                    "user-main": 31
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 31,
+                "confusion_matrix": {
+                  "mv": {
+                    "mv": 13
+                  },
+                  "python3": {
+                    "python3": 18
+                  }
+                }
+              }
+            }
+          },
+          "write": {
+            "FN": 0,
+            "FNR": 0.0,
+            "FP_spurious": 0,
+            "K_pred": 30,
+            "M_gt": 30,
+            "Matched": 30,
+            "levels": {
+              "actor": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 30,
+                "confusion_matrix": {
+                  "user:local": {
+                    "user:local": 30
+                  }
+                }
+              },
+              "session": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 30,
+                "confusion_matrix": {
+                  "user-main": {
+                    "user-main": 30
+                  }
+                }
+              },
+              "tool": {
+                "Accuracy": 1.0,
+                "CondAcc": 1.0,
+                "FPR": 0.0,
+                "FP_misattr": 0,
+                "TP": 30,
+                "confusion_matrix": {
+                  "bash": {
+                    "bash": 6
+                  },
+                  "python3": {
+                    "python3": 11
+                  },
+                  "static_patcher": {
+                    "static_patcher": 13
+                  }
+                }
+              }
+            }
+          }
+        },
+        "mutations_only": {
+          "FN": 0,
+          "FNR": 0.0,
+          "FP_spurious": 0,
+          "K_pred": 119,
+          "M_gt": 119,
+          "Matched": 119,
+          "levels": {
+            "actor": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 119,
+              "confusion_matrix": {
+                "user:local": {
+                  "user:local": 119
+                }
+              }
+            },
+            "session": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 119,
+              "confusion_matrix": {
+                "user-main": {
+                  "user-main": 119
+                }
+              }
+            },
+            "tool": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 119,
+              "confusion_matrix": {
+                "bash": {
+                  "bash": 12
+                },
+                "mv": {
+                  "mv": 13
+                },
+                "python3": {
+                  "python3": 49
+                },
+                "rm": {
+                  "rm": 16
+                },
+                "static_patcher": {
+                  "static_patcher": 24
+                },
+                "touch": {
+                  "touch": 5
+                }
+              }
+            }
+          }
+        },
+        "overall": {
+          "FN": 0,
+          "FNR": 0.0,
+          "FP_spurious": 0,
+          "K_pred": 150,
+          "M_gt": 150,
+          "Matched": 150,
+          "levels": {
+            "actor": {
+              "Accuracy": 0.7933333333333333,
+              "CondAcc": 0.7933333333333333,
+              "FPR": 0.20666666666666667,
+              "FP_misattr": 31,
+              "TP": 119,
+              "confusion_matrix": {
+                "user:local": {
+                  "<unreported>": 31,
+                  "user:local": 119
+                }
+              }
+            },
+            "session": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 150,
+              "confusion_matrix": {
+                "user-main": {
+                  "user-main": 150
+                }
+              }
+            },
+            "tool": {
+              "Accuracy": 0.7933333333333333,
+              "CondAcc": 0.7933333333333333,
+              "FPR": 0.20666666666666667,
+              "FP_misattr": 31,
+              "TP": 119,
+              "confusion_matrix": {
+                "bash": {
+                  "<unreported>": 10,
+                  "bash": 12
+                },
+                "cat": {
+                  "<unreported>": 13
+                },
+                "mv": {
+                  "mv": 13
+                },
+                "python3": {
+                  "<unreported>": 8,
+                  "python3": 49
+                },
+                "rm": {
+                  "rm": 16
+                },
+                "static_patcher": {
+                  "static_patcher": 24
+                },
+                "touch": {
+                  "touch": 5
+                }
+              }
+            }
+          }
+        },
+        "reads_only": {
+          "FN": 0,
+          "FNR": 0.0,
+          "FP_spurious": 0,
+          "K_pred": 31,
+          "M_gt": 31,
+          "Matched": 31,
+          "levels": {
+            "actor": {
+              "Accuracy": 0.0,
+              "CondAcc": 0.0,
+              "FPR": 1.0,
+              "FP_misattr": 31,
+              "TP": 0,
+              "confusion_matrix": {
+                "user:local": {
+                  "<unreported>": 31
+                }
+              }
+            },
+            "session": {
+              "Accuracy": 1.0,
+              "CondAcc": 1.0,
+              "FPR": 0.0,
+              "FP_misattr": 0,
+              "TP": 31,
+              "confusion_matrix": {
+                "user-main": {
+                  "user-main": 31
+                }
+              }
+            },
+            "tool": {
+              "Accuracy": 0.0,
+              "CondAcc": 0.0,
+              "FPR": 1.0,
+              "FP_misattr": 31,
+              "TP": 0,
+              "confusion_matrix": {
+                "bash": {
+                  "<unreported>": 10
+                },
+                "cat": {
+                  "<unreported>": 13
+                },
+                "python3": {
+                  "<unreported>": 8
+                }
+              }
+            }
+          }
+        },
+        "runs": [
+          "r1_shared",
+          "r2_shared",
+          "r3_shared"
+        ]
+      }
+    },
+    "status": "present"
+  },
+  "e2_readset_probes": {
+    "control": {
+      "control_fresh_specificity": 1.0,
+      "false_stale": 0,
+      "false_stale_rate": 0.0,
+      "remained_fresh": 15,
+      "total": 15
+    },
+    "experiment": {
+      "detected_stale": 15,
+      "false_fresh": 0,
+      "false_fresh_rate": 0.0,
+      "mutated_path_identified": 15,
+      "stale_detection_recall": 1.0,
+      "total": 15
+    },
+    "initial_fresh_count": 30,
+    "initial_fresh_rate": 1.0,
+    "path": "eval/raw_results/day11_full_20261205/readset_probes.jsonl",
+    "status": "present",
+    "total_probes": 30
+  },
+  "e3_perf": {
+    "groups": [
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 2.225351739969552,
+            "ci_high": 14.621263939969554,
+            "ci_low": 10.17056046003045,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 15.131179,
+            "mean": 12.395912200000001,
+            "median": 11.643563,
+            "min": 10.62758,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 1.7922625574194475,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 102.3335435778572,
+            "ci_high": 1232.4338443778572,
+            "ci_low": 1027.7667572221428,
+            "df": 4,
+            "diff_vs_baseline": 1117.7043886,
+            "max": 1232.960689,
+            "mean": 1130.1003008,
+            "median": 1092.676432,
+            "min": 1054.215312,
+            "n": 5,
+            "overhead_ratio": 91.16717532090941,
+            "retention_pct": 9116.717532090941,
+            "sd": 82.41779275987817,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 86.41978336855715,
+            "ci_high": 1251.6780947685572,
+            "ci_low": 1078.838528031443,
+            "df": 4,
+            "diff_vs_baseline": 1152.8623992,
+            "max": 1275.548558,
+            "mean": 1165.2583114000001,
+            "median": 1159.586722,
+            "min": 1092.094388,
+            "n": 5,
+            "overhead_ratio": 94.00343376101034,
+            "retention_pct": 9400.343376101035,
+            "sd": 69.6011058251331,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "git_commit_ms",
+        "unit": "ms",
+        "workload": "MA-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.9079343777853174,
+            "ci_high": 5.782918177785318,
+            "ci_low": 3.9670494222146826,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 5.944238,
+            "mean": 4.8749838,
+            "median": 4.96271,
+            "min": 4.074198,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.731235768562507,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 42.02080495101927,
+            "ci_high": 339.0647181510193,
+            "ci_low": 255.02310824898075,
+            "df": 4,
+            "diff_vs_baseline": 292.1689294,
+            "max": 340.192818,
+            "mean": 297.0439132,
+            "median": 281.47195,
+            "min": 263.247504,
+            "n": 5,
+            "overhead_ratio": 60.93228724165197,
+            "retention_pct": 6093.228724165197,
+            "sd": 33.84288155155554,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 15.269394067222393,
+            "ci_high": 374.4237578672224,
+            "ci_low": 343.8849697327776,
+            "df": 4,
+            "diff_vs_baseline": 354.27938,
+            "max": 376.912291,
+            "mean": 359.1543638,
+            "median": 354.518179,
+            "min": 345.763786,
+            "n": 5,
+            "overhead_ratio": 73.67293483108601,
+            "retention_pct": 7367.293483108601,
+            "sd": 12.297724790931158,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "git_diff_ms",
+        "unit": "ms",
+        "workload": "MA-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 2.462195900551492,
+            "ci_high": 18.61717230055149,
+            "ci_low": 13.692780499448507,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 19.013095,
+            "mean": 16.1549764,
+            "median": 16.476295,
+            "min": 13.878566,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 1.9830130411880305,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 87.96924744650877,
+            "ci_high": 1557.2807576465086,
+            "ci_low": 1381.3422627534912,
+            "df": 4,
+            "diff_vs_baseline": 1453.1565338,
+            "max": 1567.281057,
+            "mean": 1469.3115102,
+            "median": 1456.069997,
+            "min": 1397.87083,
+            "n": 5,
+            "overhead_ratio": 90.95101557684727,
+            "retention_pct": 9095.101557684728,
+            "sd": 70.84901931274075,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 126.3937770438318,
+            "ci_high": 5145.111993643832,
+            "ci_low": 4892.324439556169,
+            "df": 4,
+            "diff_vs_baseline": 5002.5632402,
+            "max": 5195.719992,
+            "mean": 5018.7182166,
+            "median": 4964.631945,
+            "min": 4955.309085,
+            "n": 5,
+            "overhead_ratio": 310.6608200678028,
+            "retention_pct": 31066.082006780278,
+            "sd": 101.79551844221307,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "git_status_ms",
+        "unit": "ms",
+        "workload": "MA-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 4.980732784092397,
+            "ci_high": 38.4066051840924,
+            "ci_low": 28.445139615907607,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 37.745188,
+            "mean": 33.4258724,
+            "median": 33.192994,
+            "min": 28.826783,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 4.011402205371121,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 151.2714714527439,
+            "ci_high": 3047.7271956527434,
+            "ci_low": 2745.184252747256,
+            "df": 4,
+            "diff_vs_baseline": 2863.0298517999995,
+            "max": 3042.826253,
+            "mean": 2896.4557241999996,
+            "median": 2908.640434,
+            "min": 2729.569218,
+            "n": 5,
+            "overhead_ratio": 86.65310779442811,
+            "retention_pct": 8665.31077944281,
+            "sd": 121.83161404147609,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 143.14822281721402,
+            "ci_high": 6686.279114617214,
+            "ci_low": 6399.982668982785,
+            "df": 4,
+            "diff_vs_baseline": 6509.705019399999,
+            "max": 6665.193312,
+            "mean": 6543.1308917999995,
+            "median": 6516.896591,
+            "min": 6401.921652,
+            "n": 5,
+            "overhead_ratio": 195.75048972543792,
+            "retention_pct": 19575.04897254379,
+            "sd": 115.28928003082301,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "total_ms",
+        "unit": "ms",
+        "workload": "MA-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.5396682979442573,
+            "ci_high": 1.2193736312775907,
+            "ci_low": 0.14003703538907597,
+            "df": 2,
+            "diff_vs_baseline": 0.0,
+            "max": 0.927539,
+            "mean": 0.6797053333333333,
+            "median": 0.589382,
+            "min": 0.522195,
+            "n": 3,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.21724333820012373,
+            "t_crit": 4.3027
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.05407020594129081,
+            "ci_high": 1.673387539274624,
+            "ci_low": 1.5652471273920425,
+            "df": 2,
+            "diff_vs_baseline": 0.939612,
+            "max": 1.644288,
+            "mean": 1.6193173333333333,
+            "median": 1.609303,
+            "min": 1.604361,
+            "n": 3,
+            "overhead_ratio": 2.3823813848746225,
+            "retention_pct": 238.23813848746224,
+            "sd": 0.02176594786204668,
+            "t_crit": 4.3027
+          },
+          "EpochFS-Default": {
+            "ci_half": 0.3133973611417368,
+            "ci_high": 2.32377569447507,
+            "ci_low": 1.6969809721915965,
+            "df": 2,
+            "diff_vs_baseline": 1.330673,
+            "max": 2.153116,
+            "mean": 2.010378333333333,
+            "median": 1.964215,
+            "min": 1.913804,
+            "n": 3,
+            "overhead_ratio": 2.9577204043320733,
+            "retention_pct": 295.77204043320734,
+            "sd": 0.1261580292503545,
+            "t_crit": 4.3027
+          },
+          "EpochFS-NoBypass": {
+            "ci_half": 0.1549253586186756,
+            "ci_high": 4.014874025285342,
+            "ci_low": 3.705023308047991,
+            "df": 2,
+            "diff_vs_baseline": 3.1802433333333333,
+            "max": 3.930944,
+            "mean": 3.8599486666666665,
+            "median": 3.834899,
+            "min": 3.814003,
+            "n": 3,
+            "overhead_ratio": 5.678855935611314,
+            "retention_pct": 567.8855935611314,
+            "sd": 0.0623651643173763,
+            "t_crit": 4.3027
+          }
+        },
+        "experiment": "E3",
+        "metric": "cargo_cold_s",
+        "unit": "s",
+        "workload": "MA-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.08880585518467879,
+            "ci_high": 0.44762618851801217,
+            "ci_low": 0.27001447814865454,
+            "df": 2,
+            "diff_vs_baseline": 0.0,
+            "max": 0.399397,
+            "mean": 0.35882033333333335,
+            "median": 0.345099,
+            "min": 0.331965,
+            "n": 3,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.03574877476688304,
+            "t_crit": 4.3027
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.22332841704347686,
+            "ci_high": 1.8218717503768103,
+            "ci_low": 1.3752149162898566,
+            "df": 2,
+            "diff_vs_baseline": 1.2397230000000001,
+            "max": 1.671688,
+            "mean": 1.5985433333333334,
+            "median": 1.625764,
+            "min": 1.498178,
+            "n": 3,
+            "overhead_ratio": 4.454996511717564,
+            "retention_pct": 445.4996511717564,
+            "sd": 0.08990079835759711,
+            "t_crit": 4.3027
+          },
+          "EpochFS-Default": {
+            "ci_half": 0.9845753301003106,
+            "ci_high": 3.245582996766977,
+            "ci_low": 1.276432336566356,
+            "df": 2,
+            "diff_vs_baseline": 1.9021873333333332,
+            "max": 2.715296,
+            "mean": 2.2610076666666665,
+            "median": 2.081847,
+            "min": 1.98588,
+            "n": 3,
+            "overhead_ratio": 6.301225032769417,
+            "retention_pct": 630.1225032769418,
+            "sd": 0.39634055258619866,
+            "t_crit": 4.3027
+          },
+          "EpochFS-NoBypass": {
+            "ci_half": 0.5215914222507353,
+            "ci_high": 5.35846575558407,
+            "ci_low": 4.3152829110825985,
+            "df": 2,
+            "diff_vs_baseline": 4.478054000000001,
+            "max": 5.035503,
+            "mean": 4.836874333333334,
+            "median": 4.857959,
+            "min": 4.617161,
+            "n": 3,
+            "overhead_ratio": 13.479933783016758,
+            "retention_pct": 1347.9933783016759,
+            "sd": 0.20996649641629334,
+            "t_crit": 4.3027
+          }
+        },
+        "experiment": "E3",
+        "metric": "cargo_incremental_s",
+        "unit": "s",
+        "workload": "MA-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.019422229728669256,
+            "ci_high": 0.18544422972866925,
+            "ci_low": 0.14659977027133075,
+            "df": 2,
+            "diff_vs_baseline": 0.0,
+            "max": 0.174926,
+            "mean": 0.166022,
+            "median": 0.162861,
+            "min": 0.160279,
+            "n": 3,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.007818413713791304,
+            "t_crit": 4.3027
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.03152054770867579,
+            "ci_high": 0.2586988810420091,
+            "ci_low": 0.19565778562465755,
+            "df": 2,
+            "diff_vs_baseline": 0.06115633333333334,
+            "max": 0.237552,
+            "mean": 0.22717833333333334,
+            "median": 0.230952,
+            "min": 0.213031,
+            "n": 3,
+            "overhead_ratio": 1.3683628274164468,
+            "retention_pct": 136.83628274164468,
+            "sd": 0.012688588587125578,
+            "t_crit": 4.3027
+          },
+          "EpochFS-Default": {
+            "ci_half": 0.06612075895561653,
+            "ci_high": 0.3765964256222832,
+            "ci_low": 0.24435490771105012,
+            "df": 2,
+            "diff_vs_baseline": 0.14445366666666665,
+            "max": 0.329167,
+            "mean": 0.31047566666666665,
+            "median": 0.322259,
+            "min": 0.280001,
+            "n": 3,
+            "overhead_ratio": 1.8700874984439813,
+            "retention_pct": 187.00874984439812,
+            "sd": 0.02661689496040688,
+            "t_crit": 4.3027
+          },
+          "EpochFS-NoBypass": {
+            "ci_half": 0.0749930109087251,
+            "ci_high": 0.4428720109087251,
+            "ci_low": 0.29288598909127495,
+            "df": 2,
+            "diff_vs_baseline": 0.201857,
+            "max": 0.401638,
+            "mean": 0.367879,
+            "median": 0.358522,
+            "min": 0.343477,
+            "n": 3,
+            "overhead_ratio": 2.215844888026888,
+            "retention_pct": 221.5844888026888,
+            "sd": 0.030188417762446584,
+            "t_crit": 4.3027
+          }
+        },
+        "experiment": "E3",
+        "metric": "pytest_s",
+        "unit": "s",
+        "workload": "MA-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.6195759385799539,
+            "ci_high": 1.8241232719132872,
+            "ci_low": 0.5849713947533796,
+            "df": 2,
+            "diff_vs_baseline": 0.0,
+            "max": 1.489797,
+            "mean": 1.2045473333333334,
+            "median": 1.096272,
+            "min": 1.027573,
+            "n": 3,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.24941013892849934,
+            "t_crit": 4.3027
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.27938314572365225,
+            "ci_high": 3.724421812390319,
+            "ci_low": 3.165655520943014,
+            "df": 2,
+            "diff_vs_baseline": 2.240491333333333,
+            "max": 3.518543,
+            "mean": 3.4450386666666666,
+            "median": 3.501003,
+            "min": 3.31557,
+            "n": 3,
+            "overhead_ratio": 2.8600276397053164,
+            "retention_pct": 286.00276397053165,
+            "sd": 0.11246561535124112,
+            "t_crit": 4.3027
+          },
+          "EpochFS-Default": {
+            "ci_half": 0.8966799539695276,
+            "ci_high": 5.478541620636193,
+            "ci_low": 3.6851817126971382,
+            "df": 2,
+            "diff_vs_baseline": 3.3773143333333326,
+            "max": 4.951359,
+            "mean": 4.581861666666666,
+            "median": 4.56413,
+            "min": 4.230096,
+            "n": 3,
+            "overhead_ratio": 3.803803752557668,
+            "retention_pct": 380.3803752557668,
+            "sd": 0.36095829093447,
+            "t_crit": 4.3027
+          },
+          "EpochFS-NoBypass": {
+            "ci_half": 0.616561441964792,
+            "ci_high": 9.681263441964791,
+            "ci_low": 8.448140558035206,
+            "df": 2,
+            "diff_vs_baseline": 7.8601546666666655,
+            "max": 9.27204,
+            "mean": 9.064701999999999,
+            "median": 9.13238,
+            "min": 8.789686,
+            "n": 3,
+            "overhead_ratio": 7.525401243399317,
+            "retention_pct": 752.5401243399317,
+            "sd": 0.24819665407092045,
+            "t_crit": 4.3027
+          }
+        },
+        "experiment": "E3",
+        "metric": "total_s",
+        "unit": "s",
+        "workload": "MA-2"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 2.0936449634618213,
+            "ci_high": 43.65417936346182,
+            "ci_low": 39.46688943653818,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 43.961316,
+            "mean": 41.5605344,
+            "median": 40.887123,
+            "min": 39.853483,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 1.686188034523374,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "events_per_s",
+        "unit": "events/s",
+        "workload": "MA-3"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 175.1827877307156,
+            "ci_high": 1412.5304723307156,
+            "ci_low": 1062.1648968692846,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 1443.506136,
+            "mean": 1237.3476846,
+            "median": 1161.205,
+            "min": 1119.966236,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 141.0894042118557,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 13.337973752699751,
+            "ci_high": 236.44084015269974,
+            "ci_low": 209.76489264730023,
+            "df": 4,
+            "diff_vs_baseline": -1014.2448182,
+            "max": 234.550963,
+            "mean": 223.10286639999998,
+            "median": 225.123049,
+            "min": 205.666793,
+            "n": 5,
+            "overhead_ratio": 0.18030733736098023,
+            "retention_pct": 18.03073373609802,
+            "sd": 10.742189883714383,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 2.026533595274082,
+            "ci_high": 41.76006339527408,
+            "ci_low": 37.70699620472592,
+            "df": 4,
+            "diff_vs_baseline": -1197.6141548,
+            "max": 42.001258,
+            "mean": 39.7335298,
+            "median": 39.064131,
+            "min": 38.076576,
+            "n": 5,
+            "overhead_ratio": 0.03211185529703783,
+            "retention_pct": 3.2111855297037826,
+            "sd": 1.6321376162368153,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "rounds_per_s",
+        "unit": "rounds/s",
+        "workload": "MA-3"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.0327058757869487,
+            "ci_high": 0.2775590757869487,
+            "ci_low": 0.21214732421305132,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 0.267865,
+            "mean": 0.24485320000000002,
+            "median": 0.258352,
+            "min": 0.207827,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.02634078717882212,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.08374730486514775,
+            "ci_high": 1.4310145048651477,
+            "ci_low": 1.263519895134852,
+            "df": 4,
+            "diff_vs_baseline": 1.1024139999999998,
+            "max": 1.45867,
+            "mean": 1.3472671999999999,
+            "median": 1.332605,
+            "min": 1.27904,
+            "n": 5,
+            "overhead_ratio": 5.502346712234105,
+            "retention_pct": 550.2346712234105,
+            "sd": 0.06744873455225084,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 0.3796325256069169,
+            "ci_high": 7.9399755256069176,
+            "ci_low": 7.180710474393083,
+            "df": 4,
+            "diff_vs_baseline": 7.315489800000001,
+            "max": 7.87886,
+            "mean": 7.5603430000000005,
+            "median": 7.679679,
+            "min": 7.142643,
+            "n": 5,
+            "overhead_ratio": 30.877043877719384,
+            "retention_pct": 3087.7043877719384,
+            "sd": 0.30574994011201406,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "total_s",
+        "unit": "s",
+        "workload": "MA-3"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.4083263568503594,
+            "ci_high": 12.725296756850359,
+            "ci_low": 11.90864404314964,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 12.55777,
+            "mean": 12.316970399999999,
+            "median": 12.434677,
+            "min": 11.748687,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.3288594910395622,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 11.614625992737743,
+            "ci_high": 85.96337559273773,
+            "ci_low": 62.73412360726225,
+            "df": 4,
+            "diff_vs_baseline": 62.03177919999999,
+            "max": 90.263434,
+            "mean": 74.34874959999999,
+            "median": 72.284681,
+            "min": 66.065364,
+            "n": 5,
+            "overhead_ratio": 6.036285481371295,
+            "retention_pct": 603.6285481371295,
+            "sd": 9.354233270781434,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 20.3276012333664,
+            "ci_high": 149.1306870333664,
+            "ci_low": 108.47548456663358,
+            "df": 4,
+            "diff_vs_baseline": 116.48611539999999,
+            "max": 141.345639,
+            "mean": 128.8030858,
+            "median": 137.029269,
+            "min": 101.025581,
+            "n": 5,
+            "overhead_ratio": 10.45736748705672,
+            "retention_pct": 1045.736748705672,
+            "sd": 16.371523619549,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "read_latency_ms",
+        "unit": "ms",
+        "workload": "MB-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 355.5357068866425,
+            "ci_high": 10753.817277486643,
+            "ci_low": 10042.745863713357,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 10894.834461,
+            "mean": 10398.2815706,
+            "median": 10293.793719,
+            "min": 10192.892528,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 286.34274925333983,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 243.47813467935356,
+            "ci_high": 1984.7591090793537,
+            "ci_low": 1497.8028397206465,
+            "df": 4,
+            "diff_vs_baseline": -8657.0005962,
+            "max": 1937.475134,
+            "mean": 1741.2809744,
+            "median": 1770.7763,
+            "min": 1418.071464,
+            "n": 5,
+            "overhead_ratio": 0.16745853269864136,
+            "retention_pct": 16.745853269864135,
+            "sd": 196.0933799805084,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 185.0297578327424,
+            "ci_high": 1193.9102288327424,
+            "ci_low": 823.8507131672577,
+            "df": 4,
+            "diff_vs_baseline": -9389.4010996,
+            "max": 1267.005829,
+            "mean": 1008.8804710000001,
+            "median": 934.107005,
+            "min": 905.58153,
+            "n": 5,
+            "overhead_ratio": 0.09702376918244826,
+            "retention_pct": 9.702376918244827,
+            "sd": 149.01999581268413,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "read_throughput",
+        "unit": "MB/s",
+        "workload": "MB-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 22.150714629482184,
+            "ci_high": 112.54884762948218,
+            "ci_low": 68.24741837051782,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 111.550097,
+            "mean": 90.398133,
+            "median": 90.95012,
+            "min": 67.398903,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 17.839829873837065,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 13.583372978862783,
+            "ci_high": 168.78080957886277,
+            "ci_low": 141.61406362113723,
+            "df": 4,
+            "diff_vs_baseline": 64.7993036,
+            "max": 173.891442,
+            "mean": 155.1974366,
+            "median": 152.0234,
+            "min": 145.431449,
+            "n": 5,
+            "overhead_ratio": 1.716821260014297,
+            "retention_pct": 171.68212600142968,
+            "sd": 10.939830479927602,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 43.59633902442775,
+            "ci_high": 359.5190774244277,
+            "ci_low": 272.32639937557224,
+            "df": 4,
+            "diff_vs_baseline": 225.52460539999996,
+            "max": 364.238422,
+            "mean": 315.92273839999996,
+            "median": 314.585511,
+            "min": 268.292401,
+            "n": 5,
+            "overhead_ratio": 3.494792734270297,
+            "retention_pct": 349.4792734270297,
+            "sd": 35.11179139488089,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "write_latency_ms",
+        "unit": "ms",
+        "workload": "MB-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 376.5671078340743,
+            "ci_high": 1839.922246234074,
+            "ci_low": 1086.7880305659255,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 1899.140703,
+            "mean": 1463.3551383999998,
+            "median": 1407.364828,
+            "min": 1147.466506,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 303.2811018612173,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 67.70206887762191,
+            "ci_high": 895.5294336776219,
+            "ci_low": 760.1252959223782,
+            "df": 4,
+            "diff_vs_baseline": -635.5277735999997,
+            "max": 880.139756,
+            "mean": 827.8273648,
+            "median": 841.975643,
+            "min": 736.091429,
+            "n": 5,
+            "overhead_ratio": 0.5657050315927603,
+            "retention_pct": 56.57050315927603,
+            "sd": 54.52615913691668,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 57.29864798034479,
+            "ci_high": 466.5399241803448,
+            "ci_low": 351.9426282196552,
+            "df": 4,
+            "diff_vs_baseline": -1054.1138621999999,
+            "max": 477.09141,
+            "mean": 409.2412762,
+            "median": 406.884601,
+            "min": 351.418171,
+            "n": 5,
+            "overhead_ratio": 0.2796595750826798,
+            "retention_pct": 27.96595750826798,
+            "sd": 46.14741100089396,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "write_throughput",
+        "unit": "MB/s",
+        "workload": "MB-1"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 1468.371382248688,
+            "ci_high": 10937.446495448688,
+            "ci_low": 8000.7037309513125,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 11182.748794,
+            "mean": 9469.0751132,
+            "median": 9429.245275,
+            "min": 8235.32982,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 1182.6027326478152,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 75.84291304185152,
+            "ci_high": 2288.9937010418516,
+            "ci_low": 2137.307874958148,
+            "df": 4,
+            "diff_vs_baseline": -7255.924325200001,
+            "max": 2279.152785,
+            "mean": 2213.150788,
+            "median": 2220.414575,
+            "min": 2131.83883,
+            "n": 5,
+            "overhead_ratio": 0.23372407141589172,
+            "retention_pct": 23.37240714158917,
+            "sd": 61.08266430384143,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 33.90811713083282,
+            "ci_high": 328.8526587308328,
+            "ci_low": 261.0364244691672,
+            "df": 4,
+            "diff_vs_baseline": -9174.1305716,
+            "max": 323.515079,
+            "mean": 294.9445416,
+            "median": 309.158809,
+            "min": 264.76514,
+            "n": 5,
+            "overhead_ratio": 0.03114818903367277,
+            "retention_pct": 3.114818903367277,
+            "sd": 27.309053051998024,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "ops_per_sec",
+        "unit": "ops/s",
+        "workload": "MB-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.06312333604630282,
+            "ci_high": 0.5421751360463027,
+            "ci_low": 0.41592846395369715,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 0.539437,
+            "mean": 0.47905179999999997,
+            "median": 0.474501,
+            "min": 0.407668,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.05083852123832874,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.08281557181611675,
+            "ci_high": 2.2276663718161163,
+            "ci_low": 2.0620352281838827,
+            "df": 4,
+            "diff_vs_baseline": 1.6657989999999996,
+            "max": 2.241116,
+            "mean": 2.1448507999999995,
+            "median": 2.132031,
+            "min": 2.079676,
+            "n": 5,
+            "overhead_ratio": 4.4772836674447305,
+            "retention_pct": 447.7283667444731,
+            "sd": 0.06669833171601815,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 1.9146248463791078,
+            "ci_high": 18.341528646379107,
+            "ci_low": 14.512278953620891,
+            "df": 4,
+            "diff_vs_baseline": 15.947851999999997,
+            "max": 18.112834,
+            "mean": 16.426903799999998,
+            "median": 15.525129,
+            "min": 14.919595,
+            "n": 5,
+            "overhead_ratio": 34.29045418470403,
+            "retention_pct": 3429.045418470403,
+            "sd": 1.5420081068699671,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "p50_ms",
+        "unit": "ms",
+        "workload": "MB-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 0.1900216504301914,
+            "ci_high": 1.0193776504301915,
+            "ci_low": 0.6393343495698086,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 1.064771,
+            "mean": 0.829356,
+            "median": 0.842465,
+            "min": 0.678142,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 0.1530403859525321,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 0.1455190504209451,
+            "ci_high": 3.1539076504209445,
+            "ci_low": 2.8628695495790546,
+            "df": 4,
+            "diff_vs_baseline": 2.1790325999999993,
+            "max": 3.192865,
+            "mean": 3.0083885999999995,
+            "median": 2.984051,
+            "min": 2.876216,
+            "n": 5,
+            "overhead_ratio": 3.6273790748484362,
+            "retention_pct": 362.7379074848436,
+            "sd": 0.11719870651291334,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 2.859365262739901,
+            "ci_high": 24.6369822627399,
+            "ci_low": 18.9182517372601,
+            "df": 4,
+            "diff_vs_baseline": 20.948261,
+            "max": 24.904791,
+            "mean": 21.777617,
+            "median": 20.738672,
+            "min": 19.329156,
+            "n": 5,
+            "overhead_ratio": 26.25846681039264,
+            "retention_pct": 2625.8466810392642,
+            "sd": 2.302886867882137,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "p95_ms",
+        "unit": "ms",
+        "workload": "MB-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 80.21028026362816,
+            "ci_high": 614.6723996636281,
+            "ci_low": 454.2518391363717,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 607.140225,
+            "mean": 534.4621193999999,
+            "median": 530.265133,
+            "min": 447.11726,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 64.60007173454197,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 77.98561410202436,
+            "ci_high": 2338.5946675020245,
+            "ci_low": 2182.6234392979754,
+            "df": 4,
+            "diff_vs_baseline": 1726.146934,
+            "max": 2345.393061,
+            "mean": 2260.6090534,
+            "median": 2251.831733,
+            "min": 2193.79764,
+            "n": 5,
+            "overhead_ratio": 4.229689946853136,
+            "retention_pct": 422.9689946853136,
+            "sd": 62.8083613309295,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 2012.4525918003023,
+            "ci_high": 19084.781488000302,
+            "ci_low": 15059.876304399699,
+            "df": 4,
+            "diff_vs_baseline": 16537.8667768,
+            "max": 18884.661333,
+            "mean": 17072.3288962,
+            "median": 16172.917804,
+            "min": 15455.23013,
+            "n": 5,
+            "overhead_ratio": 31.94301013393767,
+            "retention_pct": 3194.301013393767,
+            "sd": 1620.7970021470653,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "total_ms",
+        "unit": "ms",
+        "workload": "MB-2"
+      },
+      {
+        "configs": {
+          "Baseline-0": {
+            "ci_half": 3.5155647649847865,
+            "ci_high": 18.027313764984786,
+            "ci_low": 10.996184235015214,
+            "df": 4,
+            "diff_vs_baseline": 0.0,
+            "max": 18.863465,
+            "mean": 14.511749,
+            "median": 14.021043,
+            "min": 11.193356,
+            "n": 5,
+            "overhead_ratio": 1.0,
+            "retention_pct": 100.0,
+            "sd": 2.831379409958599,
+            "t_crit": 2.7764
+          },
+          "Control-Passthrough": {
+            "ci_half": 86.39321210526636,
+            "ci_high": 1512.1625001052664,
+            "ci_low": 1339.3760758947335,
+            "df": 4,
+            "diff_vs_baseline": 1411.257539,
+            "max": 1493.881225,
+            "mean": 1425.769288,
+            "median": 1437.912217,
+            "min": 1313.972149,
+            "n": 5,
+            "overhead_ratio": 98.24930737156492,
+            "retention_pct": 9824.930737156492,
+            "sd": 69.57970575635113,
+            "t_crit": 2.7764
+          },
+          "EpochFS-Default": {
+            "ci_half": 189.7762681101648,
+            "ci_high": 5277.403603910164,
+            "ci_low": 4897.851067689834,
+            "df": 4,
+            "diff_vs_baseline": 5073.115586799999,
+            "max": 5186.027548,
+            "mean": 5087.627335799999,
+            "median": 5151.796686,
+            "min": 4817.395485,
+            "n": 5,
+            "overhead_ratio": 350.5867787404536,
+            "retention_pct": 35058.67787404536,
+            "sd": 152.8427589722497,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "total_ms",
+        "unit": "ms",
+        "workload": "MB-3"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 1.62279787991074,
+            "ci_high": 20.937699679910736,
+            "ci_low": 17.69210392008926,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 20.986139,
+            "mean": 19.314901799999998,
+            "median": 18.817376,
+            "min": 17.908812,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 1.3069753541359153,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "checkpoint_d2000_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 0.9716061332613405,
+            "ci_high": 10.42639053326134,
+            "ci_low": 8.483178266738658,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 10.45811,
+            "mean": 9.4547844,
+            "median": 9.455544,
+            "min": 8.407433,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 0.7825159780031972,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "checkpoint_d500_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 1.218536648720683,
+            "ci_high": 11.752660648720683,
+            "ci_low": 9.315587351279317,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 11.42939,
+            "mean": 10.534124,
+            "median": 10.961675,
+            "min": 9.013839,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 0.9813898500267358,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "diff_d2000_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 1.2384399451938126,
+            "ci_high": 8.605944545193811,
+            "ci_low": 6.129064654806187,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 8.667327,
+            "mean": 7.367504599999999,
+            "median": 6.925067,
+            "min": 6.339666,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 0.9974196454057338,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "diff_d500_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 17.36071034641381,
+            "ci_high": 114.50836034641381,
+            "ci_low": 79.78693965358619,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 114.292404,
+            "mean": 97.14765,
+            "median": 96.671326,
+            "min": 83.268406,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 13.982037340536378,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "fork_d2000_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 4.790145584372292,
+            "ci_high": 93.6868261843723,
+            "ci_low": 84.1065350156277,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 92.781101,
+            "mean": 88.8966806,
+            "median": 88.587774,
+            "min": 83.791579,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 3.857906335101894,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "fork_d500_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 2.2230819911077173,
+            "ci_high": 8.958562991107717,
+            "ci_low": 4.512399008892283,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 9.434453,
+            "mean": 6.735481,
+            "median": 6.789431,
+            "min": 4.884218,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 1.7904345381329918,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "history_d2000_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 1.9026888450703627,
+            "ci_high": 7.684211445070363,
+            "ci_low": 3.878833754929638,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 8.347552,
+            "mean": 5.781522600000001,
+            "median": 5.257444,
+            "min": 4.456511,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 1.5323950430802107,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "history_d500_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 24.35766903993314,
+            "ci_high": 114.52249263993315,
+            "ci_low": 65.80715456006686,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 124.032028,
+            "mean": 90.1648236,
+            "median": 84.154271,
+            "min": 74.420061,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 19.617275517480383,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "restore_d2000_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      },
+      {
+        "configs": {
+          "EpochFS-Default": {
+            "ci_half": 8.742850423828083,
+            "ci_high": 104.97214762382808,
+            "ci_low": 87.4864467761719,
+            "df": 4,
+            "diff_vs_baseline": null,
+            "max": 105.361056,
+            "mean": 96.22929719999999,
+            "median": 95.889197,
+            "min": 88.831273,
+            "n": 5,
+            "overhead_ratio": null,
+            "retention_pct": null,
+            "sd": 7.041351341590707,
+            "t_crit": 2.7764
+          }
+        },
+        "experiment": "E3",
+        "metric": "restore_d500_ms",
+        "unit": "ms",
+        "workload": "OP-1"
+      }
+    ],
+    "path": "eval/raw_results/day11_full_20261205/perf_raw.csv",
+    "status": "present",
+    "total_rows": 400,
+    "warmup_rows_excluded": 72
+  },
+  "e4_storage": {
+    "entries": [
+      {
+        "config": "EpochFS-Default",
+        "derived_metrics": {
+          "coalescing_ratio": {
+            "ci_half": 0.0,
+            "ci_high": 1.1666666666666667,
+            "ci_low": 1.1666666666666667,
+            "df": 2,
+            "max": 1.1666666666666667,
+            "mean": 1.1666666666666667,
+            "median": 1.1666666666666667,
+            "min": 1.1666666666666667,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor": {
+            "ci_half": 0.0,
+            "ci_high": 0.006967520634580341,
+            "ci_low": 0.006967520634580341,
+            "df": 2,
+            "max": 0.006967520634580341,
+            "mean": 0.006967520634580341,
+            "median": 0.006967520634580341,
+            "min": 0.006967520634580341,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor_disk": {
+            "ci_half": 0.0,
+            "ci_high": 0.004303495762711864,
+            "ci_low": 0.004303495762711864,
+            "df": 2,
+            "max": 0.004303495762711864,
+            "mean": 0.004303495762711864,
+            "median": 0.004303495762711864,
+            "min": 0.004303495762711864,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_saving_disk_pct": {
+            "ci_half": 0.0,
+            "ci_high": -23136.923076923078,
+            "ci_low": -23136.923076923078,
+            "df": 2,
+            "max": -23136.923076923078,
+            "mean": -23136.923076923078,
+            "median": -23136.923076923078,
+            "min": -23136.923076923078,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "dedup_saving_pct": {
+            "ci_half": 0.0,
+            "ci_high": -14252.307692307693,
+            "ci_low": -14252.307692307693,
+            "df": 2,
+            "max": -14252.307692307693,
+            "mean": -14252.307692307693,
+            "median": -14252.307692307693,
+            "min": -14252.307692307693,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "gc_reclaim_pct": {
+            "ci_half": 1.6889092054946696e-16,
+            "ci_high": 0.473657412370029,
+            "ci_low": 0.4736574123700287,
+            "df": 2,
+            "max": 0.4736574123700289,
+            "mean": 0.47365741237002884,
+            "median": 0.4736574123700289,
+            "min": 0.4736574123700289,
+            "n": 3,
+            "sd": 6.798699777552591e-17,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "storage_amp": {
+            "ci_half": 5.132653848005904e-05,
+            "ci_high": 0.016475019167204584,
+            "ci_low": 0.016372366090244464,
+            "df": 2,
+            "max": 0.016447474956979544,
+            "mean": 0.016423692628724524,
+            "median": 0.016413443907371362,
+            "min": 0.016410159021822676,
+            "n": 3,
+            "sd": 2.066148521256451e-05,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "storage_amp_disk": {
+            "ci_half": 5.132723450667256e-05,
+            "ci_high": 0.021217573536423718,
+            "ci_low": 0.021114919067410375,
+            "df": 2,
+            "max": 0.021190028954729295,
+            "mean": 0.021166246301917047,
+            "median": 0.021155997418285263,
+            "min": 0.021152712532736578,
+            "n": 3,
+            "sd": 2.0661765397903492e-05,
+            "t_crit": 4.3027,
+            "unit": "x"
+          }
+        },
+        "raw_metrics": {
+          "cas_after_gc_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 148557.0,
+            "ci_low": 148557.0,
+            "df": 2,
+            "max": 148557.0,
+            "mean": 148557.0,
+            "median": 148557.0,
+            "min": 148557.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "cas_before_gc_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 149264.0,
+            "ci_low": 149264.0,
+            "df": 2,
+            "max": 149264.0,
+            "mean": 149264.0,
+            "median": 149264.0,
+            "min": 149264.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "raw_write_syscalls": {
+            "ci_half": 0.0,
+            "ci_high": 7.0,
+            "ci_low": 7.0,
+            "df": 2,
+            "max": 7.0,
+            "mean": 7.0,
+            "median": 7.0,
+            "min": 7.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "recorded_version_events": {
+            "ci_half": 0.0,
+            "ci_high": 6.0,
+            "ci_low": 6.0,
+            "df": 2,
+            "max": 6.0,
+            "mean": 6.0,
+            "median": 6.0,
+            "min": 6.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "v_cas_apparent_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 149264.0,
+            "ci_low": 149264.0,
+            "df": 2,
+            "max": 149264.0,
+            "mean": 149264.0,
+            "median": 149264.0,
+            "min": 149264.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_cas_disk_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 241664.0,
+            "ci_low": 241664.0,
+            "df": 2,
+            "max": 241664.0,
+            "mean": 241664.0,
+            "median": 241664.0,
+            "min": 241664.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_head_bytes": {
+            "ci_half": 2.868466666666667,
+            "ci_high": 19483177.2018,
+            "ci_low": 19483171.464866664,
+            "df": 2,
+            "max": 19483175.0,
+            "mean": 19483174.333333332,
+            "median": 19483175.0,
+            "min": 19483173.0,
+            "n": 3,
+            "sd": 1.1547005383792517,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_naive_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 1040.0,
+            "ci_low": 1040.0,
+            "df": 2,
+            "max": 1040.0,
+            "mean": 1040.0,
+            "median": 1040.0,
+            "min": 1040.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_wal_sqlite_bytes": {
+            "ci_half": 999.9569016261056,
+            "ci_high": 171721.62356829277,
+            "ci_low": 169721.70976504055,
+            "df": 2,
+            "max": 171185.0,
+            "mean": 170721.66666666666,
+            "median": 170522.0,
+            "min": 170458.0,
+            "n": 3,
+            "sd": 402.53240035223666,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          }
+        },
+        "workload": "MA-2"
+      },
+      {
+        "config": "EpochFS-NoBypass",
+        "derived_metrics": {
+          "coalescing_ratio": {
+            "ci_half": 0.0,
+            "ci_high": 1.630461922596754,
+            "ci_low": 1.630461922596754,
+            "df": 2,
+            "max": 1.630461922596754,
+            "mean": 1.630461922596754,
+            "median": 1.630461922596754,
+            "min": 1.630461922596754,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor": {
+            "ci_half": 0.004266770346287808,
+            "ci_high": 1.8714653559666403,
+            "ci_low": 1.8629318152740648,
+            "df": 2,
+            "max": 1.8683594799902516,
+            "mean": 1.8671985856203526,
+            "median": 1.8680107437089692,
+            "min": 1.865225533161837,
+            "n": 3,
+            "sd": 0.0017175873344641122,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor_disk": {
+            "ci_half": 0.004109706467830932,
+            "ci_high": 1.836610743186789,
+            "ci_low": 1.828391330251127,
+            "df": 2,
+            "max": 1.833619192870557,
+            "mean": 1.832501036718958,
+            "median": 1.833283303661385,
+            "min": 1.8306006136249313,
+            "n": 3,
+            "sd": 0.0016543613095213714,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_saving_disk_pct": {
+            "ci_half": 0.12244429764063372,
+            "ci_high": 45.552186295892085,
+            "ci_low": 45.30729770061082,
+            "df": 2,
+            "max": 45.46304904048885,
+            "mean": 45.42974199825145,
+            "median": 45.45305692781763,
+            "min": 45.37312002644788,
+            "n": 3,
+            "sd": 0.04928992135418774,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "dedup_saving_pct": {
+            "ci_half": 0.12244429764063372,
+            "ci_high": 46.56624668162472,
+            "ci_low": 46.32135808634345,
+            "df": 2,
+            "max": 46.477109426221475,
+            "mean": 46.443802383984085,
+            "median": 46.467117313550254,
+            "min": 46.387180412180506,
+            "n": 3,
+            "sd": 0.04928992135418774,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "gc_reclaim_pct": {
+            "ci_half": 1.0408703623614353e-08,
+            "ci_high": 4.565403490503152e-06,
+            "ci_low": 4.5445860832559235e-06,
+            "df": 2,
+            "max": 4.557826766211426e-06,
+            "mean": 4.554994786879538e-06,
+            "median": 4.5569760308073455e-06,
+            "min": 4.550181563619842e-06,
+            "n": 3,
+            "sd": 4.190021037261798e-09,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "storage_amp": {
+            "ci_half": 0.00267309746927337,
+            "ci_high": 1.2883069412851074,
+            "ci_low": 1.2829607463465604,
+            "df": 2,
+            "max": 1.286822970662834,
+            "mean": 1.285633843815834,
+            "median": 1.285351332887998,
+            "min": 1.2847272278966697,
+            "n": 3,
+            "sd": 0.0010760547168906182,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "storage_amp_disk": {
+            "ci_half": 0.002673099329441792,
+            "ci_high": 1.30964233949512,
+            "ci_low": 1.3042961408362366,
+            "df": 2,
+            "max": 1.3081583681077313,
+            "mean": 1.3069692401656783,
+            "median": 1.3066867281427899,
+            "min": 1.306062624246514,
+            "n": 3,
+            "sd": 0.0010760554657009507,
+            "t_crit": 4.3027,
+            "unit": "x"
+          }
+        },
+        "raw_metrics": {
+          "cas_after_gc_bytes": {
+            "ci_half": 50192.77300391627,
+            "ci_high": 22004126.10633725,
+            "ci_low": 21903740.560329415,
+            "df": 2,
+            "max": 21977144.0,
+            "mean": 21953933.333333332,
+            "median": 21944376.0,
+            "min": 21940280.0,
+            "n": 3,
+            "sd": 20205.088204047348,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "cas_before_gc_bytes": {
+            "ci_half": 50192.77300391627,
+            "ci_high": 22004127.10633725,
+            "ci_low": 21903741.560329415,
+            "df": 2,
+            "max": 21977145.0,
+            "mean": 21953934.333333332,
+            "median": 21944377.0,
+            "min": 21940281.0,
+            "n": 3,
+            "sd": 20205.088204047348,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "raw_write_syscalls": {
+            "ci_half": 0.0,
+            "ci_high": 1306.0,
+            "ci_low": 1306.0,
+            "df": 2,
+            "max": 1306.0,
+            "mean": 1306.0,
+            "median": 1306.0,
+            "min": 1306.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "recorded_version_events": {
+            "ci_half": 0.0,
+            "ci_high": 801.0,
+            "ci_low": 801.0,
+            "df": 2,
+            "max": 801.0,
+            "mean": 801.0,
+            "median": 801.0,
+            "min": 801.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "v_cas_apparent_bytes": {
+            "ci_half": 50192.77300391627,
+            "ci_high": 22004127.10633725,
+            "ci_low": 21903741.560329415,
+            "df": 2,
+            "max": 21977145.0,
+            "mean": 21953934.333333332,
+            "median": 21944377.0,
+            "min": 21940281.0,
+            "n": 3,
+            "sd": 20205.088204047348,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_cas_disk_bytes": {
+            "ci_half": 50192.77300391627,
+            "ci_high": 22419814.10633725,
+            "ci_low": 22319428.560329415,
+            "df": 2,
+            "max": 22392832.0,
+            "mean": 22369621.333333332,
+            "median": 22360064.0,
+            "min": 22355968.0,
+            "n": 3,
+            "sd": 20205.088204047348,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_head_bytes": {
+            "ci_half": 2.484165003242203,
+            "ci_high": 19483446.484165,
+            "ci_low": 19483441.515835,
+            "df": 2,
+            "max": 19483445.0,
+            "mean": 19483444.0,
+            "median": 19483444.0,
+            "min": 19483443.0,
+            "n": 3,
+            "sd": 1.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_naive_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 40992332.0,
+            "ci_low": 40992332.0,
+            "df": 2,
+            "max": 40992332.0,
+            "mean": 40992332.0,
+            "median": 40992332.0,
+            "min": 40992332.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_wal_sqlite_bytes": {
+            "ci_half": 10017.83585726842,
+            "ci_high": 3104658.502523935,
+            "ci_low": 3084622.830809398,
+            "df": 2,
+            "max": 3098695.0,
+            "mean": 3094640.6666666665,
+            "median": 3094597.0,
+            "min": 3090630.0,
+            "n": 3,
+            "sd": 4032.677315795715,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          }
+        },
+        "workload": "MA-2"
+      },
+      {
+        "config": "EpochFS-Default",
+        "derived_metrics": {
+          "coalescing_ratio": {
+            "ci_half": 0.06995978123572207,
+            "ci_high": 7.760706643553978,
+            "ci_low": 7.6207870810825336,
+            "df": 2,
+            "max": 7.707006369426751,
+            "mean": 7.690746862318256,
+            "median": 7.707006369426751,
+            "min": 7.658227848101266,
+            "n": 3,
+            "sd": 0.028162292417940916,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor": {
+            "ci_half": 0.2668341085271323,
+            "ci_high": 29.538151937984495,
+            "ci_low": 29.00448372093023,
+            "df": 2,
+            "max": 29.3953488372093,
+            "mean": 29.271317829457363,
+            "median": 29.209302325581394,
+            "min": 29.209302325581394,
+            "n": 3,
+            "sd": 0.10741400357016313,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor_disk": {
+            "ci_half": 0.2668341085271323,
+            "ci_high": 29.538151937984495,
+            "ci_low": 29.00448372093023,
+            "df": 2,
+            "max": 29.3953488372093,
+            "mean": 29.271317829457363,
+            "median": 29.209302325581394,
+            "min": 29.209302325581394,
+            "n": 3,
+            "sd": 0.10741400357016313,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_saving_disk_pct": {
+            "ci_half": 0.031077175548936662,
+            "ci_high": 96.6147330115026,
+            "ci_low": 96.55257866040473,
+            "df": 2,
+            "max": 96.59810126582279,
+            "mean": 96.58365583595366,
+            "median": 96.57643312101911,
+            "min": 96.57643312101911,
+            "n": 3,
+            "sd": 0.012510109235246591,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "dedup_saving_pct": {
+            "ci_half": 0.031077175548936662,
+            "ci_high": 96.6147330115026,
+            "ci_low": 96.55257866040473,
+            "df": 2,
+            "max": 96.59810126582279,
+            "mean": 96.58365583595366,
+            "median": 96.57643312101911,
+            "min": 96.57643312101911,
+            "n": 3,
+            "sd": 0.012510109235246591,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "gc_reclaim_pct": {
+            "ci_half": 0.0,
+            "ci_high": 0.0,
+            "ci_low": 0.0,
+            "df": 2,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "storage_amp": {
+            "ci_half": 0.02592479819732639,
+            "ci_high": 2.4018129476314822,
+            "ci_low": 2.3499633512368296,
+            "df": 2,
+            "max": 2.38793643904321,
+            "mean": 2.375888149434156,
+            "median": 2.3700629340277777,
+            "min": 2.3696650752314814,
+            "n": 3,
+            "sd": 0.01043602102255313,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "storage_amp_disk": {
+            "ci_half": 0.02592479819732639,
+            "ci_high": 2.4018129476314822,
+            "ci_low": 2.3499633512368296,
+            "df": 2,
+            "max": 2.38793643904321,
+            "mean": 2.375888149434156,
+            "median": 2.3700629340277777,
+            "min": 2.3696650752314814,
+            "n": 3,
+            "sd": 0.01043602102255313,
+            "t_crit": 4.3027,
+            "unit": "x"
+          }
+        },
+        "raw_metrics": {
+          "cas_after_gc_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 176128.0,
+            "ci_low": 176128.0,
+            "df": 2,
+            "max": 176128.0,
+            "mean": 176128.0,
+            "median": 176128.0,
+            "min": 176128.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "cas_before_gc_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 176128.0,
+            "ci_low": 176128.0,
+            "df": 2,
+            "max": 176128.0,
+            "mean": 176128.0,
+            "median": 176128.0,
+            "min": 176128.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "raw_write_syscalls": {
+            "ci_half": 0.0,
+            "ci_high": 2420.0,
+            "ci_low": 2420.0,
+            "df": 2,
+            "max": 2420.0,
+            "mean": 2420.0,
+            "median": 2420.0,
+            "min": 2420.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "recorded_version_events": {
+            "ci_half": 2.868466666666667,
+            "ci_high": 317.53513333333336,
+            "ci_low": 311.7982,
+            "df": 2,
+            "max": 316.0,
+            "mean": 314.6666666666667,
+            "median": 314.0,
+            "min": 314.0,
+            "n": 3,
+            "sd": 1.1547005383792517,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "v_cas_apparent_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 176128.0,
+            "ci_low": 176128.0,
+            "df": 2,
+            "max": 176128.0,
+            "mean": 176128.0,
+            "median": 176128.0,
+            "min": 176128.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_cas_disk_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 176128.0,
+            "ci_low": 176128.0,
+            "df": 2,
+            "max": 176128.0,
+            "mean": 176128.0,
+            "median": 176128.0,
+            "min": 176128.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_head_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 331776.0,
+            "ci_low": 331776.0,
+            "df": 2,
+            "max": 331776.0,
+            "mean": 331776.0,
+            "median": 331776.0,
+            "min": 331776.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_naive_bytes": {
+            "ci_half": 46996.95786666667,
+            "ci_high": 5202495.624533334,
+            "ci_low": 5108501.7088,
+            "df": 2,
+            "max": 5177344.0,
+            "mean": 5155498.666666667,
+            "median": 5144576.0,
+            "min": 5144576.0,
+            "n": 3,
+            "sd": 18918.61362080566,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_wal_sqlite_bytes": {
+            "ci_half": 8601.225846716025,
+            "ci_high": 620735.8925133826,
+            "ci_low": 603533.4408199507,
+            "df": 2,
+            "max": 616132.0,
+            "mean": 612134.6666666666,
+            "median": 610202.0,
+            "min": 610070.0,
+            "n": 3,
+            "sd": 3462.4213107785326,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          }
+        },
+        "workload": "MA-3"
+      },
+      {
+        "config": "EpochFS-Default",
+        "derived_metrics": {
+          "coalescing_ratio": {
+            "ci_half": 0.061629530659069585,
+            "ci_high": 2.0398597261841656,
+            "ci_low": 1.9166006648660263,
+            "df": 2,
+            "max": 2.0,
+            "mean": 1.9782301955250958,
+            "median": 1.9834710743801653,
+            "min": 1.951219512195122,
+            "n": 3,
+            "sd": 0.02480895213427205,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor": {
+            "ci_half": 2.7022547287914714e-15,
+            "ci_high": 7.61904761904762,
+            "ci_low": 7.619047619047615,
+            "df": 2,
+            "max": 7.619047619047619,
+            "mean": 7.619047619047618,
+            "median": 7.619047619047619,
+            "min": 7.619047619047619,
+            "n": 3,
+            "sd": 1.0877919644084146e-15,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_factor_disk": {
+            "ci_half": 2.7022547287914714e-15,
+            "ci_high": 7.61904761904762,
+            "ci_low": 7.619047619047615,
+            "df": 2,
+            "max": 7.619047619047619,
+            "mean": 7.619047619047618,
+            "median": 7.619047619047619,
+            "min": 7.619047619047619,
+            "n": 3,
+            "sd": 1.0877919644084146e-15,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "dedup_saving_disk_pct": {
+            "ci_half": 0.0,
+            "ci_high": 86.875,
+            "ci_low": 86.875,
+            "df": 2,
+            "max": 86.875,
+            "mean": 86.875,
+            "median": 86.875,
+            "min": 86.875,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "dedup_saving_pct": {
+            "ci_half": 0.0,
+            "ci_high": 86.875,
+            "ci_low": 86.875,
+            "df": 2,
+            "max": 86.875,
+            "mean": 86.875,
+            "median": 86.875,
+            "min": 86.875,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "gc_reclaim_pct": {
+            "ci_half": 0.0,
+            "ci_high": 19.047619047619047,
+            "ci_low": 19.047619047619047,
+            "df": 2,
+            "max": 19.047619047619047,
+            "mean": 19.047619047619047,
+            "median": 19.047619047619047,
+            "min": 19.047619047619047,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "pct"
+          },
+          "storage_amp": {
+            "ci_half": 0.0121476575712662,
+            "ci_high": 0.9189309253960591,
+            "ci_low": 0.8946356102535267,
+            "df": 2,
+            "max": 0.9106657608695652,
+            "mean": 0.9067832678247929,
+            "median": 0.9083926751746895,
+            "min": 0.9012913674301242,
+            "n": 3,
+            "sd": 0.004890036513440818,
+            "t_crit": 4.3027,
+            "unit": "x"
+          },
+          "storage_amp_disk": {
+            "ci_half": 0.0121476575712662,
+            "ci_high": 0.9189309253960591,
+            "ci_low": 0.8946356102535267,
+            "df": 2,
+            "max": 0.9106657608695652,
+            "mean": 0.9067832678247929,
+            "median": 0.9083926751746895,
+            "min": 0.9012913674301242,
+            "n": 3,
+            "sd": 0.004890036513440818,
+            "t_crit": 4.3027,
+            "unit": "x"
+          }
+        },
+        "raw_metrics": {
+          "cas_after_gc_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 208896.0,
+            "ci_low": 208896.0,
+            "df": 2,
+            "max": 208896.0,
+            "mean": 208896.0,
+            "median": 208896.0,
+            "min": 208896.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "cas_before_gc_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 258048.0,
+            "ci_low": 258048.0,
+            "df": 2,
+            "max": 258048.0,
+            "mean": 258048.0,
+            "median": 258048.0,
+            "min": 258048.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "raw_write_syscalls": {
+            "ci_half": 0.0,
+            "ci_high": 240.0,
+            "ci_low": 240.0,
+            "df": 2,
+            "max": 240.0,
+            "mean": 240.0,
+            "median": 240.0,
+            "min": 240.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "recorded_version_events": {
+            "ci_half": 3.794624722039205,
+            "ci_high": 125.12795805537253,
+            "ci_low": 117.53870861129413,
+            "df": 2,
+            "max": 123.0,
+            "mean": 121.33333333333333,
+            "median": 121.0,
+            "min": 120.0,
+            "n": 3,
+            "sd": 1.5275252316519468,
+            "t_crit": 4.3027,
+            "unit": "count"
+          },
+          "v_cas_apparent_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 258048.0,
+            "ci_low": 258048.0,
+            "df": 2,
+            "max": 258048.0,
+            "mean": 258048.0,
+            "median": 258048.0,
+            "min": 258048.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_cas_disk_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 258048.0,
+            "ci_low": 258048.0,
+            "df": 2,
+            "max": 258048.0,
+            "mean": 258048.0,
+            "median": 258048.0,
+            "min": 258048.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_head_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 659456.0,
+            "ci_low": 659456.0,
+            "df": 2,
+            "max": 659456.0,
+            "mean": 659456.0,
+            "median": 659456.0,
+            "min": 659456.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_naive_bytes": {
+            "ci_half": 0.0,
+            "ci_high": 1966080.0,
+            "ci_low": 1966080.0,
+            "df": 2,
+            "max": 1966080.0,
+            "mean": 1966080.0,
+            "median": 1966080.0,
+            "min": 1966080.0,
+            "n": 3,
+            "sd": 0.0,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          },
+          "v_wal_sqlite_bytes": {
+            "ci_half": 8010.845671316883,
+            "ci_high": 347946.5123379836,
+            "ci_low": 331924.8209953498,
+            "df": 2,
+            "max": 342496.0,
+            "mean": 339935.6666666667,
+            "median": 340997.0,
+            "min": 336314.0,
+            "n": 3,
+            "sd": 3224.7639190076125,
+            "t_crit": 4.3027,
+            "unit": "bytes"
+          }
+        },
+        "workload": "fork-3way"
+      }
+    ],
+    "path": "eval/raw_results/day11_full_20261205/storage_metrics.csv",
+    "status": "present",
+    "total_rows": 168
+  },
+  "e6_scaling": {
+    "entries": [
+      {
+        "ci_half": 2.4748570186470653,
+        "ci_high": 10.344827018647065,
+        "ci_low": 5.395112981352934,
+        "df": 2,
+        "dimension": "files",
+        "max": 8.87591,
+        "mean": 7.8699699999999995,
+        "median": 7.850305,
+        "metric": "checkpoint_ms",
+        "min": 6.883695,
+        "n": 3,
+        "sd": 0.9962530731320225,
+        "t_crit": 4.3027,
+        "tier": "1000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 122.64162694818499,
+        "ci_high": 9465.308293614851,
+        "ci_low": 9220.025039718481,
+        "df": 2,
+        "dimension": "files",
+        "max": 9384.0,
+        "mean": 9342.666666666666,
+        "median": 9356.0,
+        "metric": "daemon_vm_hwm_kb",
+        "min": 9288.0,
+        "n": 3,
+        "sd": 49.36935621752964,
+        "t_crit": 4.3027,
+        "tier": "1000",
+        "unit": "KB"
+      },
+      {
+        "ci_half": 0.11976746541092397,
+        "ci_high": 9.24346513207759,
+        "ci_low": 9.003930201255743,
+        "df": 2,
+        "dimension": "files",
+        "max": 9.164062,
+        "mean": 9.123697666666667,
+        "median": 9.136719,
+        "metric": "daemon_vm_hwm_mb",
+        "min": 9.070312,
+        "n": 3,
+        "sd": 0.04821236321041868,
+        "t_crit": 4.3027,
+        "tier": "1000",
+        "unit": "MB"
+      },
+      {
+        "ci_half": 46.484756271756964,
+        "ci_high": 1677.485521271757,
+        "ci_low": 1584.516008728243,
+        "df": 2,
+        "dimension": "files",
+        "max": 1651.895823,
+        "mean": 1631.000765,
+        "median": 1625.317933,
+        "metric": "fork_ms",
+        "min": 1615.788539,
+        "n": 3,
+        "sd": 18.712426997034207,
+        "t_crit": 4.3027,
+        "tier": "1000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 133.496470101945,
+        "ci_high": 3261.336918768612,
+        "ci_low": 2994.3439785647224,
+        "df": 2,
+        "dimension": "files",
+        "max": 3165.716423,
+        "mean": 3127.8404486666673,
+        "median": 3151.46929,
+        "metric": "git_status_ms",
+        "min": 3066.335633,
+        "n": 3,
+        "sd": 53.738970610934594,
+        "t_crit": 4.3027,
+        "tier": "1000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 29.654758555803333,
+        "ci_high": 61.52475988913667,
+        "ci_low": 2.215242777530001,
+        "df": 2,
+        "dimension": "files",
+        "max": 45.652715,
+        "mean": 31.870001333333335,
+        "median": 25.157201,
+        "metric": "mount_startup_ms",
+        "min": 24.800088,
+        "n": 3,
+        "sd": 11.93751563084557,
+        "t_crit": 4.3027,
+        "tier": "1000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 3.3696898398391686,
+        "ci_high": 12.447435506505835,
+        "ci_low": 5.708055826827499,
+        "df": 2,
+        "dimension": "files",
+        "max": 10.619474,
+        "mean": 9.077745666666667,
+        "median": 8.546277,
+        "metric": "checkpoint_ms",
+        "min": 8.067486,
+        "n": 3,
+        "sd": 1.3564678012294775,
+        "t_crit": 4.3027,
+        "tier": "5000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 387.6995607332622,
+        "ci_high": 13329.032894066597,
+        "ci_low": 12553.633772600071,
+        "df": 2,
+        "dimension": "files",
+        "max": 13100.0,
+        "mean": 12941.333333333334,
+        "median": 12936.0,
+        "metric": "daemon_vm_hwm_kb",
+        "min": 12788.0,
+        "n": 3,
+        "sd": 156.06836109004712,
+        "t_crit": 4.3027,
+        "tier": "5000",
+        "unit": "KB"
+      },
+      {
+        "ci_half": 0.37861349427132057,
+        "ci_high": 13.016634160937988,
+        "ci_low": 12.259407172395347,
+        "df": 2,
+        "dimension": "files",
+        "max": 12.792969,
+        "mean": 12.638020666666668,
+        "median": 12.632812,
+        "metric": "daemon_vm_hwm_mb",
+        "min": 12.488281,
+        "n": 3,
+        "sd": 0.15241076731101758,
+        "t_crit": 4.3027,
+        "tier": "5000",
+        "unit": "MB"
+      },
+      {
+        "ci_half": 1782.5872973820385,
+        "ci_high": 9061.995824048705,
+        "ci_low": 5496.821229284627,
+        "df": 2,
+        "dimension": "files",
+        "max": 8106.004867,
+        "mean": 7279.408526666666,
+        "median": 6915.859977,
+        "metric": "fork_ms",
+        "min": 6816.360736,
+        "n": 3,
+        "sd": 717.5800701867623,
+        "t_crit": 4.3027,
+        "tier": "5000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 4586.4110361740495,
+        "ci_high": 18632.70144950738,
+        "ci_low": 9459.879377159285,
+        "df": 2,
+        "dimension": "files",
+        "max": 16173.969366,
+        "mean": 14046.290413333334,
+        "median": 13098.242025,
+        "metric": "git_status_ms",
+        "min": 12866.659849,
+        "n": 3,
+        "sd": 1846.258614137187,
+        "t_crit": 4.3027,
+        "tier": "5000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 27.68459449960373,
+        "ci_high": 100.05976983293706,
+        "ci_low": 44.6905808337296,
+        "df": 2,
+        "dimension": "files",
+        "max": 85.199818,
+        "mean": 72.37517533333333,
+        "median": 66.881902,
+        "metric": "mount_startup_ms",
+        "min": 65.043806,
+        "n": 3,
+        "sd": 11.144426583367546,
+        "t_crit": 4.3027,
+        "tier": "5000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 7.18011071573998,
+        "ci_high": 27.714092049073315,
+        "ci_low": 13.353870617593353,
+        "df": 2,
+        "dimension": "files",
+        "max": 22.386089,
+        "mean": 20.533981333333333,
+        "median": 22.012383,
+        "metric": "checkpoint_ms",
+        "min": 17.203472,
+        "n": 3,
+        "sd": 2.8903517706629285,
+        "t_crit": 4.3027,
+        "tier": "20000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 777.6243308941179,
+        "ci_high": 27072.290997560787,
+        "ci_low": 25517.04233577255,
+        "df": 2,
+        "dimension": "files",
+        "max": 26648.0,
+        "mean": 26294.666666666668,
+        "median": 26184.0,
+        "metric": "daemon_vm_hwm_kb",
+        "min": 26052.0,
+        "n": 3,
+        "sd": 313.0324796779614,
+        "t_crit": 4.3027,
+        "tier": "20000",
+        "unit": "KB"
+      },
+      {
+        "ci_half": 0.7593999219119286,
+        "ci_high": 26.437785255245263,
+        "ci_low": 24.918985411421406,
+        "df": 2,
+        "dimension": "files",
+        "max": 26.023438,
+        "mean": 25.678385333333335,
+        "median": 25.570312,
+        "metric": "daemon_vm_hwm_mb",
+        "min": 25.441406,
+        "n": 3,
+        "sd": 0.30569624840572157,
+        "t_crit": 4.3027,
+        "tier": "20000",
+        "unit": "MB"
+      },
+      {
+        "ci_half": 3073.037401513646,
+        "ci_high": 36269.98846884698,
+        "ci_low": 30123.913665819688,
+        "df": 2,
+        "dimension": "files",
+        "max": 34316.436221,
+        "mean": 33196.951067333335,
+        "median": 33405.55641,
+        "metric": "fork_ms",
+        "min": 31868.860571,
+        "n": 3,
+        "sd": 1237.050436465725,
+        "t_crit": 4.3027,
+        "tier": "20000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 12779.168727139124,
+        "ci_high": 72288.15766547245,
+        "ci_low": 46729.82021119421,
+        "df": 2,
+        "dimension": "files",
+        "max": 64523.996899,
+        "mean": 59508.98893833333,
+        "median": 59758.401982,
+        "metric": "git_status_ms",
+        "min": 54244.567934,
+        "n": 3,
+        "sd": 5144.251171101927,
+        "t_crit": 4.3027,
+        "tier": "20000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 65.84997668744974,
+        "ci_high": 248.64260868744975,
+        "ci_low": 116.94265531255029,
+        "df": 2,
+        "dimension": "files",
+        "max": 213.401014,
+        "mean": 182.79263200000003,
+        "median": 167.604768,
+        "metric": "mount_startup_ms",
+        "min": 167.372114,
+        "n": 3,
+        "sd": 26.507891626162422,
+        "t_crit": 4.3027,
+        "tier": "20000",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 2.476173611736107,
+        "ci_high": 12.50582394506944,
+        "ci_low": 7.553476721597228,
+        "df": 2,
+        "dimension": "history",
+        "max": 10.969136,
+        "mean": 10.029650333333334,
+        "median": 10.135756,
+        "metric": "diff_nearest_ms",
+        "min": 8.984059,
+        "n": 3,
+        "sd": 0.9967830673503306,
+        "t_crit": 4.3027,
+        "tier": "100_10",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 47.4404952261107,
+        "ci_high": 139.75234255944403,
+        "ci_low": 44.871352107222634,
+        "df": 2,
+        "dimension": "history",
+        "max": 113.535308,
+        "mean": 92.31184733333333,
+        "median": 86.884231,
+        "metric": "fsck_ms",
+        "min": 76.516003,
+        "n": 3,
+        "sd": 19.097159473784483,
+        "t_crit": 4.3027,
+        "tier": "100_10",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 1.1435856587588256,
+        "ci_high": 4.966563658758826,
+        "ci_low": 2.679392341241175,
+        "df": 2,
+        "dimension": "history",
+        "max": 4.346375,
+        "mean": 3.8229780000000004,
+        "median": 3.641678,
+        "metric": "history_limit20_ms",
+        "min": 3.480881,
+        "n": 3,
+        "sd": 0.4603501205702025,
+        "t_crit": 4.3027,
+        "tier": "100_10",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 19.031110040988043,
+        "ci_high": 120.71664970765471,
+        "ci_low": 82.65442962567863,
+        "df": 2,
+        "dimension": "history",
+        "max": 108.008841,
+        "mean": 101.68553966666667,
+        "median": 103.881345,
+        "metric": "restore_ms",
+        "min": 93.166433,
+        "n": 3,
+        "sd": 7.660968581454787,
+        "t_crit": 4.3027,
+        "tier": "100_10",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 493984.16050854983,
+        "ci_high": 23420154.16050855,
+        "ci_low": 22432185.83949145,
+        "df": 2,
+        "dimension": "history",
+        "max": 23119590.0,
+        "mean": 22926170.0,
+        "median": 22936624.0,
+        "metric": "state_dir_apparent_bytes",
+        "min": 22722296.0,
+        "n": 3,
+        "sd": 198853.20011505976,
+        "t_crit": 4.3027,
+        "tier": "100_10",
+        "unit": "bytes"
+      },
+      {
+        "ci_half": 494201.83950361167,
+        "ci_high": 27683449.839503612,
+        "ci_low": 26695046.160496388,
+        "df": 2,
+        "dimension": "history",
+        "max": 27381760.0,
+        "mean": 27189248.0,
+        "median": 27201536.0,
+        "metric": "state_dir_bytes",
+        "min": 26984448.0,
+        "n": 3,
+        "sd": 198940.82674001332,
+        "t_crit": 4.3027,
+        "tier": "100_10",
+        "unit": "bytes"
+      },
+      {
+        "ci_half": 3.256748210852723,
+        "ci_high": 13.964995877519389,
+        "ci_low": 7.451499455813944,
+        "df": 2,
+        "dimension": "history",
+        "max": 11.970307,
+        "mean": 10.708247666666667,
+        "median": 10.801189,
+        "metric": "diff_nearest_ms",
+        "min": 9.353247,
+        "n": 3,
+        "sd": 1.3110031767624875,
+        "t_crit": 4.3027,
+        "tier": "1000_50",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 161.7760088071793,
+        "ci_high": 651.1387958071793,
+        "ci_low": 327.5867781928207,
+        "df": 2,
+        "dimension": "history",
+        "max": 557.440866,
+        "mean": 489.362787,
+        "median": 482.982786,
+        "metric": "fsck_ms",
+        "min": 427.664709,
+        "n": 3,
+        "sd": 65.12289183529985,
+        "t_crit": 4.3027,
+        "tier": "1000_50",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 2.436174911971815,
+        "ci_high": 7.0639559119718145,
+        "ci_low": 2.191606088028185,
+        "df": 2,
+        "dimension": "history",
+        "max": 5.752985,
+        "mean": 4.627781,
+        "median": 4.175512,
+        "metric": "history_limit20_ms",
+        "min": 3.954846,
+        "n": 3,
+        "sd": 0.9806816007762151,
+        "t_crit": 4.3027,
+        "tier": "1000_50",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 10.146638220761462,
+        "ci_high": 147.6604295540948,
+        "ci_low": 127.36715311257187,
+        "df": 2,
+        "dimension": "history",
+        "max": 142.028819,
+        "mean": 137.51379133333333,
+        "median": 136.437062,
+        "metric": "restore_ms",
+        "min": 134.075493,
+        "n": 3,
+        "sd": 4.084526674966678,
+        "t_crit": 4.3027,
+        "tier": "1000_50",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 670608.0664995834,
+        "ci_high": 33258466.399832916,
+        "ci_low": 31917250.26683375,
+        "df": 2,
+        "dimension": "history",
+        "max": 32893476.0,
+        "mean": 32587858.333333332,
+        "median": 32488182.0,
+        "metric": "state_dir_apparent_bytes",
+        "min": 32381917.0,
+        "n": 3,
+        "sd": 269953.1092436858,
+        "t_crit": 4.3027,
+        "tier": "1000_50",
+        "unit": "bytes"
+      },
+      {
+        "ci_half": 395698.26807825343,
+        "ci_high": 39243527.60141159,
+        "ci_low": 38452131.06525508,
+        "df": 2,
+        "dimension": "history",
+        "max": 39018496.0,
+        "mean": 38847829.333333336,
+        "median": 38821888.0,
+        "metric": "state_dir_bytes",
+        "min": 38703104.0,
+        "n": 3,
+        "sd": 159288.23872883187,
+        "t_crit": 4.3027,
+        "tier": "1000_50",
+        "unit": "bytes"
+      },
+      {
+        "ci_half": 3.2919169570341795,
+        "ci_high": 15.336478957034178,
+        "ci_low": 8.75264504296582,
+        "df": 2,
+        "dimension": "history",
+        "max": 13.403727,
+        "mean": 12.044561999999999,
+        "median": 11.97371,
+        "metric": "diff_nearest_ms",
+        "min": 10.756249,
+        "n": 3,
+        "sd": 1.3251603467312925,
+        "t_crit": 4.3027,
+        "tier": "10000_200",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 1164.222077528633,
+        "ci_high": 6830.280208528634,
+        "ci_low": 4501.836053471367,
+        "df": 2,
+        "dimension": "history",
+        "max": 6203.767891,
+        "mean": 5666.058131000001,
+        "median": 5450.031565,
+        "metric": "fsck_ms",
+        "min": 5344.374937,
+        "n": 3,
+        "sd": 468.6573057784612,
+        "t_crit": 4.3027,
+        "tier": "10000_200",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 1.0187190731616873,
+        "ci_high": 6.769600073161688,
+        "ci_low": 4.732161926838313,
+        "df": 2,
+        "dimension": "history",
+        "max": 6.136203,
+        "mean": 5.750881000000001,
+        "median": 5.796579,
+        "metric": "history_limit20_ms",
+        "min": 5.319861,
+        "n": 3,
+        "sd": 0.41008510780568447,
+        "t_crit": 4.3027,
+        "tier": "10000_200",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 351.7805134300565,
+        "ci_high": 564.1651110967232,
+        "ci_low": -139.39591576338984,
+        "df": 2,
+        "dimension": "history",
+        "max": 375.810462,
+        "mean": 212.38459766666665,
+        "median": 135.377371,
+        "metric": "restore_ms",
+        "min": 125.96596,
+        "n": 3,
+        "sd": 141.60915759256366,
+        "t_crit": 4.3027,
+        "tier": "10000_200",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 20356398.173250012,
+        "ci_high": 153789938.83991668,
+        "ci_low": 113077142.49341667,
+        "df": 2,
+        "dimension": "history",
+        "max": 138238550.0,
+        "mean": 133433540.66666667,
+        "median": 138090295.0,
+        "metric": "state_dir_apparent_bytes",
+        "min": 123971777.0,
+        "n": 3,
+        "sd": 8194462.9872338995,
+        "t_crit": 4.3027,
+        "tier": "10000_200",
+        "unit": "bytes"
+      },
+      {
+        "ci_half": 23576227.94076327,
+        "ci_high": 183138638.60742992,
+        "ci_low": 135986182.7259034,
+        "df": 2,
+        "dimension": "history",
+        "max": 166232064.0,
+        "mean": 159562410.66666666,
+        "median": 163758080.0,
+        "metric": "state_dir_bytes",
+        "min": 148697088.0,
+        "n": 3,
+        "sd": 9490604.653874764,
+        "t_crit": 4.3027,
+        "tier": "10000_200",
+        "unit": "bytes"
+      },
+      {
+        "ci_half": 20.77117220169726,
+        "ci_high": 207.36865220169727,
+        "ci_low": 165.82630779830276,
+        "df": 2,
+        "dimension": "views",
+        "max": 196.241322,
+        "mean": 186.59748000000002,
+        "median": 182.176493,
+        "metric": "agg_throughput_ops_s",
+        "min": 181.374625,
+        "n": 3,
+        "sd": 8.361430168522546,
+        "t_crit": 4.3027,
+        "tier": "1",
+        "unit": "ops/s"
+      },
+      {
+        "ci_half": 0.0,
+        "ci_high": 1.0,
+        "ci_low": 1.0,
+        "df": 2,
+        "dimension": "views",
+        "max": 1.0,
+        "mean": 1.0,
+        "median": 1.0,
+        "metric": "attribution_accuracy",
+        "min": 1.0,
+        "n": 3,
+        "sd": 0.0,
+        "t_crit": 4.3027,
+        "tier": "1",
+        "unit": "ratio"
+      },
+      {
+        "ci_half": 0.6844140745149478,
+        "ci_high": 8.365518741181615,
+        "ci_low": 6.996690592151719,
+        "df": 2,
+        "dimension": "views",
+        "max": 7.929506,
+        "mean": 7.681104666666667,
+        "median": 7.729034,
+        "metric": "op_p95_ms",
+        "min": 7.384774,
+        "n": 3,
+        "sd": 0.2755107143131339,
+        "t_crit": 4.3027,
+        "tier": "1",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 30.430543584490955,
+        "ci_high": 233.00475258449094,
+        "ci_low": 172.14366541550905,
+        "df": 2,
+        "dimension": "views",
+        "max": 215.153754,
+        "mean": 202.574209,
+        "median": 201.885693,
+        "metric": "agg_throughput_ops_s",
+        "min": 190.68318,
+        "n": 3,
+        "sd": 12.249807699880884,
+        "t_crit": 4.3027,
+        "tier": "2",
+        "unit": "ops/s"
+      },
+      {
+        "ci_half": 0.0,
+        "ci_high": 1.0,
+        "ci_low": 1.0,
+        "df": 2,
+        "dimension": "views",
+        "max": 1.0,
+        "mean": 1.0,
+        "median": 1.0,
+        "metric": "attribution_accuracy",
+        "min": 1.0,
+        "n": 3,
+        "sd": 0.0,
+        "t_crit": 4.3027,
+        "tier": "2",
+        "unit": "ratio"
+      },
+      {
+        "ci_half": 3.036104329784907,
+        "ci_high": 19.315005663118242,
+        "ci_low": 13.242797003548427,
+        "df": 2,
+        "dimension": "views",
+        "max": 17.565959,
+        "mean": 16.278901333333334,
+        "median": 16.136714,
+        "metric": "op_p95_ms",
+        "min": 15.134031,
+        "n": 3,
+        "sd": 1.222183037689663,
+        "t_crit": 4.3027,
+        "tier": "2",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 10.438731151686877,
+        "ci_high": 226.38422681835357,
+        "ci_low": 205.5067645149798,
+        "df": 2,
+        "dimension": "views",
+        "max": 220.34404,
+        "mean": 215.9454956666667,
+        "median": 215.520293,
+        "metric": "agg_throughput_ops_s",
+        "min": 211.972154,
+        "n": 3,
+        "sd": 4.202108611168255,
+        "t_crit": 4.3027,
+        "tier": "4",
+        "unit": "ops/s"
+      },
+      {
+        "ci_half": 0.0,
+        "ci_high": 1.0,
+        "ci_low": 1.0,
+        "df": 2,
+        "dimension": "views",
+        "max": 1.0,
+        "mean": 1.0,
+        "median": 1.0,
+        "metric": "attribution_accuracy",
+        "min": 1.0,
+        "n": 3,
+        "sd": 0.0,
+        "t_crit": 4.3027,
+        "tier": "4",
+        "unit": "ratio"
+      },
+      {
+        "ci_half": 1.2874498579999418,
+        "ci_high": 32.96265152466661,
+        "ci_low": 30.387751808666724,
+        "df": 2,
+        "dimension": "views",
+        "max": 32.246345,
+        "mean": 31.675201666666666,
+        "median": 31.544364,
+        "metric": "op_p95_ms",
+        "min": 31.234896,
+        "n": 3,
+        "sd": 0.5182626179499467,
+        "t_crit": 4.3027,
+        "tier": "4",
+        "unit": "ms"
+      },
+      {
+        "ci_half": 34.08943746838535,
+        "ci_high": 249.179107135052,
+        "ci_low": 181.0002321982813,
+        "df": 2,
+        "dimension": "views",
+        "max": 230.450067,
+        "mean": 215.08966966666665,
+        "median": 210.779336,
+        "metric": "agg_throughput_ops_s",
+        "min": 204.039606,
+        "n": 3,
+        "sd": 13.722694516625744,
+        "t_crit": 4.3027,
+        "tier": "8",
+        "unit": "ops/s"
+      },
+      {
+        "ci_half": 0.0,
+        "ci_high": 1.0,
+        "ci_low": 1.0,
+        "df": 2,
+        "dimension": "views",
+        "max": 1.0,
+        "mean": 1.0,
+        "median": 1.0,
+        "metric": "attribution_accuracy",
+        "min": 1.0,
+        "n": 3,
+        "sd": 0.0,
+        "t_crit": 4.3027,
+        "tier": "8",
+        "unit": "ratio"
+      },
+      {
+        "ci_half": 9.724780438593353,
+        "ci_high": 71.57388110526001,
+        "ci_low": 52.124320228073316,
+        "df": 2,
+        "dimension": "views",
+        "max": 65.20873,
+        "mean": 61.849100666666665,
+        "median": 62.788371,
+        "metric": "op_p95_ms",
+        "min": 57.550201,
+        "n": 3,
+        "sd": 3.91470793039153,
+        "t_crit": 4.3027,
+        "tier": "8",
+        "unit": "ms"
+      }
+    ],
+    "path": "eval/raw_results/day11_full_20261205/scaling_raw.csv",
+    "status": "present",
+    "total_rows": 144
+  },
+  "env_manifest": {
+    "data": {
+      "blake3_backend": "python-stdlib-blake3",
+      "cargo_version": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+      "collected_at_utc": "2026-12-05T13:18:51Z",
+      "cpu": {
+        "arch": "x86_64",
+        "logical_cores": 20,
+        "model": "Intel(R) Core(TM) i5-14500HX"
+      },
+      "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
+      "epochfs_mcp_bin": "/home/titi/competition_operatingsystem/target/release/epochfs-mcp",
+      "epochfs_mcp_sha256": "1d260e0fece960f261614daefb8686b36fe5d3c8a2db7760a120ce61ff4a3c7d",
+      "epochfs_sha256": "12adc2955b7c4163adbeb6d1406122b14722645d90c92a7f16f03ef667718130",
+      "fs_types": {
+        "/home/titi/.cache/epochfs-eval": "ext2/ext3",
+        "/home/titi/.cache/epochfs-eval/day11_full_20261205/e6_scaling": "ext2/ext3",
+        "/home/titi/competition_operatingsystem": "ext2/ext3"
+      },
+      "fusermount3_version": "fusermount3 version: 3.10.5",
+      "git_branch": "feat/v2-restart",
+      "git_commit": "5db998be78b8086c31d0bd6920ebbc64961dd570",
+      "git_dirty": true,
+      "kernel": "6.18.33.2-microsoft-standard-WSL2",
+      "limits_disclosed": [
+        "No sudo available; Linux kernel page cache is not dropped between iterations."
+      ],
+      "os": "Ubuntu 22.04.5 LTS",
+      "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+      "python_version": "3.10.12",
+      "ram_total_bytes": 8171200512,
+      "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+    },
+    "status": "present"
+  },
+  "input_dir": "eval/raw_results/day11_full_20261205",
+  "run_id": "day11_full_20261205"
+}
