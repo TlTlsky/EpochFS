@@ -1341,3 +1341,273 @@ fn submit_write_after_create_absorbs_create_unit_only_when_folding_into_buffered
     assert_eq!(remaining[0].op, OpKind::Write);
     assert_eq!(remaining[0].meta.coalesced_count, 1);
 }
+
+#[test]
+fn path_router_no_bypass_and_reload_preserves_bypass_enabled() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".epochfsignore"),
+        "dist/\n*.log\nsecret:*.secret\n",
+    )
+    .unwrap();
+
+    let mut router = PathRouter::load_with_bypass(dir.path(), false).unwrap();
+    assert!(!router.bypass_enabled());
+    assert_eq!(
+        router.rules(),
+        &["*.epochfs-conflict.*", ".epochfs-conflict.*"]
+    );
+
+    // .git remains GitProtected; .epochfsignore remains Tracked.
+    assert_eq!(
+        router.route(&RelPath::new(".git").unwrap()),
+        PathRoute::GitProtected
+    );
+    assert_eq!(
+        router.route(&RelPath::new(".git/HEAD").unwrap()),
+        PathRoute::GitProtected
+    );
+    assert_eq!(
+        router.route(&RelPath::new(".epochfsignore").unwrap()),
+        PathRoute::Tracked
+    );
+
+    // Sensitive rules (default + secret:) remain Bypassed.
+    assert_eq!(
+        router.route(&RelPath::new(".env").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "secret:.env".into(),
+            group_prefix: RelPath::new(".env").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("keys/api.secret").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "secret:*.secret".into(),
+            group_prefix: RelPath::new("keys/api.secret").unwrap(),
+        }
+    );
+
+    // Internal sidecar rules remain Bypassed.
+    assert_eq!(
+        router.route(&RelPath::new("src/main.rs.epochfs-conflict.1").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.epochfs-conflict.*".into(),
+            group_prefix: RelPath::new("src").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new(".epochfs-conflict.2").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.epochfs-conflict.*".into(),
+            group_prefix: RelPath::new(".epochfs-conflict.2").unwrap(),
+        }
+    );
+
+    // Build/cache defaults and non-secret .epochfsignore rules are Tracked when bypass_enabled == false.
+    for tracked_path in [
+        "target/debug/deps/foo.d",
+        "target",
+        "node_modules/pkg/index.js",
+        "py/__pycache__/mod.pyc",
+        ".pytest_cache/v/cache/nodeids",
+        "src/main.o",
+        "top.d",
+        "dist/bundle.js",
+        "logs/run.log",
+    ] {
+        assert_eq!(
+            router.route(&RelPath::new(tracked_path).unwrap()),
+            PathRoute::Tracked,
+            "expected {tracked_path} to be Tracked with bypass_enabled=false"
+        );
+    }
+
+    // reload() MUST preserve bypass_enabled == false while picking up new secret: rules.
+    fs::write(
+        dir.path().join(".epochfsignore"),
+        "*.tmp\nsecret:tokens/*.txt\n",
+    )
+    .unwrap();
+    router.reload(dir.path()).unwrap();
+    assert!(!router.bypass_enabled());
+    assert_eq!(
+        router.route(&RelPath::new("scratch.tmp").unwrap()),
+        PathRoute::Tracked
+    );
+    assert_eq!(
+        router.route(&RelPath::new("target/app").unwrap()),
+        PathRoute::Tracked
+    );
+    assert_eq!(
+        router.route(&RelPath::new("tokens/auth.txt").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "secret:tokens/*.txt".into(),
+            group_prefix: RelPath::new("tokens/auth.txt").unwrap(),
+        }
+    );
+
+    // set_bypass_enabled(true) re-enables build/cache defaults and non-secret .epochfsignore lines.
+    router.set_bypass_enabled(dir.path(), true).unwrap();
+    assert!(router.bypass_enabled());
+    assert_eq!(
+        router.route(&RelPath::new("target/app").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "**/target/**".into(),
+            group_prefix: RelPath::new("target").unwrap(),
+        }
+    );
+    assert_eq!(
+        router.route(&RelPath::new("scratch.tmp").unwrap()),
+        PathRoute::Bypassed {
+            matched_rule: "*.tmp".into(),
+            group_prefix: RelPath::new("scratch.tmp").unwrap(),
+        }
+    );
+    router.reload(dir.path()).unwrap();
+    assert!(router.bypass_enabled());
+}
+
+#[test]
+fn path_router_fast_path_equivalence_for_defaults_and_extensions() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".epochfsignore"),
+        "*.log\n**/custom_cache/**\ndist/\ngen/**/*.rs\nexact.txt\n",
+    )
+    .unwrap();
+    let router = PathRouter::load(dir.path()).unwrap();
+
+    let cases = [
+        (
+            "target",
+            PathRoute::Bypassed {
+                matched_rule: "**/target/**".into(),
+                group_prefix: RelPath::new("target").unwrap(),
+            },
+        ),
+        (
+            "crates/a/target/debug/target/libfoo.rlib",
+            PathRoute::Bypassed {
+                matched_rule: "**/target/**".into(),
+                group_prefix: RelPath::new("crates/a/target").unwrap(),
+            },
+        ),
+        ("target_other/src/lib.rs", PathRoute::Tracked),
+        (
+            "web/node_modules/react/index.js",
+            PathRoute::Bypassed {
+                matched_rule: "**/node_modules/**".into(),
+                group_prefix: RelPath::new("web/node_modules").unwrap(),
+            },
+        ),
+        (
+            "pkg/__pycache__/a.pyc",
+            PathRoute::Bypassed {
+                matched_rule: "**/__pycache__/**".into(),
+                group_prefix: RelPath::new("pkg/__pycache__").unwrap(),
+            },
+        ),
+        (
+            ".pytest_cache/README.md",
+            PathRoute::Bypassed {
+                matched_rule: "**/.pytest_cache/**".into(),
+                group_prefix: RelPath::new(".pytest_cache").unwrap(),
+            },
+        ),
+        (
+            "build/foo.o",
+            PathRoute::Bypassed {
+                matched_rule: "*.o".into(),
+                group_prefix: RelPath::new("build").unwrap(),
+            },
+        ),
+        (
+            "foo.d",
+            PathRoute::Bypassed {
+                matched_rule: "*.d".into(),
+                group_prefix: RelPath::new("foo.d").unwrap(),
+            },
+        ),
+        (
+            "dir.o/main.rs",
+            PathRoute::Bypassed {
+                matched_rule: "*.o".into(),
+                group_prefix: RelPath::new("dir.o").unwrap(),
+            },
+        ),
+        (
+            "logs/sub/out.log",
+            PathRoute::Bypassed {
+                matched_rule: "*.log".into(),
+                group_prefix: RelPath::new("logs").unwrap(),
+            },
+        ),
+        (
+            "a/custom_cache/item",
+            PathRoute::Bypassed {
+                matched_rule: "**/custom_cache/**".into(),
+                group_prefix: RelPath::new("a/custom_cache").unwrap(),
+            },
+        ),
+        (
+            "dist/app.js",
+            PathRoute::Bypassed {
+                matched_rule: "dist/".into(),
+                group_prefix: RelPath::new("dist").unwrap(),
+            },
+        ),
+        (
+            "gen/x/y/mod.rs",
+            PathRoute::Bypassed {
+                matched_rule: "gen/**/*.rs".into(),
+                group_prefix: RelPath::new("gen").unwrap(),
+            },
+        ),
+        (
+            "exact.txt",
+            PathRoute::Bypassed {
+                matched_rule: "exact.txt".into(),
+                group_prefix: RelPath::new("exact.txt").unwrap(),
+            },
+        ),
+        ("sub/exact.txt", PathRoute::Tracked),
+    ];
+
+    for (path, expected) in cases {
+        assert_eq!(
+            router.route(&RelPath::new(path).unwrap()),
+            expected,
+            "route mismatch for {path}"
+        );
+    }
+}
+
+#[test]
+fn inode_table_btree_prefix_collect_handles_hyphenated_siblings() {
+    use epochfs_core::runtime::SharedInodeTable;
+    use std::path::Path;
+
+    let inodes = SharedInodeTable::new();
+    let dir_ino = inodes.get_or_alloc("a/b".into());
+    let child_ino = inodes.get_or_alloc("a/b/c".into());
+    let hyphen_ino = inodes.get_or_alloc("a/b-other/d".into());
+    let under_ino = inodes.get_or_alloc("a/b_other/e".into());
+
+    let mut collected = inodes.collect_prefix_entries(Path::new("a/b"));
+    collected.sort_by_key(|(ino, _)| *ino);
+    assert_eq!(
+        collected,
+        vec![
+            (dir_ino, std::path::PathBuf::from("a/b")),
+            (child_ino, std::path::PathBuf::from("a/b/c")),
+        ]
+    );
+
+    let removed = inodes.remove_path_or_subtree(Path::new("a/b"));
+    assert_eq!(removed, vec![dir_ino, child_ino]);
+    assert!(!inodes.is_live(dir_ino));
+    assert!(!inodes.is_live(child_ino));
+    assert!(inodes.is_live(hyphen_ino));
+    assert!(inodes.is_live(under_ino));
+}

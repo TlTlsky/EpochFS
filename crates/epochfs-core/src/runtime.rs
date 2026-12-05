@@ -5,7 +5,7 @@
 //! attribution caching, session records, and daemon control protocols are shared across all
 //! platform adapters.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,7 +39,7 @@ pub const DEFAULT_PID_CACHE_TTL: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 struct InodeTableInner {
     ino_to_rel: HashMap<u64, PathBuf>,
-    rel_to_ino: HashMap<PathBuf, u64>,
+    rel_to_ino: BTreeMap<PathBuf, u64>,
     pin_counts: HashMap<u64, u64>,
     next_ino: u64,
 }
@@ -48,7 +48,7 @@ impl InodeTableInner {
     fn new() -> Self {
         Self {
             ino_to_rel: HashMap::from([(ROOT_INODE_ID, PathBuf::new())]),
-            rel_to_ino: HashMap::from([(PathBuf::new(), ROOT_INODE_ID)]),
+            rel_to_ino: BTreeMap::from([(PathBuf::new(), ROOT_INODE_ID)]),
             pin_counts: HashMap::new(),
             next_ino: ROOT_INODE_ID + 1,
         }
@@ -69,8 +69,8 @@ impl InodeTableInner {
 
     fn collect_live_prefix(&self, prefix: &Path) -> Vec<(u64, PathBuf)> {
         self.rel_to_ino
-            .iter()
-            .filter(|(p, _)| p.starts_with(prefix))
+            .range(prefix.to_path_buf()..)
+            .take_while(|(p, _)| p.starts_with(prefix))
             .map(|(p, &ino)| (ino, p.clone()))
             .collect()
     }

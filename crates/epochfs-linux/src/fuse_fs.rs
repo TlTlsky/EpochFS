@@ -699,7 +699,7 @@ mod tests {
                     dirty: true,
                     owner_pid: 4242,
                     writer_pids: vec![0],
-                    open_identity: open_id,
+                    open_identity: Some(open_id),
                 },
             },
         );

@@ -78,6 +78,10 @@ enum Command {
         session: Option<String>,
         #[arg(long, default_value_t = ConflictMode::Sidecar, value_name = "MODE")]
         conflict_mode: ConflictMode,
+        #[arg(long)]
+        no_bypass: bool,
+        #[arg(long, conflicts_with_all = ["no_bypass", "actor", "session"])]
+        passthrough: bool,
     },
     /// Unmount a controlled workspace view (Day 2)
     Unmount {
@@ -334,6 +338,8 @@ fn main() -> ExitCode {
             actor,
             session,
             conflict_mode,
+            no_bypass,
+            passthrough,
         } => cmd_mount::run_mount(
             lower,
             workspace,
@@ -345,6 +351,8 @@ fn main() -> ExitCode {
             actor,
             session,
             conflict_mode,
+            no_bypass,
+            passthrough,
         ),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
         Command::View { action } => cmd_view::run_view(action),
@@ -590,6 +598,77 @@ mod tests {
                 "/tmp/m",
                 "--session",
                 "agy-s1"
+            ])
+            .is_err()
+        );
+        let parsed_no_bypass = Cli::try_parse_from([
+            "epochfs",
+            "mount",
+            "--lower",
+            "/tmp/l",
+            "--mountpoint",
+            "/tmp/m",
+            "--no-bypass",
+        ])
+        .unwrap();
+        match parsed_no_bypass.command {
+            Command::Mount {
+                no_bypass,
+                passthrough,
+                ..
+            } => {
+                assert!(no_bypass);
+                assert!(!passthrough);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let parsed_passthrough = Cli::try_parse_from([
+            "epochfs",
+            "mount",
+            "--lower",
+            "/tmp/l",
+            "--mountpoint",
+            "/tmp/m",
+            "--passthrough",
+        ])
+        .unwrap();
+        match parsed_passthrough.command {
+            Command::Mount {
+                no_bypass,
+                passthrough,
+                ..
+            } => {
+                assert!(!no_bypass);
+                assert!(passthrough);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m",
+                "--passthrough",
+                "--no-bypass",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "mount",
+                "--lower",
+                "/tmp/l",
+                "--mountpoint",
+                "/tmp/m",
+                "--passthrough",
+                "--actor",
+                "agent:antigravity",
+                "--session",
+                "agy-s1",
             ])
             .is_err()
         );

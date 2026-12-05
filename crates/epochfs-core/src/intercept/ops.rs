@@ -709,7 +709,7 @@ impl ViewSessionCore {
             BypassSeal {
                 matched_rule: String,
                 group_prefix: RelPath,
-                open_identity: AttributedIdentity,
+                open_identity: Option<AttributedIdentity>,
             },
             GitObserve {
                 open_identity: AttributedIdentity,
@@ -1251,7 +1251,7 @@ impl ViewSessionCore {
                                         SealAction::BypassSeal {
                                             matched_rule,
                                             group_prefix,
-                                            open_identity: open_identity.clone(),
+                                            open_identity: Some(open_identity.clone()),
                                         }
                                     } else {
                                         SealAction::None
@@ -1279,7 +1279,7 @@ impl ViewSessionCore {
                 group_prefix,
                 caller_pid,
                 caller_uid,
-                Some(&open_identity),
+                open_identity.as_ref(),
                 &matched_rule,
             ),
             SealAction::GitObserve { open_identity } => {
@@ -1310,12 +1310,16 @@ impl ViewSessionCore {
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
             let (rel_path, _route) = self.route_for(&rel)?;
-            let mut lock_keys = Vec::new();
-            if parent != ROOT_INODE_ID {
-                lock_keys.push(LockKey::Inode(parent));
-            }
-            push_path_and_ancestors(&mut lock_keys, &rel_path);
-            let _conc_lock = shared.concurrency.acquire(lock_keys);
+            let _conc_lock = if matches!(_route, PathRoute::Tracked) {
+                let mut lock_keys = Vec::new();
+                if parent != ROOT_INODE_ID {
+                    lock_keys.push(LockKey::Inode(parent));
+                }
+                push_path_and_ancestors(&mut lock_keys, &rel_path);
+                Some(shared.concurrency.acquire(lock_keys))
+            } else {
+                None
+            };
             match self.inodes.get_live_rel(parent) {
                 Some(live_parent_rel) if live_parent_rel == parent_rel => {}
                 Some(_) => {
@@ -2049,11 +2053,17 @@ impl ViewSessionCore {
                     let file =
                         open_with_raw_flags(&abs, flags, None, 0).map_err(|e| io_errno(&e))?;
                     let dirty = (flags & open_flags::O_TRUNC) != 0;
-                    let open_identity = self
-                        .intercept
-                        .as_ref()
-                        .expect("intercept checked")
-                        .resolve_caller(caller_pid, caller_uid);
+                    let open_identity =
+                        if (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || dirty {
+                            Some(
+                                self.intercept
+                                    .as_ref()
+                                    .expect("intercept checked")
+                                    .resolve_caller(caller_pid, caller_uid),
+                            )
+                        } else {
+                            None
+                        };
                     let fh = self.alloc_fh();
                     self.insert_handle(
                         fh,
@@ -2145,31 +2155,14 @@ impl ViewSessionCore {
                         .map_err(|e| io_errno(&e))?;
                     let ino = self.inodes.get_or_alloc(rel);
                     self.bump_nlookup(ino);
-                    let open_identity = self
-                        .intercept
-                        .as_ref()
-                        .expect("intercept checked")
-                        .resolve_caller(caller_pid, caller_uid);
+                    let open_identity = Some(
+                        self.intercept
+                            .as_ref()
+                            .expect("intercept checked")
+                            .resolve_caller(caller_pid, caller_uid),
+                    );
                     let fh = self.alloc_fh();
-                    if (did_create || (flags & open_flags::O_TRUNC) != 0)
-                        && let Some(ctx) = self.intercept.as_ref()
-                        && let Err(err) = ctx.record_bypass_write(
-                            group_prefix.clone(),
-                            caller_pid,
-                            caller_uid,
-                            Some(&open_identity),
-                            &matched_rule,
-                        )
-                    {
-                        drop(file);
-                        if did_create {
-                            let _ = fs::remove_file(&abs);
-                            self.rollback_created_lookup(ino);
-                        } else {
-                            self.undo_lookup(ino);
-                        }
-                        return Err(err);
-                    }
+                    let dirty = did_create || (flags & open_flags::O_TRUNC) != 0;
                     self.insert_handle(
                         fh,
                         OpenHandle {
@@ -2178,7 +2171,7 @@ impl ViewSessionCore {
                                 file,
                                 matched_rule,
                                 group_prefix,
-                                dirty: false,
+                                dirty,
                                 owner_pid: caller_pid,
                                 writer_pids: Vec::new(),
                                 open_identity,
@@ -3073,7 +3066,7 @@ impl ViewSessionCore {
                         bypass_record = Some((
                             matched_rule.clone(),
                             group_prefix.clone(),
-                            Some(open_identity.clone()),
+                            open_identity.clone(),
                         ));
                     }
                 }
