@@ -1,0 +1,59 @@
+{
+  "verdict": "Reject",
+  "status": "Stale",
+  "integrity_ok": true,
+  "workspace_match": true,
+  "branch_id": "main",
+  "tree_root_match": false,
+  "bundle_tree_root": "28aed42855664819d6aa4d4e7e841db5539da37c3041ec9186d8ddb599a6f848",
+  "current_tree_root": "e97ff6ba3d2cd893a244a8d4ab9b116c105298454eb92d24d9a4c34aed1ac16c",
+  "checkpoint_present": null,
+  "claims": [
+    {
+      "claim_id": 2,
+      "display_id": "clm-2",
+      "kind": "TestResult",
+      "summary": "Fixed TC-FAIL-1 in py_audit/shared_core.py; pytest 4/4 passed",
+      "session_id": "agy-s1",
+      "branch_id": "main",
+      "status": "Stale",
+      "stored_status": "Fresh",
+      "covered_dependencies_count": 2,
+      "stale_reasons": [
+        {
+          "path": "py_audit/shared_core.py",
+          "bound_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+          "current_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+          "reason": "Modified",
+          "changed_by": "agent:antigravity/agy-s2",
+          "changed_by_actor": "agent:antigravity",
+          "changed_by_session": "agy-s2",
+          "changed_by_tool": "antigravity-builtin",
+          "changed_at_seq": 36,
+          "op": "Write"
+        }
+      ],
+      "coverage_note": "Coverage applies only to controlled-workspace files read through EpochFS by this session; reads outside the mount, bypassed paths (.git/**, ignore rules), and unregistered reasoning are not tracked."
+    }
+  ],
+  "readset_changes": [
+    {
+      "path": "py_audit/shared_core.py",
+      "bound_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+      "current_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+      "reason": "Modified",
+      "changed_by": "agent:antigravity/agy-s2",
+      "changed_by_actor": "agent:antigravity",
+      "changed_by_session": "agy-s2",
+      "changed_by_tool": "antigravity-builtin",
+      "changed_at_seq": 36,
+      "op": "Write"
+    }
+  ],
+  "covered_dependencies_count": 10,
+  "reject_reasons": [
+    "claim clm-2 has 1 stale dependency(s)",
+    "readset entry 'py_audit/shared_core.py' changed (Modified)"
+  ],
+  "coverage_note": "Coverage applies only to controlled-workspace files read through EpochFS by this session; reads outside the mount, bypassed paths (.git/**, ignore rules), and unregistered reasoning are not tracked."
+}

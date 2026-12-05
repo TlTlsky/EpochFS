@@ -1,0 +1,16 @@
+{
+  "mode": "live",
+  "pytest_passed": 4,
+  "cargo_test_passed": 4,
+  "bypass_events": 36,
+  "tree_entries": 27,
+  "target_in_tree_entries": 0,
+  "claim_verify_s1_status": "Stale",
+  "handoff_verify_verdict": "Reject",
+  "restore_verified": true,
+  "fork_verified": true,
+  "git_fsck_ok": true,
+  "unmount_clean": true,
+  "fsck_ok": true,
+  "dangling_refs": 0
+}

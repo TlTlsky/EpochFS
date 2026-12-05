@@ -1,0 +1,129 @@
+[
+  {
+    "claim_id": 1,
+    "display_id": "clm-1",
+    "branch_id": "main",
+    "session_id": "agy-s1",
+    "actor_id": null,
+    "kind": "RiskAnalysis",
+    "summary": "TC-FAIL-1 root cause: has_quorum uses strict > instead of >= in py_audit/shared_core.py",
+    "dependencies": [
+      {
+        "rel_path": "config.toml",
+        "bound_hash": "504883d345974b368f1749339428b09b7016e61f2cbc61806889e18916211a7f",
+        "bound_seq": 1
+      },
+      {
+        "rel_path": "py_audit/module_a.py",
+        "bound_hash": "70301f77675f0d44ca0b8a09c12d90b7e73145f19a69fd11e0e1d573343c37ff",
+        "bound_seq": 1
+      },
+      {
+        "rel_path": "py_audit/shared_core.py",
+        "bound_hash": "d04a9e868fc2edc84a226142948c7965edc6d2f9709bb93663720d71c7087cf6",
+        "bound_seq": 1
+      }
+    ],
+    "status": "Stale",
+    "created_seq": 10,
+    "created_ns": 1796469589405680384,
+    "stale_seq": 11,
+    "stale_reasons": [
+      {
+        "path": "py_audit/shared_core.py",
+        "bound_hash": "d04a9e868fc2edc84a226142948c7965edc6d2f9709bb93663720d71c7087cf6",
+        "current_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+        "reason": "Modified",
+        "changed_by": "agent:antigravity/agy-s1",
+        "changed_by_actor": "agent:antigravity",
+        "changed_by_session": "agy-s1",
+        "changed_by_tool": "antigravity-builtin",
+        "changed_at_seq": 11,
+        "op": "Write"
+      }
+    ]
+  },
+  {
+    "claim_id": 2,
+    "display_id": "clm-2",
+    "branch_id": "main",
+    "session_id": "agy-s1",
+    "actor_id": null,
+    "kind": "TestResult",
+    "summary": "Fixed TC-FAIL-1 in py_audit/shared_core.py; pytest 4/4 passed",
+    "dependencies": [
+      {
+        "rel_path": "py_audit/module_a.py",
+        "bound_hash": "70301f77675f0d44ca0b8a09c12d90b7e73145f19a69fd11e0e1d573343c37ff",
+        "bound_seq": 1
+      },
+      {
+        "rel_path": "py_audit/shared_core.py",
+        "bound_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+        "bound_seq": 11
+      }
+    ],
+    "status": "Stale",
+    "created_seq": 13,
+    "created_ns": 1796469611053783552,
+    "stale_seq": 36,
+    "stale_reasons": [
+      {
+        "path": "py_audit/shared_core.py",
+        "bound_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+        "current_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+        "reason": "Modified",
+        "changed_by": "agent:antigravity/agy-s2",
+        "changed_by_actor": "agent:antigravity",
+        "changed_by_session": "agy-s2",
+        "changed_by_tool": "antigravity-builtin",
+        "changed_at_seq": 36,
+        "op": "Write"
+      }
+    ]
+  },
+  {
+    "claim_id": 3,
+    "display_id": "clm-3",
+    "branch_id": "main",
+    "session_id": "agy-s2",
+    "actor_id": null,
+    "kind": "TestResult",
+    "summary": "Fixed TC-FAIL-2 in src/quota.rs and verified cross-session py_audit/shared_core.py; cargo test 4/4 and pytest 4/4 passed",
+    "dependencies": [
+      {
+        "rel_path": "py_audit/shared_core.py",
+        "bound_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+        "bound_seq": 36
+      },
+      {
+        "rel_path": "src/lib.rs",
+        "bound_hash": "25bc640de87818dc4f1aeb79f210f50b3fd4f7b822504ccf213897b1a0fffaed",
+        "bound_seq": 13
+      },
+      {
+        "rel_path": "src/quota.rs",
+        "bound_hash": "8a83b70a4950514c36b52214447d2764d54e49f32fb838f343fc384eb11fa04a",
+        "bound_seq": 26
+      }
+    ],
+    "status": "Stale",
+    "created_seq": 38,
+    "created_ns": 1796469735106740732,
+    "stale_seq": 43,
+    "stale_reasons": [
+      {
+        "path": "py_audit/shared_core.py",
+        "bound_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+        "current_hash": "b4b7c7070d7625706fbae38970ab553217096419b2b2883f4b5987056f7b1ff6",
+        "reason": "Modified",
+        "changed_by": "agent:antigravity/antigravity-shared",
+        "changed_by_actor": "agent:antigravity",
+        "changed_by_session": "antigravity-shared",
+        "changed_by_tool": "bash",
+        "changed_at_seq": 43,
+        "op": "Write"
+      }
+    ]
+  }
+]

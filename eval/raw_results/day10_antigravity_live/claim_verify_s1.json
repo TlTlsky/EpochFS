@@ -1,0 +1,59 @@
+{
+  "claims": [
+    {
+      "branch_id": "main",
+      "claim_id": 1,
+      "coverage_note": "Coverage applies only to controlled-workspace files read through EpochFS by this session; reads outside the mount, bypassed paths (.git/**, ignore rules), and unregistered reasoning are not tracked.",
+      "covered_dependencies_count": 3,
+      "display_id": "clm-1",
+      "kind": "RiskAnalysis",
+      "session_id": "agy-s1",
+      "stale_reasons": [
+        {
+          "bound_hash": "d04a9e868fc2edc84a226142948c7965edc6d2f9709bb93663720d71c7087cf6",
+          "changed_at_seq": 11,
+          "changed_by": "agent:antigravity/agy-s1",
+          "changed_by_actor": "agent:antigravity",
+          "changed_by_session": "agy-s1",
+          "changed_by_tool": "antigravity-builtin",
+          "current_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+          "op": "Write",
+          "path": "py_audit/shared_core.py",
+          "reason": "Modified"
+        }
+      ],
+      "status": "Stale",
+      "stored_status": "Stale",
+      "summary": "TC-FAIL-1 root cause: has_quorum uses strict > instead of >= in py_audit/shared_core.py"
+    },
+    {
+      "branch_id": "main",
+      "claim_id": 2,
+      "coverage_note": "Coverage applies only to controlled-workspace files read through EpochFS by this session; reads outside the mount, bypassed paths (.git/**, ignore rules), and unregistered reasoning are not tracked.",
+      "covered_dependencies_count": 2,
+      "display_id": "clm-2",
+      "kind": "TestResult",
+      "session_id": "agy-s1",
+      "stale_reasons": [
+        {
+          "bound_hash": "e136b56d2c30c0019cbda70ae49626b55428b534bdc1a929f7df8844fd050af4",
+          "changed_at_seq": 36,
+          "changed_by": "agent:antigravity/agy-s2",
+          "changed_by_actor": "agent:antigravity",
+          "changed_by_session": "agy-s2",
+          "changed_by_tool": "antigravity-builtin",
+          "current_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+          "op": "Write",
+          "path": "py_audit/shared_core.py",
+          "reason": "Modified"
+        }
+      ],
+      "status": "Stale",
+      "stored_status": "Stale",
+      "summary": "Fixed TC-FAIL-1 in py_audit/shared_core.py; pytest 4/4 passed"
+    }
+  ],
+  "stale_count": 2,
+  "status": "Stale",
+  "verified_count": 2
+}

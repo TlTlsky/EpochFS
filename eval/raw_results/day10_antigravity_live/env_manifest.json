@@ -1,0 +1,14 @@
+{
+  "mode": "live",
+  "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2",
+  "arch": "x86_64",
+  "workdir_fstype": "ext2/ext3",
+  "state_dir_fstype": "ext2/ext3",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+  "python": "Python 3.10.12",
+  "pytest": "pytest 9.2.0",
+  "fusermount3": "fusermount3 version: 3.10.5",
+  "git_commit": "276ca8c3db3123a293fcbb86b100d90b5c343e8c"
+}

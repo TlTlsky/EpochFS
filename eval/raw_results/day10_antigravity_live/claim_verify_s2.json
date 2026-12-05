@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "branch_id": "main",
+      "claim_id": 3,
+      "coverage_note": "Coverage applies only to controlled-workspace files read through EpochFS by this session; reads outside the mount, bypassed paths (.git/**, ignore rules), and unregistered reasoning are not tracked.",
+      "covered_dependencies_count": 3,
+      "display_id": "clm-3",
+      "kind": "TestResult",
+      "session_id": "agy-s2",
+      "stale_reasons": [
+        {
+          "bound_hash": "70829518d17e70807055cf212d40299a5df5bab4f7d3a9e96a8e1a6863664efb",
+          "changed_at_seq": 43,
+          "changed_by": "agent:antigravity/antigravity-shared",
+          "changed_by_actor": "agent:antigravity",
+          "changed_by_session": "antigravity-shared",
+          "changed_by_tool": "bash",
+          "current_hash": "b4b7c7070d7625706fbae38970ab553217096419b2b2883f4b5987056f7b1ff6",
+          "op": "Write",
+          "path": "py_audit/shared_core.py",
+          "reason": "Modified"
+        }
+      ],
+      "status": "Stale",
+      "stored_status": "Stale",
+      "summary": "Fixed TC-FAIL-2 in src/quota.rs and verified cross-session py_audit/shared_core.py; cargo test 4/4 and pytest 4/4 passed"
+    }
+  ],
+  "stale_count": 1,
+  "status": "Stale",
+  "verified_count": 1
+}

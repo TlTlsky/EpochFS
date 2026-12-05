@@ -1,0 +1,117 @@
+{
+  "benchmark": "day10_bypass_tuning",
+  "workload": "rm -rf target && cargo build && cargo test (fixed-bug agent_bugfix_repo, 4 integration tests)",
+  "schedule": "1 warmup + 3 measured rounds per configuration",
+  "binary": "/home/titi/competition_operatingsystem/target/release/epochfs",
+  "fs_type": "ext2/ext3",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+  "configurations": {
+    "Baseline-ext4": {
+      "mode": "bare",
+      "warmup_s": [
+        0.512407
+      ],
+      "rounds_s": [
+        0.589078,
+        0.585959,
+        0.554124
+      ],
+      "mean_s": 0.576387,
+      "median_s": 0.585959,
+      "stddev_s": 0.019343,
+      "min_s": 0.554124,
+      "max_s": 0.589078,
+      "bypass_write_count": 0,
+      "tree_entries": null,
+      "cas_bytes": 0,
+      "sqlite_bytes": 0,
+      "wal_log_bytes": 0,
+      "state_dir_bytes": 0,
+      "overhead_vs_baseline_ms": 0.0,
+      "overhead_vs_baseline_pct": 0.0
+    },
+    "Control-Passthrough": {
+      "mode": "passthrough",
+      "warmup_s": [
+        1.952722
+      ],
+      "rounds_s": [
+        1.866508,
+        1.820181,
+        1.748119
+      ],
+      "mean_s": 1.811603,
+      "median_s": 1.820181,
+      "stddev_s": 0.059659,
+      "min_s": 1.748119,
+      "max_s": 1.866508,
+      "bypass_write_count": 0,
+      "tree_entries": null,
+      "cas_bytes": 0,
+      "sqlite_bytes": 0,
+      "wal_log_bytes": 0,
+      "state_dir_bytes": 0,
+      "overhead_vs_baseline_ms": 1235.216,
+      "overhead_vs_baseline_pct": 214.3
+    },
+    "EpochFS-Default": {
+      "mode": "default",
+      "warmup_s": [
+        2.082848
+      ],
+      "rounds_s": [
+        2.076957,
+        2.071163,
+        2.014887
+      ],
+      "mean_s": 2.054336,
+      "median_s": 2.071163,
+      "stddev_s": 0.034286,
+      "min_s": 2.014887,
+      "max_s": 2.076957,
+      "bypass_write_count": 9,
+      "bypass_raw_ops": 2519,
+      "write_events": 8,
+      "tree_entries": 27,
+      "cas_objects": 25,
+      "cas_physical_bytes": 25682,
+      "cas_bytes": 25682,
+      "sqlite_bytes": 155648,
+      "cas_plus_sqlite_bytes": 181330,
+      "wal_log_bytes": 0,
+      "state_dir_bytes": 202722,
+      "overhead_vs_baseline_ms": 1477.949,
+      "overhead_vs_baseline_pct": 256.42
+    },
+    "EpochFS-NoBypass": {
+      "mode": "no_bypass",
+      "warmup_s": [
+        4.056581
+      ],
+      "rounds_s": [
+        3.759916,
+        3.666406,
+        3.930599
+      ],
+      "mean_s": 3.78564,
+      "median_s": 3.759916,
+      "stddev_s": 0.133962,
+      "min_s": 3.666406,
+      "max_s": 3.930599,
+      "bypass_write_count": 0,
+      "bypass_raw_ops": 0,
+      "write_events": 1392,
+      "tree_entries": 188,
+      "cas_objects": 169,
+      "cas_physical_bytes": 21434142,
+      "cas_bytes": 21434142,
+      "sqlite_bytes": 2826240,
+      "cas_plus_sqlite_bytes": 24260382,
+      "wal_log_bytes": 0,
+      "state_dir_bytes": 26895360,
+      "overhead_vs_baseline_ms": 3209.253,
+      "overhead_vs_baseline_pct": 556.79
+    }
+  }
+}

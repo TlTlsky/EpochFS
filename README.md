@@ -267,6 +267,42 @@ See [docs/mcp_config.example.json](docs/mcp_config.example.json) for a ready-to-
 }
 ```
 
+## Live Antigravity E2E & Bypass Tuning (Day 10)
+
+### Mount Mode Flags (for E3 / E4 Comparison)
+
+```bash
+# Default EpochFS mount (bypass enabled for build caches, .git/**, secrets, conflict sidecars)
+epochfs mount --lower P --mountpoint MNT
+
+# Disable non-critical build/cache bypass rules while still protecting .git/**, secret: rules, and conflict sidecars
+epochfs mount --lower P --mountpoint MNT --no-bypass
+
+# Pure FUSE pass-through control mode (no WAL/CAS/SQLite state files; main branch only)
+epochfs mount --passthrough --lower P --mountpoint MNT
+```
+
+### Benchmark Fixture & E2E Demo
+
+- [`fixtures/agent_bugfix_repo/`](fixtures/agent_bugfix_repo): Standalone polyglot fixture (excluded from root Cargo workspace) with 12 source files (6 Python under `py_audit/`, 6 Rust under `src/`) and 8 unit/integration tests (`tests/test_py_audit.py` 4 pytest tests, `tests/integration_quota.rs` 4 Rust integration tests). Two preset off-by-one bugs (`TC-FAIL-1` in `py_audit/shared_core.py` and `TC-FAIL-2` in `src/quota.rs`) fail 2/8 before fixes and pass 8/8 after.
+- [`scripts/demo_e2e.sh`](scripts/demo_e2e.sh): Self-contained end-to-end verification and live orchestration script supporting:
+  - `--agent replay`: Deterministic offline replay driven by [`fixtures/agent_bugfix_repo/replay_trace.json`](fixtures/agent_bugfix_repo/replay_trace.json) across `ws_agy_a` (`agy-s1`), `ws_agy_b` (`agy-s2`), `epochfs mcp` stdio JSON-RPC, `static_patcher`, cross-session `Stale` / `Reject` detection, `epochfs run`, `restore`, `fork`/`diff`, `git commit` + `git fsck --full`, clean unmount, and `epochfs fsck --check-only --verify-content`.
+  - `--agent live` (`--setup-live` / `--finalize-live` / `--check-setup`): Stages `ws`, `ws_agy_a` (`L3 MountView`, `agy-s1`), and `ws_agy_b` (`L3 MountView`, `agy-s2`), waits for live Antigravity sessions, then runs verification drills and exports evidence with redacted session transcripts.
+
+### Live Evidence & Benchmark Summary (`eval/raw_results/day10_antigravity_live/`)
+
+Evidence exported in [`eval/raw_results/day10_antigravity_live/`](eval/raw_results/day10_antigravity_live) from two live Antigravity sessions (`agy-s1`, `agy-s2`) plus a shared-mount (`ws`) boundary probe:
+- **Dual-session attribution & stale detection**: `events.jsonl` captures 58 events (`12` `agy-s1` and `25` `agy-s2` at `L3 MountView`, plus `17` `antigravity-shared` at `L2 ProcLineage` including `shared_notes.md` write seq 39 and `git commit` `GitTransition` seq 60). Cross-session edit to `py_audit/shared_core.py` by `agy-s2` (seq 36) transitions `agy-s1` claim `clm-2` to `Stale` (`changed_by_session: "agy-s2"`) and causes `handoff_verify` on `handoff_agy_s1.json` to return `Reject` (`tree_root_match: false`).
+- **Final integrity**: `8/8` tests pass (`pytest` 4/4, `cargo test` 4/4), `36` bypass events, `27` `tree_entries` (`0` `target/` entries), `restore` & `fork` drills verified, `git fsck --full` clean, zero leftover mounts, and offline `fsck` `ok: true` with `dangling_refs: 0`.
+- **Bypass tuning benchmark** ([`bypass_tuning_benchmark.json`](eval/raw_results/day10_antigravity_live/bypass_tuning_benchmark.json), 1 warmup + 3 measured rounds of `rm -rf target && cargo build && cargo test` on fixed `agent_bugfix_repo`, native `ext2/ext3` / ext4):
+
+| Configuration | Mean (s) | Median (s) | Stddev (s) | Overhead vs `Baseline-ext4` | `BypassWrite` | `tree_entries` | CAS + SQLite (B) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Baseline-ext4` | 0.576 | 0.586 | 0.019 | — | 0 | — | 0 |
+| `Control-Passthrough` | 1.812 | 1.820 | 0.060 | +1235.2 ms (+214.30%) | 0 | — | 0 |
+| `EpochFS-Default` | 2.054 | 2.071 | 0.034 | +1477.9 ms (+256.42%) | 9 | 27 | 181,330 |
+| `EpochFS-NoBypass` | 3.786 | 3.760 | 0.134 | +3209.3 ms (+556.79%) | 0 | 188 | 24,260,382 |
+
 ## Current FUSE Limits
 
 The Day 2 FUSE pass-through adapter has the following intentional limits:
