@@ -1,0 +1,5 @@
+[audit]
+quorum_required = 2
+coalesce_window_ms = 200
+stale_policy = "strict"
+actor_prefix = "agent:antigravity"
