@@ -787,11 +787,20 @@ def analyze_readset_probes(probes_path: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _tier_sort_key(tier: str) -> tuple[int, float, str]:
-    try:
-        return (0, float(tier), tier)
-    except ValueError:
-        return (1, 0.0, tier)
+def _tier_sort_key(tier: str) -> tuple[int, tuple[tuple[int, float, str], ...], str]:
+    parts = tier.split("_")
+    parsed: list[tuple[int, float, str]] = []
+    all_numeric = bool(parts)
+    for part in parts:
+        if part:
+            try:
+                parsed.append((0, float(part), part))
+                continue
+            except ValueError:
+                pass
+        all_numeric = False
+        parsed.append((1, 0.0, part))
+    return (0 if all_numeric else 1, tuple(parsed), tier)
 
 
 def analyze_scaling(csv_path: Path) -> dict[str, Any]:

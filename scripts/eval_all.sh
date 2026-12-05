@@ -77,10 +77,10 @@ cleanup() {
         while IFS= read -r mp; do
             [[ -n "$mp" ]] || continue
             fusermount3 -uz "$mp" 2>/dev/null || true
-        done < <(grep -F "$SCRATCH_BASE" /proc/mounts 2>/dev/null | awk '{print $2}' | sort -r)
+        done < <(awk -v base="$SCRATCH_BASE" '$2 == base || index($2, base "/") == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r)
     fi
     local leaked
-    leaked="$(grep -F "$SCRATCH_BASE" /proc/mounts 2>/dev/null | grep fuse || true)"
+    leaked="$(awk -v base="$SCRATCH_BASE" '($2 == base || index($2, base "/") == 1) && index($3, "fuse") > 0 {print}' /proc/mounts 2>/dev/null || true)"
     if [[ -n "$leaked" ]]; then
         echo "ERROR: leftover FUSE mounts detected in /proc/mounts:" >&2
         echo "$leaked" >&2

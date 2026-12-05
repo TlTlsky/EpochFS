@@ -547,6 +547,39 @@ class TestE3E4E6AndDeterminism(unittest.TestCase):
             tiers = [e["tier"] for e in summary["e6_scaling"]["entries"]]
             self.assertEqual(tiers, ["1000", "5000", "20000"])
 
+    def test_underscore_tier_sort_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "scaling_raw.csv"
+            with open(csv_path, "w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(
+                    fh,
+                    fieldnames=[
+                        "run_id",
+                        "dimension",
+                        "tier",
+                        "iteration",
+                        "metric",
+                        "value",
+                        "unit",
+                    ],
+                )
+                w.writeheader()
+                for tier in ("100_10", "20_100", "10000_200", "1000_50"):
+                    w.writerow(
+                        {
+                            "run_id": "t_sort",
+                            "dimension": "history",
+                            "tier": tier,
+                            "iteration": 1,
+                            "metric": "history_limit20_ms",
+                            "value": 1.0,
+                            "unit": "ms",
+                        }
+                    )
+            res = calc_stats.analyze_scaling(csv_path)
+            tiers = [e["tier"] for e in res["entries"]]
+            self.assertEqual(tiers, ["20_100", "100_10", "1000_50", "10000_200"])
+
 
 if __name__ == "__main__":
     unittest.main()
