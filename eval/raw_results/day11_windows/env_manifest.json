@@ -5,7 +5,7 @@
   "zig_version": "0.17.1",
   "cargo_zigbuild_version": "cargo-zigbuild 0.24.1",
   "target": "x86_64-pc-windows-gnu",
-  "git_commit": "632998f541d0e41810e9a17e698469a176799a0f",
+  "git_commit": "cbf615ead9742715477359770bea636672ec7d94",
   "git_dirty": false,
   "epochfs_win_exe_sha256": "325c478de3854c6c571d49e6d1e61746f92107a0827e285c52ff98b2c0cca754",
   "winfsp_installed": false,
