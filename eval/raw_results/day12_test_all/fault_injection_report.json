@@ -1,8 +1,18 @@
 {
   "schema_version": "1",
+  "provenance": {
+    "collected_at_utc": "2026-12-05T20:12:30Z",
+    "git_commit": "5ab947ec005f3ecf59563b52fa75acfe64986771",
+    "git_branch": "feat/v2-restart",
+    "git_dirty": false,
+    "git_dirty_paths": [],
+    "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
+    "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3"
+  },
   "rounds": 3,
   "total_runs": 15,
   "passed_runs": 15,
+  "manifest_verified_total_items": 21,
   "all_passed": true,
   "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
   "scenarios": [
@@ -21,9 +31,10 @@
         "lost_found_items": 3,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
       "continue_ok": true,
-      "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
       "round_details": [
         {
           "round": 1,
@@ -39,10 +50,11 @@
             "lost_found_items": 1,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
           "continue_ok": true,
-          "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
-          "elapsed_ms": 368.014
+          "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+          "elapsed_ms": 395.846
         },
         {
           "round": 2,
@@ -58,10 +70,11 @@
             "lost_found_items": 1,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
           "continue_ok": true,
-          "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
-          "elapsed_ms": 356.3
+          "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+          "elapsed_ms": 394.141
         },
         {
           "round": 3,
@@ -77,10 +90,11 @@
             "lost_found_items": 1,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
           "continue_ok": true,
-          "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
-          "elapsed_ms": 360.935
+          "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+          "elapsed_ms": 378.284
         }
       ]
     },
@@ -99,9 +113,10 @@
         "lost_found_items": 6,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 6,
       "continue_ok": true,
-      "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
       "round_details": [
         {
           "round": 1,
@@ -117,10 +132,11 @@
             "lost_found_items": 2,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 2,
           "continue_ok": true,
-          "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
-          "elapsed_ms": 375.232
+          "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+          "elapsed_ms": 376.652
         },
         {
           "round": 2,
@@ -136,10 +152,11 @@
             "lost_found_items": 2,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 2,
           "continue_ok": true,
-          "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
-          "elapsed_ms": 360.18
+          "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+          "elapsed_ms": 508.682
         },
         {
           "round": 3,
@@ -155,10 +172,11 @@
             "lost_found_items": 2,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 2,
           "continue_ok": true,
-          "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
-          "elapsed_ms": 362.385
+          "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+          "elapsed_ms": 378.987
         }
       ]
     },
@@ -177,9 +195,10 @@
         "lost_found_items": 0,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
       "continue_ok": true,
-      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
       "round_details": [
         {
           "round": 1,
@@ -195,10 +214,11 @@
             "lost_found_items": 0,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "not_applicable",
+          "manifest_verified_items": 0,
           "continue_ok": true,
-          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
-          "elapsed_ms": 632.411
+          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+          "elapsed_ms": 771.061
         },
         {
           "round": 2,
@@ -214,10 +234,11 @@
             "lost_found_items": 0,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "not_applicable",
+          "manifest_verified_items": 0,
           "continue_ok": true,
-          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
-          "elapsed_ms": 625.958
+          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+          "elapsed_ms": 687.791
         },
         {
           "round": 3,
@@ -233,10 +254,11 @@
             "lost_found_items": 0,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "not_applicable",
+          "manifest_verified_items": 0,
           "continue_ok": true,
-          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
-          "elapsed_ms": 643.452
+          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+          "elapsed_ms": 654.848
         }
       ]
     },
@@ -255,9 +277,10 @@
         "lost_found_items": 9,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 9,
       "continue_ok": true,
-      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
       "round_details": [
         {
           "round": 1,
@@ -273,10 +296,11 @@
             "lost_found_items": 3,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 3,
           "continue_ok": true,
-          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
-          "elapsed_ms": 630.96
+          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+          "elapsed_ms": 852.85
         },
         {
           "round": 2,
@@ -292,10 +316,11 @@
             "lost_found_items": 3,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 3,
           "continue_ok": true,
-          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
-          "elapsed_ms": 660.162
+          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+          "elapsed_ms": 751.944
         },
         {
           "round": 3,
@@ -311,10 +336,11 @@
             "lost_found_items": 3,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 3,
           "continue_ok": true,
-          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
-          "elapsed_ms": 699.174
+          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+          "elapsed_ms": 884.245
         }
       ]
     },
@@ -333,9 +359,10 @@
         "lost_found_items": 3,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
       "continue_ok": true,
-      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
       "round_details": [
         {
           "round": 1,
@@ -351,10 +378,11 @@
             "lost_found_items": 1,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
           "continue_ok": true,
-          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
-          "elapsed_ms": 244.127
+          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+          "elapsed_ms": 286.372
         },
         {
           "round": 2,
@@ -370,10 +398,11 @@
             "lost_found_items": 1,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
           "continue_ok": true,
-          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
-          "elapsed_ms": 254.309
+          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+          "elapsed_ms": 267.989
         },
         {
           "round": 3,
@@ -389,10 +418,11 @@
             "lost_found_items": 1,
             "ok": true
           },
-          "manifest_verified": true,
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
           "continue_ok": true,
-          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
-          "elapsed_ms": 245.191
+          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+          "elapsed_ms": 281.909
         }
       ]
     }
@@ -412,10 +442,11 @@
         "lost_found_items": 1,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
       "continue_ok": true,
-      "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
-      "elapsed_ms": 368.014
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "elapsed_ms": 395.846
     },
     {
       "round": 1,
@@ -431,10 +462,11 @@
         "lost_found_items": 2,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 2,
       "continue_ok": true,
-      "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
-      "elapsed_ms": 375.232
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "elapsed_ms": 376.652
     },
     {
       "round": 1,
@@ -450,10 +482,11 @@
         "lost_found_items": 0,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
       "continue_ok": true,
-      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
-      "elapsed_ms": 632.411
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "elapsed_ms": 771.061
     },
     {
       "round": 1,
@@ -469,10 +502,11 @@
         "lost_found_items": 3,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
       "continue_ok": true,
-      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
-      "elapsed_ms": 630.96
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "elapsed_ms": 852.85
     },
     {
       "round": 1,
@@ -488,10 +522,11 @@
         "lost_found_items": 1,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
       "continue_ok": true,
-      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
-      "elapsed_ms": 244.127
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "elapsed_ms": 286.372
     },
     {
       "round": 2,
@@ -507,10 +542,11 @@
         "lost_found_items": 1,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
       "continue_ok": true,
-      "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
-      "elapsed_ms": 356.3
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "elapsed_ms": 394.141
     },
     {
       "round": 2,
@@ -526,10 +562,11 @@
         "lost_found_items": 2,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 2,
       "continue_ok": true,
-      "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
-      "elapsed_ms": 360.18
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "elapsed_ms": 508.682
     },
     {
       "round": 2,
@@ -545,10 +582,11 @@
         "lost_found_items": 0,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
       "continue_ok": true,
-      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
-      "elapsed_ms": 625.958
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "elapsed_ms": 687.791
     },
     {
       "round": 2,
@@ -564,10 +602,11 @@
         "lost_found_items": 3,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
       "continue_ok": true,
-      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
-      "elapsed_ms": 660.162
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "elapsed_ms": 751.944
     },
     {
       "round": 2,
@@ -583,10 +622,11 @@
         "lost_found_items": 1,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
       "continue_ok": true,
-      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
-      "elapsed_ms": 254.309
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "elapsed_ms": 267.989
     },
     {
       "round": 3,
@@ -602,10 +642,11 @@
         "lost_found_items": 1,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
       "continue_ok": true,
-      "notes": "cas/tmp/*.part cleaned, cp0 intact, remount + cp + git status ok",
-      "elapsed_ms": 360.935
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "elapsed_ms": 378.284
     },
     {
       "round": 3,
@@ -621,10 +662,11 @@
         "lost_found_items": 2,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 2,
       "continue_ok": true,
-      "notes": "incomplete tx aborted, dirty a.txt quarantined to lost+found (manifest.json verified) and reverted, RecoverySync logged",
-      "elapsed_ms": 362.385
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "elapsed_ms": 378.987
     },
     {
       "round": 3,
@@ -640,10 +682,11 @@
         "lost_found_items": 0,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
       "continue_ok": true,
-      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded",
-      "elapsed_ms": 643.452
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "elapsed_ms": 654.848
     },
     {
       "round": 3,
@@ -659,10 +702,11 @@
         "lost_found_items": 3,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
       "continue_ok": true,
-      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged",
-      "elapsed_ms": 699.174
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "elapsed_ms": 884.245
     },
     {
       "round": 3,
@@ -678,10 +722,11 @@
         "lost_found_items": 1,
         "ok": true
       },
-      "manifest_verified": true,
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
       "continue_ok": true,
-      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined/reverted (manifest.json verified)",
-      "elapsed_ms": 245.191
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "elapsed_ms": 281.909
     }
   ]
 }

@@ -1,72 +1,73 @@
-# EpochFS E1.1 Git Coexistence & Audit Rescue Log (2026-12-05T19:15:42Z)
+# provenance: {"collected_at_utc": "2026-12-05T20:12:05Z", "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs", "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3", "git_branch": "feat/v2-restart", "git_commit": "5ab947ec005f3ecf59563b52fa75acfe64986771", "git_dirty": false, "git_dirty_paths": []}
+# EpochFS E1.1 Git Coexistence & Audit Rescue Log (2026-12-05T20:12:09Z)
 
-## [1] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [1] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false init -b main
 exit_code=0
 --- stdout ---
-Initialized empty Git repository in /home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws/.git/
+Initialized empty Git repository in /home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws/.git/
 
-## [2] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [2] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false add app.txt
 exit_code=0
 
-## [3] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [3] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false commit -m feat: initial commit c1 on main
 exit_code=0
 --- stdout ---
-[main (root-commit) dd0916b] feat: initial commit c1 on main
+[main (root-commit) 19b6a76] feat: initial commit c1 on main
  1 file changed, 1 insertion(+)
  create mode 100644 app.txt
 
-## [4] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [4] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false switch -c feature
 exit_code=0
 --- stderr ---
 Switched to a new branch 'feature'
 
-## [5] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [5] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false add feature.txt
 exit_code=0
 
-## [6] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [6] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false commit -m feat: add feature.txt on feature
 exit_code=0
 --- stdout ---
-[feature 99d2ddb] feat: add feature.txt on feature
+[feature babfa69] feat: add feature.txt on feature
  1 file changed, 1 insertion(+)
  create mode 100644 feature.txt
 
-## [7] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [7] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false switch main
 exit_code=0
 --- stderr ---
 Switched to branch 'main'
 
-## [8] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [8] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false add main_extra.txt
 exit_code=0
 
-## [9] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [9] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false commit -m feat: add main_extra.txt on main
 exit_code=0
 --- stdout ---
-[main f21c76d] feat: add main_extra.txt on main
+[main 70f029b] feat: add main_extra.txt on main
  1 file changed, 1 insertion(+)
  create mode 100644 main_extra.txt
 
-## [10] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [10] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false rev-parse HEAD
 exit_code=0
 --- stdout ---
-f21c76d025a8c98a50cdd4a6d3b3860547c89443
+70f029b308d061e8ad93a374d77568d7fb616ea8
 
-## [11] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [11] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false switch feature
 exit_code=0
 --- stderr ---
 Switched to branch 'feature'
 
-## [12] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [12] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false rebase main
 exit_code=0
 --- stderr ---
@@ -75,36 +76,36 @@ Rebasing (1/1)
                                                                                 
 Successfully rebased and updated refs/heads/feature.
 
-## [13] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
-$ /home/titi/competition_operatingsystem/target/release/epochfs checkpoint create --mount /home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws cp-draft --note pre-reset working tree draft --json
+## [13] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
+$ /home/titi/competition_operatingsystem/target/release/epochfs checkpoint create --mount /home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws cp-draft --note pre-reset working tree draft --json
 exit_code=0
 --- stdout ---
 {
   "cp_id": 1,
   "name": "cp-draft",
   "branch_id": "main",
-  "seq": 19,
+  "seq": 20,
   "tree_root": "caa1e039c0cbfe0b3864fdcdc097d7aa865c8d39c1be03652cc59fff736d4291",
   "in_flight_handles": [],
   "note": "pre-reset working tree draft",
-  "created_ns": 1796498143615066325
+  "created_ns": 1796501531146833467
 }
 
-## [14] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [14] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false reset --hard HEAD~1
 exit_code=0
 --- stdout ---
-HEAD is now at f21c76d feat: add main_extra.txt on main
+HEAD is now at 70f029b feat: add main_extra.txt on main
 
-## [15] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
-$ /home/titi/competition_operatingsystem/target/release/epochfs restore --mount /home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws @cp:cp-draft --actor user:local --session user-main --json
+## [15] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
+$ /home/titi/competition_operatingsystem/target/release/epochfs restore --mount /home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws @cp:cp-draft --actor user:local --session user-main --json
 exit_code=0
 --- stdout ---
 {
   "branch_id": "main",
   "target_rev": "@cp:cp-draft",
-  "target_seq": 19,
-  "audit_seq": 24,
+  "target_seq": 20,
+  "audit_seq": 25,
   "restored_files": 2,
   "deleted_files": 0,
   "skipped_git": true,
@@ -112,35 +113,35 @@ exit_code=0
   "detached_handles": 0
 }
 
-## [16] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [16] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false rev-parse HEAD
 exit_code=0
 --- stdout ---
-f21c76d025a8c98a50cdd4a6d3b3860547c89443
+70f029b308d061e8ad93a374d77568d7fb616ea8
 
-## [17] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
+## [17] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false fsck --full --strict
 exit_code=0
 
-## [18] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/lower
+## [18] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/lower
 $ git -c user.name=EpochFS E1 -c user.email=e1@epochfs.local -c commit.gpgsign=false fsck --full --strict
 exit_code=0
 
-## [19] cwd=/home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws
-$ /home/titi/competition_operatingsystem/target/release/epochfs history --mount /home/titi/.cache/epochfs-eval/test_all_124389/e1/e1_git_coexist/ws --op GitTransition --limit 100 --json
+## [19] cwd=/home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws
+$ /home/titi/competition_operatingsystem/target/release/epochfs history --mount /home/titi/.cache/epochfs-eval/test_all_204463/e1/e1_git_coexist/ws --op GitTransition --limit 100 --json
 exit_code=0
 --- stdout ---
 [
   {
-    "seq": 23,
-    "tx_id": 20,
-    "timestamp_ns": 1796498143680617927,
+    "seq": 24,
+    "tx_id": 21,
+    "timestamp_ns": 1796501531271331876,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132366,
-      "ppid": 131991,
+      "pid": 209190,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -168,20 +169,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Reset;branch_before=feature;branch_after=feature",
-      "git_head_before": "d5ab4416a3634d61e3a36e0ada2ac1f5b13de943",
-      "git_head_after": "f21c76d025a8c98a50cdd4a6d3b3860547c89443"
+      "git_head_before": "c2a443b33093c2fe69d4cc9c109f4bd1984de4da",
+      "git_head_after": "70f029b308d061e8ad93a374d77568d7fb616ea8"
     }
   },
   {
-    "seq": 16,
-    "tx_id": 15,
-    "timestamp_ns": 1796498143599895279,
+    "seq": 17,
+    "tx_id": 16,
+    "timestamp_ns": 1796501531114428935,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132362,
-      "ppid": 131991,
+      "pid": 209164,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -209,20 +210,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Rebase;branch_before=feature;branch_after=feature",
-      "git_head_before": "99d2ddbd005ac620ada86c744dfd3f931d3508f1",
-      "git_head_after": "d5ab4416a3634d61e3a36e0ada2ac1f5b13de943"
+      "git_head_before": "babfa69a20e6a4a5cb05aaa61dae872acd05caf6",
+      "git_head_after": "c2a443b33093c2fe69d4cc9c109f4bd1984de4da"
     }
   },
   {
-    "seq": 12,
-    "tx_id": 11,
-    "timestamp_ns": 1796498143382077966,
+    "seq": 13,
+    "tx_id": 12,
+    "timestamp_ns": 1796501530611746127,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132361,
-      "ppid": 131991,
+      "pid": 209163,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -250,20 +251,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Switch;branch_before=main;branch_after=feature",
-      "git_head_before": "f21c76d025a8c98a50cdd4a6d3b3860547c89443",
-      "git_head_after": "99d2ddbd005ac620ada86c744dfd3f931d3508f1"
+      "git_head_before": "70f029b308d061e8ad93a374d77568d7fb616ea8",
+      "git_head_after": "babfa69a20e6a4a5cb05aaa61dae872acd05caf6"
     }
   },
   {
-    "seq": 9,
-    "tx_id": 9,
-    "timestamp_ns": 1796498143306697654,
+    "seq": 10,
+    "tx_id": 10,
+    "timestamp_ns": 1796501530443732173,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132358,
-      "ppid": 131991,
+      "pid": 209160,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -291,20 +292,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Commit;branch_before=main;branch_after=main",
-      "git_head_before": "dd0916b1d691ea0e4846f8affa6917e29829f7cd",
-      "git_head_after": "f21c76d025a8c98a50cdd4a6d3b3860547c89443"
+      "git_head_before": "19b6a760de9f430677bc9dd91614e3dccee80687",
+      "git_head_after": "70f029b308d061e8ad93a374d77568d7fb616ea8"
     }
   },
   {
-    "seq": 7,
-    "tx_id": 7,
-    "timestamp_ns": 1796498143228377047,
+    "seq": 8,
+    "tx_id": 8,
+    "timestamp_ns": 1796501530263252132,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132356,
-      "ppid": 131991,
+      "pid": 209158,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -332,20 +333,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Switch;branch_before=feature;branch_after=main",
-      "git_head_before": "99d2ddbd005ac620ada86c744dfd3f931d3508f1",
-      "git_head_after": "dd0916b1d691ea0e4846f8affa6917e29829f7cd"
+      "git_head_before": "babfa69a20e6a4a5cb05aaa61dae872acd05caf6",
+      "git_head_after": "19b6a760de9f430677bc9dd91614e3dccee80687"
     }
   },
   {
-    "seq": 5,
-    "tx_id": 5,
-    "timestamp_ns": 1796498143167402822,
+    "seq": 6,
+    "tx_id": 6,
+    "timestamp_ns": 1796501530120793157,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132354,
-      "ppid": 131991,
+      "pid": 209155,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -373,20 +374,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Commit;branch_before=feature;branch_after=feature",
-      "git_head_before": "dd0916b1d691ea0e4846f8affa6917e29829f7cd",
-      "git_head_after": "99d2ddbd005ac620ada86c744dfd3f931d3508f1"
+      "git_head_before": "19b6a760de9f430677bc9dd91614e3dccee80687",
+      "git_head_after": "babfa69a20e6a4a5cb05aaa61dae872acd05caf6"
     }
   },
   {
     "seq": 3,
     "tx_id": 3,
-    "timestamp_ns": 1796498143088709659,
+    "timestamp_ns": 1796501530616623270,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132352,
-      "ppid": 131991,
+      "pid": 209139,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -414,20 +415,20 @@ exit_code=0
       "coalesced_count": 1,
       "conflict_status": "None",
       "audit_reason": "git_op=Switch;branch_before=main;branch_after=feature",
-      "git_head_before": "dd0916b1d691ea0e4846f8affa6917e29829f7cd",
-      "git_head_after": "dd0916b1d691ea0e4846f8affa6917e29829f7cd"
+      "git_head_before": "19b6a760de9f430677bc9dd91614e3dccee80687",
+      "git_head_after": "19b6a760de9f430677bc9dd91614e3dccee80687"
     }
   },
   {
     "seq": 2,
     "tx_id": 2,
-    "timestamp_ns": 1796498143030079792,
+    "timestamp_ns": 1796501530232248889,
     "actor_id": "agent:antigravity",
     "session_id": "antigravity-shared",
     "tool": {
       "tool_name": "git",
-      "pid": 132350,
-      "ppid": 131991,
+      "pid": 209081,
+      "ppid": 208695,
       "exe_basename": "git"
     },
     "trust_level": "L2",
@@ -456,7 +457,7 @@ exit_code=0
       "conflict_status": "None",
       "audit_reason": "git_op=Commit;branch_before=none;branch_after=main",
       "git_head_before": null,
-      "git_head_after": "dd0916b1d691ea0e4846f8affa6917e29829f7cd"
+      "git_head_after": "19b6a760de9f430677bc9dd91614e3dccee80687"
     }
   }
 ]

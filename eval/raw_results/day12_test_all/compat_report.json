@@ -1,22 +1,31 @@
 {
   "schema_version": "1",
-  "generated_at_utc": "2026-12-05T19:15:44Z",
+  "generated_at_utc": "2026-12-05T20:12:11Z",
+  "provenance": {
+    "collected_at_utc": "2026-12-05T20:12:11Z",
+    "git_commit": "5ab947ec005f3ecf59563b52fa75acfe64986771",
+    "git_branch": "feat/v2-restart",
+    "git_dirty": false,
+    "git_dirty_paths": [],
+    "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
+    "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3"
+  },
   "mode": "full",
   "all_passed": true,
-  "elapsed_ms": 4780.925,
+  "elapsed_ms": 7619.859,
   "stage1_unit_and_integration_tests": {
     "pass": true,
-    "elapsed_ms": 35211.943,
+    "elapsed_ms": 31448.212,
     "rust": {
       "test_binaries": 29,
       "test_result_blocks": 33,
-      "passed": 331,
+      "passed": 332,
       "failed": 0,
       "ignored": 0
     },
     "python_unittest": {
-      "total": 22,
-      "passed": 22,
+      "total": 25,
+      "passed": 25,
       "failed": 0,
       "skipped": 0
     }
@@ -24,7 +33,7 @@
   "e1_1_compatibility_suites": {
     "posix_semantics": {
       "pass": true,
-      "elapsed_ms": 104.724,
+      "elapsed_ms": 111.321,
       "checks": {
         "open_creat_excl_eexist": true,
         "open_trunc_append": true,
@@ -51,7 +60,7 @@
     },
     "static_binary": {
       "pass": true,
-      "elapsed_ms": 281.547,
+      "elapsed_ms": 290.309,
       "elf_static_no_pt_interp": true,
       "events_captured": 2,
       "tool_name_exact_rate": 1.0,
@@ -68,7 +77,7 @@
           "trust_level": "L3",
           "evidence": "MountView",
           "tool_name": "static_patcher",
-          "pid": 132022,
+          "pid": 208729,
           "pre_exists": false,
           "pre_blake3": null,
           "post_exists": true,
@@ -90,7 +99,7 @@
           "trust_level": "L3",
           "evidence": "MountView",
           "tool_name": "static_patcher",
-          "pid": 132023,
+          "pid": 208730,
           "pre_exists": true,
           "pre_blake3": "ad5c39ad4f21856b3921c210f82b11c86ef9287e7be686f82c8da53a4b5f6ee9",
           "post_exists": true,
@@ -104,15 +113,15 @@
     },
     "shell_subprocess_chain": {
       "pass": true,
-      "elapsed_ms": 250.631,
+      "elapsed_ms": 241.896,
       "nested_view_trust": "L3(MountView)",
       "epochfs_run_default_trust": "L3(CgroupScope)",
       "epochfs_run_subreaper_trust": "L2(ProcLineage)",
       "short_lived_probes": {
         "total": 12,
-        "sub_5ms_samples": 12,
-        "median_duration_ms": 3.305,
-        "min_duration_ms": 2.331,
+        "sub_5ms_samples": 11,
+        "median_duration_ms": 3.973,
+        "min_duration_ms": 2.827,
         "session_attribution_accuracy": 1.0,
         "tool_name_recognized": 12,
         "tool_name_recognition_rate": 1.0
@@ -120,7 +129,7 @@
     },
     "toolchain_integration": {
       "pass": true,
-      "elapsed_ms": 2541.911,
+      "elapsed_ms": 3666.713,
       "cargo_build_exit": 0,
       "cargo_test_exit": 0,
       "pytest_command": [
@@ -130,7 +139,7 @@
         "-q"
       ],
       "pytest_exit": 0,
-      "bypass_events_count": 9,
+      "bypass_events_count": 14,
       "bypass_group_paths": [
         ".pytest_cache",
         "py_audit/__pycache__",
@@ -150,7 +159,7 @@
     },
     "git_coexistence": {
       "pass": true,
-      "elapsed_ms": 1131.029,
+      "elapsed_ms": 2780.852,
       "commands_executed": 19,
       "git_coexist_log": "/home/titi/competition_operatingsystem/eval/raw_results/day12_test_all/git_coexist.log",
       "git_fsck_strict_exit": 0,
@@ -175,7 +184,7 @@
     },
     "boundary_probes": {
       "pass": true,
-      "elapsed_ms": 285.912,
+      "elapsed_ms": 284.901,
       "mmap_shared_probe": {
         "events_before_msync": 0,
         "events_after_msync_while_open": 1,
@@ -197,6 +206,10 @@
         ],
         "offline_fsck_ok": true,
         "offline_fsck_dangling_refs": 0
+      },
+      "posix_boundary_probe": {
+        "hardlink_errno": "EPERM",
+        "cross_view_rename_errno": "EXDEV"
       }
     }
   },
@@ -204,7 +217,7 @@
     {
       "boundary_id": "BND-MMAP-SHARED",
       "surface": "mmap(PROT_READ|PROT_WRITE, MAP_SHARED)",
-      "observed_behavior": "Dirty mapped pages remain isolated in per-handle staging while open (events_before_msync=0, events_after_msync_while_open=1) and seal deterministically into CAS/WAL on handle flush/close (events_after_close=1, trust=L3/MountView, actor=agent:antigravity, session=agy-s1, tool=python3).",
+      "observed_behavior": "In-memory MAP_SHARED writes emit 0 events prior to msync; invoking msync(MS_SYNC) flushes dirty kernel pages through FUSE and seals 1 event(s) while the file descriptor is still open; closing the handle with no further writes keeps total events at 1 (post_blake3_matches=True, trust=L3/MountView, actor=agent:antigravity, session=agy-s1, tool=python3).",
       "probe_metrics": {
         "events_before_msync": 0,
         "events_after_msync_while_open": 1,
@@ -236,7 +249,16 @@
     {
       "boundary_id": "BND-POSIX-LINK-AND-CROSS-VIEW-RENAME",
       "surface": "Hard links (`link(2)`) and cross-view `rename(2)`",
-      "observed_behavior": "Hard links inside EpochFS return EPERM by design so per-path logical tree tracking stays unambiguous; `rename(2)` across distinct FUSE mount views returns POSIX EXDEV at the VFS superblock boundary.",
+      "observed_behavior": "Measured `os.link` inside EpochFS returns EPERM so per-path logical tree tracking stays unambiguous; measured `os.rename` across distinct FUSE mount views returns EXDEV at the VFS superblock boundary.",
+      "probe_metrics": {
+        "hardlink_errno": "EPERM",
+        "cross_view_rename_errno": "EXDEV"
+      }
+    },
+    {
+      "boundary_id": "BND-SHARED-MOUNT-PID",
+      "surface": "Shared single-mountpoint multi-session daemon PID",
+      "observed_behavior": "Active isolated L3 views=1; Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.",
       "probe_metrics": {
         "isolated_views_count": 1,
         "shared_mount_pid_note": "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs."
