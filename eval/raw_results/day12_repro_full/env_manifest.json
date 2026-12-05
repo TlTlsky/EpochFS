@@ -1,0 +1,68 @@
+{
+  "blake3_backend": "python-stdlib-blake3",
+  "cargo_version": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+  "collected_at_utc": "2026-12-05T19:02:20Z",
+  "cpu": {
+    "arch": "x86_64",
+    "logical_cores": 20,
+    "model": "Intel(R) Core(TM) i5-14500HX"
+  },
+  "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
+  "epochfs_mcp_bin": "/home/titi/competition_operatingsystem/target/release/epochfs-mcp",
+  "epochfs_mcp_sha256": "1d260e0fece960f261614daefb8686b36fe5d3c8a2db7760a120ce61ff4a3c7d",
+  "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3",
+  "fs_types": {
+    "/home/titi/.cache/epochfs-eval": "ext2/ext3",
+    "/home/titi/.cache/epochfs-eval/day12_repro_full/e2": "ext2/ext3",
+    "/home/titi/.cache/epochfs-eval/day12_repro_full/e3_e4": "ext2/ext3",
+    "/home/titi/.cache/epochfs-eval/day12_repro_full/e6_scaling": "ext2/ext3",
+    "/home/titi/competition_operatingsystem": "ext2/ext3"
+  },
+  "fusermount3_version": "fusermount3 version: 3.10.5",
+  "git_branch": "feat/v2-restart",
+  "git_commit": "d268271fce03da10f3006b3ed54f0d898838be2a",
+  "git_dirty": false,
+  "git_dirty_paths": [],
+  "kernel": "6.18.33.2-microsoft-standard-WSL2",
+  "limits_disclosed": [
+    "No sudo available; Linux kernel page cache is not dropped between iterations."
+  ],
+  "os": "Ubuntu 22.04.5 LTS",
+  "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+  "provenance_consistent": true,
+  "python_version": "3.10.12",
+  "ram_total_bytes": 8171192320,
+  "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "stage_snapshots": [
+    {
+      "collected_at_utc": "2026-12-05T18:54:31Z",
+      "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3",
+      "git_commit": "d268271fce03da10f3006b3ed54f0d898838be2a",
+      "git_dirty": false,
+      "git_dirty_paths": [],
+      "workspace_dirs": [
+        "/home/titi/.cache/epochfs-eval/day12_repro_full/e2"
+      ]
+    },
+    {
+      "collected_at_utc": "2026-12-05T18:54:42Z",
+      "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3",
+      "git_commit": "d268271fce03da10f3006b3ed54f0d898838be2a",
+      "git_dirty": false,
+      "git_dirty_paths": [],
+      "workspace_dirs": [
+        "/home/titi/.cache/epochfs-eval/day12_repro_full/e3_e4"
+      ]
+    },
+    {
+      "collected_at_utc": "2026-12-05T19:02:20Z",
+      "epochfs_sha256": "595a4930e7da22cd0d046f5b98d3df1858522fd8d787d570c82be70a32a423e3",
+      "git_commit": "d268271fce03da10f3006b3ed54f0d898838be2a",
+      "git_dirty": false,
+      "git_dirty_paths": [],
+      "workspace_dirs": [
+        "/home/titi/.cache/epochfs-eval/day12_repro_full/e6_scaling"
+      ]
+    }
+  ]
+}
