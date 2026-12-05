@@ -1,114 +1,15 @@
-warning: unused import: `system_time_from_unix`
-  --> crates/epochfs-core/src/intercept/backing.rs:19:73
-   |
-19 | ...et_file_permissions_io, system_time_from_unix,
-   |                            ^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
-
-warning: unused import: `system_time_from_unix`
-  --> crates/epochfs-core/src/intercept/handles.rs:17:68
-   |
-17 | ...ager, apply_file_times, system_time_from_unix,
-   |                            ^^^^^^^^^^^^^^^^^^^^^
-
-warning: unused import: `HashMap`
- --> crates/epochfs-core/src/wal_meta/journal.rs:3:24
-  |
-3 | use std::collections::{HashMap, VecDeque};
-  |                        ^^^^^^^
-
-warning: unused imports: `File` and `OpenOptions`
- --> crates/epochfs-core/src/wal_meta/journal.rs:4:21
-  |
-4 | use std::fs::{self, File, OpenOptions};
-  |                     ^^^^  ^^^^^^^^^^^
-
-warning: unused import: `crate::runtime::validate_ws_id`
-  --> crates/epochfs-core/src/wal_meta/journal.rs:17:5
-   |
-17 | use crate::runtime::validate_ws_id;
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-warning: unused import: `self`
-  --> crates/epochfs-core/src/wal_meta/recovery.rs:20:15
-   |
-20 | use std::io::{self, ErrorKind, Read, Write};
-   |               ^^^^
-
-warning: unreachable statement
-    --> crates/epochfs-core/src/version.rs:2510:5
-     |
-2505 | /         return Err(EpochError::Platform(
-2506 | |             "symlink materialization requires Unix".into(),
-2507 | |         ));
-     | |__________- any code following this expression is unreachable
-...
-2510 | /     if let Err(err) = fs::rename(&tmp_path, dst) {
-2511 | |         let _ = fs::remove_file(&tmp_path);
-2512 | |         return Err(EpochError::Io(err));
-2513 | |     }
-     | |_____^ unreachable statement
-     |
-     = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
-
-warning: variable does not need to be mutable
-   --> crates/epochfs-core/src/intercept/backing.rs:578:9
-    |
-578 |     let mut meta = match fs::symlink_metadata(abs) {
-    |         ----^^^^
-    |         |
-    |         help: remove this `mut`
-    |
-    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
-
-warning: unused variable: `eff_mode`
-   --> crates/epochfs-core/src/intercept/backing.rs:569:54
-    |
-569 | ..._with_mode(abs: &Path, eff_mode: u32) -> io::Result<fs::Metadata> {
-    |                           ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_eff_mode`
-    |
-    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
-
-warning: unused variable: `branch_id`
-  --> crates/epochfs-core/src/wal_meta/journal.rs:96:9
-   |
-96 |         branch_id: &BranchId,
-   |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_branch_id`
-
-warning: constant `LOCK_FILE_MODE` is never used
-  --> crates/epochfs-core/src/wal_meta/journal.rs:25:7
-   |
-25 | const LOCK_FILE_MODE: u32 = 0o600;
-   |       ^^^^^^^^^^^^^^
-   |
-   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-
-warning: constant `LOCK_CONFLICT_MSG` is never used
-  --> crates/epochfs-core/src/wal_meta/journal.rs:26:7
-   |
-26 | const LOCK_CONFLICT_MSG: &str =
-   |       ^^^^^^^^^^^^^^^^^
-
-warning: field `state_dir` is never read
-  --> crates/epochfs-core/src/wal_meta/journal.rs:77:5
-   |
-76 | pub struct Journal {
-   |            ------- field in this struct
-77 |     state_dir: PathBuf,
-   |     ^^^^^^^^^
-
-warning: `epochfs-core` (lib) generated 13 warnings (run `cargo fix --lib -p epochfs-core` to apply 9 suggestions)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
      Running unittests src/lib.rs (target/x86_64-pc-windows-gnu/debug/build/epochfs-win/6942f96a8eee9948/out/epochfs_win-6942f96a8eee9948.exe)
 
-running 12 tests
+running 14 tests
 test attribution::tests::isolated_views_job_object_lineage_and_fallback_attribution ... ok
 test attribution::tests::normalizes_windows_image_names_to_tool_names ... ok
 test dispatcher::tests::dispatcher_create_read_write_rename_readdir_and_core_history ... ok
 test dispatcher::tests::dispatcher_cross_view_rename_updates_locks_checks_share_and_preserves_target_case ... ok
+test dispatcher::tests::dispatcher_directory_rename_enforces_and_migrates_subtree_locks_and_handles ... ok
 test dispatcher::tests::dispatcher_enforces_share_mode_and_delete_pending ... ok
 test dispatcher::tests::dispatcher_nlookup_pins_released_after_close_and_unlink ... ok
+test dispatcher::tests::dispatcher_readonly_file_returns_status_cannot_delete ... ok
 test dispatcher::tests::dispatcher_two_handle_cancel_delete_pending_and_create_delete_on_close ... ok
 test host::tests::missing_winfsp_returns_explicit_unsupported_error ... ok
 test launcher::tests::empty_command_is_rejected ... ok
@@ -116,23 +17,28 @@ test path::tests::case_insensitive_option_and_collision_detection ... ok
 test path::tests::normalizes_backslashes_and_root_and_utf16_roundtrip ... ok
 test path::tests::rejects_drive_unc_traversal_reserved_trailing_and_ads ... ok
 
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
 
      Running unittests src/main.rs (target/x86_64-pc-windows-gnu/debug/build/epochfs-win/c790d013a1ad9398/out/epochfs_win-c790d013a1ad9398.exe)
 
-running 0 tests
+running 2 tests
+test tests::demo_root_rejects_parentless_and_unmarked_non_empty_directory ... ok
+test tests::demo_succeeds_on_empty_and_marked_root_and_discloses_dispatch_mode ... ok
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.83s
 
      Running tests/windows_ntfs.rs (target/x86_64-pc-windows-gnu/debug/build/epochfs-win/80a6759553ce220d/out/windows_ntfs-80a6759553ce220d.exe)
 
-running 4 tests
+running 7 tests
 test windows_attribution_concurrent_resolve_and_exit ... ok
+test windows_job_object_grandchild_inherits_job_and_resolves_l3 ... ok
 test windows_job_object_large_output_no_pipe_deadlock ... ok
 test windows_job_object_launch_env_and_attribution ... ok
 test windows_ntfs_case_insensitivity_sharing_and_delete_pending ... ok
+test windows_ntfs_concurrent_journal_commit_lock ... ok
+test windows_ntfs_directory_rename_subtree_locks_and_readonly_cannot_delete ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.83s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.46s
 
    Doc-tests epochfs_win
 
