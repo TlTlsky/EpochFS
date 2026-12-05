@@ -406,7 +406,7 @@ PYEOF
 
     echo "=== [Setup] 3. Init EpochFS, mount detached ws, create L3 views ws_agy_a & ws_agy_b, checkpoint cp-init ==="
     "$BIN" init --lower "$LOWER" --name "$WS_NAME" >/dev/null
-    nohup "$BIN" mount --lower "$LOWER" --mountpoint "$WS" --ready-file "$READY_FILE" --coalesce-ms 50 \
+    setsid "$BIN" mount --lower "$LOWER" --mountpoint "$WS" --ready-file "$READY_FILE" --coalesce-ms 50 \
         </dev/null >"$WORKDIR/mount.stdout.log" 2>"$WORKDIR/mount.stderr.log" &
     MOUNT_PID=$!
     wait_for_ready "$READY_FILE" "$MOUNT_PID"
@@ -709,7 +709,7 @@ PYEOF
     "$BIN" fork --mount "$WS" @cp:cp-init --name branch-alt --actor "user:local" --session "user-main" --json >/dev/null
     MNT_BRANCH_ALT="$WORKDIR/mnt_branch_alt"
     mkdir -p "$MNT_BRANCH_ALT"
-    nohup "$BIN" mount --workspace "$WS_NAME" --branch branch-alt --mountpoint "$MNT_BRANCH_ALT" \
+    setsid "$BIN" mount --workspace "$WS_NAME" --branch branch-alt --mountpoint "$MNT_BRANCH_ALT" \
         --ready-file "$WORKDIR/ready_alt" --coalesce-ms 50 \
         </dev/null >"$WORKDIR/mount_alt.stdout.log" 2>"$WORKDIR/mount_alt.stderr.log" &
     ALT_MOUNT_PID=$!
