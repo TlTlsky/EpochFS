@@ -1,3 +1,6 @@
+   Compiling getrandom v0.4.3
+   Compiling fastrand v2.5.0
+   Compiling once_cell v1.21.4
 warning: unused import: `system_time_from_unix`
   --> crates/epochfs-core/src/intercept/backing.rs:19:73
    |
@@ -99,7 +102,9 @@ warning: field `state_dir` is never read
    |     ^^^^^^^^^
 
 warning: `epochfs-core` (lib) generated 13 warnings (run `cargo fix --lib -p epochfs-core` to apply 9 suggestions)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+   Compiling tempfile v3.27.0
+   Compiling epochfs-win v0.1.0 (/home/titi/competition_operatingsystem/crates/epochfs-win)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.84s
      Running unittests src/lib.rs (target/x86_64-pc-windows-gnu/debug/build/epochfs-win/6942f96a8eee9948/out/epochfs_win-6942f96a8eee9948.exe)
 
 running 9 tests
@@ -113,7 +118,7 @@ test path::tests::case_insensitive_option_and_collision_detection ... ok
 test path::tests::normalizes_backslashes_and_root_and_utf16_roundtrip ... ok
 test path::tests::rejects_drive_unc_traversal_reserved_trailing_and_ads ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
      Running unittests src/main.rs (target/x86_64-pc-windows-gnu/debug/build/epochfs-win/c790d013a1ad9398/out/epochfs_win-c790d013a1ad9398.exe)
 
@@ -127,7 +132,7 @@ running 2 tests
 test windows_job_object_launch_env_and_attribution ... ok
 test windows_ntfs_case_insensitivity_sharing_and_delete_pending ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.46s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
 
    Doc-tests epochfs_win
 
