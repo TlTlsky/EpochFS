@@ -13,9 +13,9 @@ use crate::coalesce::PathRoute;
 use crate::model::{ContentHash, FileState, InFlightHandleInfo, RelPath, SessionId};
 use crate::platform::AttributedIdentity;
 use crate::runtime::SharedInodeTable;
-use crate::staging::{
-    PendingFileTime, StagedFile, StagingManager, apply_file_times, system_time_from_unix,
-};
+#[cfg(unix)]
+use crate::staging::system_time_from_unix;
+use crate::staging::{PendingFileTime, StagedFile, StagingManager, apply_file_times};
 
 use super::backing::{
     VfsAttr, VfsEntryKind, VfsErrno, errno, io_errno, metadata_to_vfs_attr, open_flags,

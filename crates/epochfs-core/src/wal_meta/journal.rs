@@ -1,6 +1,8 @@
 //! Day 2 (§5.3.1, §5.6.1): Durable WAL -> SQLite journal pipeline with crash replay on open.
 
-use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -22,7 +24,9 @@ use crate::wal_meta::frame::{
 use crate::wal_meta::sqlite::MetaDb;
 
 const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const LOCK_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const LOCK_CONFLICT_MSG: &str =
     "workspace state dir is locked by another epochfs process (already mounted?)";
 
@@ -97,12 +101,14 @@ impl Journal {
     ) -> Result<(Self, JournalOpenReport)> {
         let state_dir = state_dir.as_ref();
         fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
+        if branch_id.as_str() != "main" {
+            validate_ws_id(branch_id.as_str())?;
+        }
 
         #[cfg(unix)]
         let lock_file = if branch_id.as_str() == "main" {
             acquire_state_lock(&state_dir.join("lock"), state_dir)?
         } else {
-            validate_ws_id(branch_id.as_str())?;
             let locks_dir = state_dir.join("locks");
             fsutil::ensure_private_dir(&locks_dir, DIR_MODE)?;
             let lock_path = locks_dir.join(format!("{}.lock", branch_id.as_str()));
@@ -133,7 +139,6 @@ impl Journal {
         state_dir: &Path,
         #[cfg(unix)] lock_file: Option<File>,
     ) -> Result<(Self, JournalOpenReport)> {
-        #[cfg(unix)]
         let _commit_lock = acquire_commit_lock(state_dir)?;
 
         let (wal, scan_report) = WalWriter::open(state_dir.join("wal").join("wal.log"))?;
@@ -181,7 +186,6 @@ impl Journal {
             ));
         }
 
-        #[cfg(unix)]
         let _commit_lock = acquire_commit_lock(&self.state_dir)?;
         self.sync_with_external()?;
 
@@ -236,7 +240,6 @@ impl Journal {
             ));
         }
 
-        #[cfg(unix)]
         let _commit_lock = acquire_commit_lock(&self.state_dir)?;
         self.sync_with_external()?;
 
@@ -315,7 +318,6 @@ impl Journal {
             ));
         }
 
-        #[cfg(unix)]
         let _commit_lock = acquire_commit_lock(&self.state_dir)?;
         self.sync_with_external()?;
 
@@ -643,7 +645,9 @@ pub(crate) struct CommitLockGuard {
 }
 
 #[cfg(not(unix))]
-pub(crate) struct CommitLockGuard;
+pub(crate) struct CommitLockGuard {
+    _file: File,
+}
 
 #[cfg(unix)]
 impl Drop for CommitLockGuard {
@@ -656,8 +660,36 @@ impl Drop for CommitLockGuard {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn acquire_commit_lock(_state_dir: &Path) -> Result<CommitLockGuard> {
-    Ok(CommitLockGuard)
+pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+    let wal_dir = state_dir.join("wal");
+    fsutil::ensure_private_dir(&wal_dir, DIR_MODE)?;
+    let lock_path = wal_dir.join("commit.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "commit lock path must be a regular non-symlink file: {}",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(EpochError::Storage(format!(
+            "commit lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+    file.lock().map_err(EpochError::Io)?;
+    Ok(CommitLockGuard { _file: file })
 }
 
 #[cfg(unix)]
@@ -907,5 +939,46 @@ fn flock_nonblocking(file: &File, operation: libc::c_int) -> Result<()> {
             return Err(EpochError::Conflict(LOCK_CONFLICT_MSG.into()));
         }
         return Err(EpochError::Io(err));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    #[test]
+    fn commit_lock_serializes_concurrent_threads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let barrier = Arc::new(Barrier::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sd = state_dir.clone();
+            let bar = Arc::clone(&barrier);
+            let act = Arc::clone(&active);
+            let max_act = Arc::clone(&max_active);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..15 {
+                    let _guard = acquire_commit_lock(&sd).unwrap();
+                    let now = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_act.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                    act.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert!(state_dir.join("wal").join("commit.lock").is_file());
     }
 }

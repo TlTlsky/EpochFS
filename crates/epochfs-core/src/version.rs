@@ -2498,21 +2498,20 @@ fn promote_symlink(parent: &Path, dst: &Path, target_bytes: &[u8]) -> Result<()>
         use std::os::unix::ffi::OsStrExt;
         let target_os = std::ffi::OsStr::from_bytes(target_bytes);
         std::os::unix::fs::symlink(target_os, &tmp_path)?;
+        if let Err(err) = fs::rename(&tmp_path, dst) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(EpochError::Io(err));
+        }
+        fsutil::fsync_dir(parent)?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = (parent, dst, target_bytes, &tmp_path);
-        return Err(EpochError::Platform(
+        Err(EpochError::Platform(
             "symlink materialization requires Unix".into(),
-        ));
+        ))
     }
-
-    if let Err(err) = fs::rename(&tmp_path, dst) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(EpochError::Io(err));
-    }
-    fsutil::fsync_dir(parent)?;
-    Ok(())
 }
 
 fn make_tree_writable_best_effort(dir: &Path) -> Result<()> {

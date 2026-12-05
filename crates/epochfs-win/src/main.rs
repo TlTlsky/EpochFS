@@ -95,6 +95,8 @@ struct DemoReport {
 #[derive(Debug, Serialize)]
 struct JobAttributionReport {
     launched_live_child: bool,
+    caller_pid_injected: bool,
+    io_dispatch_mode: String,
     child_pid: u32,
     exit_code: Option<i32>,
     actor: String,
@@ -249,15 +251,61 @@ fn run_selftest() -> Result<SelfTestReport> {
     })
 }
 
+const DEMO_ROOT_MARKER: &str = ".epochfs-win-demo";
+
+fn prepare_demo_root(root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() || root.parent().is_none() || root.file_name().is_none() {
+        anyhow::bail!(
+            "refusing unsafe demo root path '{}': must have a parent directory and leaf name",
+            root.display()
+        );
+    }
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!(
+                    "demo root must be a regular non-symlink directory: {}",
+                    root.display()
+                );
+            }
+            let marker_path = root.join(DEMO_ROOT_MARKER);
+            let has_marker = fs::symlink_metadata(&marker_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+            let is_empty = fs::read_dir(root)
+                .with_context(|| format!("read demo root {}", root.display()))?
+                .next()
+                .is_none();
+            if !is_empty && !has_marker {
+                anyhow::bail!(
+                    "refusing to clean non-empty directory '{}' without '{}' marker",
+                    root.display(),
+                    DEMO_ROOT_MARKER
+                );
+            }
+            if !is_empty {
+                fs::remove_dir_all(root)
+                    .with_context(|| format!("clean marked demo root {}", root.display()))?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspect demo root {}", root.display()));
+        }
+    }
+
+    fs::create_dir_all(root).with_context(|| format!("create demo root {}", root.display()))?;
+    fs::write(root.join(DEMO_ROOT_MARKER), b"epochfs-win demo workspace\n")
+        .with_context(|| format!("write {} marker in {}", DEMO_ROOT_MARKER, root.display()))?;
+    Ok(())
+}
+
 fn run_demo_inner<I: ProcessInspector + 'static>(
     root: &Path,
     inspector: Arc<I>,
     jobs: Arc<WinJobRegistry>,
     fake_job_hook: Option<&FakeProcessInspector>,
 ) -> Result<DemoReport> {
-    if root.exists() {
-        fs::remove_dir_all(root).with_context(|| format!("clean demo root {}", root.display()))?;
-    }
+    prepare_demo_root(root)?;
     let lower_dir = root.join("lower");
     let state_dir = root.join("state");
     fs::create_dir_all(&lower_dir)?;
@@ -395,7 +443,7 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
         .close(caller_self, f_b.fh)
         .map_err(|s| anyhow::anyhow!("close view-b failed: NTSTATUS {s:#x}"))?;
 
-    // 3. Job-launched cmd.exe /c child attribution
+    // 3. Live Job-launched cmd.exe attribution + in-process dispatcher I/O with child PID
     let job_attribution = {
         #[cfg(windows)]
         {
@@ -432,7 +480,7 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
                     caller_job,
                     jf.fh,
                     0,
-                    b"written by Job-launched cmd.exe\n",
+                    b"dispatched in-process with live Job child PID\n",
                     false,
                     false,
                 )
@@ -447,6 +495,8 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
             let exit_code = child.wait()?;
             JobAttributionReport {
                 launched_live_child: true,
+                caller_pid_injected: true,
+                io_dispatch_mode: "in_process_dispatcher_with_live_job_pid".into(),
                 child_pid,
                 exit_code: Some(exit_code),
                 actor: resolved.actor_id.to_string(),
@@ -496,7 +546,7 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
                     caller_job,
                     jf.fh,
                     0,
-                    b"written by synthetic job child\n",
+                    b"dispatched in-process with synthetic Job child PID\n",
                     false,
                     false,
                 )
@@ -511,6 +561,8 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
 
             JobAttributionReport {
                 launched_live_child: false,
+                caller_pid_injected: true,
+                io_dispatch_mode: "in_process_dispatcher_with_synthetic_pid".into(),
                 child_pid: synthetic_pid,
                 exit_code: None,
                 actor: resolved.actor_id.to_string(),
@@ -772,4 +824,98 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invoke_demo_for_test(root: &Path) -> Result<DemoReport> {
+        let jobs = Arc::new(WinJobRegistry::new());
+        #[cfg(windows)]
+        {
+            let inspector = Arc::new(Win32ProcessInspector);
+            run_demo_inner(root, inspector, jobs, None)
+        }
+        #[cfg(not(windows))]
+        {
+            let inspector = Arc::new(FakeProcessInspector::new());
+            inspector.insert(
+                std::process::id(),
+                FakeProcessEntry {
+                    ppid: 1,
+                    image_path: Some(PathBuf::from("/usr/bin/epochfs-win")),
+                    exe_name: Some("epochfs-win".into()),
+                    job_handles: Default::default(),
+                },
+            );
+            run_demo_inner(root, Arc::clone(&inspector), jobs, Some(&inspector))
+        }
+    }
+
+    #[test]
+    fn demo_root_rejects_parentless_and_unmarked_non_empty_directory() {
+        let root_path = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+        assert!(invoke_demo_for_test(root_path).is_err());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user_dir = tmp.path().join("important_project");
+        fs::create_dir_all(&user_dir).unwrap();
+        let user_file = user_dir.join("notes.txt");
+        fs::write(&user_file, b"do not delete user file").unwrap();
+
+        let err = invoke_demo_for_test(&user_dir).unwrap_err();
+        assert!(
+            err.to_string().contains(DEMO_ROOT_MARKER),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            fs::read(&user_file).unwrap(),
+            b"do not delete user file",
+            "user file must remain untouched"
+        );
+        assert!(!user_dir.join(DEMO_ROOT_MARKER).exists());
+    }
+
+    #[test]
+    fn demo_succeeds_on_empty_and_marked_root_and_discloses_dispatch_mode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let demo_root = tmp.path().join("demo_ws");
+        fs::create_dir_all(&demo_root).unwrap();
+
+        // 1. Empty existing directory succeeds and writes marker outside lower_dir.
+        let report1 = invoke_demo_for_test(&demo_root).unwrap();
+        assert!(report1.ok);
+        assert!(report1.job_attribution.caller_pid_injected);
+        assert!(demo_root.join(DEMO_ROOT_MARKER).is_file());
+        assert!(!demo_root.join("lower").join(DEMO_ROOT_MARKER).exists());
+        if cfg!(windows) {
+            assert_eq!(
+                report1.job_attribution.io_dispatch_mode,
+                "in_process_dispatcher_with_live_job_pid"
+            );
+            assert_eq!(
+                fs::read_to_string(demo_root.join("lower").join("job_child.txt")).unwrap(),
+                "dispatched in-process with live Job child PID\n"
+            );
+        } else {
+            assert_eq!(
+                report1.job_attribution.io_dispatch_mode,
+                "in_process_dispatcher_with_synthetic_pid"
+            );
+            assert_eq!(
+                fs::read_to_string(demo_root.join("lower").join("job_child.txt")).unwrap(),
+                "dispatched in-process with synthetic Job child PID\n"
+            );
+        }
+
+        // 2. Re-running on the marked non-empty directory cleanly rebuilds and succeeds.
+        let report2 = invoke_demo_for_test(&demo_root).unwrap();
+        assert!(report2.ok);
+        assert!(demo_root.join(DEMO_ROOT_MARKER).is_file());
+    }
 }

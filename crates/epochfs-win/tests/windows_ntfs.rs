@@ -1,21 +1,27 @@
 #![cfg(windows)]
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::coalesce::PathRouter;
 use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime};
-use epochfs_core::model::{ActorId, BranchId, OpKind, SessionId, TrustLevel};
+use epochfs_core::model::{
+    ActorId, BranchId, ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId,
+    OpKind, RelPath, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+};
 use epochfs_core::platform::{AttributionProbe, LaunchSpec, LauncherRuntime};
 use epochfs_core::runtime::{ViewKind, ViewRegistration};
 use epochfs_core::version::HistoryFilter;
-use epochfs_core::wal_meta::{Journal, MetaDb};
+use epochfs_core::wal_meta::{Journal, MetaDb, RestoreIntent};
 
-use epochfs_win::attribution::{Win32ProcessInspector, WinAttributionProbe, WinJobRegistry};
+use epochfs_win::attribution::{
+    ProcessInspector, Win32ProcessInspector, WinAttributionProbe, WinJobRegistry,
+};
 use epochfs_win::dispatcher::{
     CreateDisposition, WinCallerContext, WinFsDispatcher, WinLockTable, access_mask,
     create_options, ntstatus, share_mode,
@@ -23,22 +29,68 @@ use epochfs_win::dispatcher::{
 use epochfs_win::launcher::WinJobLauncher;
 use epochfs_win::path::WinPathOptions;
 
-fn unique_ntfs_temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "epochfs-win-test-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join("epochfs-win")
+            .join(format!("test-{tag}-{}-{nanos}-{seq}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    if meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            clear_readonly_recursive(&entry.path());
+        }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        clear_readonly_recursive(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
+        if let Some(parent) = self.path.parent()
+            && parent
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("epochfs-win"))
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
 }
 
 #[test]
 fn windows_job_object_launch_env_and_attribution() {
-    let dir = unique_ntfs_temp_dir("job");
+    let guard = TempDirGuard::new("job");
+    let dir = guard.path().to_path_buf();
     let marker = dir.join("env_check.txt");
 
     let jobs = Arc::new(WinJobRegistry::new());
@@ -87,18 +139,17 @@ fn windows_job_object_launch_env_and_attribution() {
         .spawn_session(&LaunchSpec {
             actor_id: ActorId::new("agent:win-test"),
             session_id: SessionId::new("win-sess-43"),
-            workdir: dir.clone(),
+            workdir: dir,
             command: vec!["cmd.exe".into(), "/c".into(), "exit".into(), "0".into()],
         })
         .unwrap();
     assert_eq!(code2, 0);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn windows_ntfs_case_insensitivity_sharing_and_delete_pending() {
-    let dir = unique_ntfs_temp_dir("ntfs");
+    let guard = TempDirGuard::new("ntfs");
+    let dir = guard.path();
     let lower_dir = dir.join("lower");
     let state_dir = dir.join("state");
     fs::create_dir_all(&lower_dir).unwrap();
@@ -239,6 +290,7 @@ fn windows_ntfs_case_insensitivity_sharing_and_delete_pending() {
     drop(disp_a);
     drop(disp_b);
     shared.shutdown();
+    drop(shared);
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let events = db
@@ -251,13 +303,11 @@ fn windows_ntfs_case_insensitivity_sharing_and_delete_pending() {
     assert!(ops.contains(&OpKind::Create));
     assert!(ops.contains(&OpKind::Write));
     assert!(ops.contains(&OpKind::Unlink));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn windows_job_object_large_output_no_pipe_deadlock() {
-    let dir = unique_ntfs_temp_dir("large-out");
+    let guard = TempDirGuard::new("large-out");
     let jobs = Arc::new(WinJobRegistry::new());
     let launcher = WinJobLauncher::new(jobs);
 
@@ -265,7 +315,7 @@ fn windows_job_object_large_output_no_pipe_deadlock() {
     let spec = LaunchSpec {
         actor_id: ActorId::new("agent:win-pipe"),
         session_id: SessionId::new("win-pipe-sess"),
-        workdir: dir.clone(),
+        workdir: guard.path().to_path_buf(),
         command: vec![
             "cmd.exe".into(),
             "/c".into(),
@@ -276,13 +326,11 @@ fn windows_job_object_large_output_no_pipe_deadlock() {
     let child = launcher.spawn_monitored(&spec).unwrap();
     let code = child.wait().unwrap();
     assert_eq!(code, 0);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn windows_attribution_concurrent_resolve_and_exit() {
-    let dir = unique_ntfs_temp_dir("concurrent-attr");
+    let guard = TempDirGuard::new("concurrent-attr");
     let jobs = Arc::new(WinJobRegistry::new());
     let inspector = Arc::new(Win32ProcessInspector);
     let probe = Arc::new(WinAttributionProbe::new(inspector, Arc::clone(&jobs)));
@@ -298,7 +346,7 @@ fn windows_attribution_concurrent_resolve_and_exit() {
     let spec = LaunchSpec {
         actor_id: ActorId::new("agent:win-conc"),
         session_id: SessionId::new("win-conc-sess"),
-        workdir: dir.clone(),
+        workdir: guard.path().to_path_buf(),
         command: vec![
             "cmd.exe".into(),
             "/c".into(),
@@ -322,6 +370,401 @@ fn windows_attribution_concurrent_resolve_and_exit() {
 
     let code = child.wait().unwrap();
     assert_eq!(code, 0);
+}
 
-    let _ = fs::remove_dir_all(&dir);
+#[test]
+fn windows_ntfs_directory_rename_subtree_locks_and_readonly_cannot_delete() {
+    let guard = TempDirGuard::new("dir-rename-ro");
+    let dir = guard.path();
+    let lower_dir = dir.join("lower");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&lower_dir).unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch_id = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+        .unwrap();
+
+    let jobs = Arc::new(WinJobRegistry::new());
+    let inspector = Arc::new(Win32ProcessInspector);
+    let probe = Arc::new(WinAttributionProbe::new(inspector, jobs));
+    probe.register_view(ViewRegistration {
+        view_id: "view-a".into(),
+        mount_point: PathBuf::from(r"X:\"),
+        kind: ViewKind::IsolatedSession,
+        default_actor: ActorId::new("agent:a"),
+        default_session: SessionId::new("s-a"),
+    });
+    probe.register_view(ViewRegistration {
+        view_id: "view-b".into(),
+        mount_point: PathBuf::from(r"Y:\"),
+        kind: ViewKind::IsolatedSession,
+        default_actor: ActorId::new("agent:b"),
+        default_session: SessionId::new("s-b"),
+    });
+
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir,
+            branch_id,
+            coalesce_window: Duration::ZERO,
+        },
+        probe,
+    )
+    .unwrap();
+
+    let locks = Arc::new(WinLockTable::new());
+    let opts = WinPathOptions {
+        case_insensitive: true,
+    };
+    let mut disp_a = WinFsDispatcher::with_shared_runtime(
+        Arc::clone(&shared),
+        "view-a",
+        opts,
+        Arc::clone(&locks),
+    );
+    let mut disp_b = WinFsDispatcher::with_shared_runtime(
+        Arc::clone(&shared),
+        "view-b",
+        opts,
+        Arc::clone(&locks),
+    );
+    let caller = WinCallerContext::new(std::process::id());
+
+    let dir_a = disp_a
+        .create(
+            caller,
+            r"\DirA",
+            CreateDisposition::Create,
+            create_options::FILE_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+            create_options::FILE_ATTRIBUTE_DIRECTORY,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    disp_a.close(caller, dir_a.fh).unwrap();
+
+    // 1. Child opened without FILE_SHARE_DELETE prevents renaming parent directory \DirA.
+    let no_share_del = disp_a
+        .create(
+            caller,
+            r"\DirA\child.txt",
+            CreateDisposition::Create,
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+            create_options::FILE_ATTRIBUTE_NORMAL,
+            share_mode::FILE_SHARE_READ | share_mode::FILE_SHARE_WRITE,
+        )
+        .unwrap();
+    disp_a
+        .write(caller, no_share_del.fh, 0, b"ntfs-child", false, false)
+        .unwrap();
+    assert_eq!(
+        disp_b
+            .rename(caller, r"\DirA", r"\DirB", false)
+            .unwrap_err(),
+        ntstatus::STATUS_SHARING_VIOLATION
+    );
+    disp_a.cleanup(caller, no_share_del.fh, 0).unwrap();
+    disp_a.close(caller, no_share_del.fh).unwrap();
+
+    // 2. Child opened WITH FILE_SHARE_DELETE (and WITHOUT FILE_SHARE_WRITE) allows \DirA -> \DirB,
+    //    migrates subtree locks, blocks conflicting write opens on \DirB\child.txt, and deletes
+    //    DirB/child.txt on set_delete(true) + close.
+    let child_h = disp_a
+        .open(
+            caller,
+            r"\DirA\child.txt",
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::DELETE,
+            share_mode::FILE_SHARE_READ | share_mode::FILE_SHARE_DELETE,
+        )
+        .unwrap();
+    disp_a.rename(caller, r"\DirA", r"\DirB", false).unwrap();
+    assert_eq!(disp_a.read(child_h.fh, 0, 64).unwrap(), b"ntfs-child");
+
+    assert_eq!(
+        disp_b
+            .open(
+                caller,
+                r"\DirB\child.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_WRITE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap_err(),
+        ntstatus::STATUS_SHARING_VIOLATION
+    );
+    disp_a.set_delete(child_h.fh, true).unwrap();
+    disp_a
+        .cleanup(caller, child_h.fh, create_options::FSP_CLEANUP_DELETE)
+        .unwrap();
+    disp_a.close(caller, child_h.fh).unwrap();
+    assert!(!lower_dir.join("DirB").join("child.txt").exists());
+
+    // 3. Readonly file on NTFS rejects can_delete and set_delete(true) with STATUS_CANNOT_DELETE.
+    let ro = disp_a
+        .create(
+            caller,
+            r"\DirB\readonly.txt",
+            CreateDisposition::Create,
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE | access_mask::DELETE,
+            create_options::FILE_ATTRIBUTE_NORMAL,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    disp_a
+        .write(caller, ro.fh, 0, b"readonly-ntfs", false, false)
+        .unwrap();
+    disp_a
+        .set_basic_info(
+            caller,
+            ro.fh,
+            Some(create_options::FILE_ATTRIBUTE_READONLY),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        fs::metadata(lower_dir.join("DirB").join("readonly.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert_eq!(
+        disp_a.can_delete(caller, ro.fh).unwrap_err(),
+        ntstatus::STATUS_CANNOT_DELETE
+    );
+    assert_eq!(
+        disp_a.set_delete(ro.fh, true).unwrap_err(),
+        ntstatus::STATUS_CANNOT_DELETE
+    );
+
+    disp_a
+        .set_basic_info(
+            caller,
+            ro.fh,
+            Some(create_options::FILE_ATTRIBUTE_NORMAL),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    disp_a.can_delete(caller, ro.fh).unwrap();
+    disp_a.set_delete(ro.fh, true).unwrap();
+    disp_a
+        .cleanup(caller, ro.fh, create_options::FSP_CLEANUP_DELETE)
+        .unwrap();
+    disp_a.close(caller, ro.fh).unwrap();
+    assert!(!lower_dir.join("DirB").join("readonly.txt").exists());
+
+    drop(disp_a);
+    drop(disp_b);
+    shared.shutdown();
+}
+
+#[test]
+fn windows_job_object_grandchild_inherits_job_and_resolves_l3() {
+    let guard = TempDirGuard::new("grandchild-job");
+    let dir = guard.path().to_path_buf();
+
+    let jobs = Arc::new(WinJobRegistry::new());
+    let inspector = Arc::new(Win32ProcessInspector);
+    let probe = WinAttributionProbe::new(Arc::clone(&inspector), Arc::clone(&jobs));
+    probe.register_view(ViewRegistration {
+        view_id: "primary".into(),
+        mount_point: PathBuf::from(r"W:\"),
+        kind: ViewKind::PrimaryShared,
+        default_actor: ActorId::new("user:local"),
+        default_session: SessionId::new("local"),
+    });
+
+    let launcher = WinJobLauncher::new(Arc::clone(&jobs));
+    let spec = LaunchSpec {
+        actor_id: ActorId::new("agent:win-grandchild"),
+        session_id: SessionId::new("win-grandchild-sess"),
+        workdir: dir,
+        command: vec![
+            "cmd.exe".into(),
+            "/c".into(),
+            "cmd.exe".into(),
+            "/c".into(),
+            "ping".into(),
+            "-n".into(),
+            "5".into(),
+            "127.0.0.1".into(),
+        ],
+    };
+
+    let child = launcher.spawn_monitored(&spec).unwrap();
+    let root_pid = child.pid();
+    let job_handle = child.job_handle();
+
+    // Poll until the nested `cmd.exe` spawns its `ping.exe` grandchild inside the Job Object.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut found_pair: Option<(u32, u32)> = None;
+    while Instant::now() < deadline {
+        let procs = inspector.snapshot_processes();
+        let direct_children: HashSet<u32> = procs
+            .iter()
+            .filter(|p| p.ppid == root_pid && p.pid != root_pid)
+            .map(|p| p.pid)
+            .collect();
+        if let Some(grandchild) = procs
+            .iter()
+            .find(|p| direct_children.contains(&p.ppid) && p.pid != root_pid)
+        {
+            found_pair = Some((grandchild.ppid, grandchild.pid));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let (inner_cmd_pid, grandchild_pid) =
+        found_pair.expect("expected live nested cmd.exe + grandchild process inside Job Object");
+
+    assert!(inspector.is_process_in_job(inner_cmd_pid, job_handle));
+    assert!(inspector.is_process_in_job(grandchild_pid, job_handle));
+
+    let ident = probe.resolve("primary", grandchild_pid, 0).unwrap();
+    assert_eq!(ident.actor_id.as_str(), "agent:win-grandchild");
+    assert_eq!(ident.session_id.as_str(), "win-grandchild-sess");
+    assert_eq!(ident.trust_level, TrustLevel::L3);
+    assert_eq!(ident.evidence, EvidenceSource::CgroupScope);
+    assert_eq!(ident.tool.tool_name, "ping");
+
+    let code = child.wait().unwrap();
+    assert_eq!(code, 0);
+}
+
+fn make_ntfs_test_event(rel_path: &str, byte_tag: u8) -> WorkspaceEvent {
+    let payload = [byte_tag; 8];
+    let hash = ContentHash::of(&payload);
+    WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:win-lock"),
+        session_id: SessionId::new("sess-lock"),
+        tool: ToolContext {
+            tool_name: "cargo".into(),
+            pid: std::process::id(),
+            ppid: 0,
+            exe_basename: "cargo.exe".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::CgroupScope,
+        op: OpKind::Create,
+        branch_id: BranchId::new("main"),
+        rel_path: RelPath::new(rel_path).unwrap(),
+        dst_path: None,
+        inode_id: InodeId(100),
+        before_state: FileState::default(),
+        after_state: FileState {
+            exists: true,
+            kind: Some(FileKind::File),
+            size: payload.len() as u64,
+            mode: 0o644,
+            content_hash: Some(hash),
+        },
+        meta: EventMeta::default(),
+    }
+}
+
+#[test]
+fn windows_ntfs_concurrent_journal_commit_lock() {
+    let guard = TempDirGuard::new("journal-lock");
+    let state_dir = guard.path().join("state");
+
+    // Seed initial WAL & meta.db on NTFS, and verify OS-level LockFileEx contention while commit lock is held.
+    {
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let lock_file_path = state_dir.join("wal").join("commit.lock");
+        assert!(lock_file_path.is_file());
+
+        let intent = RestoreIntent {
+            branch_id: BranchId::new("main"),
+            target_rev: "HEAD".into(),
+            target_seq: 0,
+            paths: Vec::new(),
+        };
+        let lock_probe_path = lock_file_path.clone();
+        journal
+            .commit_restore_with_prepare(&intent, move |_db, _audit_seq| {
+                let contender = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_probe_path)
+                    .unwrap();
+                assert!(
+                    contender.try_lock().is_err(),
+                    "commit.lock must hold an active OS exclusive lock during Journal commit"
+                );
+                let mut ev = make_ntfs_test_event("restore_probe.txt", b'R');
+                ev.op = OpKind::Restore;
+                ev.after_state = FileState::default();
+                Ok(ev)
+            })
+            .unwrap();
+    }
+
+    // Spawn 4 OS threads racing 10 commits each via independent Journal::open_shared_writer instances.
+    let threads = 4usize;
+    let commits_per_thread = 10usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for tid in 0..threads {
+        let sd = state_dir.clone();
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let (mut writer, _) = Journal::open_shared_writer(&sd).unwrap();
+            bar.wait();
+            let mut committed_seqs = Vec::with_capacity(commits_per_thread);
+            for idx in 0..commits_per_thread {
+                let rel = format!("conc/t{tid}_i{idx}.txt");
+                let receipt = writer
+                    .commit(vec![make_ntfs_test_event(&rel, (tid * 16 + idx) as u8)])
+                    .unwrap();
+                assert_eq!(receipt.seqs.len(), 1);
+                committed_seqs.push(receipt.seqs[0]);
+            }
+            if writer.pending_txs() > 0 {
+                let _ = writer.materialize_pending();
+            }
+            committed_seqs
+        }));
+    }
+
+    let mut all_seqs = HashSet::new();
+    for h in handles {
+        for seq in h.join().unwrap() {
+            assert!(all_seqs.insert(seq), "duplicate seq assigned: {seq}");
+        }
+    }
+    let expected_total = 1 + (threads * commits_per_thread) as u64;
+    assert_eq!(all_seqs.len(), threads * commits_per_thread);
+
+    // Reopen to flush any cross-writer pending WAL frames and verify clean WAL + SQLite state.
+    {
+        let (_reopened, _) = Journal::open(&state_dir).unwrap();
+    }
+    let status = Journal::inspect(&state_dir).unwrap();
+    assert_eq!(status.tail, "clean");
+    assert!(status.incomplete_txs.is_empty());
+    assert!(status.invalid_txs.is_empty());
+    assert_eq!(status.unmaterialized_txs, 0);
+    assert_eq!(status.committed_txs as u64, expected_total);
+    assert_eq!(status.event_count, expected_total);
+    assert_eq!(status.max_seq, Some(expected_total));
 }

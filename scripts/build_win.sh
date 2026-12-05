@@ -69,14 +69,24 @@ resolve_win_temp_wsl() {
             return 0
         fi
     fi
-    local fallback="/mnt/c/Users/sky wu/AppData/Local/Temp"
-    if [[ -d "$fallback" ]]; then
-        printf '%s\n' "$fallback"
-        return 0
-    fi
-    echo "build_win.sh: cannot locate Windows %TEMP% directory" >&2
+    echo "build_win.sh: cannot locate Windows %TEMP% directory via cmd.exe and wslpath" >&2
     return 1
 }
+
+DEMO_TMP_WSL=""
+
+cleanup_win_temp() {
+    if [[ -n "$DEMO_TMP_WSL" && -e "$DEMO_TMP_WSL" ]]; then
+        rm -rf "$DEMO_TMP_WSL" || true
+        DEMO_TMP_WSL=""
+    fi
+    local win_temp_wsl
+    win_temp_wsl="$(resolve_win_temp_wsl 2>/dev/null || true)"
+    if [[ -n "$win_temp_wsl" && -d "$win_temp_wsl/epochfs-win" ]]; then
+        rm -rf "$win_temp_wsl/epochfs-win" || true
+    fi
+}
+trap cleanup_win_temp EXIT
 
 verify_toolchain() {
     ensure_path
@@ -117,6 +127,7 @@ run_tests() {
         export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="$RUNNER"
         cargo-zigbuild test -p epochfs-win --target "$TARGET" --locked -- --test-threads=1 2>&1 | tee "$out_txt"
     )
+    cleanup_win_temp
 }
 
 run_demo() {
@@ -141,11 +152,13 @@ run_demo() {
     mkdir -p "$base_tmp"
     local demo_tmp_wsl
     demo_tmp_wsl="$(mktemp -d -p "$base_tmp" "demo-XXXXXX")"
+    DEMO_TMP_WSL="$demo_tmp_wsl"
 
     cleanup_demo_tmp() {
-        rm -rf "$demo_tmp_wsl"
+        rm -rf "$demo_tmp_wsl" || true
+        DEMO_TMP_WSL=""
+        rm -rf "$base_tmp" || true
     }
-    trap cleanup_demo_tmp EXIT
 
     local demo_root_wsl="$demo_tmp_wsl/ws"
     local demo_out_wsl="$demo_tmp_wsl/demo.json"
@@ -171,6 +184,8 @@ with open(selftest_path, "r", encoding="utf-8") as f:
     selftest = json.load(f)
 assert demo.get("ok") is True, f"demo ok!=true: {demo}"
 assert selftest.get("ok") is True, f"selftest ok!=true: {selftest}"
+assert demo["job_attribution"].get("caller_pid_injected") is True, f"missing caller_pid_injected: {demo['job_attribution']}"
+assert demo["job_attribution"].get("io_dispatch_mode") == "in_process_dispatcher_with_live_job_pid", f"unexpected io_dispatch_mode: {demo['job_attribution']}"
 print(f"[demo] verified ok=true, history_events={len(demo.get('history', []))}, job_tool={demo['job_attribution']['tool']}")
 PY
 
@@ -184,11 +199,42 @@ PY
     python3 - "$EVAL_DIR/env_manifest.json" \
         "$win_ver" "$(uname -srmo)" "$(rustc --version)" "$(zig version)" \
         "$(cargo-zigbuild --version)" "$TARGET" "$git_commit" "$exe_sha" \
-        "$EVAL_DIR/demo.json" <<'PY'
-import json, sys
-out_path, win_ver, wsl_kernel, rustc_ver, zig_ver, zigbuild_ver, target, git_commit, exe_sha, demo_path = sys.argv[1:11]
+        "$EVAL_DIR/demo.json" "$REPO_ROOT" <<'PY'
+import json, subprocess, sys
+out_path, win_ver, wsl_kernel, rustc_ver, zig_ver, zigbuild_ver, target, git_commit, exe_sha, demo_path, repo_root = sys.argv[1:12]
 with open(demo_path, "r", encoding="utf-8") as f:
     demo = json.load(f)
+
+excl_prefix = "eval/raw_results/day11_windows"
+proc = subprocess.run(
+    ["git", "-C", repo_root, "status", "--porcelain=v1", "-z", "-uall"],
+    capture_output=True,
+)
+if proc.returncode != 0:
+    git_dirty = True
+else:
+    tokens = proc.stdout.decode("utf-8", "surrogateescape").split("\0")
+    git_dirty = False
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        status_xy = entry[:2]
+        rel_path = entry[3:]
+        paths_to_check = [rel_path]
+        if "R" in status_xy or "C" in status_xy:
+            if idx < len(tokens) and tokens[idx]:
+                paths_to_check.append(tokens[idx])
+            idx += 1
+        for p in paths_to_check:
+            if p != excl_prefix and not p.startswith(excl_prefix + "/"):
+                git_dirty = True
+                break
+        if git_dirty:
+            break
+
 manifest = {
     "windows_ver": win_ver,
     "wsl_kernel": wsl_kernel,
@@ -197,6 +243,7 @@ manifest = {
     "cargo_zigbuild_version": zigbuild_ver,
     "target": target,
     "git_commit": git_commit,
+    "git_dirty": git_dirty,
     "epochfs_win_exe_sha256": exe_sha,
     "winfsp_installed": demo.get("winfsp_installed", False),
     "winfsp_mount_verified": False,
@@ -207,12 +254,11 @@ with open(out_path, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 
-    if [[ ! -f "$EVAL_DIR/windows_test_output.txt" ]]; then
+    if [[ "$DO_TEST" -eq 0 ]]; then
         run_tests
     fi
 
     cleanup_demo_tmp
-    trap - EXIT
 }
 
 if [[ "$DO_CHECK" -eq 1 ]]; then

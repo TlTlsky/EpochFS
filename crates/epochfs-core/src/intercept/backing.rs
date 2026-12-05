@@ -13,10 +13,12 @@ use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, FileKind, FileState, RelPath, Result};
 use crate::platform::BackingIo;
 use crate::runtime::EngineState;
+#[cfg(unix)]
+use crate::staging::system_time_from_unix;
 use crate::staging::{
     PROMOTE_PREFIX, PendingFileTime, PromoteTmpGuard, STAGE_COPY_BUF, apply_file_times,
     epoch_error_to_io, file_read_at, file_write_at, fsync_parent_dir_io, metadata_mode,
-    open_new_nofollow, open_readonly_nofollow, set_file_permissions_io, system_time_from_unix,
+    open_new_nofollow, open_readonly_nofollow, set_file_permissions_io,
 };
 
 static BACKING_PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -574,8 +576,10 @@ pub(crate) fn create_lower_dir_with_mode(abs: &Path, eff_mode: u32) -> io::Resul
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(eff_mode);
     }
+    #[cfg(not(unix))]
+    let _ = eff_mode;
     builder.create(abs)?;
-    let mut meta = match fs::symlink_metadata(abs) {
+    let meta = match fs::symlink_metadata(abs) {
         Ok(m) => m,
         Err(e) => {
             let _ = fs::remove_dir(abs);
@@ -585,6 +589,7 @@ pub(crate) fn create_lower_dir_with_mode(abs: &Path, eff_mode: u32) -> io::Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut meta = meta;
         let actual = meta.mode() & 0o7777;
         #[allow(clippy::unnecessary_cast)]
         let desired = eff_mode | (actual & (libc::S_ISGID as u32));
@@ -601,8 +606,12 @@ pub(crate) fn create_lower_dir_with_mode(abs: &Path, eff_mode: u32) -> io::Resul
                 }
             };
         }
+        Ok(meta)
     }
-    Ok(meta)
+    #[cfg(not(unix))]
+    {
+        Ok(meta)
+    }
 }
 
 pub(crate) fn remove_lower_entry(
