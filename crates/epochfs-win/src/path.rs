@@ -2,7 +2,6 @@
 //! and configurable case-insensitivity with case-collision detection.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 use epochfs_core::model::RelPath;
 use thiserror::Error;
@@ -259,46 +258,6 @@ impl CaseCollisionTracker {
         let key = fold_case(rel.as_str(), self.opts.case_insensitive);
         self.folded_to_exact.remove(&key);
     }
-}
-
-/// Resolves an on-disk path under `root` for `rel`, matching existing directory entries
-/// case-insensitively when `case_insensitive` is `true` so callers on case-sensitive Linux
-/// test filesystems observe identical case-insensitive lookup behavior to NTFS.
-pub fn resolve_disk_rel(root: &Path, rel: &RelPath, case_insensitive: bool) -> PathBuf {
-    if rel.is_root() {
-        return PathBuf::new();
-    }
-    if !case_insensitive {
-        return rel.as_str().split('/').collect();
-    }
-
-    let mut cur_abs = root.to_path_buf();
-    let mut resolved_rel = PathBuf::new();
-    for seg in rel.as_str().split('/') {
-        let exact = cur_abs.join(seg);
-        if exact.exists() {
-            cur_abs = exact;
-            resolved_rel.push(seg);
-            continue;
-        }
-        let target_lower = seg.to_lowercase();
-        let matched = std::fs::read_dir(&cur_abs).ok().and_then(|rd| {
-            rd.filter_map(Result::ok)
-                .find(|e| e.file_name().to_string_lossy().to_lowercase() == target_lower)
-                .map(|e| e.file_name())
-        });
-        match matched {
-            Some(actual_name) => {
-                cur_abs.push(&actual_name);
-                resolved_rel.push(&actual_name);
-            }
-            None => {
-                cur_abs.push(seg);
-                resolved_rel.push(seg);
-            }
-        }
-    }
-    resolved_rel
 }
 
 #[cfg(test)]

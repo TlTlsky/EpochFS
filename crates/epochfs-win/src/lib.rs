@@ -14,7 +14,7 @@ pub mod path;
 #[cfg(windows)]
 pub use attribution::Win32ProcessInspector;
 pub use attribution::{
-    FakeProcessEntry, FakeProcessInspector, ProcessInspector, WinAttributionProbe,
+    FakeProcessEntry, FakeProcessInspector, JobHandleGuard, ProcessInspector, WinAttributionProbe,
     WinJobRegistration, WinJobRegistry, WinProcessInfo, normalize_win_tool_name,
 };
 pub use dispatcher::{

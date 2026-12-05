@@ -461,12 +461,12 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
         {
             let synthetic_pid = 42420u32;
             let synthetic_job = 0xCAFEusize;
-            jobs.register(epochfs_win::attribution::WinJobRegistration {
-                job_handle: synthetic_job,
-                root_pid: synthetic_pid,
-                actor_id: ActorId::new("agent:win-job"),
-                session_id: SessionId::new("job-run-1"),
-            });
+            jobs.register(epochfs_win::attribution::WinJobRegistration::synthetic(
+                synthetic_job,
+                synthetic_pid,
+                ActorId::new("agent:win-job"),
+                SessionId::new("job-run-1"),
+            ));
             if let Some(fake) = fake_job_hook {
                 fake.insert(
                     synthetic_pid,

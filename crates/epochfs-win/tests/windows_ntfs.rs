@@ -254,3 +254,74 @@ fn windows_ntfs_case_insensitivity_sharing_and_delete_pending() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn windows_job_object_large_output_no_pipe_deadlock() {
+    let dir = unique_ntfs_temp_dir("large-out");
+    let jobs = Arc::new(WinJobRegistry::new());
+    let launcher = WinJobLauncher::new(jobs);
+
+    // Emit >20 KiB to stdout (>4 KiB pipe capacity) to ensure Stdio::null() never deadlocks.
+    let spec = LaunchSpec {
+        actor_id: ActorId::new("agent:win-pipe"),
+        session_id: SessionId::new("win-pipe-sess"),
+        workdir: dir.clone(),
+        command: vec![
+            "cmd.exe".into(),
+            "/c".into(),
+            "for /L %i in (1,1,500) do @echo line-%i-0123456789abcdef0123456789abcdef".into(),
+        ],
+    };
+
+    let child = launcher.spawn_monitored(&spec).unwrap();
+    let code = child.wait().unwrap();
+    assert_eq!(code, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_attribution_concurrent_resolve_and_exit() {
+    let dir = unique_ntfs_temp_dir("concurrent-attr");
+    let jobs = Arc::new(WinJobRegistry::new());
+    let inspector = Arc::new(Win32ProcessInspector);
+    let probe = Arc::new(WinAttributionProbe::new(inspector, Arc::clone(&jobs)));
+    probe.register_view(ViewRegistration {
+        view_id: "primary".into(),
+        mount_point: PathBuf::from(r"W:\"),
+        kind: ViewKind::PrimaryShared,
+        default_actor: ActorId::new("user:local"),
+        default_session: SessionId::new("local"),
+    });
+
+    let launcher = WinJobLauncher::new(Arc::clone(&jobs));
+    let spec = LaunchSpec {
+        actor_id: ActorId::new("agent:win-conc"),
+        session_id: SessionId::new("win-conc-sess"),
+        workdir: dir.clone(),
+        command: vec![
+            "cmd.exe".into(),
+            "/c".into(),
+            "ping -n 2 127.0.0.1 >nul".into(),
+        ],
+    };
+
+    let child = launcher.spawn_monitored(&spec).unwrap();
+    let child_pid = child.pid();
+
+    let p1 = Arc::clone(&probe);
+    let p2 = Arc::clone(&probe);
+    let t1 = std::thread::spawn(move || p1.resolve("primary", child_pid, 0).unwrap());
+    let t2 = std::thread::spawn(move || p2.resolve("primary", child_pid, 0).unwrap());
+
+    let id1 = t1.join().unwrap();
+    let id2 = t2.join().unwrap();
+    assert_eq!(id1.actor_id.as_str(), "agent:win-conc");
+    assert_eq!(id2.session_id.as_str(), "win-conc-sess");
+    assert_eq!(id1.trust_level, TrustLevel::L3);
+
+    let code = child.wait().unwrap();
+    assert_eq!(code, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -22,8 +22,8 @@
 | `rename` | `rename(old_name, new_name, replace_if_exists)` | Enforces `ReplaceIfExists` (`STATUS_OBJECT_NAME_COLLISION`), rejects renaming over open handles (`STATUS_SHARING_VIOLATION`), supports case-only renames, and delegates to `rename_op`. |
 | `unlink` / `rmdir` (pre-check) | `can_delete(fh)` | Verifies non-empty directory (`STATUS_DIRECTORY_NOT_EMPTY`) and `FILE_SHARE_DELETE` compatibility across active handles. |
 | `unlink` / `rmdir` (disposition) | `set_delete(fh, delete_file)` | Marks/clears `delete_pending` in `WinLockTable` so subsequent opens fail with `STATUS_DELETE_PENDING` until the last handle closes. |
-| `flush` (close) | `cleanup(fh, flags)` | Handles `FSP_CLEANUP_DELETE`, releases OS handles prior to NTFS unlink when last handle closes with delete-pending, or flushes dirty writes. |
-| `release` / `releasedir` | `close(fh)` | Calls `release_handle` / `releasedir_op`, releases `WinLockTable` slot, and unlinks via `remove_entry_op` if last handle had delete-pending. |
+| `flush` (close) | `cleanup(fh, flags)` | Handles `FSP_CLEANUP_DELETE` via `set_delete` and flushes dirty writes while keeping handles and share locks alive until `close`. |
+| `release` / `releasedir` | `close(fh)` | Calls `release_handle` / `releasedir_op`, releases `WinLockTable` slot and `nlookup` pin, and unlinks via `remove_entry_op` if last handle had delete-pending. |
 
 `VfsErrno` codes from `epochfs-core` are mapped deterministically to `NTSTATUS` via `errno_to_ntstatus` (`ENOENT` -> `STATUS_OBJECT_NAME_NOT_FOUND`, `EEXIST` -> `STATUS_OBJECT_NAME_COLLISION`, `EACCES`/`EPERM` -> `STATUS_ACCESS_DENIED`, `ENOTEMPTY` -> `STATUS_DIRECTORY_NOT_EMPTY`, `EISDIR` -> `STATUS_FILE_IS_A_DIRECTORY`, `ENOTDIR` -> `STATUS_NOT_A_DIRECTORY`, `EINVAL` -> `STATUS_INVALID_PARAMETER`, `ENOSYS`/`EOPNOTSUPP` -> `STATUS_NOT_SUPPORTED`).
 
@@ -119,8 +119,8 @@ Measured across production Rust source lines (lines before `#[cfg(test)]`, exclu
 | Component | Production LOC | Total LOC (incl. inline tests) | Role |
 | :--- | ---: | ---: | :--- |
 | `crates/epochfs-core/src/**` | 26,522 | 30,840 | Shared platform-independent engine (CAS, WAL, SQLite, coalescer, ReadSet, concurrency, Git bridge, `ViewSessionCore`) |
-| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 2,609 | 3,179 | Windows thin VFS/Job/Win32 adapter library |
-| `crates/epochfs-win/src/main.rs` | 765 | 765 | `selftest` & `demo` CLI runner |
+| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 2,729 | 3,673 | Windows thin VFS/Job/Win32 adapter library |
+| `crates/epochfs-win/src/main.rs` | 775 | 775 | `selftest` & `demo` CLI runner |
 
-- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,522 / (26,522 + 2,609) = 91.04%` (`8.96%` Windows-specific adapter).
-- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,522 / (26,522 + 2,609 + 765) = 88.71%`.
+- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,522 / (26,522 + 2,729) = 90.67%` (`9.33%` Windows-specific adapter).
+- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,522 / (26,522 + 2,729 + 775) = 88.33%`.

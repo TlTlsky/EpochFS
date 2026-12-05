@@ -11,6 +11,7 @@
 //!   (`git`, `cmd`, etc.).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -37,13 +38,50 @@ pub trait ProcessInspector: Send + Sync {
     fn is_process_in_job(&self, pid: u32, job_handle: usize) -> bool;
 }
 
+/// RAII handle guard keeping an OS Job Object `HANDLE` open while snapshots probe it.
+pub trait JobHandleGuard: Send + Sync + fmt::Debug {
+    /// Returns the raw Job Object handle value.
+    fn raw_handle(&self) -> usize;
+}
+
 /// Registered active Job Object session managed by [`crate::launcher::WinJobLauncher`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct WinJobRegistration {
     pub job_handle: usize,
     pub root_pid: u32,
     pub actor_id: ActorId,
     pub session_id: SessionId,
+    pub guard: Option<Arc<dyn JobHandleGuard>>,
+}
+
+impl PartialEq for WinJobRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.job_handle == other.job_handle
+            && self.root_pid == other.root_pid
+            && self.actor_id == other.actor_id
+            && self.session_id == other.session_id
+    }
+}
+
+impl Eq for WinJobRegistration {}
+
+impl WinJobRegistration {
+    /// Creates a synthetic registration without an OS handle guard (for tests).
+    #[must_use]
+    pub fn synthetic(
+        job_handle: usize,
+        root_pid: u32,
+        actor_id: ActorId,
+        session_id: SessionId,
+    ) -> Self {
+        Self {
+            job_handle,
+            root_pid,
+            actor_id,
+            session_id,
+            guard: None,
+        }
+    }
 }
 
 /// Thread-safe registry of active Job Objects created by [`crate::launcher::WinJobLauncher`].
@@ -128,7 +166,9 @@ pub struct Win32ProcessInspector;
 #[cfg(windows)]
 impl Win32ProcessInspector {
     fn query_image_path(pid: u32) -> Option<PathBuf> {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError,
+        };
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -140,17 +180,29 @@ impl Win32ProcessInspector {
             if h_proc.is_null() {
                 return None;
             }
-            let mut buf = vec![0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok =
-                QueryFullProcessImageNameW(h_proc, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+            let mut cap = 1024usize;
+            let result = loop {
+                let mut buf = vec![0u16; cap];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    h_proc,
+                    PROCESS_NAME_WIN32,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                );
+                if ok != 0 && len > 0 {
+                    break String::from_utf16(&buf[..len as usize])
+                        .ok()
+                        .map(PathBuf::from);
+                }
+                if GetLastError() == ERROR_INSUFFICIENT_BUFFER && cap < 32_768 {
+                    cap *= 2;
+                    continue;
+                }
+                break None;
+            };
             CloseHandle(h_proc);
-            if ok == 0 || len == 0 {
-                return None;
-            }
-            String::from_utf16(&buf[..len as usize])
-                .ok()
-                .map(PathBuf::from)
+            result
         }
     }
 
@@ -506,12 +558,12 @@ mod tests {
         });
 
         let job_handle = 0x1234usize;
-        jobs.register(WinJobRegistration {
+        jobs.register(WinJobRegistration::synthetic(
             job_handle,
-            root_pid: 4000,
-            actor_id: ActorId::new("agent:codex"),
-            session_id: SessionId::new("win-job-1"),
-        });
+            4000,
+            ActorId::new("agent:codex"),
+            SessionId::new("win-job-1"),
+        ));
 
         // Child inside Job Object on shared view -> L3 + git tool
         inspector.insert(

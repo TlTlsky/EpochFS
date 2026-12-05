@@ -11,9 +11,9 @@ use std::sync::Arc;
 use epochfs_core::model::{EpochError, Result};
 use epochfs_core::platform::{LaunchSpec, LauncherRuntime};
 
-#[cfg(windows)]
-use crate::attribution::WinJobRegistration;
 use crate::attribution::WinJobRegistry;
+#[cfg(windows)]
+use crate::attribution::{JobHandleGuard, WinJobRegistration};
 
 /// Controlled Windows session launcher backed by Job Objects.
 #[derive(Debug, Clone)]
@@ -77,7 +77,7 @@ pub struct LaunchedJobChild {
     pid: u32,
     job_handle_raw: usize,
     child: std::process::Child,
-    _job_guard: win_impl::OwnedJobHandle,
+    _job_guard: Arc<win_impl::OwnedJobHandle>,
     jobs: Arc<WinJobRegistry>,
 }
 
@@ -116,7 +116,7 @@ mod win_impl {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use std::sync::Arc;
 
     use epochfs_core::model::{EpochError, Result};
@@ -134,13 +134,20 @@ mod win_impl {
         CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
-    use super::{LaunchedJobChild, WinJobRegistration, WinJobRegistry};
+    use super::{JobHandleGuard, LaunchedJobChild, WinJobRegistration, WinJobRegistry};
 
+    #[derive(Debug)]
     pub(super) struct OwnedJobHandle(pub HANDLE);
 
     // SAFETY: Windows Kernel Job Object handles can be closed from any thread.
     unsafe impl Send for OwnedJobHandle {}
     unsafe impl Sync for OwnedJobHandle {}
+
+    impl JobHandleGuard for OwnedJobHandle {
+        fn raw_handle(&self) -> usize {
+            self.0 as usize
+        }
+    }
 
     impl Drop for OwnedJobHandle {
         fn drop(&mut self) {
@@ -200,7 +207,7 @@ mod win_impl {
         }
 
         // SAFETY: `CreateJobObjectW` and `SetInformationJobObject` use initialized Win32 structs.
-        let job = unsafe {
+        let job = Arc::new(unsafe {
             let h_job = CreateJobObjectW(null(), null());
             if h_job.is_null() {
                 return Err(EpochError::Io(std::io::Error::last_os_error()));
@@ -218,7 +225,7 @@ mod win_impl {
                 return Err(EpochError::Io(std::io::Error::last_os_error()));
             }
             guard
-        };
+        });
 
         let mut cmd = Command::new(&spec.command[0]);
         if spec.command.len() > 1 {
@@ -228,8 +235,8 @@ mod win_impl {
             .env("EPOCHFS_ACTOR", spec.actor_id.as_str())
             .env("EPOCHFS_SESSION", spec.session_id.as_str())
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_SUSPENDED);
 
         let mut child = cmd.spawn()?;
@@ -251,6 +258,7 @@ mod win_impl {
             root_pid: pid,
             actor_id: spec.actor_id.clone(),
             session_id: spec.session_id.clone(),
+            guard: Some(Arc::clone(&job) as Arc<dyn JobHandleGuard>),
         });
 
         if let Err(err) = resume_process_threads(pid) {
@@ -260,7 +268,6 @@ mod win_impl {
             return Err(err);
         }
 
-        let _ = null_mut::<u8>();
         Ok(LaunchedJobChild {
             pid,
             job_handle_raw,
