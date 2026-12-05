@@ -298,10 +298,10 @@ Evidence exported in [`eval/raw_results/day10_antigravity_live/`](eval/raw_resul
 
 | Configuration | Mean (s) | Median (s) | Stddev (s) | Overhead vs `Baseline-ext4` | `BypassWrite` | `tree_entries` | CAS + SQLite (B) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Baseline-ext4` | 0.576 | 0.586 | 0.019 | — | 0 | — | 0 |
-| `Control-Passthrough` | 1.812 | 1.820 | 0.060 | +1235.2 ms (+214.30%) | 0 | — | 0 |
-| `EpochFS-Default` | 2.054 | 2.071 | 0.034 | +1477.9 ms (+256.42%) | 9 | 27 | 181,330 |
-| `EpochFS-NoBypass` | 3.786 | 3.760 | 0.134 | +3209.3 ms (+556.79%) | 0 | 188 | 24,260,382 |
+| `Baseline-ext4` | 0.490 | 0.481 | 0.020 | — | 0 | — | 0 |
+| `Control-Passthrough` | 1.548 | 1.544 | 0.040 | +1058.4 ms (+216.08%) | 0 | — | 0 |
+| `EpochFS-Default` | 1.669 | 1.660 | 0.049 | +1178.7 ms (+240.65%) | 9 | 27 | 181,330 |
+| `EpochFS-NoBypass` | 3.350 | 3.338 | 0.117 | +2860.6 ms (+584.01%) | 0 | 188 | 24,260,381 |
 
 ## Current FUSE Limits
 

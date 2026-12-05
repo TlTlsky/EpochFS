@@ -80,6 +80,7 @@ enum Command {
         conflict_mode: ConflictMode,
         #[arg(long)]
         no_bypass: bool,
+        /// Pure FUSE pass-through control mode (no WAL/CAS/SQLite state; `--coalesce-ms` and `--conflict-mode` are ignored)
         #[arg(long, conflicts_with_all = ["no_bypass", "actor", "session"])]
         passthrough: bool,
     },

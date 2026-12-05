@@ -1310,16 +1310,12 @@ impl ViewSessionCore {
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
             let (rel_path, _route) = self.route_for(&rel)?;
-            let _conc_lock = if matches!(_route, PathRoute::Tracked) {
-                let mut lock_keys = Vec::new();
-                if parent != ROOT_INODE_ID {
-                    lock_keys.push(LockKey::Inode(parent));
-                }
-                push_path_and_ancestors(&mut lock_keys, &rel_path);
-                Some(shared.concurrency.acquire(lock_keys))
-            } else {
-                None
-            };
+            let mut lock_keys = Vec::new();
+            if parent != ROOT_INODE_ID {
+                lock_keys.push(LockKey::Inode(parent));
+            }
+            push_path_and_ancestors(&mut lock_keys, &rel_path);
+            let _conc_lock = shared.concurrency.acquire(lock_keys);
             match self.inodes.get_live_rel(parent) {
                 Some(live_parent_rel) if live_parent_rel == parent_rel => {}
                 Some(_) => {
@@ -2155,14 +2151,19 @@ impl ViewSessionCore {
                         .map_err(|e| io_errno(&e))?;
                     let ino = self.inodes.get_or_alloc(rel);
                     self.bump_nlookup(ino);
-                    let open_identity = Some(
-                        self.intercept
-                            .as_ref()
-                            .expect("intercept checked")
-                            .resolve_caller(caller_pid, caller_uid),
-                    );
-                    let fh = self.alloc_fh();
                     let dirty = did_create || (flags & open_flags::O_TRUNC) != 0;
+                    let open_identity =
+                        if (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || dirty {
+                            Some(
+                                self.intercept
+                                    .as_ref()
+                                    .expect("intercept checked")
+                                    .resolve_caller(caller_pid, caller_uid),
+                            )
+                        } else {
+                            None
+                        };
+                    let fh = self.alloc_fh();
                     self.insert_handle(
                         fh,
                         OpenHandle {

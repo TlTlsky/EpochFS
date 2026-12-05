@@ -3572,3 +3572,160 @@ fn concurrent_tracked_readonly_fchmod_alongside_rename_and_unlink() {
         }
     }
 }
+
+#[test]
+fn conc6_bypassed_and_git_lookup_unlink_rename_no_zombie_inodes() {
+    let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
+    fs::create_dir_all(lower_dir.join("target")).unwrap();
+    fs::create_dir_all(lower_dir.join(".git/refs/heads")).unwrap();
+
+    let mut v_lookup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let mut v_mut = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+
+    let target_ino = v_lookup
+        .lookup_op(ROOT_INODE_ID, OsStr::new("target"))
+        .unwrap()
+        .ino;
+    let git_ino = v_lookup
+        .lookup_op(ROOT_INODE_ID, OsStr::new(".git"))
+        .unwrap()
+        .ino;
+    let refs_ino = v_lookup.lookup_op(git_ino, OsStr::new("refs")).unwrap().ino;
+    let heads_ino = v_lookup
+        .lookup_op(refs_ino, OsStr::new("heads"))
+        .unwrap()
+        .ino;
+
+    let rounds = 80usize;
+    for r in 0..rounds {
+        let src_name = format!("obj_{r}.o");
+        let dst_name = format!("obj_{r}_moved.o");
+        let git_name = format!("tmp_ref_{r}");
+        let git_dst_name = format!("tmp_ref_{r}_moved");
+
+        // Pre-seed one bypassed artifact (`target/obj_<r>.o`) and one Git file (`.git/refs/heads/tmp_ref_<r>`).
+        let (attr_t, fh_t, _) = v_mut
+            .create_file(
+                201,
+                1000,
+                target_ino,
+                OsStr::new(&src_name),
+                0o644,
+                0,
+                open_flags::O_WRONLY | open_flags::O_CREAT | open_flags::O_TRUNC,
+            )
+            .unwrap();
+        v_mut.write_handle(201, fh_t, 0, b"obj").unwrap();
+        v_mut.release_handle(201, 1000, fh_t).unwrap();
+
+        let (attr_g, fh_g, _) = v_mut
+            .create_file(
+                201,
+                1000,
+                heads_ino,
+                OsStr::new(&git_name),
+                0o644,
+                0,
+                open_flags::O_WRONLY | open_flags::O_CREAT | open_flags::O_TRUNC,
+            )
+            .unwrap();
+        v_mut
+            .write_handle(201, fh_g, 0, b"0123456789abcdef0123456789abcdef01234567\n")
+            .unwrap();
+        v_mut.release_handle(201, 1000, fh_g).unwrap();
+        assert!(attr_t.ino > 0 && attr_g.ino > 0);
+
+        // Race lookup_op on source & destination against rename_op -> remove_entry_op.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let src_l = src_name.clone();
+        let dst_l = dst_name.clone();
+        let gsrc_l = git_name.clone();
+        let gdst_l = git_dst_name.clone();
+
+        let t_lookup = thread::spawn(move || {
+            b1.wait();
+            for _ in 0..8 {
+                let _ = v_lookup.lookup_op(target_ino, OsStr::new(&src_l));
+                let _ = v_lookup.lookup_op(target_ino, OsStr::new(&dst_l));
+                let _ = v_lookup.lookup_op(heads_ino, OsStr::new(&gsrc_l));
+                let _ = v_lookup.lookup_op(heads_ino, OsStr::new(&gdst_l));
+            }
+            v_lookup
+        });
+
+        let t_mut = thread::spawn(move || {
+            b2.wait();
+            v_mut
+                .rename_op(
+                    201,
+                    1000,
+                    target_ino,
+                    OsStr::new(&src_name),
+                    target_ino,
+                    OsStr::new(&dst_name),
+                    0,
+                )
+                .unwrap();
+            v_mut
+                .remove_entry_op(201, 1000, target_ino, OsStr::new(&dst_name), false)
+                .unwrap();
+            v_mut
+                .rename_op(
+                    201,
+                    1000,
+                    heads_ino,
+                    OsStr::new(&git_name),
+                    heads_ino,
+                    OsStr::new(&git_dst_name),
+                    0,
+                )
+                .unwrap();
+            v_mut
+                .remove_entry_op(201, 1000, heads_ino, OsStr::new(&git_dst_name), false)
+                .unwrap();
+            v_mut
+        });
+
+        v_lookup = t_lookup.join().unwrap();
+        v_mut = t_mut.join().unwrap();
+
+        // Invariant: neither source nor moved path may remain in the shared inode table or on disk.
+        let t_src_rel = PathBuf::from("target").join(format!("obj_{r}.o"));
+        let t_dst_rel = PathBuf::from("target").join(format!("obj_{r}_moved.o"));
+        let g_src_rel = PathBuf::from(".git/refs/heads").join(format!("tmp_ref_{r}"));
+        let g_dst_rel = PathBuf::from(".git/refs/heads").join(format!("tmp_ref_{r}_moved"));
+        for rel in [&t_src_rel, &t_dst_rel, &g_src_rel, &g_dst_rel] {
+            assert!(
+                !lower_dir.join(rel).exists(),
+                "round {r}: backing path should be absent: {}",
+                rel.display()
+            );
+            assert_eq!(
+                v_lookup.inodes.get_ino(rel),
+                None,
+                "round {r}: zombie inode left in SharedInodeTable for {}",
+                rel.display()
+            );
+        }
+    }
+
+    // Final cross-check: every live entry under `target/` and `.git/` exists in `lower_dir`.
+    for (ino, rel) in v_lookup
+        .inodes
+        .collect_prefix_entries(std::path::Path::new("target"))
+        .into_iter()
+        .chain(
+            v_lookup
+                .inodes
+                .collect_prefix_entries(std::path::Path::new(".git")),
+        )
+    {
+        assert!(
+            lower_dir.join(&rel).exists(),
+            "zombie inode {ino} -> {} missing on disk",
+            rel.display()
+        );
+    }
+}

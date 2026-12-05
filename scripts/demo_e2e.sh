@@ -435,6 +435,7 @@ payload = {
     "runtime_dir": runtime_dir,
     "mount_pid": int(mount_pid),
     "xdg_state_home": xdg_state_home,
+    "handoff_bundle": f"{workdir}/handoff_agy_s1.json",
 }
 pathlib.Path(out_path).write_text(json.dumps(payload, indent=2) + "\n")
 PYEOF
