@@ -7,23 +7,25 @@ cd "$REPO_ROOT"
 
 RUN_ID=""
 QUICK=0
+INCLUDE_PASSTHROUGH=1
 
 usage() {
     cat <<'EOF'
-Usage: scripts/eval_all.sh [--run-id <id>] [--quick] [--help]
+Usage: scripts/eval_all.sh [--run-id <id>] [--quick] [--no-passthrough] [--help]
 
 Run the full EpochFS Day 11 evaluation pipeline:
   1. cargo build --release --locked -p epochfs-cli -p epochfs-mcp
   2. scripts/bench_attribution.py  (E2 Ground Truth attribution & ReadSet probes)
-  3. scripts/bench_perf_storage.py (E3 performance & E4 storage/dedup metrics)
+  3. scripts/bench_perf_storage.py (E3 three-way perf w/ --include-passthrough & E4 storage)
   4. scripts/bench_scaling.py      (E6 scaling across files/views/history)
   5. scripts/calc_stats.py         (E2/E3/E4/E6 statistics -> summary.{json,md})
 
 Options:
-  --run-id <id>   Run identifier under eval/raw_results/<id>/ and eval/reports/<id>/
-                  (defaults to smoke_<utc_ts> when --quick is set, else eval_<utc_ts>).
-  --quick         Pass --quick to all benchmark scripts for fast smoke verification.
-  --help, -h      Show this help message and exit.
+  --run-id <id>     Run identifier under eval/raw_results/<id>/ and eval/reports/<id>/
+                    (defaults to smoke_<utc_ts> when --quick is set, else eval_<utc_ts>).
+  --quick           Pass --quick to all benchmark scripts for fast smoke verification.
+  --no-passthrough  Omit --include-passthrough when invoking bench_perf_storage.py.
+  --help, -h        Show this help message and exit.
 EOF
 }
 
@@ -39,6 +41,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --quick)
             QUICK=1
+            shift
+            ;;
+        --no-passthrough)
+            INCLUDE_PASSTHROUGH=0
             shift
             ;;
         --help|-h)
@@ -110,7 +116,11 @@ echo "[eval_all] Step 2/5: Running E2 attribution benchmark..."
 python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
 
 echo "[eval_all] Step 3/5: Running E3/E4 performance & storage benchmark..."
-python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+PERF_ARGS=()
+if [[ "$INCLUDE_PASSTHROUGH" -eq 1 ]]; then
+    PERF_ARGS+=(--include-passthrough)
+fi
+python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
 
 echo "[eval_all] Step 4/5: Running E6 scaling benchmark..."
 python3 scripts/bench_scaling.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
