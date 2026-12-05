@@ -231,7 +231,7 @@ epochfs mcp [--lower P | --state-dir P | --workspace NAME | --mount P]
 - `status --security --json`: `{ "sensitive_rules": [...], "redaction_rules": ["openai", "github", "aws", "bearer", "private_key"], "redaction_rule_count": 5, "state_dir": { "path", "mode", "mode_ok" }, "meta_db_mode_ok": bool, "large_file_threshold_bytes": 67108864, "env_capture": "whitelist:EPOCHFS_SESSION_TOKEN" }`.
 - `gc --json`: `GcReport` (`dry_run`, `objects_scanned`, `live_objects`, `deleted_objects`, `deleted_bytes`, `skipped_recent`, `tombstoned`).
 - `purge --json`: `PurgeReport` (`path`, `dry_run`, `purged_objects`, `shared_objects_kept`, `events_scrubbed`, `lost_found_removed`, `checkpoints_affected`, `purge_event_seq`).
-- `epochfs mcp` (`tools/call`): returns `{ "content": [{"type": "text", "text": "..."}], "structuredContent": <object_with_exit_code_or_data_wrapper>, "isError": bool }` across 8 tools (`workspace_status`, `workspace_history`, `workspace_diff`, `workspace_checkpoint`, `workspace_readset`, `claim_register`, `claim_check`, `handoff_verify`). Array outputs (`workspace_history`, `workspace_diff`, `workspace_readset`) are wrapped as `{ "data": [...], "exit_code": N }`.
+- `epochfs mcp` (`tools/call`): returns `{ "content": [{"type": "text", "text": "..."}], "structuredContent": <object_with_exit_code_or_data_wrapper>, "isError": bool }` across 8 tools (`workspace_status`, `workspace_history`, `workspace_diff`, `workspace_checkpoint`, `workspace_readset`, `claim_register`, `claim_check`, `handoff_verify`). Object outputs (including `workspace_diff`) merge `"exit_code": N` directly into the JSON object, while array outputs (`workspace_history`, `workspace_readset`) are wrapped as `{ "data": [...], "exit_code": N }`.
 
 ### Exit Codes
 
