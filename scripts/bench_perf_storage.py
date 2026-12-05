@@ -151,7 +151,8 @@ def build_workload_params(args: argparse.Namespace) -> dict[str, Any]:
             "Linux page cache is not dropped between iterations (no sudo).",
             "MA-2 patches the 2 preset fixture bugs (TC-FAIL-1, TC-FAIL-2) in scratch copies so cargo test and pytest exit 0.",
             "E4 CAS directory is <state_dir>/cas (EpochFS implementation path) and WAL/SQLite includes <state_dir>/wal/wal.log + meta.db*.",
-            "E4 raw_write_syscalls is counted directly in Python for MA-3/fork-3way and taken from FUSE stats (raw_write_ops + bypass_raw_ops) for external cargo/pytest in MA-2.",
+            "E4 raw_write_syscalls is counted directly in Python for MA-3/fork-3way and taken from FUSE stats (raw_write_ops, excluding bypass_raw_ops) for external cargo/pytest in MA-2 so coalescing_ratio reflects tracked writes only.",
+            "In MA-2 EpochFS-Default, epochfs init seeds ~148 KB of agent_bugfix_repo baseline files into cas/ at seq=0 without write events while target/ is bypassed; under V_naive = sum(after_state.size over write events), only src/lib.rs (~1 KB) is counted in v_naive_bytes, yielding negative dedup_saving_pct.",
         ],
     }
 
@@ -825,40 +826,49 @@ def bench_ma3(
             _clean_dir(cell_dir)
 
 
+def _seed_op1_base_files(lower: Path, base_files: int, seed: int) -> None:
+    """Seed fixed-size baseline files into `lower` before `epochfs init`."""
+    rng = random.Random(seed)
+    for i in range(base_files):
+        header = f"base file {i:03d} rand={rng.randint(100000, 999999)}\n".encode("utf-8")
+        body = (header + (b"x" * 1088))[:1088]
+        (lower / f"op1_f_{i:03d}.txt").write_bytes(body)
+
+
 def _populate_events_to_depth(
     mount: Path,
     base_files: int,
     target_events: int,
-    current_events: int,
     seed: int,
+    bin_path: Path,
 ) -> int:
+    """Overwrite pre-seeded fixed-size files without O_TRUNC until `total_events == target_events`."""
     rng = random.Random(seed)
     files = [mount / f"op1_f_{i:03d}.txt" for i in range(base_files)]
-    ev_count = current_events
 
-    if ev_count == 0:
-        for i, fp in enumerate(files):
-            body = f"base file {i}\nline={rng.randint(1, 100000)}\n".encode("utf-8") + (b"x" * 1024)
-            fd = os.open(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    def _current_total() -> int:
+        stats = eval_lib.run_cli(
+            ["stats", "--mount", str(mount), "--json"],
+            bin_path=bin_path,
+            parse_json=True,
+        )
+        return int(stats.get("total_events", 0))
+
+    ev_count = _current_total()
+    step = 0
+    while ev_count < target_events:
+        needed = target_events - ev_count
+        for _ in range(needed):
+            fp = files[(ev_count + step) % base_files]
+            header = f"upd seq~{ev_count:04d} step={step:04d} r={rng.randint(100000, 999999)}\n".encode("utf-8")
+            body = (header + (b"y" * 1088))[:1088]
+            fd = os.open(fp, os.O_WRONLY)
             try:
                 os.write(fd, body)
             finally:
                 os.close(fd)
-            ev_count += 1
-            if ev_count >= target_events:
-                break
-
-    step = 0
-    while ev_count < target_events:
-        fp = files[(ev_count + step) % base_files]
-        body = f"update seq~{ev_count} step={step} rand={rng.randint(1, 1000000)}\n".encode("utf-8") + (b"y" * 1024)
-        fd = os.open(fp, os.O_WRONLY | os.O_TRUNC)
-        try:
-            os.write(fd, body)
-        finally:
-            os.close(fd)
-        ev_count += 1
-        step += 1
+            step += 1
+        ev_count = _current_total()
     return ev_count
 
 
@@ -885,6 +895,8 @@ def bench_op1(
         mount.mkdir(parents=True, exist_ok=True)
         state_dir.mkdir(parents=True, exist_ok=True)
 
+        _seed_op1_base_files(lower, base_files, params["seed"] + depth + 100)
+
         # Populate exact distinct events quickly using --coalesce-ms 0.
         mid_target = max(2, depth // 2)
         with eval_lib.epochfs_mount(
@@ -896,23 +908,32 @@ def bench_op1(
             auto_init=True,
             bin_path=bin_path,
         ):
-            ev_count = _populate_events_to_depth(
-                mount, base_files, mid_target - 1, 0, params["seed"] + depth
+            _populate_events_to_depth(
+                mount, base_files, mid_target - 1, params["seed"] + depth, bin_path
             )
             eval_lib.run_cli(
                 ["checkpoint", "create", "--mount", str(mount), "cp_mid", "--json"],
                 bin_path=bin_path,
                 parse_json=True,
             )
-            ev_count += 1
             _populate_events_to_depth(
-                mount, base_files, depth - 1, ev_count, params["seed"] + depth + 7
+                mount, base_files, depth - 1, params["seed"] + depth + 7, bin_path
             )
             eval_lib.run_cli(
                 ["checkpoint", "create", "--mount", str(mount), "cp_end", "--json"],
                 bin_path=bin_path,
                 parse_json=True,
             )
+            final_stats = eval_lib.run_cli(
+                ["stats", "--mount", str(mount), "--json"],
+                bin_path=bin_path,
+                parse_json=True,
+            )
+            actual_events = int(final_stats.get("total_events", 0))
+            if actual_events != depth:
+                raise RuntimeError(
+                    f"OP-1 depth mismatch: expected {depth} events, got {actual_events}"
+                )
 
         # Remount with EpochFS-Default (--coalesce-ms 200) to measure OP-1 latencies.
         with eval_lib.epochfs_mount(
@@ -1043,9 +1064,8 @@ def _collect_e4_metrics(
     recorded_version_events = len(write_events)
 
     if raw_write_syscalls is None:
-        raw_write_syscalls = int(stats.get("raw_write_ops", 0)) + int(
-            stats.get("bypass_raw_ops", 0)
-        )
+        # Exclude bypass_raw_ops so coalescing_ratio reflects tracked writes only (matching epochfs stats).
+        raw_write_syscalls = int(stats.get("raw_write_ops", 0))
 
     cas_dir = state_dir / "cas"
     v_cas_apparent_bytes, v_cas_disk_bytes = eval_lib.dir_size_bytes(cas_dir)
