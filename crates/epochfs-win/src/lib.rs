@@ -11,12 +11,12 @@ pub mod host;
 pub mod launcher;
 pub mod path;
 
+#[cfg(windows)]
+pub use attribution::Win32ProcessInspector;
 pub use attribution::{
     FakeProcessEntry, FakeProcessInspector, ProcessInspector, WinAttributionProbe,
     WinJobRegistration, WinJobRegistry, WinProcessInfo, normalize_win_tool_name,
 };
-#[cfg(windows)]
-pub use attribution::Win32ProcessInspector;
 pub use dispatcher::{
     CreateDisposition, WinCallerContext, WinCreateResult, WinDirEntry, WinFileInfo,
     WinFsDispatcher, WinLockTable, WinOpenResult, WinResult, access_mask, create_options,

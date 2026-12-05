@@ -28,7 +28,10 @@ fn unique_ntfs_temp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("epochfs-win-test-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "epochfs-win-test-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -57,7 +60,8 @@ fn windows_job_object_launch_env_and_attribution() {
         command: vec![
             "cmd.exe".into(),
             "/c".into(),
-            "echo %EPOCHFS_ACTOR%;%EPOCHFS_SESSION% > env_check.txt & ping -n 2 127.0.0.1 >nul".into(),
+            "echo %EPOCHFS_ACTOR%;%EPOCHFS_SESSION% > env_check.txt & ping -n 2 127.0.0.1 >nul"
+                .into(),
         ],
     };
 

@@ -15,9 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use epochfs_core::attribution::{normalize_tool_name, unknown_tool};
-use epochfs_core::model::{
-    ActorId, EvidenceSource, Result, SessionId, ToolContext, TrustLevel,
-};
+use epochfs_core::model::{ActorId, EvidenceSource, Result, SessionId, ToolContext, TrustLevel};
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
 use epochfs_core::runtime::{ViewKind, ViewRegistration};
 
@@ -144,12 +142,8 @@ impl Win32ProcessInspector {
             }
             let mut buf = vec![0u16; 1024];
             let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(
-                h_proc,
-                PROCESS_NAME_WIN32,
-                buf.as_mut_ptr(),
-                &mut len,
-            );
+            let ok =
+                QueryFullProcessImageNameW(h_proc, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
             CloseHandle(h_proc);
             if ok == 0 || len == 0 {
                 return None;
@@ -479,7 +473,10 @@ mod tests {
     #[test]
     fn normalizes_windows_image_names_to_tool_names() {
         assert_eq!(
-            normalize_win_tool_name("git.exe", Some(Path::new(r"C:\Program Files\Git\cmd\git.exe"))),
+            normalize_win_tool_name(
+                "git.exe",
+                Some(Path::new(r"C:\Program Files\Git\cmd\git.exe"))
+            ),
             "git"
         );
         assert_eq!(normalize_win_tool_name("CMD.EXE", None), "cmd");

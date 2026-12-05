@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use epochfs_core::intercept::{
-    SetattrSpec, SharedInterceptRuntime, VfsAttr, VfsEntryKind, VfsErrno, ViewSessionCore,
-    errno, open_flags,
+    SetattrSpec, SharedInterceptRuntime, VfsAttr, VfsEntryKind, VfsErrno, ViewSessionCore, errno,
+    open_flags,
 };
 use epochfs_core::model::RelPath;
 use epochfs_core::runtime::ROOT_INODE_ID;
@@ -195,9 +195,7 @@ fn path_err_to_ntstatus(err: WinPathError) -> NtStatus {
 const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
 
 fn system_time_to_filetime(st: SystemTime) -> u64 {
-    let dur = st
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
+    let dur = st.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let secs = dur.as_secs().saturating_add(WINDOWS_EPOCH_DIFF_SECS);
     secs.saturating_mul(10_000_000)
         .saturating_add(u64::from(dur.subsec_nanos()) / 100)
@@ -261,7 +259,9 @@ impl AccessRequested {
             & (access_mask::FILE_READ_DATA | access_mask::GENERIC_READ | access_mask::GENERIC_ALL))
             != 0;
         let write_data = (granted_access
-            & (access_mask::FILE_WRITE_DATA | access_mask::GENERIC_WRITE | access_mask::GENERIC_ALL))
+            & (access_mask::FILE_WRITE_DATA
+                | access_mask::GENERIC_WRITE
+                | access_mask::GENERIC_ALL))
             != 0;
         let append = (granted_access & access_mask::FILE_APPEND_DATA) != 0;
         let write = write_data || append;
@@ -417,12 +417,7 @@ impl WinLockTable {
         Ok(())
     }
 
-    fn set_delete_pending(
-        &self,
-        case_key: &str,
-        self_lock_id: u64,
-        delete: bool,
-    ) -> WinResult<()> {
+    fn set_delete_pending(&self, case_key: &str, self_lock_id: u64, delete: bool) -> WinResult<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.by_case_key.get_mut(case_key) else {
             return Err(ntstatus::STATUS_INVALID_HANDLE);
@@ -633,15 +628,13 @@ impl WinFsDispatcher {
         let leaf = segments.pop().ok_or(ntstatus::STATUS_INVALID_PARAMETER)?;
         let mut cur_ino = ROOT_INODE_ID;
         for seg in segments {
-            let (child_ino, _) = self
-                .lookup_child_ino_and_name(cur_ino, seg)
-                .map_err(|s| {
-                    if s == ntstatus::STATUS_OBJECT_NAME_NOT_FOUND {
-                        ntstatus::STATUS_OBJECT_PATH_NOT_FOUND
-                    } else {
-                        s
-                    }
-                })?;
+            let (child_ino, _) = self.lookup_child_ino_and_name(cur_ino, seg).map_err(|s| {
+                if s == ntstatus::STATUS_OBJECT_NAME_NOT_FOUND {
+                    ntstatus::STATUS_OBJECT_PATH_NOT_FOUND
+                } else {
+                    s
+                }
+            })?;
             let attr = self
                 .core
                 .getattr_op(0, child_ino, None)
@@ -1038,7 +1031,8 @@ impl WinFsDispatcher {
             return Ok(0);
         }
 
-        let off = i64::try_from(effective_offset).map_err(|_| ntstatus::STATUS_INVALID_PARAMETER)?;
+        let off =
+            i64::try_from(effective_offset).map_err(|_| ntstatus::STATUS_INVALID_PARAMETER)?;
         self.core
             .write_handle(caller.pid, fh, off, slice)
             .map_err(errno_to_ntstatus)
@@ -1174,10 +1168,7 @@ impl WinFsDispatcher {
             (ctx.ino, ctx.rel_path.is_root())
         };
 
-        let raw_entries = self
-            .core
-            .read_dir_entries(ino)
-            .map_err(errno_to_ntstatus)?;
+        let raw_entries = self.core.read_dir_entries(ino).map_err(errno_to_ntstatus)?;
         let mut out = Vec::with_capacity(raw_entries.len());
         let mut past_marker = marker.is_none();
 
@@ -1283,7 +1274,8 @@ impl WinFsDispatcher {
             )
             .map_err(errno_to_ntstatus)?;
 
-        self.locks.rename_key(&old_norm.case_key, &new_norm.case_key);
+        self.locks
+            .rename_key(&old_norm.case_key, &new_norm.case_key);
         for handle in self.open_handles.values_mut() {
             if handle.ino == old_ino || handle.case_key == old_norm.case_key {
                 handle.rel_path = new_norm.rel_path.clone();
@@ -1308,10 +1300,7 @@ impl WinFsDispatcher {
                 .core
                 .read_dir_entries(ctx.ino)
                 .map_err(errno_to_ntstatus)?;
-            if entries
-                .iter()
-                .any(|e| e.name != "." && e.name != "..")
-            {
+            if entries.iter().any(|e| e.name != "." && e.name != "..") {
                 return Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
             }
         }
@@ -1333,10 +1322,7 @@ impl WinFsDispatcher {
                 .core
                 .read_dir_entries(ctx.ino)
                 .map_err(errno_to_ntstatus)?;
-            if entries
-                .iter()
-                .any(|e| e.name != "." && e.name != "..")
-            {
+            if entries.iter().any(|e| e.name != "." && e.name != "..") {
                 return Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
             }
         }
@@ -1356,7 +1342,13 @@ impl WinFsDispatcher {
     ) -> WinResult<()> {
         let (parent_ino, leaf) = self.resolve_parent_and_leaf(rel_path)?;
         self.core
-            .remove_entry_op(caller.pid, caller.uid, parent_ino, OsStr::new(&leaf), is_dir)
+            .remove_entry_op(
+                caller.pid,
+                caller.uid,
+                parent_ino,
+                OsStr::new(&leaf),
+                is_dir,
+            )
             .map_err(errno_to_ntstatus)
     }
 
@@ -1373,8 +1365,7 @@ impl WinFsDispatcher {
             self.set_delete(fh, true)?;
         }
 
-        let delete_pending =
-            ctx.delete_on_close || self.locks.is_delete_pending(&ctx.case_key);
+        let delete_pending = ctx.delete_on_close || self.locks.is_delete_pending(&ctx.case_key);
         if delete_pending {
             if !ctx.core_released {
                 if ctx.is_dir {
@@ -1386,8 +1377,7 @@ impl WinFsDispatcher {
                     h.core_released = true;
                 }
             }
-            let (is_last, should_delete) =
-                self.locks.release_handle(&ctx.case_key, ctx.lock_id);
+            let (is_last, should_delete) = self.locks.release_handle(&ctx.case_key, ctx.lock_id);
             if is_last && should_delete {
                 self.perform_delete_unlink(caller, &ctx.rel_path, ctx.is_dir)?;
             }
@@ -1410,8 +1400,7 @@ impl WinFsDispatcher {
                     .release_handle(caller.pid, caller.uid, fh)
                     .map_err(errno_to_ntstatus)?;
             }
-            let (is_last, should_delete) =
-                self.locks.release_handle(&ctx.case_key, ctx.lock_id);
+            let (is_last, should_delete) = self.locks.release_handle(&ctx.case_key, ctx.lock_id);
             if is_last && should_delete {
                 self.perform_delete_unlink(caller, &ctx.rel_path, ctx.is_dir)?;
             }
@@ -1425,7 +1414,9 @@ impl WinFsDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attribution::{FakeProcessEntry, FakeProcessInspector, WinAttributionProbe, WinJobRegistry};
+    use crate::attribution::{
+        FakeProcessEntry, FakeProcessInspector, WinAttributionProbe, WinJobRegistry,
+    };
     use epochfs_core::cas::CasStore;
     use epochfs_core::coalesce::PathRouter;
     use epochfs_core::intercept::InterceptConfig;
@@ -1494,7 +1485,13 @@ mod tests {
         )
         .unwrap();
 
-        (dir, lower_dir, state_dir, shared, Arc::new(WinLockTable::new()))
+        (
+            dir,
+            lower_dir,
+            state_dir,
+            shared,
+            Arc::new(WinLockTable::new()),
+        )
     }
 
     #[test]
@@ -1565,10 +1562,7 @@ mod tests {
         disp_a.flush(caller, file_res.fh).unwrap();
         let info = disp_a.get_file_info(caller, file_res.fh).unwrap();
         assert_eq!(info.file_size, 13);
-        assert_eq!(
-            disp_a.read(file_res.fh, 0, 64).unwrap(),
-            b"fn main() {EX"
-        );
+        assert_eq!(disp_a.read(file_res.fh, 0, 64).unwrap(), b"fn main() {EX");
         assert_eq!(
             disp_a.read(file_res.fh, 13, 8).unwrap_err(),
             ntstatus::STATUS_END_OF_FILE
@@ -1586,10 +1580,7 @@ mod tests {
                 share_mode::FILE_SHARE_READ | share_mode::FILE_SHARE_WRITE,
             )
             .unwrap();
-        assert_eq!(
-            disp_b.read(open_b.fh, 0, 64).unwrap(),
-            b"fn main() {EX"
-        );
+        assert_eq!(disp_b.read(open_b.fh, 0, 64).unwrap(), b"fn main() {EX");
         let resized = disp_b.set_file_size(caller, open_b.fh, 9, false).unwrap();
         assert_eq!(resized.file_size, 9);
         disp_b.close(caller, open_b.fh).unwrap();
@@ -1624,10 +1615,26 @@ mod tests {
                 ..HistoryFilter::default()
             })
             .unwrap();
-        assert!(events.iter().any(|e| e.op == OpKind::Mkdir && e.session_id.as_str() == "s-a"));
-        assert!(events.iter().any(|e| e.op == OpKind::Write && e.session_id.as_str() == "s-a"));
-        assert!(events.iter().any(|e| e.op == OpKind::Write && e.session_id.as_str() == "s-b"));
-        assert!(events.iter().any(|e| e.op == OpKind::Rename && e.session_id.as_str() == "s-b"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op == OpKind::Mkdir && e.session_id.as_str() == "s-a")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op == OpKind::Write && e.session_id.as_str() == "s-a")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op == OpKind::Write && e.session_id.as_str() == "s-b")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op == OpKind::Rename && e.session_id.as_str() == "s-b")
+        );
     }
 
     #[test]

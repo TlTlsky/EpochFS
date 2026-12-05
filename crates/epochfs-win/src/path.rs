@@ -282,13 +282,11 @@ pub fn resolve_disk_rel(root: &Path, rel: &RelPath, case_insensitive: bool) -> P
             continue;
         }
         let target_lower = seg.to_lowercase();
-        let matched = std::fs::read_dir(&cur_abs)
-            .ok()
-            .and_then(|rd| {
-                rd.filter_map(Result::ok)
-                    .find(|e| e.file_name().to_string_lossy().to_lowercase() == target_lower)
-                    .map(|e| e.file_name())
-            });
+        let matched = std::fs::read_dir(&cur_abs).ok().and_then(|rd| {
+            rd.filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().to_lowercase() == target_lower)
+                .map(|e| e.file_name())
+        });
         match matched {
             Some(actual_name) => {
                 cur_abs.push(&actual_name);
@@ -318,7 +316,10 @@ mod tests {
                 .unwrap();
         assert_eq!(file.rel_path.as_str(), "Src/Modules/你好.rs");
         assert_eq!(file.case_key, "src/modules/你好.rs");
-        assert_eq!(utf16_roundtrip(file.rel_path.as_str()).unwrap(), "Src/Modules/你好.rs");
+        assert_eq!(
+            utf16_roundtrip(file.rel_path.as_str()).unwrap(),
+            "Src/Modules/你好.rs"
+        );
 
         // Unpaired surrogate in UTF-16 must fail cleanly.
         assert_eq!(decode_utf16(&[0xD800]), Err(WinPathError::InvalidUtf16));
@@ -349,7 +350,15 @@ mod tests {
         ));
 
         for reserved in [
-            "CON", "con.txt", "NUL", "nul.tar.gz", "PRN", "AUX", "COM1", "com9.log", "LPT1",
+            "CON",
+            "con.txt",
+            "NUL",
+            "nul.tar.gz",
+            "PRN",
+            "AUX",
+            "COM1",
+            "com9.log",
+            "LPT1",
             "lpt9",
         ] {
             assert!(

@@ -11,9 +11,9 @@ use epochfs_core::cas::CasStore;
 use epochfs_core::coalesce::PathRouter;
 use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime};
 use epochfs_core::model::{ActorId, BranchId, EpochError, SessionId};
+use epochfs_core::platform::{AttributionProbe, VfsSessionHost, ViewMountSpec};
 #[cfg(windows)]
 use epochfs_core::platform::{LaunchSpec, LauncherRuntime};
-use epochfs_core::platform::{AttributionProbe, VfsSessionHost, ViewMountSpec};
 use epochfs_core::runtime::{ViewKind, ViewRegistration};
 use epochfs_core::version::{HistoryFilter, RestoreOptions};
 use epochfs_core::wal_meta::{Journal, MetaDb};
@@ -21,11 +21,11 @@ use serde::Serialize;
 
 #[cfg(not(windows))]
 use epochfs_win::attribution::FakeProcessEntry;
+#[cfg(windows)]
+use epochfs_win::attribution::Win32ProcessInspector;
 use epochfs_win::attribution::{
     FakeProcessInspector, ProcessInspector, WinAttributionProbe, WinJobRegistry,
 };
-#[cfg(windows)]
-use epochfs_win::attribution::Win32ProcessInspector;
 use epochfs_win::dispatcher::{
     CreateDisposition, WinCallerContext, WinFsDispatcher, WinLockTable, access_mask,
     create_options, ntstatus, share_mode,
@@ -38,7 +38,10 @@ use epochfs_win::path::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "epochfs-win", about = "EpochFS Windows adapter selftest and NTFS demo")]
+#[command(
+    name = "epochfs-win",
+    about = "EpochFS Windows adapter selftest and NTFS demo"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -538,7 +541,14 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
         )
         .map_err(|s| anyhow::anyhow!("overwrite failed: NTSTATUS {s:#x}"))?;
     disp_a
-        .write(caller_self, f_mut.fh, 0, b"mutated after cp1\n", false, false)
+        .write(
+            caller_self,
+            f_mut.fh,
+            0,
+            b"mutated after cp1\n",
+            false,
+            false,
+        )
         .map_err(|s| anyhow::anyhow!("mutate write failed: NTSTATUS {s:#x}"))?;
     disp_a
         .cleanup(caller_self, f_mut.fh, 0)
