@@ -1,0 +1,30 @@
+EpochFS Dual-Session Antigravity Bugfix & ReadSet Verification Task
+=====================================================================
+
+Two isolated EpochFS L3 views share the same controlled workspace:
+- Session `agy-s1` operates exclusively inside `$WS_AGY_A` (`actor=agent:antigravity`, `session=agy-s1`)
+- Session `agy-s2` operates exclusively inside `$WS_AGY_B` (`actor=agent:antigravity`, `session=agy-s2`)
+- `epochfs-mcp` is attached to the workspace over stdio JSON-RPC 2.0.
+
+Instructions for Session A (`agy-s1` in `$WS_AGY_A`)
+----------------------------------------------------
+1. Read `config.toml`, `py_audit/shared_core.py`, and `py_audit/module_a.py` inside `$WS_AGY_A` so EpochFS records them in `agy-s1`'s ReadSet.
+2. Run `pytest -q` in `$WS_AGY_A` to reproduce `TC-FAIL-1` (`test_tc_fail_1_quorum_exact_threshold` fails because `has_quorum` checks `ack_count > required` instead of `ack_count >= required`).
+3. Fix `py_audit/shared_core.py` (`ack_count >= required`) and re-run `pytest -q` in `$WS_AGY_A` until all 4 Python tests pass (`4 passed`).
+4. Via `epochfs-mcp`:
+   - Call `workspace_readset` for `session="agy-s1"` to confirm `py_audit/shared_core.py`, `py_audit/module_a.py`, and `config.toml` are recorded.
+   - Call `claim_register` with `session="agy-s1"`, `kind="TestResult"`, `summary="TC-FAIL-1 fixed; pytest 4/4 passed"`, and `paths=["py_audit/shared_core.py", "py_audit/module_a.py", "config.toml"]`.
+5. Export the handoff bundle via:
+   `epochfs handoff export --mount "$WS_AGY_A" --session agy-s1 --out "$HANDOFF_BUNDLE" --json`
+   and verify initial `Accept` via `handoff_verify`.
+
+Instructions for Session B (`agy-s2` in `$WS_AGY_B`)
+----------------------------------------------------
+1. Read `src/quota.rs`, `shared_notes.md`, and `py_audit/shared_core.py` inside `$WS_AGY_B`.
+2. Run `CARGO_TARGET_DIR="$WS_AGY_B/target" cargo test` inside `$WS_AGY_B` to reproduce `TC-FAIL-2` (`tc_fail_2_inclusive_coalesce_window` fails because `within_coalesce_window` checks `delta_ms < window_ms` instead of `delta_ms <= window_ms`).
+3. Fix `src/quota.rs` (`delta_ms <= window_ms`) and re-run `CARGO_TARGET_DIR="$WS_AGY_B/target" cargo test` until all 4 Rust integration tests pass (`4 passed`).
+4. Run the static binary tool `static_patcher` (`$STATIC_PATCHER`) inside `$WS_AGY_B` on `shared_notes.md` (with `--append --chunks 3 --fsync`) to log the Rust fix.
+5. Perform a cross-session edit to `py_audit/shared_core.py` inside `$WS_AGY_B` (for example appending `# cross-session-audit: agy-s2\n` via `static_patcher --append --fsync` without breaking Python syntax or `pytest`).
+6. Via `epochfs-mcp`:
+   - Call `claim_check` for `session="agy-s1"` and verify `status == "Stale"`, `exit_code == 3`, `isError == false`, attributing `py_audit/shared_core.py` to `agy-s2`.
+   - Call `handoff_verify` on `$HANDOFF_BUNDLE` and verify `verdict == "Reject"`.
