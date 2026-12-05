@@ -52,6 +52,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import struct
@@ -161,10 +162,14 @@ def check_ext4(path: Path) -> str:
     Aborts with RuntimeError on `9p`/`v9fs`/`drvfs` or any non-ext4 filesystem.
     """
     resolved = Path(path).expanduser().resolve()
-    if str(resolved).startswith("/mnt/"):
-        # Check fs type anyway so error message is explicit.
+    resolved_str = str(resolved)
+    if re.match(r"^/mnt/[a-zA-Z](/|$)", resolved_str) or resolved_str.startswith("/mnt/"):
         fs_type = get_fs_type(resolved)
-        if fs_type in _FORBIDDEN_FS_TYPES or fs_type not in _ALLOWED_EXT4_STAT_TYPES:
+        if (
+            re.match(r"^/mnt/[a-zA-Z](/|$)", resolved_str)
+            or fs_type in _FORBIDDEN_FS_TYPES
+            or fs_type not in _ALLOWED_EXT4_STAT_TYPES
+        ):
             raise RuntimeError(
                 f"Path {resolved} is on disallowed filesystem {fs_type!r}; "
                 "must be native Linux ext4 (never /mnt/c)."
@@ -361,16 +366,100 @@ def _read_mem_total_bytes() -> int:
     return 0
 
 
+def collect_git_dirty_status(
+    repo_root: Path | None = None,
+    run_dir: Path | None = None,
+) -> tuple[bool, list[str], str | None]:
+    """Inspect working-tree & index dirtiness via `git status --porcelain=v1 -z -uall`.
+
+    When `run_dir` resolves strictly inside `repo_root`, entries under `run_dir`
+    (`rel == rel_run_dir` or `rel.startswith(rel_run_dir + "/")`) are excluded so
+    in-progress raw outputs for the current run do not self-pollute `git_dirty`.
+    All other modified, staged, renamed/copied, or untracked files remain reported.
+    If `git status` fails or times out, returns `(True, [], <error reason>)`.
+    """
+    effective_repo = Path(repo_root if repo_root is not None else REPO_ROOT).expanduser().resolve()
+
+    rel_run_dir: str | None = None
+    if run_dir is not None:
+        run_resolved = Path(run_dir).expanduser().resolve()
+        try:
+            rel_path = run_resolved.relative_to(effective_repo)
+            rel_posix = rel_path.as_posix()
+            if rel_posix and rel_posix != ".":
+                rel_run_dir = rel_posix.rstrip("/")
+        except ValueError:
+            rel_run_dir = None
+
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=str(effective_repo),
+            capture_output=True,
+            timeout=10.0,
+        )
+    except Exception as exc:
+        return True, [], f"unavailable: {exc}"
+
+    if proc.returncode != 0:
+        stderr_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        return True, [], f"error(rc={proc.returncode}): {stderr_msg}"
+
+    raw = proc.stdout.decode("utf-8", errors="replace")
+    tokens = raw.split("\x00")
+    candidate_paths: list[str] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2] != " ":
+            candidate_paths.append(entry)
+            continue
+        xy = entry[:2]
+        path1 = entry[3:]
+        candidate_paths.append(path1)
+        if ("R" in xy or "C" in xy) and idx < total:
+            path2 = tokens[idx]
+            idx += 1
+            if path2:
+                candidate_paths.append(path2)
+
+    dirty_set: set[str] = set()
+    for rel in candidate_paths:
+        rel_clean = rel.rstrip("/")
+        if rel_run_dir is not None and (
+            rel_clean == rel_run_dir or rel_clean.startswith(rel_run_dir + "/")
+        ):
+            continue
+        dirty_set.add(rel)
+
+    sorted_dirty = sorted(dirty_set)
+    return bool(sorted_dirty), sorted_dirty, None
+
+
 def collect_env_manifest(
     workspace_dirs: Sequence[Path] | None = None,
     bin_path: Path | None = None,
+    run_dir: Path | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Collect hardware, OS, filesystem, toolchain, and binary fingerprint metadata."""
-    epochfs_bin, mcp_bin = find_release_binaries(build_if_missing=True)
+    effective_repo = Path(repo_root) if repo_root is not None else REPO_ROOT
     if bin_path is not None:
         epochfs_bin = Path(bin_path)
+        sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
+        mcp_bin = (
+            sibling_mcp
+            if sibling_mcp.is_file()
+            else REPO_ROOT / "target" / "release" / "epochfs-mcp"
+        )
+    else:
+        epochfs_bin, mcp_bin = find_release_binaries(build_if_missing=True)
 
-    dirs_to_check: list[Path] = [REPO_ROOT, CACHE_EVAL_ROOT]
+    dirs_to_check: list[Path] = [effective_repo, CACHE_EVAL_ROOT]
     CACHE_EVAL_ROOT.mkdir(parents=True, exist_ok=True)
     if workspace_dirs:
         dirs_to_check.extend(Path(d) for d in workspace_dirs)
@@ -380,9 +469,12 @@ def collect_env_manifest(
         resolved = str(Path(d).expanduser().resolve())
         fs_types[resolved] = check_ext4(Path(d))
 
-    git_status = _cmd_stdout(["git", "status", "--porcelain"], cwd=REPO_ROOT)
+    git_dirty, git_dirty_paths, git_status_error = collect_git_dirty_status(
+        repo_root=effective_repo,
+        run_dir=run_dir,
+    )
 
-    return {
+    manifest: dict[str, Any] = {
         "collected_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "os": _read_os_release(),
         "kernel": platform.release(),
@@ -394,9 +486,10 @@ def collect_env_manifest(
         "rustc_version": _cmd_stdout(["rustc", "--version"]),
         "cargo_version": _cmd_stdout(["cargo", "--version"]),
         "fusermount3_version": _cmd_stdout(["fusermount3", "--version"]),
-        "git_commit": _cmd_stdout(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT),
-        "git_branch": _cmd_stdout(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT),
-        "git_dirty": bool(git_status),
+        "git_commit": _cmd_stdout(["git", "rev-parse", "HEAD"], cwd=effective_repo),
+        "git_branch": _cmd_stdout(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=effective_repo),
+        "git_dirty": git_dirty,
+        "git_dirty_paths": git_dirty_paths,
         "epochfs_bin": str(epochfs_bin),
         "epochfs_sha256": _sha256_file(epochfs_bin) if epochfs_bin.is_file() else "",
         "epochfs_mcp_bin": str(mcp_bin),
@@ -406,18 +499,78 @@ def collect_env_manifest(
             "No sudo available; Linux kernel page cache is not dropped between iterations."
         ],
     }
+    if git_status_error is not None:
+        manifest["git_status_error"] = git_status_error
+    return manifest
 
 
 def write_env_manifest(
     run_dir: Path,
     workspace_dirs: Sequence[Path] | None = None,
     bin_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> Path:
-    """Validate ext4 on workspace dirs and write `env_manifest.json` in `run_dir`."""
+    """Validate ext4 on workspace dirs and write/merge `env_manifest.json` in `run_dir`."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    manifest = collect_env_manifest(workspace_dirs=workspace_dirs, bin_path=bin_path)
     out_path = run_dir / "env_manifest.json"
+
+    existing: dict[str, Any] | None = None
+    if out_path.is_file():
+        try:
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except json.JSONDecodeError:
+            existing = None
+
+    manifest = collect_env_manifest(
+        workspace_dirs=workspace_dirs,
+        bin_path=bin_path,
+        run_dir=run_dir,
+        repo_root=repo_root,
+    )
+
+    ws_dirs_resolved = [
+        str(Path(d).expanduser().resolve()) for d in (workspace_dirs or ())
+    ]
+    current_snapshot: dict[str, Any] = {
+        "collected_at_utc": manifest["collected_at_utc"],
+        "git_commit": manifest["git_commit"],
+        "git_dirty": manifest["git_dirty"],
+        "git_dirty_paths": manifest["git_dirty_paths"],
+        "epochfs_sha256": manifest["epochfs_sha256"],
+        "workspace_dirs": ws_dirs_resolved,
+    }
+
+    if existing is not None:
+        prior_fs_types = existing.get("fs_types")
+        if isinstance(prior_fs_types, dict):
+            manifest["fs_types"] = {**prior_fs_types, **manifest["fs_types"]}
+
+        prior_snaps = existing.get("stage_snapshots")
+        if isinstance(prior_snaps, list) and prior_snaps:
+            snapshots = [*prior_snaps, current_snapshot]
+        else:
+            legacy_snap: dict[str, Any] = {
+                "collected_at_utc": existing.get("collected_at_utc", ""),
+                "git_commit": existing.get("git_commit", ""),
+                "git_dirty": existing.get("git_dirty", False),
+                "git_dirty_paths": existing.get("git_dirty_paths", []),
+                "epochfs_sha256": existing.get("epochfs_sha256", ""),
+                "workspace_dirs": sorted((prior_fs_types or {}).keys())
+                if isinstance(prior_fs_types, dict)
+                else [],
+            }
+            snapshots = [legacy_snap, current_snapshot]
+    else:
+        snapshots = [current_snapshot]
+
+    commits = {str(s.get("git_commit", "")) for s in snapshots}
+    bin_shas = {str(s.get("epochfs_sha256", "")) for s in snapshots}
+    manifest["stage_snapshots"] = snapshots
+    manifest["provenance_consistent"] = len(commits) <= 1 and len(bin_shas) <= 1
+
     out_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -571,12 +724,14 @@ class MountHandle:
     def __init__(
         self,
         mountpoint: Path,
-        proc: subprocess.Popen[str],
+        proc: subprocess.Popen[Any],
         ready_file: Path,
         bin_path: Path,
         env: dict[str, str],
         lower: Path | None = None,
         state_dir: Path | None = None,
+        stdout_log: Path | None = None,
+        stderr_log: Path | None = None,
     ) -> None:
         self.mountpoint = Path(mountpoint)
         self.proc = proc
@@ -585,6 +740,8 @@ class MountHandle:
         self.env = env
         self.lower = Path(lower) if lower is not None else None
         self.state_dir = Path(state_dir) if state_dir is not None else None
+        self.stdout_log = Path(stdout_log) if stdout_log is not None else None
+        self.stderr_log = Path(stderr_log) if stderr_log is not None else None
         self.views: list[Path] = []
         self._closed = False
 
@@ -783,13 +940,19 @@ def spawn_mount(
     if extra_args:
         cmd.extend(extra_args)
 
-    proc = subprocess.Popen(
-        cmd,
-        env=merged_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    stdout_log = rf.parent / f".{mp.name}.stdout.log"
+    stderr_log = rf.parent / f".{mp.name}.stderr.log"
+    with (
+        open(stdout_log, "w", encoding="utf-8") as out_fh,
+        open(stderr_log, "w", encoding="utf-8") as err_fh,
+    ):
+        proc = subprocess.Popen(
+            cmd,
+            env=merged_env,
+            stdout=out_fh,
+            stderr=err_fh,
+            text=True,
+        )
     deadline = time.monotonic() + timeout_s
     try:
         while time.monotonic() < deadline:
@@ -802,10 +965,22 @@ def spawn_mount(
                     env=merged_env,
                     lower=lower,
                     state_dir=state_dir,
+                    stdout_log=stdout_log,
+                    stderr_log=stderr_log,
                 )
             rc = proc.poll()
             if rc is not None:
-                out, err = proc.communicate()
+                proc.wait()
+                out = (
+                    stdout_log.read_text(encoding="utf-8", errors="replace")
+                    if stdout_log.is_file()
+                    else ""
+                )
+                err = (
+                    stderr_log.read_text(encoding="utf-8", errors="replace")
+                    if stderr_log.is_file()
+                    else ""
+                )
                 raise RuntimeError(
                     f"epochfs mount exited early (rc={rc}):\nstdout:\n{out}\nstderr:\n{err}"
                 )
