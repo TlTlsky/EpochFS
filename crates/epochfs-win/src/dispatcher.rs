@@ -16,7 +16,9 @@ use epochfs_core::model::RelPath;
 use epochfs_core::runtime::ROOT_INODE_ID;
 use epochfs_core::staging::PendingFileTime;
 
-use crate::path::{WinPathError, WinPathOptions, fold_case, normalize_win_rel_path};
+use crate::path::{
+    NormalizedWinPath, WinPathError, WinPathOptions, fold_case, normalize_win_rel_path,
+};
 
 /// Portable Windows `NTSTATUS` code (`i32`, matching `windows_sys::Win32::Foundation::NTSTATUS`).
 pub type NtStatus = i32;
@@ -316,9 +318,12 @@ impl SharePolicy {
 #[derive(Debug, Clone)]
 struct LockHandleSlot {
     id: u64,
+    view_id: String,
     access: AccessRequested,
     share: SharePolicy,
     file_delete_on_close: bool,
+    is_dir: bool,
+    dirty: bool,
 }
 
 #[derive(Debug, Default)]
@@ -398,12 +403,16 @@ impl WinLockTable {
             .any(|(k, e)| !e.handles.is_empty() && key_in_tree(k, prefix))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_acquire(
         &self,
+        view_id: &str,
         case_key: &str,
         granted_access: u32,
         share_access: u32,
         file_delete_on_close: bool,
+        is_dir: bool,
+        dirty: bool,
         check_access_override: Option<u32>,
     ) -> WinResult<u64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -437,12 +446,27 @@ impl WinLockTable {
         let entry = guard.by_case_key.entry(case_key.to_string()).or_default();
         entry.handles.push(LockHandleSlot {
             id: lock_id,
+            view_id: view_id.to_string(),
             access: stored_req,
             share: new_share,
             file_delete_on_close,
+            is_dir,
+            dirty,
         });
         guard.id_to_key.insert(lock_id, case_key.to_string());
         Ok(lock_id)
+    }
+
+    fn set_handle_dirty(&self, lock_id: u64, dirty: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(case_key) = guard.id_to_key.get(&lock_id).cloned() else {
+            return;
+        };
+        if let Some(entry) = guard.by_case_key.get_mut(&case_key)
+            && let Some(slot) = entry.handles.iter_mut().find(|h| h.id == lock_id)
+        {
+            slot.dirty = dirty;
+        }
     }
 
     /// Checks that `prefix` and all open handles in its subtree permit rename (`FILE_SHARE_DELETE`)
@@ -456,6 +480,38 @@ impl WinLockTable {
                 }
                 if entry.handles.iter().any(|h| !h.share.delete) {
                     return Err(ntstatus::STATUS_SHARING_VIOLATION);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that `prefix` can be renamed by `caller_view_id`: enforces `delete_pending` and
+    /// `FILE_SHARE_DELETE`, and when renaming a directory (or subtree with open descendants) also
+    /// rejects cross-view open handles, open directory handles, and unflushed dirty handles with
+    /// `STATUS_SHARING_VIOLATION` so no handle state or write session can be corrupted mid-rename.
+    pub fn can_rename_tree_for_view(
+        &self,
+        prefix: &str,
+        caller_view_id: &str,
+        is_dir_rename: bool,
+    ) -> WinResult<()> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, entry) in &guard.by_case_key {
+            if key_in_tree(k, prefix) {
+                if entry.delete_pending {
+                    return Err(ntstatus::STATUS_DELETE_PENDING);
+                }
+                let is_descendant = k != prefix;
+                for h in &entry.handles {
+                    if !h.share.delete {
+                        return Err(ntstatus::STATUS_SHARING_VIOLATION);
+                    }
+                    if (is_dir_rename || is_descendant)
+                        && (h.view_id != caller_view_id || h.is_dir || h.dirty)
+                    {
+                        return Err(ntstatus::STATUS_SHARING_VIOLATION);
+                    }
                 }
             }
         }
@@ -558,6 +614,7 @@ struct WinOpenHandleState {
     case_key: String,
     lock_id: u64,
     is_dir: bool,
+    dirty: bool,
     #[cfg(windows)]
     posix_flags: i32,
     #[cfg(windows)]
@@ -827,10 +884,13 @@ impl WinFsDispatcher {
             return Err(ntstatus::STATUS_CANNOT_DELETE);
         }
         let lock_id = self.locks.try_acquire(
+            self.core.view_id(),
             &case_key,
             granted_access,
             share_access,
             delete_on_close,
+            is_dir,
+            truncate,
             share_check_access,
         )?;
 
@@ -881,6 +941,7 @@ impl WinFsDispatcher {
                 case_key,
                 lock_id,
                 is_dir,
+                dirty: truncate,
                 #[cfg(windows)]
                 posix_flags,
                 #[cfg(windows)]
@@ -1033,10 +1094,13 @@ impl WinFsDispatcher {
                     return Err(ntstatus::STATUS_CANNOT_DELETE);
                 }
                 let lock_id = match self.locks.try_acquire(
+                    self.core.view_id(),
                     &norm.case_key,
                     granted_access,
                     share_access,
                     delete_on_close,
+                    is_dir,
+                    false,
                     None,
                 ) {
                     Ok(id) => id,
@@ -1090,6 +1154,7 @@ impl WinFsDispatcher {
                             case_key: norm.case_key,
                             lock_id,
                             is_dir: true,
+                            dirty: false,
                             #[cfg(windows)]
                             posix_flags: open_flags::O_RDONLY,
                             #[cfg(windows)]
@@ -1169,6 +1234,7 @@ impl WinFsDispatcher {
                         case_key: norm.case_key,
                         lock_id,
                         is_dir: false,
+                        dirty: false,
                         #[cfg(windows)]
                         posix_flags,
                         #[cfg(windows)]
@@ -1262,23 +1328,39 @@ impl WinFsDispatcher {
 
         let off =
             i64::try_from(effective_offset).map_err(|_| ntstatus::STATUS_INVALID_PARAMETER)?;
-        self.core
+        let written = self
+            .core
             .write_handle(caller.pid, core_fh, off, slice)
-            .map_err(errno_to_ntstatus)
+            .map_err(errno_to_ntstatus)?;
+        if written > 0
+            && let Some(ctx) = self.open_handles.get_mut(&fh)
+        {
+            ctx.dirty = true;
+            self.locks.set_handle_dirty(ctx.lock_id, true);
+        }
+        Ok(written)
     }
 
     /// WinFsp `Flush` callback: flushes/seals dirty buffered writes on `fh`.
     pub fn flush(&mut self, caller: WinCallerContext, fh: u64) -> WinResult<()> {
-        let ctx = self
-            .open_handles
-            .get(&fh)
-            .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
-        if ctx.is_dir {
+        let (is_dir, core_fh, lock_id) = {
+            let ctx = self
+                .open_handles
+                .get(&fh)
+                .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
+            (ctx.is_dir, ctx.core_fh, ctx.lock_id)
+        };
+        if is_dir {
             return Ok(());
         }
         self.core
-            .flush_handle(caller.pid, caller.uid, ctx.core_fh)
-            .map_err(errno_to_ntstatus)
+            .flush_handle(caller.pid, caller.uid, core_fh)
+            .map_err(errno_to_ntstatus)?;
+        if let Some(ctx) = self.open_handles.get_mut(&fh) {
+            ctx.dirty = false;
+        }
+        self.locks.set_handle_dirty(lock_id, false);
+        Ok(())
     }
 
     /// WinFsp `GetFileInfo` callback.
@@ -1387,6 +1469,10 @@ impl WinFsDispatcher {
             .core
             .setattr_op(caller.pid, caller.uid, ino, spec)
             .map_err(errno_to_ntstatus)?;
+        if let Some(ctx) = self.open_handles.get_mut(&fh) {
+            ctx.dirty = true;
+            self.locks.set_handle_dirty(ctx.lock_id, true);
+        }
         Ok(vfs_attr_to_win_info(&attr))
     }
 
@@ -1460,6 +1546,46 @@ impl WinFsDispatcher {
         Ok(out)
     }
 
+    fn migrate_renamed_paths(
+        &mut self,
+        old_ino: u64,
+        old_norm: &NormalizedWinPath,
+        new_norm: &NormalizedWinPath,
+    ) {
+        self.locks
+            .rename_tree(&old_norm.case_key, &new_norm.case_key);
+        let updated_root_rel = self.live_rel_path_or(old_ino, &new_norm.rel_path);
+        let old_seg_count = old_norm.components.len();
+        let ci = self.path_opts.case_insensitive;
+        let live_inodes = &self.core.inodes;
+        for handle in self.open_handles.values_mut() {
+            if handle.ino == old_ino || handle.case_key == old_norm.case_key {
+                handle.rel_path = updated_root_rel.clone();
+                handle.case_key = fold_case(handle.rel_path.as_str(), ci);
+            } else if key_in_tree(&handle.case_key, &old_norm.case_key) {
+                let fallback_rel = {
+                    let tail: Vec<&str> = handle
+                        .rel_path
+                        .as_str()
+                        .split('/')
+                        .skip(old_seg_count)
+                        .collect();
+                    let joined = if tail.is_empty() {
+                        updated_root_rel.as_str().to_string()
+                    } else {
+                        format!("{}/{}", updated_root_rel.as_str(), tail.join("/"))
+                    };
+                    RelPath::new(&joined).unwrap_or_else(|_| handle.rel_path.clone())
+                };
+                handle.rel_path = live_inodes
+                    .get_live_rel(handle.ino)
+                    .and_then(|p| RelPath::new(&p.to_string_lossy().replace('\\', "/")).ok())
+                    .unwrap_or(fallback_rel);
+                handle.case_key = fold_case(handle.rel_path.as_str(), ci);
+            }
+        }
+    }
+
     /// WinFsp `Rename` callback supporting `ReplaceIfExists` and sharing-violation checks.
     pub fn rename(
         &mut self,
@@ -1480,8 +1606,25 @@ impl WinFsDispatcher {
         }
 
         let (old_ino, old_actual_rel) = self.resolve_existing_path(&old_norm.rel_path)?;
+        let old_is_dir = match self.core.getattr_op(caller.pid, old_ino, None) {
+            Ok(attr) => attr.kind == VfsEntryKind::Directory,
+            Err(e) => {
+                self.release_ino_pin(old_ino);
+                return Err(errno_to_ntstatus(e));
+            }
+        };
         self.release_ino_pin(old_ino);
-        self.locks.can_rename_tree(&old_norm.case_key)?;
+
+        self.locks
+            .can_rename_tree_for_view(&old_norm.case_key, self.core.view_id(), old_is_dir)?;
+        if old_is_dir
+            && self
+                .open_handles
+                .values()
+                .any(|h| key_in_tree(&h.case_key, &old_norm.case_key) && (h.is_dir || h.dirty))
+        {
+            return Err(ntstatus::STATUS_SHARING_VIOLATION);
+        }
 
         let (old_parent_ino, old_leaf) = self.resolve_parent_and_leaf(&old_actual_rel)?;
         let (new_parent_ino, new_leaf) = match self.resolve_parent_and_leaf(&new_norm.rel_path) {
@@ -1528,33 +1671,55 @@ impl WinFsDispatcher {
 
         // On Windows NTFS, `MoveFileExW` on a parent directory fails if any descendant file still
         // holds a live kernel HANDLE in `lower_dir`, even when opened with `FILE_SHARE_DELETE`.
-        // Temporarily release descendant `ViewSessionCore` handles that already passed the
-        // `FILE_SHARE_DELETE` check above and reopen them under the same `win_fh` right after.
+        // Pre-checks above already verified all subtree handles belong to this view, are non-dir,
+        // and have `dirty == false`. Temporarily release them and reopen after `rename_op`, rolling
+        // back `rename_op` and returning the error if any reopen fails.
         #[cfg(windows)]
         let suspended_descendants = {
-            let mut list = Vec::new();
-            let win_fhs: Vec<u64> = self
+            let mut list: Vec<(u64, u64, u64, i32, WinCallerContext)> = Vec::new();
+            let candidates: Vec<(u64, u64, u64, u64, i32, WinCallerContext)> = self
                 .open_handles
                 .iter()
                 .filter_map(|(&win_fh, h)| {
                     (!h.is_dir && h.ino != old_ino && key_in_tree(&h.case_key, &old_norm.case_key))
-                        .then_some(win_fh)
+                        .then_some((
+                            win_fh,
+                            h.core_fh,
+                            h.ino,
+                            h.lock_id,
+                            h.posix_flags & !open_flags::O_TRUNC,
+                            h.open_caller,
+                        ))
                 })
                 .collect();
-            for win_fh in win_fhs {
-                if let Some(h) = self.open_handles.get(&win_fh) {
-                    let core_fh = h.core_fh;
-                    let ino = h.ino;
-                    let reopen_flags = h.posix_flags & !open_flags::O_TRUNC;
-                    let open_caller = h.open_caller;
-                    if self
-                        .core
-                        .release_handle(open_caller.pid, open_caller.uid, core_fh)
-                        .is_ok()
-                    {
-                        list.push((win_fh, ino, reopen_flags, open_caller));
+            for (win_fh, core_fh, ino, lock_id, reopen_flags, open_caller) in candidates {
+                if let Err(e) = self
+                    .core
+                    .release_handle(open_caller.pid, open_caller.uid, core_fh)
+                {
+                    let err_status = errno_to_ntstatus(e);
+                    for (s_wfh, s_ino, s_lock_id, s_flags, s_caller) in list {
+                        match self
+                            .core
+                            .open_existing(s_caller.pid, s_caller.uid, s_ino, s_flags)
+                        {
+                            Ok((restored_fh, _)) => {
+                                if let Some(h) = self.open_handles.get_mut(&s_wfh) {
+                                    h.core_fh = restored_fh;
+                                }
+                            }
+                            Err(_) => {
+                                self.open_handles.remove(&s_wfh);
+                                let _ = self.locks.release_handle_by_id(s_lock_id);
+                                self.release_ino_pin(s_ino);
+                            }
+                        }
                     }
+                    self.release_ino_pin(old_parent_ino);
+                    self.release_ino_pin(new_parent_ino);
+                    return Err(err_status);
                 }
+                list.push((win_fh, ino, lock_id, reopen_flags, open_caller));
             }
             list
         };
@@ -1571,54 +1736,101 @@ impl WinFsDispatcher {
                 0,
             )
             .map_err(errno_to_ntstatus);
+
+        if let Err(rename_err) = rename_res {
+            #[cfg(windows)]
+            for (win_fh, ino, lock_id, reopen_flags, open_caller) in suspended_descendants {
+                match self
+                    .core
+                    .open_existing(open_caller.pid, open_caller.uid, ino, reopen_flags)
+                {
+                    Ok((restored_fh, _)) => {
+                        if let Some(h) = self.open_handles.get_mut(&win_fh) {
+                            h.core_fh = restored_fh;
+                        }
+                    }
+                    Err(_) => {
+                        self.open_handles.remove(&win_fh);
+                        let _ = self.locks.release_handle_by_id(lock_id);
+                        self.release_ino_pin(ino);
+                    }
+                }
+            }
+            self.release_ino_pin(old_parent_ino);
+            self.release_ino_pin(new_parent_ino);
+            return Err(rename_err);
+        }
+
+        #[cfg(windows)]
+        {
+            let mut reopened: Vec<(u64, u64, WinCallerContext)> =
+                Vec::with_capacity(suspended_descendants.len());
+            let mut reopen_err: Option<NtStatus> = None;
+            for &(win_fh, ino, _lock_id, reopen_flags, open_caller) in &suspended_descendants {
+                match self
+                    .core
+                    .open_existing(open_caller.pid, open_caller.uid, ino, reopen_flags)
+                {
+                    Ok((new_core_fh, _)) => {
+                        if let Some(h) = self.open_handles.get_mut(&win_fh) {
+                            h.core_fh = new_core_fh;
+                        }
+                        reopened.push((win_fh, new_core_fh, open_caller));
+                    }
+                    Err(e) => {
+                        reopen_err = Some(errno_to_ntstatus(e));
+                        break;
+                    }
+                }
+            }
+            if let Some(err_status) = reopen_err {
+                for (_wfh, cfh, oc) in reopened {
+                    let _ = self.core.release_handle(oc.pid, oc.uid, cfh);
+                }
+                let rolled_back = self
+                    .core
+                    .rename_op(
+                        caller.pid,
+                        caller.uid,
+                        new_parent_ino,
+                        OsStr::new(&effective_new_leaf),
+                        old_parent_ino,
+                        OsStr::new(&old_leaf),
+                        0,
+                    )
+                    .is_ok();
+                self.release_ino_pin(old_parent_ino);
+                self.release_ino_pin(new_parent_ino);
+                for (win_fh, ino, lock_id, reopen_flags, open_caller) in suspended_descendants {
+                    match self.core.open_existing(
+                        open_caller.pid,
+                        open_caller.uid,
+                        ino,
+                        reopen_flags,
+                    ) {
+                        Ok((restored_fh, _)) => {
+                            if let Some(h) = self.open_handles.get_mut(&win_fh) {
+                                h.core_fh = restored_fh;
+                            }
+                        }
+                        Err(_) => {
+                            self.open_handles.remove(&win_fh);
+                            let _ = self.locks.release_handle_by_id(lock_id);
+                            self.release_ino_pin(ino);
+                        }
+                    }
+                }
+                if !rolled_back {
+                    self.migrate_renamed_paths(old_ino, &old_norm, &new_norm);
+                }
+                return Err(err_status);
+            }
+        }
+
         self.release_ino_pin(old_parent_ino);
         self.release_ino_pin(new_parent_ino);
 
-        #[cfg(windows)]
-        for (win_fh, ino, reopen_flags, open_caller) in suspended_descendants {
-            if let Ok((new_core_fh, _)) =
-                self.core
-                    .open_existing(open_caller.pid, open_caller.uid, ino, reopen_flags)
-                && let Some(h) = self.open_handles.get_mut(&win_fh)
-            {
-                h.core_fh = new_core_fh;
-            }
-        }
-
-        rename_res?;
-
-        self.locks
-            .rename_tree(&old_norm.case_key, &new_norm.case_key);
-        let updated_root_rel = self.live_rel_path_or(old_ino, &new_norm.rel_path);
-        let old_seg_count = old_norm.components.len();
-        let ci = self.path_opts.case_insensitive;
-        let live_inodes = &self.core.inodes;
-        for handle in self.open_handles.values_mut() {
-            if handle.ino == old_ino || handle.case_key == old_norm.case_key {
-                handle.rel_path = updated_root_rel.clone();
-                handle.case_key = fold_case(handle.rel_path.as_str(), ci);
-            } else if key_in_tree(&handle.case_key, &old_norm.case_key) {
-                let fallback_rel = {
-                    let tail: Vec<&str> = handle
-                        .rel_path
-                        .as_str()
-                        .split('/')
-                        .skip(old_seg_count)
-                        .collect();
-                    let joined = if tail.is_empty() {
-                        updated_root_rel.as_str().to_string()
-                    } else {
-                        format!("{}/{}", updated_root_rel.as_str(), tail.join("/"))
-                    };
-                    RelPath::new(&joined).unwrap_or_else(|_| handle.rel_path.clone())
-                };
-                handle.rel_path = live_inodes
-                    .get_live_rel(handle.ino)
-                    .and_then(|p| RelPath::new(&p.to_string_lossy().replace('\\', "/")).ok())
-                    .unwrap_or(fallback_rel);
-                handle.case_key = fold_case(handle.rel_path.as_str(), ci);
-            }
-        }
+        self.migrate_renamed_paths(old_ino, &old_norm, &new_norm);
         Ok(())
     }
 
@@ -1725,8 +1937,15 @@ impl WinFsDispatcher {
             self.set_delete(fh, true)?;
         }
 
-        if !is_dir && let Some(ctx) = self.open_handles.get(&fh) {
-            let _ = self.core.flush_handle(caller.pid, caller.uid, ctx.core_fh);
+        if !is_dir
+            && let Some(ctx) = self.open_handles.get_mut(&fh)
+            && self
+                .core
+                .flush_handle(caller.pid, caller.uid, ctx.core_fh)
+                .is_ok()
+        {
+            ctx.dirty = false;
+            self.locks.set_handle_dirty(ctx.lock_id, false);
         }
         Ok(())
     }
@@ -2692,6 +2911,112 @@ mod tests {
         assert!(!lower_dir.join("readonly.txt").exists());
 
         drop(disp);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn dispatcher_directory_rename_rejects_cross_view_and_unflushed_dirty_subtree_handles() {
+        let (_dir, lower_dir, _state_dir, shared, locks) = setup_test_runtime();
+        let opts = WinPathOptions {
+            case_insensitive: true,
+        };
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            opts,
+            Arc::clone(&locks),
+        );
+        let mut disp_b = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-b",
+            opts,
+            Arc::clone(&locks),
+        );
+        let caller = WinCallerContext::new(1001);
+
+        let dir_a = disp_a
+            .create(
+                caller,
+                r"\DirA",
+                CreateDisposition::Create,
+                create_options::FILE_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                create_options::FILE_ATTRIBUTE_DIRECTORY,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a.close(caller, dir_a.fh).unwrap();
+
+        let created = disp_a
+            .create(
+                caller,
+                r"\DirA\child.txt",
+                CreateDisposition::Create,
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                create_options::FILE_ATTRIBUTE_NORMAL,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a
+            .write(caller, created.fh, 0, b"unflushed-payload", false, false)
+            .unwrap();
+
+        // 1. Same-view unflushed dirty child handle rejects parent directory rename before
+        //    prematurely sealing the write session.
+        assert_eq!(
+            disp_a
+                .rename(caller, r"\DirA", r"\DirB", false)
+                .unwrap_err(),
+            ntstatus::STATUS_SHARING_VIOLATION
+        );
+        disp_a.flush(caller, created.fh).unwrap();
+        disp_a.cleanup(caller, created.fh, 0).unwrap();
+        disp_a.close(caller, created.fh).unwrap();
+
+        // 2. Cross-view open child handle in view-b (even WITH FILE_SHARE_DELETE) deterministically
+        //    rejects view-a renaming \DirA -> \DirB with STATUS_SHARING_VIOLATION.
+        let cross_h = disp_b
+            .open(
+                caller,
+                r"\DirA\child.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        assert_eq!(
+            disp_a
+                .rename(caller, r"\DirA", r"\DirB", false)
+                .unwrap_err(),
+            ntstatus::STATUS_SHARING_VIOLATION
+        );
+        assert!(lower_dir.join("DirA").join("child.txt").is_file());
+
+        // 3. Once view-b closes the handle, view-a renames \DirA -> \DirB cleanly and view-b can
+        //    open \DirB\child.txt and read the intact payload.
+        disp_b.cleanup(caller, cross_h.fh, 0).unwrap();
+        disp_b.close(caller, cross_h.fh).unwrap();
+        disp_a.rename(caller, r"\DirA", r"\DirB", false).unwrap();
+
+        let reopened_b = disp_b
+            .open(
+                caller,
+                r"\DirB\child.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        assert_eq!(
+            disp_b.read(reopened_b.fh, 0, 64).unwrap(),
+            b"unflushed-payload"
+        );
+        disp_b.cleanup(caller, reopened_b.fh, 0).unwrap();
+        disp_b.close(caller, reopened_b.fh).unwrap();
+
+        drop(disp_a);
+        drop(disp_b);
         shared.shutdown();
     }
 }

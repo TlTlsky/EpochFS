@@ -1,8 +1,9 @@
 #![cfg(windows)]
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -568,6 +569,60 @@ fn windows_ntfs_directory_rename_subtree_locks_and_readonly_cannot_delete() {
     disp_a.close(caller, ro.fh).unwrap();
     assert!(!lower_dir.join("DirB").join("readonly.txt").exists());
 
+    // 4. Cross-view open child handle in view-b (even WITH FILE_SHARE_DELETE) rejects view-a
+    //    renaming \DirB -> \DirC with STATUS_SHARING_VIOLATION until view-b closes it.
+    let cross_seed = disp_a
+        .create(
+            caller,
+            r"\DirB\cross_child.txt",
+            CreateDisposition::Create,
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+            create_options::FILE_ATTRIBUTE_NORMAL,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    disp_a
+        .write(caller, cross_seed.fh, 0, b"cross-view-ntfs", false, false)
+        .unwrap();
+    disp_a.cleanup(caller, cross_seed.fh, 0).unwrap();
+    disp_a.close(caller, cross_seed.fh).unwrap();
+
+    let view_b_open = disp_b
+        .open(
+            caller,
+            r"\DirB\cross_child.txt",
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    assert_eq!(
+        disp_a
+            .rename(caller, r"\DirB", r"\DirC", false)
+            .unwrap_err(),
+        ntstatus::STATUS_SHARING_VIOLATION
+    );
+    disp_b.cleanup(caller, view_b_open.fh, 0).unwrap();
+    disp_b.close(caller, view_b_open.fh).unwrap();
+
+    disp_a.rename(caller, r"\DirB", r"\DirC", false).unwrap();
+    let view_b_reopen = disp_b
+        .open(
+            caller,
+            r"\DirC\cross_child.txt",
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    assert_eq!(
+        disp_b.read(view_b_reopen.fh, 0, 64).unwrap(),
+        b"cross-view-ntfs"
+    );
+    disp_b.cleanup(caller, view_b_reopen.fh, 0).unwrap();
+    disp_b.close(caller, view_b_reopen.fh).unwrap();
+
     drop(disp_a);
     drop(disp_b);
     shared.shutdown();
@@ -767,4 +822,144 @@ fn windows_ntfs_concurrent_journal_commit_lock() {
     assert_eq!(status.committed_txs as u64, expected_total);
     assert_eq!(status.event_count, expected_total);
     assert_eq!(status.max_seq, Some(expected_total));
+}
+
+#[test]
+fn windows_ntfs_cross_process_commit_lock_exclusion() {
+    const CHILD_MODE_ENV: &str = "EPOCHFS_WIN_LOCK_CHILD_MODE";
+    const CHILD_PATH_ENV: &str = "EPOCHFS_WIN_LOCK_CHILD_PATH";
+    const CHILD_STATE_ENV: &str = "EPOCHFS_WIN_LOCK_CHILD_STATE_DIR";
+
+    if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
+        match mode.as_str() {
+            "expect_locked" => {
+                let lock_path = PathBuf::from(std::env::var_os(CHILD_PATH_ENV).unwrap());
+                let contender = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .unwrap();
+                assert!(
+                    matches!(contender.try_lock(), Err(TryLockError::WouldBlock)),
+                    "child process expected TryLockError::WouldBlock while parent holds commit.lock"
+                );
+                return;
+            }
+            "commit_via_journal" => {
+                let state_dir = PathBuf::from(std::env::var_os(CHILD_STATE_ENV).unwrap());
+                let (mut child_journal, _) = Journal::open_shared_writer(&state_dir).unwrap();
+                let receipt = child_journal
+                    .commit(vec![make_ntfs_test_event("xproc/from_child.txt", b'C')])
+                    .unwrap();
+                assert_eq!(receipt.seqs, vec![2]);
+                if child_journal.pending_txs() > 0 {
+                    let _ = child_journal.materialize_pending();
+                }
+                return;
+            }
+            other => panic!("unknown {CHILD_MODE_ENV}={other}"),
+        }
+    }
+
+    let guard = TempDirGuard::new("xproc-lock");
+    let state_dir = guard.path().join("state");
+    let lock_file_path = state_dir.join("wal").join("commit.lock");
+    let test_exe = std::env::current_exe().unwrap();
+
+    // 1. Verify a separate Windows child process observes TryLockError::WouldBlock while the
+    //    parent process holds `acquire_commit_lock` inside `Journal::commit_restore_with_prepare`.
+    {
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        assert!(lock_file_path.is_file());
+        let intent = RestoreIntent {
+            branch_id: BranchId::new("main"),
+            target_rev: "HEAD".into(),
+            target_seq: 0,
+            paths: Vec::new(),
+        };
+        let exe_for_cb = test_exe.clone();
+        let lock_for_cb = lock_file_path.clone();
+        journal
+            .commit_restore_with_prepare(&intent, move |_db, _audit_seq| {
+                let out = Command::new(&exe_for_cb)
+                    .args([
+                        "--exact",
+                        "windows_ntfs_cross_process_commit_lock_exclusion",
+                    ])
+                    .env(CHILD_MODE_ENV, "expect_locked")
+                    .env(CHILD_PATH_ENV, &lock_for_cb)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "child expect_locked probe failed: status={}, stderr={}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let mut ev = make_ntfs_test_event("xproc/parent_seed.txt", b'P');
+                ev.op = OpKind::Restore;
+                ev.after_state = FileState::default();
+                Ok(ev)
+            })
+            .unwrap();
+    }
+
+    // 2. Hold `commit.lock` in the parent process, spawn a child process that opens & commits via
+    //    `Journal::open_shared_writer`, confirm the child blocks while locked, then release and
+    //    verify the child unblocks and durably commits seq=2.
+    let parent_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_file_path)
+        .unwrap();
+    parent_lock.lock().unwrap();
+
+    let t0 = Instant::now();
+    let mut child = Command::new(&test_exe)
+        .args([
+            "--exact",
+            "windows_ntfs_cross_process_commit_lock_exclusion",
+        ])
+        .env(CHILD_MODE_ENV, "commit_via_journal")
+        .env(CHILD_STATE_ENV, &state_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "child process must remain blocked on LockFileEx while parent holds commit.lock"
+    );
+
+    drop(parent_lock);
+
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "child commit_via_journal failed: {exit}");
+    assert!(t0.elapsed() >= Duration::from_millis(200));
+
+    {
+        let (_reopened, _) = Journal::open(&state_dir).unwrap();
+    }
+    let status = Journal::inspect(&state_dir).unwrap();
+    assert_eq!(status.tail, "clean");
+    assert_eq!(status.committed_txs, 2);
+    assert_eq!(status.event_count, 2);
+    assert_eq!(status.max_seq, Some(2));
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let events = db
+        .query_history(&HistoryFilter {
+            limit: 10,
+            ..HistoryFilter::default()
+        })
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.seq == 2 && e.rel_path.as_str() == "xproc/from_child.txt")
+    );
 }

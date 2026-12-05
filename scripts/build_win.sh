@@ -83,7 +83,7 @@ cleanup_win_temp() {
     local win_temp_wsl
     win_temp_wsl="$(resolve_win_temp_wsl 2>/dev/null || true)"
     if [[ -n "$win_temp_wsl" && -d "$win_temp_wsl/epochfs-win" ]]; then
-        rm -rf "$win_temp_wsl/epochfs-win" || true
+        rmdir "$win_temp_wsl/epochfs-win" 2>/dev/null || true
     fi
 }
 trap cleanup_win_temp EXIT
@@ -157,7 +157,7 @@ run_demo() {
     cleanup_demo_tmp() {
         rm -rf "$demo_tmp_wsl" || true
         DEMO_TMP_WSL=""
-        rm -rf "$base_tmp" || true
+        rmdir "$base_tmp" 2>/dev/null || true
     }
 
     local demo_root_wsl="$demo_tmp_wsl/ws"
