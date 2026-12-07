@@ -293,6 +293,18 @@ See [docs/mcp_config.example.json](docs/mcp_config.example.json) for a ready-to-
 }
 ```
 
+### Codex CLI MCP & Isolated View Snippet
+
+Create a dedicated L3 view for Codex (`epochfs view create --workspace demo --actor agent:codex --session codex-s1 --dir ~/ws_codex`) and register `epochfs-mcp` in `~/.codex/config.toml` (or pass it inline via `codex -c`):
+
+```toml
+[mcp_servers.epochfs]
+command = "/path/to/epochfs-mcp"
+args = ["--workspace", "demo"]
+```
+
+If Codex invokes `epochfs` CLI subcommands directly inside its `-s workspace-write` sandbox, pass `--add-dir "${XDG_STATE_HOME:-$HOME/.local/state}/epochfs"` so SQLite WAL access is writable.
+
 ## Live Antigravity E2E & Bypass Tuning (Day 10)
 
 ### Mount Mode Flags (for E3 / E4 Comparison)
@@ -314,6 +326,7 @@ epochfs mount --passthrough --lower P --mountpoint MNT
 - [`scripts/demo_e2e.sh`](scripts/demo_e2e.sh): Self-contained end-to-end verification and live orchestration script supporting:
   - `--agent replay`: Deterministic offline replay driven by [`fixtures/agent_bugfix_repo/replay_trace.json`](fixtures/agent_bugfix_repo/replay_trace.json) across `ws_agy_a` (`agy-s1`), `ws_agy_b` (`agy-s2`), `epochfs mcp` stdio JSON-RPC, `static_patcher`, cross-session `Stale` / `Reject` detection, `epochfs run`, `restore`, `fork`/`diff`, `git commit` + `git fsck --full`, clean unmount, and `epochfs fsck --check-only --verify-content`.
   - `--agent live` (`--setup-live` / `--finalize-live` / `--check-setup`): Stages `ws`, `ws_agy_a` (`L3 MountView`, `agy-s1`), and `ws_agy_b` (`L3 MountView`, `agy-s2`), waits for live Antigravity sessions, then runs verification drills and exports evidence with redacted session transcripts.
+  - `--agent codex` (`--check-setup`): Stages `ws`, `ws_agy_a` (`agent:antigravity` / `agy-s1`), and `ws_codex_b` (`agent:codex` / `codex-s2`), runs live `codex exec` with inline `epochfs-mcp` overrides to fix `TC-FAIL-2` and verify cross-agent `Stale` / `Reject` attribution.
 
 ### Live Evidence & Benchmark Summary (`eval/raw_results/day10_antigravity_live/`)
 

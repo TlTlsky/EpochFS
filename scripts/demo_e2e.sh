@@ -25,19 +25,19 @@ usage() {
     cat <<'EOF'
 Usage: scripts/demo_e2e.sh [OPTIONS]
 
-End-to-end EpochFS + Antigravity dual-session bugfix and ReadSet demonstration.
+End-to-end EpochFS + Antigravity / Codex dual-session bugfix and ReadSet demonstration.
 
 Options:
-  --agent <replay|live>         Run mode (default: replay)
+  --agent <replay|live|codex>   Run mode (default: replay)
   --setup-live <state_json>     Stage lower, init git, mount ws/ws_agy_a/ws_agy_b,
                                 create cp-init, and write state JSON (detached mount)
   --finalize-live <state_json>  Verify fixes, run epochfs run/restore/fork/git drills,
                                 export evidence, unmount, and run offline fsck
   --evidence-out <dir>          Directory for exported JSON/JSONL evidence artifacts
   --transcript-a <path>         Optional agy-s1 transcript JSONL to redact & archive
-  --transcript-b <path>         Optional agy-s2 transcript JSONL to redact & archive
+  --transcript-b <path>         Optional session-B transcript JSONL to redact & archive
   --workspace-root <dir>        Parent directory on native ext4 for workdir creation
-  --check-setup                 With --agent live, set up views, verify, clean up, exit 0
+  --check-setup                 With --agent live|codex, verify views/MCP, clean up, exit 0
   -h, --help                    Show this help message
 EOF
 }
@@ -132,8 +132,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$AGENT_MODE" != "replay" && "$AGENT_MODE" != "live" ]]; then
-    echo "error: --agent must be 'replay' or 'live', got '$AGENT_MODE'" >&2
+if [[ "$AGENT_MODE" != "replay" && "$AGENT_MODE" != "live" && "$AGENT_MODE" != "codex" ]]; then
+    echo "error: --agent must be 'replay', 'live', or 'codex', got '$AGENT_MODE'" >&2
     exit 2
 fi
 
@@ -332,7 +332,16 @@ setup_workspace_state() {
     LOWER="$WORKDIR/lower"
     WS="$WORKDIR/ws"
     WS_AGY_A="$WORKDIR/ws_agy_a"
-    WS_AGY_B="$WORKDIR/ws_agy_b"
+    if [[ "$AGENT_MODE" == "codex" ]]; then
+        ACTOR_B="agent:codex"
+        SESSION_B="codex-s2"
+        WS_VIEW_B="$WORKDIR/ws_codex_b"
+    else
+        ACTOR_B="agent:antigravity"
+        SESSION_B="agy-s2"
+        WS_VIEW_B="$WORKDIR/ws_agy_b"
+    fi
+    WS_AGY_B="$WS_VIEW_B"
     MNT_BRANCH_ALT="$WORKDIR/mnt_branch_alt"
     READY_FILE="$WORKDIR/ready"
     WS_NAME="demo-e2e-$$"
@@ -412,24 +421,26 @@ PYEOF
     wait_for_ready "$READY_FILE" "$MOUNT_PID"
 
     "$BIN" view create --mount "$WS" --actor "agent:antigravity" --session "agy-s1" --dir "$WS_AGY_A" >/dev/null
-    "$BIN" view create --mount "$WS" --actor "agent:antigravity" --session "agy-s2" --dir "$WS_AGY_B" >/dev/null
+    "$BIN" view create --mount "$WS" --actor "$ACTOR_B" --session "$SESSION_B" --dir "$WS_VIEW_B" >/dev/null
     "$BIN" checkpoint create --mount "$WS" cp-init --note "baseline with TC-FAIL-1 and TC-FAIL-2" --json >/dev/null
 
     STATE_DIR="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["state_dir"])' "$("$BIN" status --mount "$WS" --json)")"
 
     if [[ -n "$state_out_json" ]]; then
         mkdir -p "$(dirname "$state_out_json")"
-        python3 - "$state_out_json" "$WORKDIR" "$LOWER" "$WS" "$WS_AGY_A" "$WS_AGY_B" "$WS_NAME" "$STATE_DIR" "$RUNTIME_DIR" "$MOUNT_PID" "$STATE_HOME" <<'PYEOF'
+        python3 - "$state_out_json" "$WORKDIR" "$LOWER" "$WS" "$WS_AGY_A" "$WS_VIEW_B" "$WS_NAME" "$STATE_DIR" "$RUNTIME_DIR" "$MOUNT_PID" "$STATE_HOME" "$ACTOR_B" "$SESSION_B" <<'PYEOF'
 import json, pathlib, sys
 (
-    out_path, workdir, lower, ws, ws_a, ws_b, ws_name, state_dir, runtime_dir, mount_pid, xdg_state_home
-) = sys.argv[1:12]
+    out_path, workdir, lower, ws, ws_a, ws_b, ws_name, state_dir, runtime_dir, mount_pid, xdg_state_home, actor_b, session_b
+) = sys.argv[1:14]
 payload = {
     "workdir": workdir,
     "lower": lower,
     "ws": ws,
     "ws_agy_a": ws_a,
     "ws_agy_b": ws_b,
+    "actor_b": actor_b,
+    "session_b": session_b,
     "ws_name": ws_name,
     "state_dir": state_dir,
     "runtime_dir": runtime_dir,
@@ -444,12 +455,17 @@ PYEOF
 }
 
 run_replay_driver() {
-    echo "=== [Replay] Executing deterministic offline replay from replay_trace.json ==="
+    local only_session="${1:-}"
+    if [[ -n "$only_session" ]]; then
+        echo "=== [Replay] Executing deterministic offline replay ($only_session) from replay_trace.json ==="
+    else
+        echo "=== [Replay] Executing deterministic offline replay from replay_trace.json ==="
+    fi
     BUNDLE="$WORKDIR/handoff_agy_s1.json"
     REPLAY_TRANSCRIPT_A="$WORKDIR/replay_transcript_agy_s1.jsonl"
     REPLAY_TRANSCRIPT_B="$WORKDIR/replay_transcript_agy_s2.jsonl"
 
-    python3 - "$TRACE_FILE" "$BIN" "$WS_NAME" "$WS_AGY_A" "$WS_AGY_B" "$BUNDLE" "$PATCHER_BIN" "$REPLAY_TRANSCRIPT_A" "$REPLAY_TRANSCRIPT_B" <<'PYEOF'
+    python3 - "$TRACE_FILE" "$BIN" "$WS_NAME" "$WS_AGY_A" "$WS_VIEW_B" "$BUNDLE" "$PATCHER_BIN" "$REPLAY_TRANSCRIPT_A" "$REPLAY_TRANSCRIPT_B" "$only_session" <<'PYEOF'
 import json, os, pathlib, subprocess, sys
 
 (
@@ -462,7 +478,8 @@ import json, os, pathlib, subprocess, sys
     patcher_bin,
     tx_a_path,
     tx_b_path,
-) = sys.argv[1:10]
+    only_session,
+) = sys.argv[1:11]
 
 trace = json.loads(pathlib.Path(trace_path).read_text())
 assert trace["mode"] == "offline_deterministic_replay", trace["mode"]
@@ -517,6 +534,8 @@ try:
     for step in trace["steps"]:
         sid = step["id"]
         sess = step["session"]
+        if only_session and sess != only_session:
+            continue
         act = step["action"]
         record = {"step_id": sid, "session": sess, "action": act}
 
@@ -622,11 +641,88 @@ finally:
     mcp_proc.terminate()
     mcp_proc.wait(timeout=5)
 
-pathlib.Path(tx_a_path).write_text("".join(json.dumps(r) + "\n" for r in tx_logs["agy-s1"]))
-pathlib.Path(tx_b_path).write_text("".join(json.dumps(r) + "\n" for r in tx_logs["agy-s2"]))
+if not only_session or only_session == "agy-s1":
+    pathlib.Path(tx_a_path).write_text("".join(json.dumps(r) + "\n" for r in tx_logs["agy-s1"]))
+if not only_session or only_session == "agy-s2":
+    pathlib.Path(tx_b_path).write_text("".join(json.dumps(r) + "\n" for r in tx_logs["agy-s2"]))
 PYEOF
     TRANSCRIPT_A="$REPLAY_TRANSCRIPT_A"
-    TRANSCRIPT_B="$REPLAY_TRANSCRIPT_B"
+    if [[ -z "$only_session" || "$only_session" == "agy-s2" ]]; then
+        TRANSCRIPT_B="$REPLAY_TRANSCRIPT_B"
+    fi
+}
+
+run_codex_driver() {
+    if ! command -v codex >/dev/null 2>&1; then
+        echo "error: required tool 'codex' not found in PATH" >&2
+        exit 1
+    fi
+
+    local mcp_toml trust_toml
+    mcp_toml="$(python3 -c 'import json, sys; c, s, b = sys.argv[1:4]; print(f"mcp_servers.epochfs={{command={json.dumps(c)},args=[\"--state-dir\",{json.dumps(s)},\"--epochfs-bin\",{json.dumps(b)}]}}")' "$MCP_BIN" "$STATE_DIR" "$BIN")"
+    trust_toml="$(python3 -c 'import json, sys; d = sys.argv[1]; print(f"projects.{json.dumps(d)}.trust_level=\"trusted\"")' "$WS_VIEW_B")"
+
+    if [[ "$CHECK_SETUP" -eq 1 ]]; then
+        python3 - "$("$BIN" view list --mount "$WS" --json)" <<'PYEOF'
+import json, sys
+views = json.loads(sys.argv[1])
+pairs = {(v.get("actor_id"), v.get("session_id")) for v in views}
+assert ("agent:antigravity", "agy-s1") in pairs, f"missing agy-s1 view in {views}"
+assert ("agent:codex", "codex-s2") in pairs, f"missing codex-s2 view in {views}"
+PYEOF
+        codex -c "$trust_toml" -c "$mcp_toml" mcp get epochfs >/dev/null
+        cat <<EOF
+
+=== [Codex Mode] Isolated L3 View & MCP Configuration Ready ===
+  ws         : $WS
+  ws_agy_a   : $WS_AGY_A   (actor=agent:antigravity, session=agy-s1)
+  ws_codex_b : $WS_VIEW_B  (actor=agent:codex, session=codex-s2)
+  workspace  : $WS_NAME
+  mcp cmd    : $MCP_BIN --state-dir $STATE_DIR --epochfs-bin $BIN
+EOF
+        echo "PASS: --check-setup verified Codex L3 view and epochfs-mcp readiness."
+        return 0
+    fi
+
+    run_replay_driver "agy-s1"
+
+    local codex_prompt
+    codex_prompt="$(cat <<EOF
+You are Session B (actor=agent:codex, session=codex-s2) operating exclusively inside your EpochFS L3 mount view: $WS_VIEW_B.
+Do NOT modify files outside $WS_VIEW_B and do NOT run git commit.
+
+Complete these steps in order:
+1. Read $WS_VIEW_B/src/quota.rs, $WS_VIEW_B/shared_notes.md, and $WS_VIEW_B/py_audit/shared_core.py so EpochFS records them in codex-s2's ReadSet.
+2. Run CARGO_TARGET_DIR="$WS_VIEW_B/target" cargo test --offline in $WS_VIEW_B to reproduce tc_fail_2_inclusive_coalesce_window, fix delta_ms < window_ms to delta_ms <= window_ms in src/quota.rs, and re-run CARGO_TARGET_DIR="$WS_VIEW_B/target" cargo test --offline until all 4 Rust tests pass.
+3. Run the static binary tool $PATCHER_BIN twice:
+   - Append "\n- [codex-s2] TC-FAIL-2 fixed in src/quota.rs (4/4 Rust tests pass)\n" to $WS_VIEW_B/shared_notes.md with --append --chunks 3 --fsync
+   - Append "\n# cross-session-audit: codex-s2 verified digest freshness\n" to $WS_VIEW_B/py_audit/shared_core.py with --append --chunks 2 --fsync
+4. Call the epochfs MCP tools:
+   - workspace_readset with session="codex-s2"
+   - claim_check with session="agy-s1" (verify status=="Stale" attributed to agent:codex / codex-s2)
+   - handoff_verify with bundle_path="$WORKDIR/handoff_agy_s1.json" (verify verdict=="Reject")
+EOF
+)"
+
+    local codex_model_args=()
+    if [[ -n "${CODEX_MODEL:-}" ]]; then
+        codex_model_args=(-m "$CODEX_MODEL")
+    fi
+
+    echo "=== [Codex] Running live codex exec in L3 view $WS_VIEW_B (actor=agent:codex, session=codex-s2) ==="
+    codex exec \
+        -C "$WS_VIEW_B" \
+        -s workspace-write \
+        --add-dir "$STATE_DIR" \
+        --add-dir "$WORKDIR" \
+        --ephemeral \
+        -c "$trust_toml" \
+        -c "$mcp_toml" \
+        "${codex_model_args[@]}" \
+        --json \
+        "$codex_prompt" \
+        > "$WORKDIR/codex_s2_raw.jsonl"
+    TRANSCRIPT_B="$WORKDIR/codex_s2_raw.jsonl"
 }
 
 redact_file() {
@@ -670,12 +766,15 @@ for k, env_k in [
     ("mount_pid", "MOUNT_PID"),
 ]:
     print(f"{env_k}={shlex.quote(str(s[k]))}")
+print(f"ACTOR_B={shlex.quote(str(s.get('actor_b', 'agent:antigravity')))}")
+print(f"SESSION_B={shlex.quote(str(s.get('session_b', 'agy-s2')))}")
 xdg = s.get("xdg_state_home")
 if not xdg:
     xdg = str(pathlib.Path(s["state_dir"]).parent.parent)
 print(f"XDG_STATE_HOME={shlex.quote(xdg)}")
 PYEOF
 )"
+        WS_VIEW_B="$WS_AGY_B"
         export XDG_STATE_HOME
         export EPOCHFS_RUNTIME_DIR="$RUNTIME_DIR"
     fi
@@ -745,13 +844,13 @@ PYEOF
     "$BIN" status --mount "$WS" --json > "$EVIDENCE_OUT/status.json"
     "$BIN" history --mount "$WS" --op GitTransition --limit 500 --json > "$EVIDENCE_OUT/git_transitions.json"
     "$BIN" readset show --mount "$WS" --session "agy-s1" --json > "$EVIDENCE_OUT/readset_s1.json"
-    "$BIN" readset show --mount "$WS" --session "agy-s2" --json > "$EVIDENCE_OUT/readset_s2.json"
+    "$BIN" readset show --mount "$WS" --session "$SESSION_B" --json > "$EVIDENCE_OUT/readset_s2.json"
     "$BIN" claim list --mount "$WS" --json > "$EVIDENCE_OUT/claims.json"
 
     set +e
     "$BIN" claim verify --mount "$WS" --session "agy-s1" --json > "$EVIDENCE_OUT/claim_verify_s1.json" 2>"$WORKDIR/claim_s1.err"
     CLM_S1_RC=$?
-    "$BIN" claim verify --mount "$WS" --session "agy-s2" --json > "$EVIDENCE_OUT/claim_verify_s2.json" 2>"$WORKDIR/claim_s2.err"
+    "$BIN" claim verify --mount "$WS" --session "$SESSION_B" --json > "$EVIDENCE_OUT/claim_verify_s2.json" 2>"$WORKDIR/claim_s2.err"
     CLM_S2_RC=$?
     set -e
     if [[ "$CLM_S1_RC" -ne 0 && "$CLM_S1_RC" -ne 3 ]]; then
@@ -805,10 +904,11 @@ PYEOF
     else
         : > "$EVIDENCE_OUT/transcript_agy_s1.jsonl"
     fi
+    TX_B_FILE="$EVIDENCE_OUT/transcript_${SESSION_B//-/_}.jsonl"
     if [[ -n "$TRANSCRIPT_B" && -f "$TRANSCRIPT_B" ]]; then
-        redact_file "$TRANSCRIPT_B" "$EVIDENCE_OUT/transcript_agy_s2.jsonl"
+        redact_file "$TRANSCRIPT_B" "$TX_B_FILE"
     else
-        : > "$EVIDENCE_OUT/transcript_agy_s2.jsonl"
+        : > "$TX_B_FILE"
     fi
 
     # Verify stats: bypass_events >= 1 and 0 target/ in tree_entries
@@ -841,7 +941,7 @@ PYEOF
 
     "$BIN" fsck --state-dir "$STATE_DIR" --check-only --verify-content --json > "$EVIDENCE_OUT/fsck.json"
 
-    python3 - "$EVIDENCE_OUT/fsck.json" "$EVIDENCE_OUT/stats.json" "$EVIDENCE_OUT/claim_verify_s1.json" "$EVIDENCE_OUT/handoff_verify.json" "$EVIDENCE_OUT/summary.json" "$mode_label" "$TARGET_COUNT" <<'PYEOF'
+    python3 - "$EVIDENCE_OUT/fsck.json" "$EVIDENCE_OUT/stats.json" "$EVIDENCE_OUT/claim_verify_s1.json" "$EVIDENCE_OUT/handoff_verify.json" "$EVIDENCE_OUT/summary.json" "$mode_label" "$TARGET_COUNT" "$EVIDENCE_OUT/events.jsonl" "$ACTOR_B" "$SESSION_B" <<'PYEOF'
 import json, pathlib, sys
 fsck = json.loads(pathlib.Path(sys.argv[1]).read_text())
 stats = json.loads(pathlib.Path(sys.argv[2]).read_text())
@@ -850,9 +950,31 @@ handoff_v = json.loads(pathlib.Path(sys.argv[4]).read_text())
 out_path = pathlib.Path(sys.argv[5])
 mode = sys.argv[6]
 target_in_tree = int(sys.argv[7])
+events_path = pathlib.Path(sys.argv[8])
+actor_b = sys.argv[9]
+session_b = sys.argv[10]
 
 assert fsck["ok"] is True, fsck
 assert fsck["dangling_refs"] == 0, fsck
+
+if mode == "codex_live":
+    assert claim_s1.get("status") == "Stale", claim_s1
+    reasons = claim_s1.get("claims", [{}])[0].get("stale_reasons", [])
+    assert any(
+        r.get("path") == "py_audit/shared_core.py"
+        and r.get("changed_by_actor") == actor_b
+        and r.get("changed_by_session") == session_b
+        for r in reasons
+    ), reasons
+    assert handoff_v.get("verdict") == "Reject", handoff_v
+    events = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
+    assert any(
+        e.get("actor_id") == actor_b
+        and e.get("session_id") == session_b
+        and e.get("trust_level") == "L3"
+        and e.get("evidence") == "MountView"
+        for e in events
+    ), f"missing L3 MountView event for {actor_b}/{session_b}"
 
 summary = {
     "mode": mode,
@@ -899,6 +1021,13 @@ if [[ "$AGENT_MODE" == "replay" ]]; then
     run_replay_driver
     finalize_workspace "" "offline_deterministic_replay"
     echo "E2E replay demo completed: ALL PASS."
+elif [[ "$AGENT_MODE" == "codex" ]]; then
+    run_codex_driver
+    if [[ "$CHECK_SETUP" -eq 1 ]]; then
+        exit 0
+    fi
+    finalize_workspace "" "codex_live"
+    echo "E2E codex demo completed: ALL PASS."
 else
     cat <<EOF
 
