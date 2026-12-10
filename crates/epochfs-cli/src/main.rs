@@ -32,7 +32,7 @@ use crate::cmd_workspace::WorkspaceLocator;
 #[command(
     name = "epochfs",
     version,
-    about = "EpochFS workspace CLI"
+    about = "EpochFS: versioned, attributable user-space workspace for coding agents"
 )]
 struct Cli {
     #[command(subcommand)]
