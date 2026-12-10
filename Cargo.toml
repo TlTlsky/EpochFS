@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/epochfs-core",
     "crates/epochfs-linux",
+    "crates/epochfs-cli",
+    "crates/epochfs-mcp",
 ]
 exclude = ["fixtures/agent_bugfix_repo"]
 
@@ -14,6 +16,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 epochfs-core = { path = "crates/epochfs-core" }
 epochfs-linux = { path = "crates/epochfs-linux" }
+epochfs-mcp = { path = "crates/epochfs-mcp" }
 
 fuser = { version = "0.15", default-features = false, features = ["abi-7-31"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
