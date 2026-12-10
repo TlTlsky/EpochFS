@@ -1,0 +1,2559 @@
+//! Logical tree snapshots, baseline seeding, history queries, and workspace stats.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::cas::{CasConfig, CasStore};
+use crate::coalesce::{PathRoute, PathRouter};
+use crate::failpoint;
+use crate::fsutil;
+use crate::model::{
+    ActorId, BranchId, CheckpointEventMeta, ContentHash, EpochError, EventMeta, EvidenceSource,
+    FileKind, FileState, ForkEventMeta, InFlightHandleInfo, InodeId, OpKind, RelPath,
+    RestoreEventMeta, Result, Seq, SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot,
+    TrustLevel, WorkspaceEvent,
+};
+pub use crate::model::{BranchRecord, CheckpointRecord, RestoreReport};
+use crate::runtime::validate_ws_id;
+use crate::security_gc::redact::redact_str;
+use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
+
+const PROMOTE_TMP_PREFIX: &str = ".epochfs-promote.";
+const FORK_TMP_PREFIX: &str = ".fork-tmp-";
+const MAX_MYERS_D: usize = 2048;
+const DIFF_CONTEXT_LINES: usize = 3;
+const BINARY_SNIFF_BYTES: usize = 8192;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Logical workspace tree entry materialized in `meta.db` (`tree_entries`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub branch_id: BranchId,
+    pub rel_path: RelPath,
+    pub kind: FileKind,
+    pub mode: u32,
+    pub size: u64,
+    pub content_hash: Option<ContentHash>,
+    pub updated_seq: Seq,
+}
+
+/// Filter parameters for [`MetaDb::query_history`].
+#[derive(Debug, Clone, Default)]
+pub struct HistoryFilter {
+    pub branch: Option<String>,
+    pub path: Option<RelPath>,
+    pub actor: Option<String>,
+    pub session: Option<String>,
+    pub limit: usize,
+}
+
+/// Extended filter parameters for [`MetaDb::query_history_ext`].
+#[derive(Debug, Clone, Default)]
+pub struct HistoryFilterExt {
+    pub branch: Option<String>,
+    pub path: Option<RelPath>,
+    pub actor: Option<String>,
+    pub session: Option<String>,
+    pub op: Option<OpKind>,
+    pub since_seq: Option<Seq>,
+    pub until_seq: Option<Seq>,
+    pub limit: usize,
+}
+
+impl From<HistoryFilter> for HistoryFilterExt {
+    fn from(f: HistoryFilter) -> Self {
+        Self {
+            branch: f.branch,
+            path: f.path,
+            actor: f.actor,
+            session: f.session,
+            op: None,
+            since_seq: None,
+            until_seq: None,
+            limit: f.limit,
+        }
+    }
+}
+
+/// Aggregated event, logical tree, coalescing, and CAS deduplication metrics for a workspace branch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceStats {
+    pub branch_id: String,
+    pub total_events: u64,
+    pub write_events: u64,
+    pub raw_write_ops: u64,
+    pub coalescing_ratio: f64,
+    pub bypass_events: u64,
+    pub bypass_raw_ops: u64,
+    pub tree_entries: u64,
+    pub tree_logical_bytes: u64,
+    pub tree_root: ContentHash,
+    pub cas_objects: u64,
+    pub cas_logical_bytes: u64,
+    /// Total bytes on disk across `cas/` objects; before GC, intermediate objects superseded within a coalescing window remain in `cas/`.
+    pub cas_physical_bytes: u64,
+    pub cas_dedup_ratio: f64,
+}
+
+/// Recursively scans `lower_dir` without following symlinks, stores tracked regular files in `cas`,
+/// and returns [`TreeEntry`] baseline records with `updated_seq = 0`.
+pub fn seed_workspace_baseline(
+    lower_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    branch_id: &BranchId,
+) -> Result<Vec<TreeEntry>> {
+    let mut entries = Vec::new();
+    walk_baseline_dir(lower_dir, "", cas, router, branch_id, &mut entries)?;
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(entries)
+}
+
+fn walk_baseline_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    cas: &CasStore,
+    router: &PathRouter,
+    branch_id: &BranchId,
+    out: &mut Vec<TreeEntry>,
+) -> Result<()> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        children.push((entry.file_name(), entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (os_name, abs_path) in children {
+        let name = os_name.to_str().ok_or_else(|| EpochError::InvalidPath {
+            path: os_name.to_string_lossy().into_owned(),
+            reason: "non-UTF-8 path component",
+        })?;
+        if name.starts_with(PROMOTE_TMP_PREFIX) {
+            continue;
+        }
+        let rel_str = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let rel_path = RelPath::new(&rel_str)?;
+        match router.route(&rel_path) {
+            PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
+            PathRoute::Tracked => {}
+        }
+
+        let meta = fs::symlink_metadata(&abs_path)?;
+        let mode = file_mode(&meta);
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&abs_path)?;
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let outcome = cas.put_bytes(target_bytes)?;
+            out.push(TreeEntry {
+                branch_id: branch_id.clone(),
+                rel_path,
+                kind: FileKind::Symlink,
+                mode,
+                size: outcome.size,
+                content_hash: Some(outcome.hash),
+                updated_seq: 0,
+            });
+        } else if ft.is_dir() {
+            out.push(TreeEntry {
+                branch_id: branch_id.clone(),
+                rel_path,
+                kind: FileKind::Dir,
+                mode,
+                size: 0,
+                content_hash: None,
+                updated_seq: 0,
+            });
+            walk_baseline_dir(&abs_path, &rel_str, cas, router, branch_id, out)?;
+        } else if ft.is_file() {
+            let outcome = cas.put_file(&abs_path)?;
+            out.push(TreeEntry {
+                branch_id: branch_id.clone(),
+                rel_path,
+                kind: FileKind::File,
+                mode,
+                size: outcome.size,
+                content_hash: Some(outcome.hash),
+                updated_seq: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.file_type().is_dir() {
+            0o755
+        } else {
+            0o644
+        }
+    }
+}
+
+/// Collects live read-only workspace statistics from `<state_dir>/meta.db` and `<state_dir>/cas/`.
+pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result<WorkspaceStats> {
+    let db_path = state_dir.join("meta.db");
+    let db = match MetaDb::open_read_only(&db_path) {
+        Ok(db) => db,
+        Err(EpochError::NotFound(_)) => {
+            return Ok(WorkspaceStats {
+                branch_id: branch_id.as_str().to_owned(),
+                total_events: 0,
+                write_events: 0,
+                raw_write_ops: 0,
+                coalescing_ratio: 1.0,
+                bypass_events: 0,
+                bypass_raw_ops: 0,
+                tree_entries: 0,
+                tree_logical_bytes: 0,
+                tree_root: ContentHash::of(b""),
+                cas_objects: 0,
+                cas_logical_bytes: 0,
+                cas_physical_bytes: 0,
+                cas_dedup_ratio: 0.0,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut total_events = 0u64;
+    let mut write_events = 0u64;
+    let mut raw_write_ops = 0u64;
+    let mut bypass_events = 0u64;
+    let mut bypass_raw_ops = 0u64;
+    let mut cas_logical_bytes = 0u64;
+
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT op, rel_path, dst_path, before_state, after_state, meta FROM events WHERE branch_id = ?1 ORDER BY seq ASC",
+            )
+            .map_err(|e| EpochError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query([branch_id.as_str()])
+            .map_err(|e| EpochError::Storage(e.to_string()))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| EpochError::Storage(e.to_string()))?
+        {
+            let op_str: String = row.get(0).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let rel_path: String = row.get(1).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let dst_path: Option<String> =
+                row.get(2).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let before_raw: String = row.get(3).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let after_raw: String = row.get(4).map_err(|e| EpochError::Storage(e.to_string()))?;
+            let meta_raw: String = row.get(5).map_err(|e| EpochError::Storage(e.to_string()))?;
+
+            let op: OpKind = serde_json::from_value(serde_json::Value::String(op_str))?;
+            let before_state: FileState = serde_json::from_str(&before_raw)?;
+            let after_state: FileState = serde_json::from_str(&after_raw)?;
+            let meta: EventMeta = serde_json::from_str(&meta_raw)?;
+            let count = u64::from(meta.coalesced_count.max(1));
+
+            total_events += 1;
+            match op {
+                OpKind::Create | OpKind::Write | OpKind::Truncate => {
+                    write_events += 1;
+                    raw_write_ops += count;
+                    if after_state.kind == Some(FileKind::File)
+                        && after_state.content_hash.is_some()
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(after_state.size);
+                    }
+                    if seen_paths.insert(rel_path)
+                        && matches!(op, OpKind::Write | OpKind::Truncate)
+                        && before_state.kind == Some(FileKind::File)
+                        && before_state.content_hash.is_some()
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
+                    }
+                }
+                OpKind::Unlink | OpKind::Chmod => {
+                    if seen_paths.insert(rel_path)
+                        && before_state.kind == Some(FileKind::File)
+                        && before_state.content_hash.is_some()
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
+                    }
+                }
+                OpKind::Mkdir | OpKind::Symlink => {
+                    seen_paths.insert(rel_path);
+                }
+                OpKind::Rename => {
+                    if let Some(dst) = dst_path
+                        && seen_paths.insert(dst)
+                        && before_state.kind == Some(FileKind::File)
+                        && before_state.content_hash.is_some()
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(before_state.size);
+                    }
+                    if seen_paths.insert(rel_path)
+                        && after_state.kind == Some(FileKind::File)
+                        && after_state.content_hash.is_some()
+                    {
+                        cas_logical_bytes = cas_logical_bytes.saturating_add(after_state.size);
+                    }
+                }
+                OpKind::BypassWrite => {
+                    bypass_events += 1;
+                    bypass_raw_ops += count;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let entries = db.list_tree_entries(branch_id)?;
+    let tree_entries = entries.len() as u64;
+    let mut tree_logical_bytes = 0u64;
+    let baseline_seq = if branch_id.as_str() == "main" {
+        0
+    } else {
+        db.get_branch(branch_id)?.map_or(0, |b| b.fork_event_seq)
+    };
+    for entry in &entries {
+        if entry.kind == FileKind::File {
+            tree_logical_bytes = tree_logical_bytes.saturating_add(entry.size);
+            if entry.updated_seq == baseline_seq && entry.content_hash.is_some() {
+                cas_logical_bytes = cas_logical_bytes.saturating_add(entry.size);
+            }
+        }
+    }
+
+    let tree_root = db.compute_tree_root(branch_id)?;
+    let (cas_objects, cas_physical_bytes) = scan_cas_usage(&state_dir.join("cas"))?;
+
+    let coalescing_ratio = if write_events > 0 {
+        raw_write_ops as f64 / write_events as f64
+    } else {
+        1.0
+    };
+    let cas_dedup_ratio = if cas_logical_bytes > cas_physical_bytes && cas_logical_bytes > 0 {
+        1.0 - (cas_physical_bytes as f64 / cas_logical_bytes as f64)
+    } else {
+        0.0
+    };
+
+    Ok(WorkspaceStats {
+        branch_id: branch_id.as_str().to_owned(),
+        total_events,
+        write_events,
+        raw_write_ops,
+        coalescing_ratio,
+        bypass_events,
+        bypass_raw_ops,
+        tree_entries,
+        tree_logical_bytes,
+        tree_root,
+        cas_objects,
+        cas_logical_bytes,
+        cas_physical_bytes,
+        cas_dedup_ratio,
+    })
+}
+
+fn scan_cas_usage(cas_dir: &Path) -> Result<(u64, u64)> {
+    match fs::symlink_metadata(cas_dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Ok((0, 0)),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+
+    let mut objects = 0u64;
+    let mut bytes = 0u64;
+    for shard in fs::read_dir(cas_dir)? {
+        let shard = shard?;
+        let shard_name = shard.file_name();
+        let Some(shard_str) = shard_name.to_str() else {
+            continue;
+        };
+        if shard_str.len() != 2 || !shard_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let shard_path = shard.path();
+        let shard_meta = fs::symlink_metadata(&shard_path)?;
+        if shard_meta.file_type().is_symlink() || !shard_meta.is_dir() {
+            continue;
+        }
+        for obj in fs::read_dir(&shard_path)? {
+            let obj = obj?;
+            let obj_name = obj.file_name();
+            let Some(obj_str) = obj_name.to_str() else {
+                continue;
+            };
+            if obj_str.len() != 64 || !obj_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let obj_meta = fs::symlink_metadata(obj.path())?;
+            if !obj_meta.file_type().is_symlink() && obj_meta.is_file() {
+                objects += 1;
+                bytes = bytes.saturating_add(obj_meta.len());
+            }
+        }
+    }
+    Ok((objects, bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Revision specs & validation
+// ---------------------------------------------------------------------------
+
+/// Validates a checkpoint name (`1..=128` ASCII `[A-Za-z0-9._-]`, not `.` or `..`).
+pub fn validate_checkpoint_name(name: &str) -> Result<()> {
+    if !(1..=128).contains(&name.len())
+        || name == "."
+        || name == ".."
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(EpochError::InvalidArgument(format!(
+            "invalid checkpoint name '{name}': must be 1..=128 ASCII [A-Za-z0-9._-] characters and not '.' or '..'"
+        )));
+    }
+    Ok(())
+}
+
+/// Target selector component of a [`RevisionSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevisionTarget {
+    Seq(Seq),
+    Checkpoint(String),
+    Work,
+    Head,
+}
+
+/// Parsed revision specification (`<branch>@...`, `@seq:<n>`, `@cp:<name>`, `@work`, `@head`, or bare checkpoint name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionSpec {
+    pub branch: Option<BranchId>,
+    pub target: RevisionTarget,
+}
+
+impl RevisionSpec {
+    /// Parses a revision string into a branch qualifier and [`RevisionTarget`].
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "revision spec must not be empty".into(),
+            ));
+        }
+        if let Some((prefix, suffix)) = raw.split_once('@') {
+            let branch = if prefix.is_empty() {
+                None
+            } else {
+                validate_ws_id(prefix)?;
+                Some(BranchId::new(prefix))
+            };
+            let target = match suffix {
+                "work" => RevisionTarget::Work,
+                "head" => RevisionTarget::Head,
+                _ if suffix.starts_with("seq:") => {
+                    let num_str = &suffix[4..];
+                    let seq = num_str.parse::<Seq>().map_err(|_| {
+                        EpochError::InvalidArgument(format!(
+                            "invalid sequence number in revision '{raw}'"
+                        ))
+                    })?;
+                    RevisionTarget::Seq(seq)
+                }
+                _ if suffix.starts_with("cp:") => {
+                    let cp_name = &suffix[3..];
+                    validate_checkpoint_name(cp_name)?;
+                    RevisionTarget::Checkpoint(cp_name.to_owned())
+                }
+                _ => {
+                    return Err(EpochError::InvalidArgument(format!(
+                        "invalid revision target '@{suffix}' in '{raw}'"
+                    )));
+                }
+            };
+            Ok(Self { branch, target })
+        } else {
+            validate_checkpoint_name(raw)?;
+            Ok(Self {
+                branch: None,
+                target: RevisionTarget::Checkpoint(raw.to_owned()),
+            })
+        }
+    }
+}
+
+impl FromStr for RevisionSpec {
+    type Err = EpochError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only revision resolution & diff
+// ---------------------------------------------------------------------------
+
+/// Classification of a tree-level difference between two revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffChangeKind {
+    Added,
+    Deleted,
+    Modified,
+    ModeChanged,
+    TypeChanged,
+}
+
+/// Per-path diff result produced by [`diff_revisions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub rel_path: RelPath,
+    pub change: DiffChangeKind,
+    pub old_kind: Option<FileKind>,
+    pub new_kind: Option<FileKind>,
+    pub old_mode: Option<u32>,
+    pub new_mode: Option<u32>,
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
+    pub old_hash: Option<ContentHash>,
+    pub new_hash: Option<ContentHash>,
+    pub is_binary: bool,
+    pub patch: String,
+}
+
+/// Aggregated counts across all changed paths in a [`DiffResult`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSummary {
+    pub files_added: usize,
+    pub files_deleted: usize,
+    pub files_modified: usize,
+    pub mode_changes: usize,
+}
+
+/// Full diff output returned by [`diff_revisions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffResult {
+    pub from_rev: String,
+    pub to_rev: String,
+    pub files: Vec<FileDiff>,
+    pub summary: DiffSummary,
+    pub unified_text: String,
+}
+
+enum ByteSource<'a> {
+    Cas {
+        cas_dir: PathBuf,
+        tombstones: &'a HashSet<ContentHash>,
+    },
+    WorkDir(PathBuf),
+}
+
+enum EntryPayload {
+    Bytes(Vec<u8>),
+    Purged,
+}
+
+impl<'a> ByteSource<'a> {
+    fn read_entry_payload(&self, entry: &TreeEntry) -> Result<EntryPayload> {
+        match self {
+            Self::Cas {
+                cas_dir,
+                tombstones,
+            } => {
+                let hash = entry.content_hash.ok_or_else(|| {
+                    EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
+                })?;
+                match read_cas_object_ro(cas_dir, &hash) {
+                    Ok(bytes) => Ok(EntryPayload::Bytes(bytes)),
+                    Err(EpochError::NotFound(_)) if tombstones.contains(&hash) => {
+                        Ok(EntryPayload::Purged)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Self::WorkDir(work_dir) => {
+                let abs = work_dir.join(entry.rel_path.as_str());
+                let bytes = match entry.kind {
+                    FileKind::File => read_regular_file_ro(&abs)?,
+                    FileKind::Symlink => {
+                        let target = fs::read_link(&abs)?;
+                        target.as_os_str().as_encoded_bytes().to_vec()
+                    }
+                    FileKind::Dir => Vec::new(),
+                };
+                Ok(EntryPayload::Bytes(bytes))
+            }
+        }
+    }
+}
+
+/// Computes a strictly read-only unified diff between `from_rev` and `to_rev` using 3 context lines.
+///
+/// Scanning `@work` hashes files in memory without mutating `cas/` or `meta.db`.
+pub fn diff_revisions(
+    state_dir: &Path,
+    lower_dir: &Path,
+    current_branch: &BranchId,
+    from_rev: &str,
+    to_rev: &str,
+    paths: &[RelPath],
+) -> Result<DiffResult> {
+    diff_revisions_with_context(
+        state_dir,
+        lower_dir,
+        current_branch,
+        from_rev,
+        to_rev,
+        paths,
+        DIFF_CONTEXT_LINES,
+    )
+}
+
+/// Computes a strictly read-only unified diff between `from_rev` and `to_rev` with configurable `context_lines`.
+///
+/// Scanning `@work` hashes files in memory without mutating `cas/` or `meta.db`.
+pub fn diff_revisions_with_context(
+    state_dir: &Path,
+    lower_dir: &Path,
+    current_branch: &BranchId,
+    from_rev: &str,
+    to_rev: &str,
+    paths: &[RelPath],
+    context_lines: usize,
+) -> Result<DiffResult> {
+    let from_spec = RevisionSpec::parse(from_rev)?;
+    let to_spec = RevisionSpec::parse(to_rev)?;
+    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let tombstones = db.tombstoned_hash_set()?;
+    let cas_dir = state_dir.join("cas");
+
+    let (left_entries, left_src) = resolve_diff_side(
+        &db,
+        state_dir,
+        lower_dir,
+        &cas_dir,
+        &tombstones,
+        current_branch,
+        &from_spec,
+    )?;
+    let (right_entries, right_src) = resolve_diff_side(
+        &db,
+        state_dir,
+        lower_dir,
+        &cas_dir,
+        &tombstones,
+        current_branch,
+        &to_spec,
+    )?;
+
+    let left = filter_sorted_entries(left_entries, paths);
+    let right = filter_sorted_entries(right_entries, paths);
+
+    let mut files = Vec::new();
+    let mut summary = DiffSummary::default();
+    let mut unified_text = String::new();
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() || j < right.len() {
+        enum Pair<'a> {
+            OnlyLeft(&'a TreeEntry),
+            OnlyRight(&'a TreeEntry),
+            Both(&'a TreeEntry, &'a TreeEntry),
+        }
+        let pair = match (left.get(i), right.get(j)) {
+            (Some(l), Some(r)) => match l.rel_path.cmp(&r.rel_path) {
+                std::cmp::Ordering::Less => {
+                    i += 1;
+                    Pair::OnlyLeft(l)
+                }
+                std::cmp::Ordering::Greater => {
+                    j += 1;
+                    Pair::OnlyRight(r)
+                }
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                    Pair::Both(l, r)
+                }
+            },
+            (Some(l), None) => {
+                i += 1;
+                Pair::OnlyLeft(l)
+            }
+            (None, Some(r)) => {
+                j += 1;
+                Pair::OnlyRight(r)
+            }
+            (None, None) => break,
+        };
+
+        let maybe_diff = match pair {
+            Pair::OnlyLeft(l) => {
+                if l.kind == FileKind::Dir {
+                    None
+                } else {
+                    summary.files_deleted += 1;
+                    Some(build_deleted_diff(l, &left_src)?)
+                }
+            }
+            Pair::OnlyRight(r) => {
+                if r.kind == FileKind::Dir {
+                    None
+                } else {
+                    summary.files_added += 1;
+                    Some(build_added_diff(r, &right_src)?)
+                }
+            }
+            Pair::Both(l, r) => {
+                build_both_diff(l, r, &left_src, &right_src, context_lines, &mut summary)?
+            }
+        };
+
+        if let Some(fd) = maybe_diff {
+            unified_text.push_str(&fd.patch);
+            files.push(fd);
+        }
+    }
+
+    Ok(DiffResult {
+        from_rev: from_rev.to_owned(),
+        to_rev: to_rev.to_owned(),
+        files,
+        summary,
+        unified_text,
+    })
+}
+
+fn resolve_diff_side<'a>(
+    db: &MetaDb,
+    state_dir: &Path,
+    lower_dir: &Path,
+    cas_dir: &Path,
+    tombstones: &'a HashSet<ContentHash>,
+    current_branch: &BranchId,
+    spec: &RevisionSpec,
+) -> Result<(Vec<TreeEntry>, ByteSource<'a>)> {
+    let target_branch = spec.branch.as_ref().unwrap_or(current_branch);
+    match &spec.target {
+        RevisionTarget::Work => {
+            let work_dir = branch_work_dir(state_dir, lower_dir, target_branch);
+            let meta = fs::symlink_metadata(&work_dir).map_err(|e| {
+                if e.kind() == ErrorKind::NotFound {
+                    EpochError::NotFound(format!(
+                        "working directory not found for branch '{}': {}",
+                        target_branch,
+                        work_dir.display()
+                    ))
+                } else {
+                    EpochError::Io(e)
+                }
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(EpochError::Storage(format!(
+                    "working directory is not a regular directory: {}",
+                    work_dir.display()
+                )));
+            }
+            let router = PathRouter::load(&work_dir)?;
+            let mut entries = Vec::new();
+            walk_work_dir_ro(&work_dir, "", &router, target_branch, &mut entries)?;
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            Ok((entries, ByteSource::WorkDir(work_dir)))
+        }
+        _ => {
+            let (_, _, mut entries) = resolve_db_revision(db, current_branch, spec)?;
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            Ok((
+                entries,
+                ByteSource::Cas {
+                    cas_dir: cas_dir.to_path_buf(),
+                    tombstones,
+                },
+            ))
+        }
+    }
+}
+
+fn resolve_db_revision(
+    db: &MetaDb,
+    current_branch: &BranchId,
+    spec: &RevisionSpec,
+) -> Result<(BranchId, Seq, Vec<TreeEntry>)> {
+    let target_branch = spec.branch.as_ref().unwrap_or(current_branch);
+    match &spec.target {
+        RevisionTarget::Work => Err(EpochError::InvalidArgument(
+            "@work is not a committed database revision".into(),
+        )),
+        RevisionTarget::Head => {
+            let branch_rec = db.get_branch(target_branch)?.ok_or_else(|| {
+                EpochError::NotFound(format!("branch '{}' not found", target_branch))
+            })?;
+            let seq = db
+                .max_seq_for_branch(target_branch)?
+                .unwrap_or(branch_rec.fork_event_seq);
+            let entries = db.list_tree_entries(target_branch)?;
+            Ok((target_branch.clone(), seq, entries))
+        }
+        RevisionTarget::Seq(seq) => {
+            let entries = db.reconstruct_tree_at_seq(target_branch, *seq)?;
+            Ok((target_branch.clone(), *seq, entries))
+        }
+        RevisionTarget::Checkpoint(name) => {
+            let cp = db
+                .resolve_checkpoint_with_ancestors(target_branch, name)?
+                .ok_or_else(|| {
+                    EpochError::NotFound(format!(
+                        "checkpoint '{name}' not found on branch '{target_branch}' or ancestors"
+                    ))
+                })?;
+            let entries = db.reconstruct_tree_at_seq(&cp.branch_id, cp.seq)?;
+            Ok((cp.branch_id, cp.seq, entries))
+        }
+    }
+}
+
+/// Resolves the working directory path for `branch_id` (`main_lower_dir` for `"main"`,
+/// `<state_dir>/forks/<branch>` otherwise).
+#[must_use]
+pub fn branch_work_dir(state_dir: &Path, main_lower_dir: &Path, branch_id: &BranchId) -> PathBuf {
+    if branch_id.as_str() == "main" {
+        main_lower_dir.to_path_buf()
+    } else {
+        state_dir.join("forks").join(branch_id.as_str())
+    }
+}
+
+fn walk_work_dir_ro(
+    dir: &Path,
+    rel_prefix: &str,
+    router: &PathRouter,
+    branch_id: &BranchId,
+    out: &mut Vec<TreeEntry>,
+) -> Result<()> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        children.push((entry.file_name(), entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (os_name, abs_path) in children {
+        let name = os_name.to_str().ok_or_else(|| EpochError::InvalidPath {
+            path: os_name.to_string_lossy().into_owned(),
+            reason: "non-UTF-8 path component",
+        })?;
+        if name.starts_with(PROMOTE_TMP_PREFIX) {
+            continue;
+        }
+        let rel_str = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let rel_path = RelPath::new(&rel_str)?;
+        match router.route(&rel_path) {
+            PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
+            PathRoute::Tracked => {}
+        }
+
+        let meta = fs::symlink_metadata(&abs_path)?;
+        let mode = file_mode(&meta);
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&abs_path)?;
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            out.push(TreeEntry {
+                branch_id: branch_id.clone(),
+                rel_path,
+                kind: FileKind::Symlink,
+                mode,
+                size: target_bytes.len() as u64,
+                content_hash: Some(ContentHash::of(target_bytes)),
+                updated_seq: 0,
+            });
+        } else if ft.is_dir() {
+            out.push(TreeEntry {
+                branch_id: branch_id.clone(),
+                rel_path,
+                kind: FileKind::Dir,
+                mode,
+                size: 0,
+                content_hash: None,
+                updated_seq: 0,
+            });
+            walk_work_dir_ro(&abs_path, &rel_str, router, branch_id, out)?;
+        } else if ft.is_file() {
+            let (hash, size) = hash_regular_file_ro(&abs_path)?;
+            out.push(TreeEntry {
+                branch_id: branch_id.clone(),
+                rel_path,
+                kind: FileKind::File,
+                mode,
+                size,
+                content_hash: Some(hash),
+                updated_seq: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn hash_regular_file_ro(path: &Path) -> Result<(ContentHash, u64)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    fsutil::open_nofollow(&mut opts);
+    let mut file = opts.open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; STREAM_BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((
+        ContentHash::from_bytes(*hasher.finalize().as_bytes()),
+        total,
+    ))
+}
+
+fn read_regular_file_ro(path: &Path) -> Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    fsutil::open_nofollow(&mut opts);
+    let mut file = opts.open(path)?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn read_cas_object_ro(cas_dir: &Path, hash: &ContentHash) -> Result<Vec<u8>> {
+    let hex = hash.to_hex();
+    let obj_path = cas_dir.join(&hex[..2]).join(&hex);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    fsutil::open_nofollow(&mut opts);
+    match opts.open(&obj_path) {
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err(EpochError::Storage(format!(
+                    "CAS object is not a regular file: {hash}"
+                )));
+            }
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(EpochError::NotFound(format!("CAS object {hash}")))
+        }
+        Err(e) => Err(EpochError::Io(e)),
+    }
+}
+
+fn filter_sorted_entries(mut entries: Vec<TreeEntry>, paths: &[RelPath]) -> Vec<TreeEntry> {
+    if !paths.is_empty() {
+        entries.retain(|e| matches_path_filter(&e.rel_path, paths));
+    }
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    entries
+}
+
+fn matches_path_filter(path: &RelPath, paths: &[RelPath]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    paths.iter().any(|p| {
+        p.is_root()
+            || path == p
+            || path
+                .as_str()
+                .strip_prefix(p.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn is_binary_payload(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
+    prefix.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Result<FileDiff> {
+    let p = r.rel_path.as_str();
+    let mut patch = String::new();
+    let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+    let _ = writeln!(patch, "new file mode {:06o}", r.mode);
+
+    let is_binary = match right_src.read_entry_payload(r)? {
+        EntryPayload::Purged => {
+            let _ = writeln!(patch, "--- /dev/null");
+            let _ = writeln!(patch, "+++ b/{p}");
+            let _ = writeln!(patch, "[purged]");
+            false
+        }
+        EntryPayload::Bytes(new_bytes) => match r.kind {
+            FileKind::Symlink => {
+                let target = String::from_utf8_lossy(&new_bytes);
+                let _ = writeln!(patch, "--- /dev/null");
+                let _ = writeln!(patch, "+++ b/{p}");
+                let _ = writeln!(patch, "@@ -0,0 +1 @@");
+                let _ = writeln!(patch, "+symlink -> {target}");
+                false
+            }
+            FileKind::File => {
+                if is_binary_payload(&new_bytes) {
+                    let _ = writeln!(patch, "Binary files /dev/null and b/{p} differ");
+                    true
+                } else {
+                    let text = std::str::from_utf8(&new_bytes).unwrap_or("");
+                    let new_lines: Vec<&str> = text.lines().collect();
+                    let _ = writeln!(patch, "--- /dev/null");
+                    let _ = writeln!(patch, "+++ b/{p}");
+                    if !new_lines.is_empty() {
+                        let _ = writeln!(patch, "@@ -0,0 +1,{} @@", new_lines.len());
+                        for line in new_lines {
+                            let _ = writeln!(patch, "+{line}");
+                        }
+                    }
+                    false
+                }
+            }
+            FileKind::Dir => false,
+        },
+    };
+
+    Ok(FileDiff {
+        rel_path: r.rel_path.clone(),
+        change: DiffChangeKind::Added,
+        old_kind: None,
+        new_kind: Some(r.kind),
+        old_mode: None,
+        new_mode: Some(r.mode),
+        old_size: None,
+        new_size: Some(r.size),
+        old_hash: None,
+        new_hash: r.content_hash,
+        is_binary,
+        patch,
+    })
+}
+
+fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Result<FileDiff> {
+    let p = l.rel_path.as_str();
+    let mut patch = String::new();
+    let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+    let _ = writeln!(patch, "deleted file mode {:06o}", l.mode);
+
+    let is_binary = match left_src.read_entry_payload(l)? {
+        EntryPayload::Purged => {
+            let _ = writeln!(patch, "--- a/{p}");
+            let _ = writeln!(patch, "+++ /dev/null");
+            let _ = writeln!(patch, "[purged]");
+            false
+        }
+        EntryPayload::Bytes(old_bytes) => match l.kind {
+            FileKind::Symlink => {
+                let target = String::from_utf8_lossy(&old_bytes);
+                let _ = writeln!(patch, "--- a/{p}");
+                let _ = writeln!(patch, "+++ /dev/null");
+                let _ = writeln!(patch, "@@ -1 +0,0 @@");
+                let _ = writeln!(patch, "-symlink -> {target}");
+                false
+            }
+            FileKind::File => {
+                if is_binary_payload(&old_bytes) {
+                    let _ = writeln!(patch, "Binary files a/{p} and /dev/null differ");
+                    true
+                } else {
+                    let text = std::str::from_utf8(&old_bytes).unwrap_or("");
+                    let old_lines: Vec<&str> = text.lines().collect();
+                    let _ = writeln!(patch, "--- a/{p}");
+                    let _ = writeln!(patch, "+++ /dev/null");
+                    if !old_lines.is_empty() {
+                        let _ = writeln!(patch, "@@ -1,{} +0,0 @@", old_lines.len());
+                        for line in old_lines {
+                            let _ = writeln!(patch, "-{line}");
+                        }
+                    }
+                    false
+                }
+            }
+            FileKind::Dir => false,
+        },
+    };
+
+    Ok(FileDiff {
+        rel_path: l.rel_path.clone(),
+        change: DiffChangeKind::Deleted,
+        old_kind: Some(l.kind),
+        new_kind: None,
+        old_mode: Some(l.mode),
+        new_mode: None,
+        old_size: Some(l.size),
+        new_size: None,
+        old_hash: l.content_hash,
+        new_hash: None,
+        is_binary,
+        patch,
+    })
+}
+
+fn build_both_diff(
+    l: &TreeEntry,
+    r: &TreeEntry,
+    left_src: &ByteSource<'_>,
+    right_src: &ByteSource<'_>,
+    context_lines: usize,
+    summary: &mut DiffSummary,
+) -> Result<Option<FileDiff>> {
+    let p = l.rel_path.as_str();
+    if l.kind != r.kind {
+        summary.files_modified += 1;
+        if l.mode != r.mode {
+            summary.mode_changes += 1;
+        }
+        let mut patch = String::new();
+        let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+        let _ = writeln!(patch, "old kind {:?} mode {:06o}", l.kind, l.mode);
+        let _ = writeln!(patch, "new kind {:?} mode {:06o}", r.kind, r.mode);
+        return Ok(Some(FileDiff {
+            rel_path: l.rel_path.clone(),
+            change: DiffChangeKind::TypeChanged,
+            old_kind: Some(l.kind),
+            new_kind: Some(r.kind),
+            old_mode: Some(l.mode),
+            new_mode: Some(r.mode),
+            old_size: Some(l.size),
+            new_size: Some(r.size),
+            old_hash: l.content_hash,
+            new_hash: r.content_hash,
+            is_binary: false,
+            patch,
+        }));
+    }
+
+    if l.kind == FileKind::Dir {
+        if l.mode == r.mode {
+            return Ok(None);
+        }
+        summary.mode_changes += 1;
+        let mut patch = String::new();
+        let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+        let _ = writeln!(patch, "old mode {:06o}", l.mode);
+        let _ = writeln!(patch, "new mode {:06o}", r.mode);
+        return Ok(Some(FileDiff {
+            rel_path: l.rel_path.clone(),
+            change: DiffChangeKind::ModeChanged,
+            old_kind: Some(l.kind),
+            new_kind: Some(r.kind),
+            old_mode: Some(l.mode),
+            new_mode: Some(r.mode),
+            old_size: Some(l.size),
+            new_size: Some(r.size),
+            old_hash: None,
+            new_hash: None,
+            is_binary: false,
+            patch,
+        }));
+    }
+
+    let content_changed = l.content_hash != r.content_hash || l.size != r.size;
+    let mode_changed = l.mode != r.mode;
+    if !content_changed && !mode_changed {
+        return Ok(None);
+    }
+
+    if !content_changed && mode_changed {
+        summary.mode_changes += 1;
+        let mut patch = String::new();
+        let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+        let _ = writeln!(patch, "old mode {:06o}", l.mode);
+        let _ = writeln!(patch, "new mode {:06o}", r.mode);
+        return Ok(Some(FileDiff {
+            rel_path: l.rel_path.clone(),
+            change: DiffChangeKind::ModeChanged,
+            old_kind: Some(l.kind),
+            new_kind: Some(r.kind),
+            old_mode: Some(l.mode),
+            new_mode: Some(r.mode),
+            old_size: Some(l.size),
+            new_size: Some(r.size),
+            old_hash: l.content_hash,
+            new_hash: r.content_hash,
+            is_binary: false,
+            patch,
+        }));
+    }
+
+    summary.files_modified += 1;
+    if mode_changed {
+        summary.mode_changes += 1;
+    }
+
+    let old_payload = left_src.read_entry_payload(l)?;
+    let new_payload = right_src.read_entry_payload(r)?;
+    let mut patch = String::new();
+    let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+    if mode_changed {
+        let _ = writeln!(patch, "old mode {:06o}", l.mode);
+        let _ = writeln!(patch, "new mode {:06o}", r.mode);
+    }
+
+    let is_binary = match (old_payload, new_payload) {
+        (EntryPayload::Purged, _) | (_, EntryPayload::Purged) => {
+            let _ = writeln!(patch, "--- a/{p}");
+            let _ = writeln!(patch, "+++ b/{p}");
+            let _ = writeln!(patch, "[purged]");
+            false
+        }
+        (EntryPayload::Bytes(old_bytes), EntryPayload::Bytes(new_bytes)) => match l.kind {
+            FileKind::Symlink => {
+                let old_target = String::from_utf8_lossy(&old_bytes);
+                let new_target = String::from_utf8_lossy(&new_bytes);
+                let _ = writeln!(patch, "--- a/{p}");
+                let _ = writeln!(patch, "+++ b/{p}");
+                let _ = writeln!(patch, "@@ -1 +1 @@");
+                let _ = writeln!(patch, "-symlink -> {old_target}");
+                let _ = writeln!(patch, "+symlink -> {new_target}");
+                false
+            }
+            FileKind::File => {
+                if is_binary_payload(&old_bytes) || is_binary_payload(&new_bytes) {
+                    let _ = writeln!(patch, "Binary files a/{p} and b/{p} differ");
+                    true
+                } else {
+                    let old_text = std::str::from_utf8(&old_bytes).unwrap_or("");
+                    let new_text = std::str::from_utf8(&new_bytes).unwrap_or("");
+                    let old_lines: Vec<&str> = old_text.lines().collect();
+                    let new_lines: Vec<&str> = new_text.lines().collect();
+                    let _ = writeln!(patch, "--- a/{p}");
+                    let _ = writeln!(patch, "+++ b/{p}");
+                    let ops = myers_diff_lines(&old_lines, &new_lines);
+                    format_unified_hunks(&ops, context_lines, &mut patch);
+                    false
+                }
+            }
+            FileKind::Dir => false,
+        },
+    };
+
+    Ok(Some(FileDiff {
+        rel_path: l.rel_path.clone(),
+        change: DiffChangeKind::Modified,
+        old_kind: Some(l.kind),
+        new_kind: Some(r.kind),
+        old_mode: Some(l.mode),
+        new_mode: Some(r.mode),
+        old_size: Some(l.size),
+        new_size: Some(r.size),
+        old_hash: l.content_hash,
+        new_hash: r.content_hash,
+        is_binary,
+        patch,
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LineEdit<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn myers_diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<LineEdit<'a>> {
+    let mut prefix = 0usize;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < old.len()
+        && prefix + suffix < new.len()
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mid_old = &old[prefix..old.len() - suffix];
+    let mid_new = &new[prefix..new.len() - suffix];
+
+    let mut out = Vec::with_capacity(old.len() + new.len());
+    for &line in &old[..prefix] {
+        out.push(LineEdit::Equal(line));
+    }
+
+    if !mid_old.is_empty() || !mid_new.is_empty() {
+        if let Some(mid_ops) = myers_ses(mid_old, mid_new, MAX_MYERS_D) {
+            out.extend(mid_ops);
+        } else {
+            for &line in mid_old {
+                out.push(LineEdit::Delete(line));
+            }
+            for &line in mid_new {
+                out.push(LineEdit::Insert(line));
+            }
+        }
+    }
+
+    for &line in &old[old.len() - suffix..] {
+        out.push(LineEdit::Equal(line));
+    }
+    out
+}
+
+fn myers_ses<'a>(a: &[&'a str], b: &[&'a str], max_d: usize) -> Option<Vec<LineEdit<'a>>> {
+    let n = a.len();
+    let m = b.len();
+    let limit = max_d.min(n + m);
+    let offset = limit as isize;
+    let width = 2 * limit + 1;
+    let mut v = vec![0isize; width];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+
+    for d in 0..=limit {
+        let d_isize = d as isize;
+        for k in (-d_isize..=d_isize).step_by(2) {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_isize
+                || (k != d_isize && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize])
+            {
+                v[(k + 1 + offset) as usize]
+            } else {
+                v[(k - 1 + offset) as usize] + 1
+            };
+            let mut y = x - k;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x as usize >= n && y as usize >= m {
+                trace.push(v.clone());
+                return Some(backtrack_myers(a, b, &trace, offset));
+            }
+        }
+        trace.push(v.clone());
+    }
+    None
+}
+
+fn backtrack_myers<'a>(
+    a: &[&'a str],
+    b: &[&'a str],
+    trace: &[Vec<isize>],
+    offset: isize,
+) -> Vec<LineEdit<'a>> {
+    let mut x = a.len() as isize;
+    let mut y = b.len() as isize;
+    let mut rev_ops = Vec::new();
+
+    for d in (1..trace.len()).rev() {
+        let prev_v = &trace[d - 1];
+        let k = x - y;
+        let d_isize = d as isize;
+        let prev_k = if k == -d_isize
+            || (k != d_isize
+                && prev_v[(k - 1 + offset) as usize] < prev_v[(k + 1 + offset) as usize])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = prev_v[(prev_k + offset) as usize];
+        let prev_y = prev_x - prev_k;
+
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            rev_ops.push(LineEdit::Equal(a[x as usize]));
+        }
+        if x == prev_x {
+            y -= 1;
+            rev_ops.push(LineEdit::Insert(b[y as usize]));
+        } else {
+            x -= 1;
+            rev_ops.push(LineEdit::Delete(a[x as usize]));
+        }
+    }
+
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        rev_ops.push(LineEdit::Equal(a[x as usize]));
+    }
+    rev_ops.reverse();
+    rev_ops
+}
+
+fn format_unified_hunks(ops: &[LineEdit<'_>], context_lines: usize, out: &mut String) {
+    let mut change_indices = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if !matches!(op, LineEdit::Equal(_)) {
+            change_indices.push(idx);
+        }
+    }
+    if change_indices.is_empty() {
+        return;
+    }
+
+    let mut old_pos = vec![1usize; ops.len() + 1];
+    let mut new_pos = vec![1usize; ops.len() + 1];
+    for (idx, op) in ops.iter().enumerate() {
+        old_pos[idx + 1] =
+            old_pos[idx] + usize::from(matches!(op, LineEdit::Equal(_) | LineEdit::Delete(_)));
+        new_pos[idx + 1] =
+            new_pos[idx] + usize::from(matches!(op, LineEdit::Equal(_) | LineEdit::Insert(_)));
+    }
+
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(context_lines);
+        let end = (idx + context_lines + 1).min(ops.len());
+        if let Some(last) = groups.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            groups.push((start, end));
+        }
+    }
+
+    for (start, end) in groups {
+        let old_start = old_pos[start];
+        let new_start = new_pos[start];
+        let old_count = old_pos[end] - old_start;
+        let new_count = new_pos[end] - new_start;
+        let _ = writeln!(
+            out,
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        );
+        for op in &ops[start..end] {
+            match op {
+                LineEdit::Equal(l) => {
+                    let _ = writeln!(out, " {l}");
+                }
+                LineEdit::Delete(l) => {
+                    let _ = writeln!(out, "-{l}");
+                }
+                LineEdit::Insert(l) => {
+                    let _ = writeln!(out, "+{l}");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint, Restore / Rollback, Fork, and Atomic Materializer
+// ---------------------------------------------------------------------------
+
+/// Options for creating a named checkpoint on a branch.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointOptions {
+    pub name: String,
+    pub note: Option<String>,
+    pub in_flight_handles: Vec<InFlightHandleInfo>,
+    pub actor_id: Option<ActorId>,
+    pub session_id: Option<SessionId>,
+    pub tool: Option<ToolContext>,
+    pub trust_level: Option<TrustLevel>,
+    pub evidence: Option<EvidenceSource>,
+}
+
+/// Creates a named checkpoint using an already-open [`Journal`] (e.g. daemon online path).
+pub fn create_checkpoint_with_journal(
+    journal: &mut Journal,
+    branch_id: &BranchId,
+    opts: &CheckpointOptions,
+) -> Result<CheckpointRecord> {
+    validate_checkpoint_name(&opts.name)?;
+    if journal
+        .db()
+        .get_checkpoint(branch_id, &opts.name)?
+        .is_some()
+    {
+        return Err(EpochError::Conflict(format!(
+            "checkpoint '{}' already exists on branch '{}'",
+            opts.name, branch_id
+        )));
+    }
+
+    let ev = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: current_timestamp_ns(),
+        actor_id: opts
+            .actor_id
+            .clone()
+            .unwrap_or_else(|| ActorId::new("system:epochfs")),
+        session_id: opts
+            .session_id
+            .clone()
+            .unwrap_or_else(|| SessionId::new("checkpoint")),
+        tool: opts
+            .tool
+            .clone()
+            .unwrap_or_else(|| default_tool("checkpoint")),
+        trust_level: opts.trust_level.unwrap_or(TrustLevel::L3),
+        evidence: opts.evidence.unwrap_or(EvidenceSource::MountView),
+        op: OpKind::Checkpoint,
+        branch_id: branch_id.clone(),
+        rel_path: RelPath::root(),
+        dst_path: None,
+        inode_id: InodeId(0),
+        before_state: FileState::default(),
+        after_state: FileState::default(),
+        meta: EventMeta {
+            coalesced_count: 1,
+            audit_reason: Some(redact_str(&format!("checkpoint {}", opts.name))),
+            checkpoint: Some(CheckpointEventMeta {
+                name: opts.name.clone(),
+                note: opts.note.as_deref().map(redact_str),
+                in_flight_handles: opts.in_flight_handles.clone(),
+            }),
+            ..EventMeta::default()
+        },
+    };
+
+    journal.commit(vec![ev])?;
+    journal
+        .db()
+        .get_checkpoint(branch_id, &opts.name)?
+        .ok_or_else(|| EpochError::Storage("checkpoint missing after commit".into()))
+}
+
+/// Opens the branch journal, creates a named checkpoint, and returns its [`CheckpointRecord`].
+pub fn create_checkpoint(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    opts: &CheckpointOptions,
+) -> Result<CheckpointRecord> {
+    let (mut journal, _) = Journal::open_for_branch(state_dir, branch_id)?;
+    create_checkpoint_with_journal(&mut journal, branch_id, opts)
+}
+
+/// Options for restoring or rolling back a branch's working tree to a target revision.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreOptions {
+    pub rev: String,
+    pub paths: Vec<RelPath>,
+    pub force: bool,
+    pub is_rollback: bool,
+    pub actor_id: Option<ActorId>,
+    pub session_id: Option<SessionId>,
+    pub tool: Option<ToolContext>,
+    pub trust_level: Option<TrustLevel>,
+    pub evidence: Option<EvidenceSource>,
+}
+
+/// Restores (or rolls back) `work_dir` on `branch_id` using an already-open [`Journal`].
+///
+/// Performs pre-flight `.git/index.lock` / `.git/HEAD.lock` checks and full CAS object verification
+/// before writing WAL `Prepare` or touching `work_dir`, guaranteeing zero side effects on failure.
+pub fn restore_with_journal(
+    journal: &mut Journal,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+    opts: &RestoreOptions,
+) -> Result<RestoreReport> {
+    let spec = RevisionSpec::parse(&opts.rev)?;
+    if spec.target == RevisionTarget::Work {
+        return Err(EpochError::InvalidArgument(
+            "cannot restore working tree to @work".into(),
+        ));
+    }
+
+    check_git_locks(work_dir)?;
+
+    let (_, target_seq, target_all) = resolve_db_revision(journal.db(), branch_id, &spec)?;
+    let current_all = journal.db().list_tree_entries(branch_id)?;
+
+    let mut target_map: BTreeMap<RelPath, TreeEntry> = BTreeMap::new();
+    for entry in &target_all {
+        if matches_path_filter(&entry.rel_path, &opts.paths) {
+            target_map.insert(entry.rel_path.clone(), entry.clone());
+        }
+    }
+    if !opts.paths.is_empty() {
+        let all_target_by_path: BTreeMap<RelPath, TreeEntry> = target_all
+            .iter()
+            .map(|e| (e.rel_path.clone(), e.clone()))
+            .collect();
+        let all_current_by_path: BTreeMap<RelPath, TreeEntry> = current_all
+            .iter()
+            .map(|e| (e.rel_path.clone(), e.clone()))
+            .collect();
+        let missing_parents: Vec<TreeEntry> = target_map
+            .keys()
+            .flat_map(ancestor_rel_paths)
+            .filter_map(|anc| {
+                if !target_map.contains_key(&anc)
+                    && !all_current_by_path.contains_key(&anc)
+                    && let Some(dir_entry) = all_target_by_path.get(&anc)
+                    && dir_entry.kind == FileKind::Dir
+                {
+                    return Some(dir_entry.clone());
+                }
+                None
+            })
+            .collect();
+        for dir_entry in missing_parents {
+            target_map.insert(dir_entry.rel_path.clone(), dir_entry);
+        }
+    }
+
+    let mut current_map: BTreeMap<RelPath, TreeEntry> = BTreeMap::new();
+    for entry in &current_all {
+        if target_map.contains_key(&entry.rel_path)
+            || matches_path_filter(&entry.rel_path, &opts.paths)
+        {
+            current_map.insert(entry.rel_path.clone(), entry.clone());
+        }
+    }
+
+    let tombstones = journal.db().tombstoned_hash_set()?;
+    let tombstoned_paths: HashSet<RelPath> = target_map
+        .iter()
+        .filter_map(|(path, entry)| {
+            if matches!(entry.kind, FileKind::File | FileKind::Symlink)
+                && entry
+                    .content_hash
+                    .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h))
+            {
+                Some(path.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for path in &tombstoned_paths {
+        target_map.remove(path);
+    }
+    if !tombstoned_paths.is_empty() {
+        eprintln!(
+            "warning: skipping {} purged/tombstoned path(s) while restoring '{}'",
+            tombstoned_paths.len(),
+            opts.rev
+        );
+    }
+
+    let target_list: Vec<TreeEntry> = target_map.values().cloned().collect();
+    verify_cas_for_entries(cas, &target_list)?;
+
+    let mut deltas = Vec::new();
+    let mut restored_files = 0u64;
+    let mut deleted_files = 0u64;
+    let mut all_paths: Vec<RelPath> = current_map
+        .keys()
+        .chain(target_map.keys())
+        .cloned()
+        .collect();
+    all_paths.sort();
+    all_paths.dedup();
+
+    for rel_path in all_paths {
+        if tombstoned_paths.contains(&rel_path) {
+            continue;
+        }
+        match router.route(&rel_path) {
+            PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
+            PathRoute::Tracked => {}
+        }
+        let before = current_map.get(&rel_path).map(snapshot_of);
+        let after = target_map.get(&rel_path).map(snapshot_of);
+        if before != after {
+            if after.as_ref().is_some_and(|a| a.kind != FileKind::Dir) {
+                restored_files += 1;
+            } else if after.is_none() && before.as_ref().is_some_and(|b| b.kind != FileKind::Dir) {
+                deleted_files += 1;
+            }
+            deltas.push(TreeDeltaEntry {
+                rel_path,
+                before,
+                after,
+            });
+        }
+    }
+
+    let intent = RestoreIntent {
+        branch_id: branch_id.clone(),
+        target_rev: opts.rev.clone(),
+        target_seq,
+        paths: opts.paths.clone(),
+    };
+
+    let mut skipped_git = false;
+    let mut skipped_bypass = false;
+    let receipt = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
+        let mat = materialize_tree(
+            work_dir,
+            cas,
+            router,
+            &target_list,
+            &opts.paths,
+            &tombstoned_paths,
+        )?;
+        skipped_git = mat.skipped_git;
+        skipped_bypass = mat.skipped_bypass;
+
+        let verb = if opts.is_rollback {
+            "rollback"
+        } else {
+            "restore"
+        };
+        let audit_reason = if tombstoned_paths.is_empty() {
+            format!("{verb} {}", opts.rev)
+        } else {
+            format!(
+                "{verb} {} (skipped_tombstoned={})",
+                opts.rev,
+                tombstoned_paths.len()
+            )
+        };
+        Ok(WorkspaceEvent {
+            seq: audit_seq,
+            tx_id: 0,
+            timestamp_ns: current_timestamp_ns(),
+            actor_id: opts
+                .actor_id
+                .clone()
+                .unwrap_or_else(|| ActorId::new("system:epochfs")),
+            session_id: opts
+                .session_id
+                .clone()
+                .unwrap_or_else(|| SessionId::new("restore")),
+            tool: opts.tool.clone().unwrap_or_else(|| default_tool(verb)),
+            trust_level: opts.trust_level.unwrap_or(TrustLevel::L3),
+            evidence: opts.evidence.unwrap_or(EvidenceSource::MountView),
+            op: OpKind::Restore,
+            branch_id: branch_id.clone(),
+            rel_path: RelPath::root(),
+            dst_path: None,
+            inode_id: InodeId(0),
+            before_state: FileState::default(),
+            after_state: FileState::default(),
+            meta: EventMeta {
+                coalesced_count: 1,
+                audit_reason: Some(redact_str(&audit_reason)),
+                restore: Some(RestoreEventMeta {
+                    target_rev: opts.rev.clone(),
+                    target_seq,
+                    paths: opts.paths.clone(),
+                    restored_files,
+                    deleted_files,
+                    deltas,
+                }),
+                ..EventMeta::default()
+            },
+        })
+    })?;
+
+    Ok(RestoreReport {
+        branch_id: branch_id.clone(),
+        target_rev: opts.rev.clone(),
+        target_seq,
+        audit_seq: receipt.seqs[0],
+        restored_files,
+        deleted_files,
+        skipped_git,
+        skipped_bypass,
+        detached_handles: 0,
+    })
+}
+
+/// Opens the branch journal, CAS, and router, and restores `work_dir` on `branch_id`.
+pub fn restore_workspace(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    opts: &RestoreOptions,
+) -> Result<RestoreReport> {
+    let (mut journal, _) = Journal::open_for_branch(state_dir, branch_id)?;
+    let cas = CasStore::open(state_dir, CasConfig::default())?;
+    let router = PathRouter::load(work_dir)?;
+    restore_with_journal(&mut journal, work_dir, branch_id, &cas, &router, opts)
+}
+
+/// Options for creating a new workspace branch from a historical revision.
+#[derive(Debug, Clone)]
+pub struct ForkOptions {
+    pub new_branch: String,
+    pub source_rev: String,
+    pub actor_id: Option<ActorId>,
+    pub session_id: Option<SessionId>,
+    pub tool: Option<ToolContext>,
+    pub trust_level: Option<TrustLevel>,
+    pub evidence: Option<EvidenceSource>,
+}
+
+struct ForkTempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl ForkTempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for ForkTempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            let _ = make_tree_writable_best_effort(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Forks a new branch `opts.new_branch` from `opts.source_rev`, materializing its tree into
+/// `<state_dir>/forks/<new_branch>` via atomic staging and committing `OpKind::Fork`.
+pub fn fork_branch(
+    state_dir: &Path,
+    lower_dir: &Path,
+    current_branch: &BranchId,
+    opts: &ForkOptions,
+) -> Result<BranchRecord> {
+    validate_ws_id(&opts.new_branch)?;
+    if opts.new_branch == "main" {
+        return Err(EpochError::InvalidArgument(
+            "cannot fork a branch named 'main'".into(),
+        ));
+    }
+    let spec = RevisionSpec::parse(&opts.source_rev)?;
+    if spec.target == RevisionTarget::Work {
+        return Err(EpochError::InvalidArgument(
+            "cannot fork from @work; commit or checkpoint first".into(),
+        ));
+    }
+
+    let (mut journal, _) = Journal::open_shared_writer(state_dir)?;
+    let new_branch_id = BranchId::new(&opts.new_branch);
+    if journal.db().get_branch(&new_branch_id)?.is_some() {
+        return Err(EpochError::Conflict(format!(
+            "branch '{}' already exists",
+            opts.new_branch
+        )));
+    }
+
+    let forks_dir = state_dir.join("forks");
+    let final_fork_dir = forks_dir.join(&opts.new_branch);
+    if fs::symlink_metadata(&final_fork_dir).is_ok() {
+        return Err(EpochError::Conflict(format!(
+            "fork directory already exists: {}",
+            final_fork_dir.display()
+        )));
+    }
+
+    let (parent_branch, parent_seq, mut entries) =
+        resolve_db_revision(journal.db(), current_branch, &spec)?;
+    let cas = CasStore::open(state_dir, CasConfig::default())?;
+    let tombstones = journal.db().tombstoned_hash_set()?;
+    entries.retain(|entry| {
+        !(matches!(entry.kind, FileKind::File | FileKind::Symlink)
+            && entry
+                .content_hash
+                .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h)))
+    });
+    verify_cas_for_entries(&cas, &entries)?;
+
+    let router = PathRouter::load(lower_dir)?;
+    fsutil::ensure_private_dir(&forks_dir, 0o700)?;
+    let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_fork_dir = forks_dir.join(format!("{FORK_TMP_PREFIX}{}-{seq_id}", std::process::id()));
+    fsutil::ensure_private_dir(&tmp_fork_dir, 0o755)?;
+    let mut guard = ForkTempDirGuard::new(tmp_fork_dir.clone());
+
+    materialize_tree_for_recovery(&tmp_fork_dir, &cas, &router, &entries, &HashSet::new())?;
+
+    let fork_ev = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: current_timestamp_ns(),
+        actor_id: opts
+            .actor_id
+            .clone()
+            .unwrap_or_else(|| ActorId::new("system:epochfs")),
+        session_id: opts
+            .session_id
+            .clone()
+            .unwrap_or_else(|| SessionId::new("fork")),
+        tool: opts.tool.clone().unwrap_or_else(|| default_tool("fork")),
+        trust_level: opts.trust_level.unwrap_or(TrustLevel::L3),
+        evidence: opts.evidence.unwrap_or(EvidenceSource::MountView),
+        op: OpKind::Fork,
+        branch_id: new_branch_id.clone(),
+        rel_path: RelPath::root(),
+        dst_path: None,
+        inode_id: InodeId(0),
+        before_state: FileState::default(),
+        after_state: FileState::default(),
+        meta: EventMeta {
+            coalesced_count: 1,
+            audit_reason: Some(redact_str(&format!("fork {}", opts.source_rev))),
+            fork: Some(ForkEventMeta {
+                parent_branch,
+                parent_seq,
+                source_rev: opts.source_rev.clone(),
+            }),
+            ..EventMeta::default()
+        },
+    };
+
+    journal.commit_fork_with_dir(&tmp_fork_dir, &final_fork_dir, fork_ev)?;
+    guard.disarm();
+
+    journal
+        .db()
+        .get_branch(&new_branch_id)?
+        .ok_or_else(|| EpochError::Storage("branch missing after fork commit".into()))
+}
+
+pub(crate) struct MaterializeOutcome {
+    pub skipped_git: bool,
+    pub skipped_bypass: bool,
+}
+
+fn check_git_locks(work_dir: &Path) -> Result<()> {
+    let git_dir = work_dir.join(".git");
+    for name in ["index.lock", "HEAD.lock"] {
+        let lock_path = git_dir.join(name);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(_) => {
+                return Err(EpochError::Conflict(format!(
+                    "git lock present at '{}'; aborting restore",
+                    lock_path.display()
+                )));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn verify_cas_for_entries(cas: &CasStore, entries: &[TreeEntry]) -> Result<()> {
+    for entry in entries {
+        if matches!(entry.kind, FileKind::File | FileKind::Symlink) {
+            let hash = entry.content_hash.ok_or_else(|| {
+                EpochError::Storage(format!(
+                    "missing content_hash for {} '{}'",
+                    match entry.kind {
+                        FileKind::File => "file",
+                        FileKind::Symlink => "symlink",
+                        FileKind::Dir => "dir",
+                    },
+                    entry.rel_path
+                ))
+            })?;
+            if !cas.verify(&hash)? {
+                return Err(EpochError::Storage(format!(
+                    "CAS object integrity verification failed for '{}' ({hash})",
+                    entry.rel_path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn materialize_tree(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    paths_filter: &[RelPath],
+    skip_paths: &HashSet<RelPath>,
+) -> Result<MaterializeOutcome> {
+    materialize_tree_inner(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        paths_filter,
+        skip_paths,
+        true,
+    )
+}
+
+pub(crate) fn materialize_tree_for_recovery(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    skip_paths: &HashSet<RelPath>,
+) -> Result<MaterializeOutcome> {
+    materialize_tree_inner(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        &[],
+        skip_paths,
+        false,
+    )
+}
+
+fn materialize_tree_inner(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    paths_filter: &[RelPath],
+    skip_paths: &HashSet<RelPath>,
+    allow_failpoint: bool,
+) -> Result<MaterializeOutcome> {
+    let mut target_map: BTreeMap<RelPath, &TreeEntry> = BTreeMap::new();
+    for entry in target_entries {
+        if skip_paths.contains(&entry.rel_path) {
+            continue;
+        }
+        match router.route(&entry.rel_path) {
+            PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
+            PathRoute::Tracked => {}
+        }
+        target_map.insert(entry.rel_path.clone(), entry);
+    }
+
+    let mut dirs_to_restore: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    let mut outcome = MaterializeOutcome {
+        skipped_git: false,
+        skipped_bypass: false,
+    };
+    let mut removed_count = 0usize;
+
+    // 1. Prune tracked entries on disk that are absent from `target_map` or have a different FileKind.
+    clean_work_dir_recursive(
+        work_dir,
+        work_dir,
+        "",
+        router,
+        &target_map,
+        paths_filter,
+        skip_paths,
+        &mut dirs_to_restore,
+        &mut outcome,
+        &mut removed_count,
+    )?;
+
+    // 2. Ensure parent directories and target directories exist top-down.
+    let mut target_dirs: Vec<&TreeEntry> = target_map
+        .values()
+        .copied()
+        .filter(|e| e.kind == FileKind::Dir)
+        .collect();
+    target_dirs.sort_by_key(|e| (path_depth(&e.rel_path), e.rel_path.clone()));
+
+    for dir_entry in &target_dirs {
+        let abs = work_dir.join(dir_entry.rel_path.as_str());
+        ensure_target_dir(&abs, dir_entry.mode, &mut dirs_to_restore)?;
+    }
+
+    // Also ensure ancestor directories for all target Files/Symlinks (e.g. subset restore).
+    for entry in target_map.values() {
+        if entry.kind != FileKind::Dir {
+            for anc in ancestor_rel_paths(&entry.rel_path) {
+                let abs_anc = work_dir.join(anc.as_str());
+                if let Some(dir_entry) = target_map.get(&anc) {
+                    ensure_target_dir(&abs_anc, dir_entry.mode, &mut dirs_to_restore)?;
+                } else {
+                    ensure_writable_ancestor_dir(&abs_anc, &mut dirs_to_restore)?;
+                }
+            }
+        }
+    }
+
+    let armed_restore_fp = allow_failpoint && failpoint::armed(failpoint::RESTORE_MID_APPLY);
+    let planned_file_ops = if armed_restore_fp {
+        let mut count = 0usize;
+        for entry in target_map.values() {
+            match entry.kind {
+                FileKind::Dir => {}
+                FileKind::File => {
+                    let abs = work_dir.join(entry.rel_path.as_str());
+                    if let Some(hash) = entry.content_hash {
+                        let matches = file_matches_target(&abs, entry, &hash).unwrap_or(false)
+                            && fs::symlink_metadata(&abs)
+                                .map(|m| file_mode(&m) == (entry.mode & 0o7777))
+                                .unwrap_or(false);
+                        if !matches {
+                            count += 1;
+                        }
+                    }
+                }
+                FileKind::Symlink => {
+                    let abs = work_dir.join(entry.rel_path.as_str());
+                    if let Some(hash) = entry.content_hash
+                        && let Ok(bytes) = cas.get(&hash)
+                        && !symlink_matches_target(&abs, &bytes).unwrap_or(false)
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    } else {
+        0
+    };
+    if armed_restore_fp && planned_file_ops == 0 && removed_count > 0 {
+        failpoint::hit(failpoint::RESTORE_MID_APPLY);
+    }
+    let trigger_after = (planned_file_ops / 2).max(1);
+    let mut applied_file_ops = 0usize;
+
+    // 3. Materialize Files and Symlinks atomically via temp file/symlink + fsync + rename.
+    for entry in target_map.values() {
+        let mut mutated = false;
+        match entry.kind {
+            FileKind::Dir => {}
+            FileKind::File => {
+                let abs = work_dir.join(entry.rel_path.as_str());
+                let parent = abs.parent().unwrap_or(work_dir);
+                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore)?;
+                let hash = entry.content_hash.ok_or_else(|| {
+                    EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
+                })?;
+
+                if file_matches_target(&abs, entry, &hash)? {
+                    if let Ok(meta) = fs::symlink_metadata(&abs)
+                        && file_mode(&meta) != (entry.mode & 0o7777)
+                    {
+                        fsutil::set_path_mode(&abs, entry.mode)?;
+                        mutated = true;
+                    }
+                } else {
+                    promote_cas_file_copy(cas, &hash, parent, &abs, entry.mode)?;
+                    mutated = true;
+                }
+            }
+            FileKind::Symlink => {
+                let abs = work_dir.join(entry.rel_path.as_str());
+                let parent = abs.parent().unwrap_or(work_dir);
+                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore)?;
+                let hash = entry.content_hash.ok_or_else(|| {
+                    EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
+                })?;
+                let target_bytes = cas.get(&hash)?;
+                if !symlink_matches_target(&abs, &target_bytes)? {
+                    promote_symlink(parent, &abs, &target_bytes)?;
+                    mutated = true;
+                }
+            }
+        }
+        if armed_restore_fp && mutated {
+            applied_file_ops += 1;
+            if applied_file_ops >= trigger_after {
+                failpoint::hit(failpoint::RESTORE_MID_APPLY);
+            }
+        }
+    }
+
+    // 4. Restore directory permissions bottom-up (deepest paths first).
+    let mut restore_list: Vec<(PathBuf, u32)> = dirs_to_restore.into_iter().collect();
+    restore_list.sort_by(|a, b| {
+        b.0.components()
+            .count()
+            .cmp(&a.0.components().count())
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    for (dir_path, mode) in restore_list {
+        if let Ok(meta) = fs::symlink_metadata(&dir_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            fsutil::set_path_mode(&dir_path, mode)?;
+        }
+    }
+
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_work_dir_recursive(
+    work_dir: &Path,
+    dir: &Path,
+    rel_prefix: &str,
+    router: &PathRouter,
+    target_map: &BTreeMap<RelPath, &TreeEntry>,
+    paths_filter: &[RelPath],
+    skip_paths: &HashSet<RelPath>,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    outcome: &mut MaterializeOutcome,
+    removed_count: &mut usize,
+) -> Result<bool> {
+    let mut kept_any_child = false;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (os_name, abs_path) in entries {
+        let name = os_name.to_str().ok_or_else(|| EpochError::InvalidPath {
+            path: os_name.to_string_lossy().into_owned(),
+            reason: "non-UTF-8 path component",
+        })?;
+        if name.starts_with(PROMOTE_TMP_PREFIX) {
+            continue;
+        }
+        let rel_str = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let rel_path = RelPath::new(&rel_str)?;
+        if skip_paths.contains(&rel_path) {
+            kept_any_child = true;
+            continue;
+        }
+        match router.route(&rel_path) {
+            PathRoute::GitProtected => {
+                outcome.skipped_git = true;
+                kept_any_child = true;
+                continue;
+            }
+            PathRoute::Bypassed { .. } => {
+                outcome.skipped_bypass = true;
+                kept_any_child = true;
+                continue;
+            }
+            PathRoute::Tracked => {}
+        }
+
+        let in_filter = matches_path_filter(&rel_path, paths_filter);
+        let could_contain_filter = in_filter || path_is_ancestor_of_any(&rel_path, paths_filter);
+
+        let meta = fs::symlink_metadata(&abs_path)?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if !could_contain_filter {
+                kept_any_child = true;
+                continue;
+            }
+            let child_kept = clean_work_dir_recursive(
+                work_dir,
+                &abs_path,
+                &rel_str,
+                router,
+                target_map,
+                paths_filter,
+                skip_paths,
+                dirs_to_restore,
+                outcome,
+                removed_count,
+            )?;
+            let expected_dir = target_map
+                .get(&rel_path)
+                .is_some_and(|e| e.kind == FileKind::Dir);
+            if in_filter && !expected_dir && !child_kept {
+                ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
+                ensure_dir_writable_temporarily(&abs_path, dirs_to_restore)?;
+                match fs::remove_dir(&abs_path) {
+                    Ok(()) => {
+                        dirs_to_restore.remove(&abs_path);
+                    }
+                    Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
+                        kept_any_child = true;
+                    }
+                    Err(e) => return Err(EpochError::Io(e)),
+                }
+            } else {
+                kept_any_child = true;
+            }
+        } else {
+            if !in_filter {
+                kept_any_child = true;
+                continue;
+            }
+            let disk_kind = if ft.is_symlink() {
+                FileKind::Symlink
+            } else {
+                FileKind::File
+            };
+            let matches_kind = target_map
+                .get(&rel_path)
+                .is_some_and(|e| e.kind == disk_kind);
+            if !matches_kind {
+                ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
+                fs::remove_file(&abs_path)?;
+                *removed_count += 1;
+            } else {
+                kept_any_child = true;
+            }
+        }
+    }
+    let _ = work_dir;
+    Ok(kept_any_child)
+}
+
+fn path_is_ancestor_of_any(candidate: &RelPath, paths: &[RelPath]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let prefix = format!("{}/", candidate.as_str());
+    paths.iter().any(|p| p.as_str().starts_with(&prefix))
+}
+
+fn path_depth(path: &RelPath) -> usize {
+    if path.is_root() {
+        0
+    } else {
+        path.as_str().split('/').count()
+    }
+}
+
+fn ancestor_rel_paths(path: &RelPath) -> Vec<RelPath> {
+    let mut out = Vec::new();
+    let s = path.as_str();
+    for (idx, ch) in s.char_indices() {
+        if ch == '/'
+            && let Ok(rel) = RelPath::new(&s[..idx])
+        {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+fn ensure_target_dir(
+    abs: &Path,
+    target_mode: u32,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+) -> Result<()> {
+    if let Some(parent) = abs.parent() {
+        ensure_dir_writable_temporarily(parent, dirs_to_restore)?;
+    }
+    match fs::symlink_metadata(abs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                fs::remove_file(abs)?;
+                fs::create_dir(abs)?;
+                fsutil::set_path_mode(abs, target_mode | 0o700)?;
+            } else {
+                let cur = file_mode(&meta);
+                if (cur & 0o700) != 0o700 {
+                    fsutil::set_path_mode(abs, cur | 0o700)?;
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir(abs)?;
+            fsutil::set_path_mode(abs, target_mode | 0o700)?;
+        }
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+    dirs_to_restore.insert(abs.to_path_buf(), target_mode & 0o7777);
+    Ok(())
+}
+
+fn ensure_writable_ancestor_dir(
+    abs: &Path,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+) -> Result<()> {
+    match fs::symlink_metadata(abs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(EpochError::Storage(format!(
+                    "expected directory at '{}'",
+                    abs.display()
+                )));
+            }
+            ensure_dir_writable_temporarily(abs, dirs_to_restore)?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = abs.parent() {
+                ensure_dir_writable_temporarily(parent, dirs_to_restore)?;
+            }
+            fs::create_dir(abs)?;
+            fsutil::set_path_mode(abs, 0o755)?;
+        }
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+    Ok(())
+}
+
+fn ensure_dir_writable_temporarily(
+    dir: &Path,
+    dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(EpochError::Storage(format!(
+            "expected non-symlink directory at '{}'",
+            dir.display()
+        )));
+    }
+    let cur = file_mode(&meta);
+    if (cur & 0o700) != 0o700 {
+        dirs_to_restore.entry(dir.to_path_buf()).or_insert(cur);
+        fsutil::set_path_mode(dir, cur | 0o700)?;
+    }
+    Ok(())
+}
+
+fn file_matches_target(abs: &Path, entry: &TreeEntry, expected_hash: &ContentHash) -> Result<bool> {
+    let meta = match fs::symlink_metadata(abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
+        return Ok(false);
+    }
+    let (actual_hash, _) = hash_regular_file_ro(abs)?;
+    Ok(actual_hash == *expected_hash)
+}
+
+fn symlink_matches_target(abs: &Path, expected_bytes: &[u8]) -> Result<bool> {
+    let meta = match fs::symlink_metadata(abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let current = fs::read_link(abs)?;
+    Ok(current.as_os_str().as_encoded_bytes() == expected_bytes)
+}
+
+fn promote_cas_file_copy(
+    cas: &CasStore,
+    hash: &ContentHash,
+    parent: &Path,
+    dst: &Path,
+    mode: u32,
+) -> Result<()> {
+    let mut src = cas.open_object(hash)?;
+    let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        "{PROMOTE_TMP_PREFIX}{}.{seq_id}",
+        std::process::id()
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    fsutil::open_nofollow(&mut opts);
+    let mut tmp_file = opts.open(&tmp_path)?;
+    let res = (|| -> Result<()> {
+        io::copy(&mut src, &mut tmp_file)?;
+        tmp_file.sync_all()?;
+        fsutil::set_file_mode(&tmp_file, mode & 0o7777)?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, dst)?;
+        fsutil::fsync_dir(parent)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn promote_symlink(parent: &Path, dst: &Path, target_bytes: &[u8]) -> Result<()> {
+    let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        "{PROMOTE_TMP_PREFIX}{}.{seq_id}",
+        std::process::id()
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let target_os = std::ffi::OsStr::from_bytes(target_bytes);
+        std::os::unix::fs::symlink(target_os, &tmp_path)?;
+        if let Err(err) = fs::rename(&tmp_path, dst) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(EpochError::Io(err));
+        }
+        fsutil::fsync_dir(parent)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, dst, target_bytes, &tmp_path);
+        Err(EpochError::Platform(
+            "symlink materialization requires Unix".into(),
+        ))
+    }
+}
+
+fn make_tree_writable_best_effort(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let cur = file_mode(&meta);
+    if (cur & 0o700) != 0o700 {
+        let _ = fsutil::set_path_mode(dir, cur | 0o700);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if fs::symlink_metadata(&p)?.is_dir() {
+            let _ = make_tree_writable_best_effort(&p);
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_of(entry: &TreeEntry) -> TreeItemSnapshot {
+    TreeItemSnapshot {
+        kind: entry.kind,
+        mode: entry.mode,
+        size: entry.size,
+        content_hash: entry.content_hash,
+    }
+}
+
+fn default_tool(name: &str) -> ToolContext {
+    ToolContext {
+        tool_name: format!("epochfs-{name}"),
+        pid: std::process::id(),
+        ppid: 0,
+        exe_basename: "epochfs".into(),
+    }
+}
+
+fn current_timestamp_ns() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX)
+}

@@ -1,0 +1,2100 @@
+//! Platform-independent VFS runtime state machines, attribution caches, and control protocols.
+//!
+//! This module intentionally avoids any OS-specific runtime dependencies
+//! so that multi-view inode allocation, write-coalescer commit coordination, short-lived PID
+//! attribution caching, session records, and daemon control protocols are shared across all
+//! platform adapters.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::coalesce::{DraftEvent, WriteCoalescer};
+use crate::model::{
+    ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
+    EpochError, EvidenceSource, InFlightHandleInfo, RelPath, RestoreReport, Result, SessionId,
+    ToolContext, TrustLevel, WorkspaceEvent,
+};
+use crate::platform::AttributedIdentity;
+use crate::wal_meta::{Journal, MetaDb};
+
+/// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
+pub const ROOT_INODE_ID: u64 = 1;
+
+/// Default capacity of the bounded short-lived PID attribution LRU cache.
+pub const DEFAULT_PID_CACHE_CAPACITY: usize = 4096;
+
+/// Default time-to-live for cached PID attribution entries.
+pub const DEFAULT_PID_CACHE_TTL: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// 1. Workspace-wide shared logical inode table (`SharedInodeTable`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct InodeTableInner {
+    ino_to_rel: HashMap<u64, PathBuf>,
+    rel_to_ino: BTreeMap<PathBuf, u64>,
+    pin_counts: HashMap<u64, u64>,
+    next_ino: u64,
+}
+
+impl InodeTableInner {
+    fn new() -> Self {
+        Self {
+            ino_to_rel: HashMap::from([(ROOT_INODE_ID, PathBuf::new())]),
+            rel_to_ino: BTreeMap::from([(PathBuf::new(), ROOT_INODE_ID)]),
+            pin_counts: HashMap::new(),
+            next_ino: ROOT_INODE_ID + 1,
+        }
+    }
+
+    fn is_pinned(&self, ino: u64) -> bool {
+        self.pin_counts.get(&ino).copied().unwrap_or(0) > 0
+    }
+
+    fn is_live_in_tree(&self, ino: u64) -> bool {
+        if ino == ROOT_INODE_ID {
+            return true;
+        }
+        self.ino_to_rel
+            .get(&ino)
+            .is_some_and(|rel| self.rel_to_ino.get(rel) == Some(&ino))
+    }
+
+    fn collect_live_prefix(&self, prefix: &Path) -> Vec<(u64, PathBuf)> {
+        self.rel_to_ino
+            .range(prefix.to_path_buf()..)
+            .take_while(|(p, _)| p.starts_with(prefix))
+            .map(|(p, &ino)| (ino, p.clone()))
+            .collect()
+    }
+
+    fn remap_entries(&mut self, entries: Vec<(u64, PathBuf)>, from: &Path, to: &Path) {
+        for (ino, p) in entries {
+            let updated = match p.strip_prefix(from) {
+                Ok(suffix) if !suffix.as_os_str().is_empty() => to.join(suffix),
+                _ => to.to_path_buf(),
+            };
+            self.ino_to_rel.insert(ino, updated.clone());
+            self.rel_to_ino.insert(updated, ino);
+        }
+    }
+}
+
+/// Thread-safe logical inode table shared across all VFS views of a workspace.
+///
+/// Sharing a single `Arc<SharedInodeTable>` across primary and secondary views guarantees:
+/// - Accessing the same workspace-relative path from different views resolves to the exact same
+///   logical `InodeId`.
+/// - Distinct files never collide on the same `InodeId`.
+/// - Live tree entries keep stable `rel <-> ino` mappings across kernel `FORGET` callbacks, while
+///   unlinked or rename-overwritten orphaned inodes stay resolvable via `get_rel(ino)` as long as
+///   any view pins them (`pin`/`unpin`) and are reclaimed automatically once their pin count
+///   reaches zero.
+#[derive(Debug)]
+pub struct SharedInodeTable {
+    inner: Mutex<InodeTableInner>,
+}
+
+impl Default for SharedInodeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedInodeTable {
+    /// Creates a new [`SharedInodeTable`] pre-populated with [`ROOT_INODE_ID`] (`1 <-> ""`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(InodeTableInner::new()),
+        }
+    }
+
+    /// Resolves the current workspace-relative path for `ino` (including pinned unlinked orphans
+    /// retained for diagnostic inspection).
+    #[must_use]
+    pub fn get_rel(&self, ino: u64) -> Option<PathBuf> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ino_to_rel.get(&ino).cloned()
+    }
+
+    /// Returns `true` iff `ino` is [`ROOT_INODE_ID`] or is currently bound to a live path in the
+    /// workspace directory tree (`ino_to_rel[ino] == rel` and `rel_to_ino[rel] == ino`).
+    ///
+    /// Returns `false` immediately across all VFS views as soon as any view unlinks `ino` or
+    /// overwrites it via `rename`, even while open handles or kernel `nlookup` pins remain held.
+    #[must_use]
+    pub fn is_live(&self, ino: u64) -> bool {
+        if ino == ROOT_INODE_ID {
+            return true;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_live_in_tree(ino)
+    }
+
+    /// Resolves the live workspace-relative path for `ino`, returning `None` if `ino` has been
+    /// unlinked or overwritten by `rename` in any view.
+    ///
+    /// Normal renames and `RENAME_EXCHANGE` swaps keep `ino` live at its updated path.
+    #[must_use]
+    pub fn get_live_rel(&self, ino: u64) -> Option<PathBuf> {
+        if ino == ROOT_INODE_ID {
+            return Some(PathBuf::new());
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rel = guard.ino_to_rel.get(&ino)?;
+        (guard.rel_to_ino.get(rel) == Some(&ino)).then(|| rel.clone())
+    }
+
+    /// Resolves the live logical inode number currently bound to `rel` in the directory tree.
+    #[must_use]
+    pub fn get_ino(&self, rel: &Path) -> Option<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.rel_to_ino.get(rel).copied()
+    }
+
+    /// Collects all live `(ino, rel)` entries equal to or nested under `prefix`.
+    #[must_use]
+    pub fn collect_prefix_entries(&self, prefix: &Path) -> Vec<(u64, PathBuf)> {
+        if prefix.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.collect_live_prefix(prefix)
+    }
+
+    /// Returns the existing logical inode for `rel`, or allocates a fresh monotonically increasing one.
+    #[must_use]
+    pub fn get_or_alloc(&self, rel: PathBuf) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&ino) = guard.rel_to_ino.get(&rel) {
+            return ino;
+        }
+        let ino = guard.next_ino;
+        guard.next_ino += 1;
+        guard.ino_to_rel.insert(ino, rel.clone());
+        guard.rel_to_ino.insert(rel, ino);
+        ino
+    }
+
+    /// Returns the live inode for `rel` if present, or allocates an ephemeral inode id without
+    /// inserting into the path map (used by `readdir` entry enumeration prior to `lookup`).
+    #[must_use]
+    pub fn peek_or_alloc_ephemeral(&self, rel: &Path) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&ino) = guard.rel_to_ino.get(rel) {
+            return ino;
+        }
+        let ino = guard.next_ino;
+        guard.next_ino += 1;
+        ino
+    }
+
+    /// Increments the active reference count for `ino` (e.g. when a view's `nlookup` transitions
+    /// `0 -> 1` or opens a file handle).
+    pub fn pin(&self, ino: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.pin_counts.entry(ino).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// Decrements the active reference count for `ino`.
+    ///
+    /// When the pin count reaches `0`:
+    /// - If `ino` is still bound to its path in `rel_to_ino`, the `rel <-> ino` mapping is
+    ///   preserved so logical `InodeId`s remain stable across `FORGET`.
+    /// - If `ino` was orphaned by `unlink`/`rmdir` or overwritten by `rename`, its entry in
+    ///   `ino_to_rel` is reclaimed automatically.
+    pub fn unpin(&self, ino: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now_unpinned = match guard.pin_counts.get_mut(&ino) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.pin_counts.remove(&ino);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if now_unpinned && ino != ROOT_INODE_ID && !guard.is_live_in_tree(ino) {
+            guard.ino_to_rel.remove(&ino);
+        }
+    }
+
+    /// Returns the current pin count of `ino`.
+    #[must_use]
+    pub fn pin_count(&self, ino: u64) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pin_counts.get(&ino).copied().unwrap_or(0)
+    }
+
+    /// Removes `rel` from `rel_to_ino` (on `unlink` or `rmdir`).
+    ///
+    /// If the corresponding `ino` has `pin_counts == 0`, it is also removed from `ino_to_rel`
+    /// immediately; otherwise `ino_to_rel` is retained until the last holder calls [`Self::unpin`].
+    pub fn remove_path(&self, rel: &Path) -> Option<u64> {
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ino = guard.rel_to_ino.remove(rel)?;
+        if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
+            guard.ino_to_rel.remove(&ino);
+        }
+        Some(ino)
+    }
+
+    /// Removes `rel` and any live descendants under `rel/...` from `rel_to_ino`.
+    ///
+    /// Unpinned removed inodes are evicted from `ino_to_rel` immediately; pinned inodes remain
+    /// orphaned until their last holder calls [`Self::unpin`]. Returns removed inode numbers.
+    pub fn remove_path_or_subtree(&self, rel: &Path) -> Vec<u64> {
+        if rel.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = guard.collect_live_prefix(rel);
+        let mut removed = Vec::with_capacity(entries.len());
+        for (ino, p) in entries {
+            guard.rel_to_ino.remove(&p);
+            if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
+                guard.ino_to_rel.remove(&ino);
+            }
+            removed.push(ino);
+        }
+        removed.sort_unstable();
+        removed
+    }
+
+    /// Removes `ino` (and its live `rel_to_ino` mapping, if still pointing to `ino`) iff `ino` is
+    /// not [`ROOT_INODE_ID`] and currently has `pin_counts == 0`.
+    pub fn remove_ino_if_unpinned(&self, ino: u64) {
+        if ino == ROOT_INODE_ID {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_pinned(ino) {
+            return;
+        }
+        if let Some(path) = guard.ino_to_rel.remove(&ino)
+            && guard.rel_to_ino.get(&path) == Some(&ino)
+        {
+            guard.rel_to_ino.remove(&path);
+        }
+    }
+
+    /// Updates path mappings for file or directory subtree renames (including `RENAME_EXCHANGE`).
+    ///
+    /// When `exchange == false`, any existing entries under `new_rel` are detached from
+    /// `rel_to_ino` (and removed from `ino_to_rel` immediately if unpinned, or kept as orphans
+    /// until unpinned) and their inode numbers are returned so views can mark open handles as
+    /// unlinked.
+    pub fn rename(&self, old_rel: &Path, new_rel: &Path, exchange: bool) -> Vec<u64> {
+        if old_rel == new_rel || old_rel.as_os_str().is_empty() || new_rel.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let old_entries = guard.collect_live_prefix(old_rel);
+        if !exchange {
+            let mut overwritten = Vec::new();
+            for (ino, p) in guard.collect_live_prefix(new_rel) {
+                guard.rel_to_ino.remove(&p);
+                if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
+                    guard.ino_to_rel.remove(&ino);
+                }
+                overwritten.push(ino);
+            }
+            for (_, p) in &old_entries {
+                guard.rel_to_ino.remove(p);
+            }
+            guard.remap_entries(old_entries, old_rel, new_rel);
+            overwritten.sort_unstable();
+            return overwritten;
+        }
+
+        let new_entries = guard.collect_live_prefix(new_rel);
+        for (_, p) in old_entries.iter().chain(new_entries.iter()) {
+            guard.rel_to_ino.remove(p);
+        }
+        guard.remap_entries(old_entries, old_rel, new_rel);
+        guard.remap_entries(new_entries, new_rel, old_rel);
+        Vec::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Platform-independent write coalescing & commit engine (`EngineState`)
+// ---------------------------------------------------------------------------
+
+struct EngineInner {
+    journal: Journal,
+    coalescer: WriteCoalescer,
+    stop: bool,
+    last_error: Option<String>,
+}
+
+impl EngineInner {
+    fn check_healthy(&self) -> Result<()> {
+        if let Some(ref msg) = self.last_error {
+            return Err(EpochError::Storage(format!(
+                "engine halted due to prior journal commit error: {msg}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn commit_checked(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<()> {
+        self.check_healthy()?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        for ev in &mut events {
+            if let Some(ref mut reason) = ev.meta.audit_reason {
+                *reason = crate::security_gc::redact::redact_str(reason);
+            }
+            if let Some(ref mut cp) = ev.meta.checkpoint
+                && let Some(ref mut note) = cp.note
+            {
+                *note = crate::security_gc::redact::redact_str(note);
+            }
+        }
+        if let Err(err) = self.journal.commit(events) {
+            let msg = err.to_string();
+            eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
+            self.last_error = Some(msg);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`] and [`Journal`] commits.
+pub struct EngineState {
+    inner: Mutex<EngineInner>,
+    cv: Condvar,
+}
+
+impl fmt::Debug for EngineState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineState").finish_non_exhaustive()
+    }
+}
+
+impl EngineState {
+    /// Constructs a shared [`EngineState`] without spawning a background flusher thread.
+    #[must_use]
+    pub fn new(journal: Journal, coalesce_window: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(EngineInner {
+                journal,
+                coalescer: WriteCoalescer::new(coalesce_window),
+                stop: false,
+                last_error: None,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Constructs a shared [`EngineState`] and spawns the `"epochfs-coalesce"` background flusher thread.
+    pub fn spawn(
+        journal: Journal,
+        coalesce_window: Duration,
+    ) -> Result<(Arc<Self>, JoinHandle<()>)> {
+        let engine = Self::new(journal, coalesce_window);
+        let bg_engine = Arc::clone(&engine);
+        let flusher = thread::Builder::new()
+            .name("epochfs-coalesce".to_string())
+            .spawn(move || flusher_loop(bg_engine))
+            .map_err(|e| EpochError::Platform(format!("failed to spawn coalescer thread: {e}")))?;
+        Ok((engine, flusher))
+    }
+
+    /// Returns `true` if a prior WAL/SQLite commit failed and tripped the circuit breaker.
+    #[must_use]
+    pub fn has_error(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_error.is_some()
+    }
+
+    /// Returns the error message that tripped the circuit breaker, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_error.clone()
+    }
+
+    /// Synchronously commits `events` through the underlying [`Journal`].
+    pub fn commit_events(&self, events: Vec<WorkspaceEvent>) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.commit_checked(events)
+    }
+
+    /// Submits a tracked write event to the coalescer (folding same-session bursts within window).
+    pub fn submit_write(&self, draft: DraftEvent) -> Result<()> {
+        self.submit_write_with_create_flag(draft, false)
+    }
+
+    /// Submits a tracked write event, optionally absorbing the initial unit when folding into `Create`.
+    pub fn submit_write_with_create_flag(
+        &self,
+        draft: DraftEvent,
+        absorb_create_unit: bool,
+    ) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let now = Instant::now();
+        let immediate = if absorb_create_unit {
+            guard.coalescer.submit_write_after_create(draft, now)
+        } else {
+            guard.coalescer.submit_write(draft, now)
+        };
+        guard.commit_checked(immediate)?;
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    /// Submits a bypassed write event under `(branch_id, group_prefix)` with resolved `ident`.
+    pub fn record_bypass_event(
+        &self,
+        branch_id: BranchId,
+        group_prefix: RelPath,
+        ident: AttributedIdentity,
+        timestamp_ns: i64,
+        matched_rule: &str,
+    ) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let immediate = guard.coalescer.record_bypass_write(
+            branch_id,
+            group_prefix,
+            ident.actor_id,
+            ident.session_id,
+            ident.tool,
+            ident.trust_level,
+            ident.evidence,
+            timestamp_ns,
+            matched_rule,
+            Instant::now(),
+        );
+        guard.commit_checked(immediate)?;
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    /// Flushes any buffered coalescer drafts and commits an immediate [`OpKind::GitTransition`]
+    /// milestone event.
+    pub fn record_git_transition_event(&self, event: WorkspaceEvent) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let mut events = guard.coalescer.drain_all();
+        events.push(event);
+        guard.commit_checked(events)?;
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    /// Returns `true` if the write coalescer currently buffers a tracked write for `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.coalescer.has_pending_write(branch_id, rel_path)
+    }
+
+    /// Flushes any buffered write on `(branch_id, rel_path)` when accessed by another `(actor_id, session_id)`.
+    pub fn on_external_access(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        actor_id: &ActorId,
+        session_id: &SessionId,
+    ) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let flushed = guard
+            .coalescer
+            .on_external_access(branch_id, rel_path, actor_id, session_id);
+        guard.commit_checked(flushed)
+    }
+
+    /// Flushes and commits all buffered events on `branch_id` matching `prefix` or `prefix/...`.
+    pub fn flush_path_or_prefix(&self, branch_id: &BranchId, prefix: &RelPath) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let flushed = guard.coalescer.flush_path_or_prefix(branch_id, prefix);
+        guard.commit_checked(flushed)
+    }
+
+    /// Drains and commits all currently buffered coalescer events without stopping the flusher thread.
+    pub fn flush_all(&self) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let remaining = guard.coalescer.drain_all();
+        guard.commit_checked(remaining)
+    }
+
+    /// Invokes `f` with exclusive mutable access to the underlying [`Journal`], optionally
+    /// flushing buffered coalescer drafts first.
+    ///
+    /// Storage/I/O/serialization errors returned by `f` trip the circuit breaker, whereas
+    /// user validation or lookup errors (`NotFound`, `Conflict`, `InvalidArgument`, `InvalidPath`,
+    /// `InvalidHash`) are propagated without poisoning the engine.
+    pub fn with_journal_mut<F, R>(&self, flush_coalescer: bool, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Journal) -> Result<R>,
+    {
+        self.with_journal_preflight_then_commit(
+            flush_coalescer,
+            |_| Ok(()),
+            |journal, ()| f(journal),
+        )
+    }
+
+    /// Runs a read-only `preflight` against [`MetaDb`] before invoking `commit` on [`Journal`],
+    /// optionally flushing buffered coalescer drafts first.
+    ///
+    /// Any error returned by `preflight` is propagated immediately **without** setting
+    /// `last_error` (preserving engine health for subsequent writes), whereas errors from `commit`
+    /// follow [`should_trip_circuit_breaker`].
+    pub fn with_journal_preflight_then_commit<P, C, T, R>(
+        &self,
+        flush_coalescer: bool,
+        preflight: P,
+        commit: C,
+    ) -> Result<R>
+    where
+        P: FnOnce(&MetaDb) -> Result<T>,
+        C: FnOnce(&mut Journal, T) -> Result<R>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        if flush_coalescer {
+            let remaining = guard.coalescer.drain_all();
+            guard.commit_checked(remaining)?;
+        }
+        let prepared = preflight(guard.journal.db())?;
+        match commit(&mut guard.journal, prepared) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if should_trip_circuit_breaker(&err) {
+                    let msg = err.to_string();
+                    eprintln!("epochfs: journal operation error: {msg}");
+                    guard.last_error = Some(msg);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Queries the indexed `ContentHash` of `(branch_id, rel_path)` when its recorded size matches
+    /// `expected_size`, flushing pending coalescer writes for that path first if necessary.
+    #[must_use]
+    pub fn lookup_tree_hash(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        expected_size: u64,
+    ) -> Option<ContentHash> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
+            && entry.size == expected_size
+        {
+            return entry.content_hash;
+        }
+        let flushed = guard.coalescer.flush_path_or_prefix(branch_id, rel_path);
+        if !flushed.is_empty()
+            && guard.commit_checked(flushed).is_ok()
+            && let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
+            && entry.size == expected_size
+        {
+            return entry.content_hash;
+        }
+        None
+    }
+
+    /// Signals the background flusher to exit, drains all remaining buffered events, and commits them.
+    pub fn stop_and_drain(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        let remaining = guard.coalescer.drain_all();
+        let _ = guard.commit_checked(remaining);
+        self.cv.notify_all();
+    }
+
+    /// Stops and drains buffered events, then joins `flusher` if provided.
+    pub fn shutdown(&self, flusher: Option<JoinHandle<()>>) {
+        self.stop_and_drain();
+        if let Some(handle) = flusher {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn should_trip_circuit_breaker(err: &EpochError) -> bool {
+    !matches!(
+        err,
+        EpochError::NotFound(_)
+            | EpochError::Conflict(_)
+            | EpochError::InvalidArgument(_)
+            | EpochError::InvalidPath { .. }
+            | EpochError::InvalidHash(_)
+    )
+}
+
+fn flusher_loop(engine: Arc<EngineState>) {
+    let mut guard = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if guard.stop {
+            break;
+        }
+        match guard.coalescer.next_deadline() {
+            None => {
+                guard = engine.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            Some(deadline) => {
+                let now = Instant::now();
+                if deadline <= now {
+                    let expired = guard.coalescer.drain_expired(now);
+                    let _ = guard.commit_checked(expired);
+                } else {
+                    let dur = deadline.saturating_duration_since(now);
+                    let (next_guard, _) = engine
+                        .cv
+                        .wait_timeout(guard, dur)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bounded 5-second LRU process attribution cache (`PidLruCache`)
+// ---------------------------------------------------------------------------
+
+/// Cached caller attribution entry stored in [`PidLruCache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPidEntry {
+    pub starttime: u64,
+    pub tool: ToolContext,
+    pub actor_session: Option<(ActorId, SessionId)>,
+    pub cached_at: Instant,
+}
+
+impl CachedPidEntry {
+    /// Attaches an optional live-resolved `(TrustLevel, EvidenceSource)` pair to this entry.
+    #[must_use]
+    pub fn with_resolved_trust(
+        self,
+        resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    ) -> CachedPidResolution {
+        CachedPidResolution {
+            starttime: self.starttime,
+            tool: self.tool,
+            actor_session: self.actor_session,
+            resolved_trust,
+            cached_at: self.cached_at,
+        }
+    }
+}
+
+/// Extended cached PID attribution entry carrying `resolved_trust` so repeated syscalls from a
+/// live `(pid, starttime, exe_basename)` process return the original `(TrustLevel, EvidenceSource)`
+/// directly, while post-exit (`ENOENT`) lookups still degrade to `(TrustLevel::L1, EvidenceSource::PidCache)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPidResolution {
+    pub starttime: u64,
+    pub tool: ToolContext,
+    pub actor_session: Option<(ActorId, SessionId)>,
+    pub resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    pub cached_at: Instant,
+}
+
+impl From<CachedPidResolution> for CachedPidEntry {
+    fn from(res: CachedPidResolution) -> Self {
+        Self {
+            starttime: res.starttime,
+            tool: res.tool,
+            actor_session: res.actor_session,
+            cached_at: res.cached_at,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LruNode {
+    pid: u32,
+    entry: CachedPidEntry,
+    resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded doubly-linked arena LRU cache with TTL expiration and `starttime` PID-reuse protection.
+#[derive(Debug)]
+pub struct PidLruCache {
+    capacity: usize,
+    ttl: Duration,
+    index: HashMap<u32, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl Default for PidLruCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_PID_CACHE_CAPACITY, DEFAULT_PID_CACHE_TTL)
+    }
+}
+
+impl PidLruCache {
+    /// Creates a new [`PidLruCache`] with bounded `capacity` (clamped to `>= 1`) and entry `ttl`.
+    #[must_use]
+    pub fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl,
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    /// Returns the maximum number of entries retained by this cache.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns the configured entry time-to-live.
+    #[must_use]
+    pub const fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Returns the current number of cached entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Returns `true` if no entries are currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// Looks up `pid` at `now`, evicting and returning `None` if its TTL has expired.
+    pub fn get(&mut self, pid: u32, now: Instant) -> Option<CachedPidEntry> {
+        self.get_with_trust(pid, now).map(CachedPidEntry::from)
+    }
+
+    /// Looks up `pid` at `now` including any cached live `resolved_trust`, evicting if expired.
+    pub fn get_with_trust(&mut self, pid: u32, now: Instant) -> Option<CachedPidResolution> {
+        let idx = *self.index.get(&pid)?;
+        let expired = {
+            let node = self.nodes[idx].as_ref()?;
+            now.saturating_duration_since(node.entry.cached_at) > self.ttl
+        };
+        if expired {
+            self.remove_idx(idx);
+            return None;
+        }
+        self.move_to_front(idx);
+        self.nodes[idx]
+            .as_ref()
+            .map(|n| n.entry.clone().with_resolved_trust(n.resolved_trust))
+    }
+
+    /// Looks up `(pid, expected_starttime)` at `now`, evicting the entry and returning `None` if
+    /// expired or if `entry.starttime != expected_starttime` (PID reuse detected).
+    pub fn get_if_starttime(
+        &mut self,
+        pid: u32,
+        expected_starttime: u64,
+        now: Instant,
+    ) -> Option<CachedPidEntry> {
+        self.get_if_starttime_with_trust(pid, expected_starttime, now)
+            .map(CachedPidEntry::from)
+    }
+
+    /// Looks up `(pid, expected_starttime)` at `now` including `resolved_trust`, evicting and
+    /// returning `None` if expired or if `entry.starttime != expected_starttime`.
+    pub fn get_if_starttime_with_trust(
+        &mut self,
+        pid: u32,
+        expected_starttime: u64,
+        now: Instant,
+    ) -> Option<CachedPidResolution> {
+        let res = self.get_with_trust(pid, now)?;
+        if res.starttime != expected_starttime {
+            self.remove(pid);
+            return None;
+        }
+        Some(res)
+    }
+
+    /// Removes `pid` from the cache if present.
+    pub fn remove(&mut self, pid: u32) -> Option<CachedPidEntry> {
+        let idx = *self.index.get(&pid)?;
+        self.remove_idx(idx)
+    }
+
+    /// Clears all entries from the cache.
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    /// Inserts or updates `pid` at the MRU head (with `resolved_trust = None`), evicting the LRU tail if at capacity.
+    pub fn put(&mut self, pid: u32, entry: CachedPidEntry) {
+        self.put_with_trust(pid, entry, None);
+    }
+
+    /// Inserts or updates `pid` at the MRU head with an optional live `resolved_trust`, evicting the LRU tail if at capacity.
+    pub fn put_with_trust(
+        &mut self,
+        pid: u32,
+        entry: CachedPidEntry,
+        resolved_trust: Option<(TrustLevel, EvidenceSource)>,
+    ) {
+        if let Some(&idx) = self.index.get(&pid) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.entry = entry;
+                node.resolved_trust = resolved_trust;
+            }
+            self.move_to_front(idx);
+            return;
+        }
+
+        if self.index.len() >= self.capacity
+            && let Some(tail_idx) = self.tail
+        {
+            self.remove_idx(tail_idx);
+        }
+
+        let node = LruNode {
+            pid,
+            entry,
+            resolved_trust,
+            prev: None,
+            next: self.head,
+        };
+        let idx = if let Some(free_idx) = self.free.pop() {
+            self.nodes[free_idx] = Some(node);
+            free_idx
+        } else {
+            let new_idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            new_idx
+        };
+
+        if let Some(old_head) = self.head
+            && let Some(h) = self.nodes[old_head].as_mut()
+        {
+            h.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+        self.index.insert(pid, idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = self.head;
+        }
+        if let Some(old_head) = self.head
+            && let Some(h) = self.nodes[old_head].as_mut()
+        {
+            h.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let Some(node) = self.nodes[idx].as_ref() else {
+            return;
+        };
+        let prev = node.prev;
+        let next = node.next;
+        if let Some(p) = prev {
+            if let Some(pn) = self.nodes[p].as_mut() {
+                pn.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(nn) = self.nodes[n].as_mut() {
+                nn.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn remove_idx(&mut self, idx: usize) -> Option<CachedPidEntry> {
+        self.unlink(idx);
+        if let Some(removed) = self.nodes[idx].take() {
+            self.index.remove(&removed.pid);
+            self.free.push(idx);
+            return Some(removed.entry);
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Shared session, multi-view, and daemon control protocol structures
+// ---------------------------------------------------------------------------
+
+/// Validates a workspace identifier or alias (`ws_id` / `--name`).
+///
+/// Must be `1..=128` ASCII characters matching `[A-Za-z0-9._-]` and not `"."` or `".."`.
+/// Rejects commas, backslashes, slashes, colons, whitespace, and control characters so
+/// `fsname=epochfs:<ws_id>` FUSE mount options and `/proc/self/mountinfo` parsing remain unambiguous.
+pub fn validate_ws_id(id: &str) -> Result<()> {
+    if !(1..=128).contains(&id.len())
+        || id == "."
+        || id == ".."
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(EpochError::InvalidArgument(format!(
+            "invalid workspace name '{id}': must be 1..=128 ASCII [A-Za-z0-9._-] characters and not '.' or '..'"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `token` is strictly 16..=64 lowercase ASCII hexadecimal characters (`[0-9a-f]`).
+#[must_use]
+pub fn is_valid_session_token(token: &str) -> bool {
+    (16..=64).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Persisted metadata for a controlled session launched via `epochfs run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlledSessionRecord {
+    pub token: String,
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub root_pid: u32,
+    pub root_starttime: u64,
+    #[serde(default)]
+    pub cgroup_scope: Option<String>,
+    pub created_ns: i64,
+    #[serde(default)]
+    pub ended_ns: Option<i64>,
+}
+
+impl ControlledSessionRecord {
+    /// Validates token format and non-empty `actor_id` / `session_id` invariants after deserialization.
+    pub fn validate(&self) -> Result<()> {
+        if !is_valid_session_token(&self.token) {
+            return Err(EpochError::InvalidArgument(format!(
+                "invalid session token '{}': must be 16..=64 lowercase hex chars [0-9a-f]",
+                self.token
+            )));
+        }
+        if self.actor_id.as_str().is_empty() || self.session_id.as_str().is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "actor_id and session_id must not be empty".to_string(),
+            ));
+        }
+        if self.actor_id.as_str().chars().any(char::is_control)
+            || self.session_id.as_str().chars().any(char::is_control)
+        {
+            return Err(EpochError::InvalidArgument(
+                "actor_id and session_id must not contain control characters".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Mount view isolation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewKind {
+    /// Primary shared workspace mountpoint (resolves via cgroup -> lineage -> token -> fallback).
+    PrimaryShared,
+    /// Per-session dedicated mount view (`L3` + `MountView` structural isolation).
+    IsolatedSession,
+}
+
+/// Dynamic registration entry for a mounted workspace VFS view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewRegistration {
+    pub view_id: String,
+    pub mount_point: PathBuf,
+    pub kind: ViewKind,
+    pub default_actor: ActorId,
+    pub default_session: SessionId,
+}
+
+/// Metadata describing an active primary or secondary workspace VFS view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveViewInfo {
+    pub view_id: String,
+    pub mountpoint: PathBuf,
+    pub is_primary: bool,
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub trust_level: TrustLevel,
+}
+
+/// Wire representation of an active in-flight `TrackedWritable` file handle.
+pub type WireInFlightHandle = InFlightHandleInfo;
+
+/// Wire representation of a workspace checkpoint returned over `daemon.sock`.
+pub type WireCheckpointInfo = CheckpointRecord;
+
+/// Wire representation of a workspace restore/rollback report returned over `daemon.sock`.
+pub type WireRestoreReport = RestoreReport;
+
+/// Wire representation of a conflict resolution report returned over `daemon.sock`.
+pub type WireConflictResolveReport = ConflictResolveReport;
+
+/// Control request sent over `<state_dir>/daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonRequest {
+    Ping,
+    ListViews,
+    CreateView {
+        view_id: Option<String>,
+        mountpoint: PathBuf,
+        actor_id: ActorId,
+        session_id: SessionId,
+    },
+    RemoveView {
+        target: String,
+    },
+    Flush,
+    CheckpointCreate {
+        name: String,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        actor_id: Option<ActorId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    Restore {
+        rev: String,
+        #[serde(default)]
+        paths: Vec<RelPath>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        is_rollback: bool,
+        #[serde(default)]
+        actor_id: Option<ActorId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    ResolveConflict {
+        conflict: String,
+        strategy: ConflictKeepStrategy,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        actor_id: Option<ActorId>,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+}
+
+/// Control response returned over `<state_dir>/daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonResponse {
+    Pong {
+        pid: u32,
+        ws_id: String,
+        lower_dir: PathBuf,
+        branch: String,
+    },
+    Views {
+        views: Vec<ActiveViewInfo>,
+    },
+    ViewCreated {
+        view: ActiveViewInfo,
+    },
+    ViewRemoved {
+        view_id: String,
+        mountpoint: PathBuf,
+    },
+    Flushed,
+    CheckpointCreated {
+        checkpoint: CheckpointRecord,
+    },
+    Restored {
+        report: RestoreReport,
+    },
+    ConflictResolved {
+        report: ConflictResolveReport,
+    },
+    Error {
+        message: String,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure-string `/proc/self/mountinfo` unescaping & EpochFS mount discovery
+// ---------------------------------------------------------------------------
+
+/// Decodes 3-digit octal escapes (such as `\040` space, `\011` tab, `\012` newline, `\134`
+/// backslash, and octal-escaped multi-byte UTF-8 sequences) from a `mountinfo` field into a `String`.
+#[must_use]
+pub fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Parses `/proc/self/mountinfo` text lines (`pre - post` where `post`'s second field has the form
+/// `epochfs:<ws_id>`) and returns matching `(ws_id, unescaped_mountpoint)` pairs.
+///
+/// When `filter_ws_id` is `Some(target)`, only entries with `ws_id == target` are returned; when
+/// `None`, all active `epochfs:<ws_id>` mounts are returned in mountinfo order.
+#[must_use]
+pub fn parse_epochfs_mountinfo(raw: &str, filter_ws_id: Option<&str>) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    for line in raw.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mountpoint_field) = pre.split_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(src_field) = post.split_whitespace().nth(1) else {
+            continue;
+        };
+        let src = unescape_mountinfo_path(src_field);
+        let Some(ws_id) = src.strip_prefix("epochfs:") else {
+            continue;
+        };
+        if ws_id.is_empty() {
+            continue;
+        }
+        if let Some(expected) = filter_ws_id
+            && ws_id != expected
+        {
+            continue;
+        }
+        results.push((ws_id.to_string(), unescape_mountinfo_path(mountpoint_field)));
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::model::{EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind};
+    use crate::version::HistoryFilter;
+    use crate::wal_meta::{MAX_PAYLOAD_LEN, MetaDb};
+
+    fn sample_tool(pid: u32) -> ToolContext {
+        ToolContext {
+            tool_name: format!("tool-{pid}"),
+            pid,
+            ppid: 1,
+            exe_basename: format!("tool-{pid}"),
+        }
+    }
+
+    fn sample_draft(
+        rel: &str,
+        actor: &str,
+        session: &str,
+        op: OpKind,
+        content: &[u8],
+        ino: u64,
+    ) -> DraftEvent {
+        DraftEvent {
+            timestamp_ns: 1_700_000_000_000_000_000,
+            actor_id: ActorId::new(actor),
+            session_id: SessionId::new(session),
+            tool: sample_tool(42),
+            trust_level: TrustLevel::L3,
+            evidence: EvidenceSource::MountView,
+            op,
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new(rel).unwrap(),
+            dst_path: None,
+            inode_id: InodeId(ino),
+            before_state: FileState::default(),
+            after_state: FileState {
+                exists: true,
+                kind: Some(FileKind::File),
+                size: content.len() as u64,
+                mode: 0o644,
+                content_hash: Some(ContentHash::of(content)),
+            },
+            meta: EventMeta {
+                coalesced_count: 1,
+                ..EventMeta::default()
+            },
+        }
+    }
+
+    #[test]
+    fn shared_inode_table_preserves_root_and_unifies_multiview_inodes() {
+        let table = Arc::new(SharedInodeTable::new());
+        assert_eq!(table.get_rel(ROOT_INODE_ID), Some(PathBuf::new()));
+        assert_eq!(table.get_ino(Path::new("")), Some(ROOT_INODE_ID));
+        assert_eq!(table.remove_path(Path::new("")), None);
+        table.remove_ino_if_unpinned(ROOT_INODE_ID);
+        assert_eq!(table.get_rel(ROOT_INODE_ID), Some(PathBuf::new()));
+
+        // Concurrent multi-view allocations of overlapping and distinct paths.
+        let threads = 6usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for tid in 0..threads {
+            let t = Arc::clone(&table);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let shared_ino = t.get_or_alloc(PathBuf::from("src/shared.rs"));
+                t.pin(shared_ino);
+                let private_ino = t.get_or_alloc(PathBuf::from(format!("src/view_{tid}.rs")));
+                t.pin(private_ino);
+                (shared_ino, private_ino)
+            }));
+        }
+
+        let results: Vec<(u64, u64)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let shared_ino = results[0].0;
+        assert!(shared_ino >= 2);
+        for &(s_ino, p_ino) in &results {
+            assert_eq!(s_ino, shared_ino);
+            assert_ne!(p_ino, shared_ino);
+        }
+
+        let mut private_inos: Vec<u64> = results.iter().map(|r| r.1).collect();
+        private_inos.sort_unstable();
+        private_inos.dedup();
+        assert_eq!(private_inos.len(), threads);
+        assert_eq!(table.pin_count(shared_ino), threads as u64);
+
+        // Unpinning all views keeps live directory entries stable across FORGET.
+        for _ in 0..threads {
+            table.unpin(shared_ino);
+        }
+        assert_eq!(table.pin_count(shared_ino), 0);
+        assert_eq!(table.get_ino(Path::new("src/shared.rs")), Some(shared_ino));
+        assert_eq!(
+            table.get_rel(shared_ino),
+            Some(PathBuf::from("src/shared.rs"))
+        );
+        assert_eq!(
+            table.get_or_alloc(PathBuf::from("src/shared.rs")),
+            shared_ino
+        );
+    }
+
+    #[test]
+    fn shared_inode_table_pin_unpin_unlink_rename_and_exchange() {
+        let table = SharedInodeTable::new();
+
+        // 1. Pinned unlink keeps `ino_to_rel` alive until last unpin, even if a new file reuses path.
+        let ino_old = table.get_or_alloc(PathBuf::from("a.txt"));
+        table.pin(ino_old);
+        table.pin(ino_old);
+        assert_eq!(table.remove_path(Path::new("a.txt")), Some(ino_old));
+        assert_eq!(table.get_ino(Path::new("a.txt")), None);
+        assert_eq!(table.get_rel(ino_old), Some(PathBuf::from("a.txt")));
+
+        // Recreating `a.txt` allocates a fresh inode while `ino_old` remains pinned.
+        let ino_recreated = table.get_or_alloc(PathBuf::from("a.txt"));
+        assert_ne!(ino_recreated, ino_old);
+        assert_eq!(table.get_ino(Path::new("a.txt")), Some(ino_recreated));
+
+        table.unpin(ino_old);
+        assert_eq!(table.get_rel(ino_old), Some(PathBuf::from("a.txt")));
+        table.unpin(ino_old);
+        assert_eq!(table.get_rel(ino_old), None);
+        // Live recreated entry is untouched by orphan reclamation!
+        assert_eq!(table.get_ino(Path::new("a.txt")), Some(ino_recreated));
+        assert_eq!(table.get_rel(ino_recreated), Some(PathBuf::from("a.txt")));
+
+        // 2. Unpinned unlink removes both maps immediately.
+        let ino_temp = table.get_or_alloc(PathBuf::from("temp.txt"));
+        assert_eq!(table.remove_path(Path::new("temp.txt")), Some(ino_temp));
+        assert_eq!(table.get_rel(ino_temp), None);
+        assert_eq!(table.get_ino(Path::new("temp.txt")), None);
+
+        // 3. Rename overwrite with pinned vs unpinned target, plus directory prefix migration.
+        let ino_dir = table.get_or_alloc(PathBuf::from("dir"));
+        let ino_sub = table.get_or_alloc(PathBuf::from("dir/sub.rs"));
+        let ino_dst_pinned = table.get_or_alloc(PathBuf::from("dst/old_pinned.rs"));
+        let ino_dst_unpinned = table.get_or_alloc(PathBuf::from("dst/old_unpinned.rs"));
+        table.pin(ino_dst_pinned);
+
+        let mut expected_overwritten = vec![ino_dst_pinned, ino_dst_unpinned];
+        expected_overwritten.sort_unstable();
+        let overwritten = table.rename(Path::new("dir"), Path::new("dst"), false);
+        assert_eq!(overwritten, expected_overwritten);
+
+        // Unpinned overwritten inode is reclaimed immediately; pinned overwritten stays until unpinned.
+        assert_eq!(table.get_rel(ino_dst_unpinned), None);
+        assert_eq!(
+            table.get_rel(ino_dst_pinned),
+            Some(PathBuf::from("dst/old_pinned.rs"))
+        );
+        table.unpin(ino_dst_pinned);
+        assert_eq!(table.get_rel(ino_dst_pinned), None);
+
+        // Moved subtree preserves logical InodeIds at updated paths.
+        assert_eq!(table.get_ino(Path::new("dir")), None);
+        assert_eq!(table.get_ino(Path::new("dst")), Some(ino_dir));
+        assert_eq!(table.get_rel(ino_dir), Some(PathBuf::from("dst")));
+        assert_eq!(table.get_ino(Path::new("dst/sub.rs")), Some(ino_sub));
+        assert_eq!(table.get_rel(ino_sub), Some(PathBuf::from("dst/sub.rs")));
+
+        // 4. RENAME_EXCHANGE swaps subtrees without overwriting or dropping any inode.
+        let ino_other = table.get_or_alloc(PathBuf::from("other"));
+        let ino_other_child = table.get_or_alloc(PathBuf::from("other/item.txt"));
+        let ex_overwritten = table.rename(Path::new("dst"), Path::new("other"), true);
+        assert!(ex_overwritten.is_empty());
+        assert_eq!(table.get_ino(Path::new("other")), Some(ino_dir));
+        assert_eq!(table.get_ino(Path::new("other/sub.rs")), Some(ino_sub));
+        assert_eq!(table.get_ino(Path::new("dst")), Some(ino_other));
+        assert_eq!(
+            table.get_ino(Path::new("dst/item.txt")),
+            Some(ino_other_child)
+        );
+
+        // 5. `remove_ino_if_unpinned` respects active pins and evicts when unpinned.
+        table.pin(ino_other);
+        table.remove_ino_if_unpinned(ino_other);
+        assert_eq!(table.get_ino(Path::new("dst")), Some(ino_other));
+        table.unpin(ino_other);
+        table.remove_ino_if_unpinned(ino_other);
+        assert_eq!(table.get_ino(Path::new("dst")), None);
+        assert_eq!(table.get_rel(ino_other), None);
+    }
+
+    #[test]
+    fn engine_state_coalesces_flushes_and_trips_circuit_breaker_on_error() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+
+        let (engine, flusher) = EngineState::spawn(journal, Duration::from_millis(60)).unwrap();
+        assert!(!engine.has_error());
+        assert_eq!(engine.last_error(), None);
+
+        // Fold Create + first Write (absorbing create unit) + second Write in same session.
+        let d_create = sample_draft("src/lib.rs", "agent:agy", "s1", OpKind::Create, b"", 2);
+        let d_write1 = sample_draft("src/lib.rs", "agent:agy", "s1", OpKind::Write, b"v1", 2);
+        let mut d_write2 =
+            sample_draft("src/lib.rs", "agent:agy", "s1", OpKind::Write, b"hello", 2);
+        d_write2.meta.coalesced_count = 2;
+
+        engine.submit_write(d_create).unwrap();
+        engine
+            .submit_write_with_create_flag(d_write1, true)
+            .unwrap();
+        engine.submit_write(d_write2).unwrap();
+
+        // `lookup_tree_hash` flushes buffered writes on demand when matching expected size.
+        let expected_hash = ContentHash::of(b"hello");
+        assert_eq!(
+            engine.lookup_tree_hash(
+                &BranchId::new("main"),
+                &RelPath::new("src/lib.rs").unwrap(),
+                5
+            ),
+            Some(expected_hash)
+        );
+
+        // External access by another session flushes pending write immediately.
+        let d_other = sample_draft("src/other.rs", "agent:agy", "s1", OpKind::Write, b"abc", 3);
+        engine.submit_write(d_other).unwrap();
+        engine
+            .on_external_access(
+                &BranchId::new("main"),
+                &RelPath::new("src/other.rs").unwrap(),
+                &ActorId::new("user:local"),
+                &SessionId::new("local"),
+            )
+            .unwrap();
+
+        // Bypass event buffered and flushed by background thread upon deadline expiry.
+        engine
+            .record_bypass_event(
+                BranchId::new("main"),
+                RelPath::new("target").unwrap(),
+                AttributedIdentity {
+                    actor_id: ActorId::new("agent:codex"),
+                    session_id: SessionId::new("c1"),
+                    tool: sample_tool(99),
+                    trust_level: TrustLevel::L3,
+                    evidence: EvidenceSource::CgroupScope,
+                },
+                1_700_000_001_000_000_000,
+                "**/target/**",
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(120));
+
+        let db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+        let events = db.query_history(&HistoryFilter::default()).unwrap();
+        assert_eq!(events.len(), 3);
+        // History is returned newest-first (`seq DESC`).
+        assert_eq!(events[0].op, OpKind::BypassWrite);
+        assert_eq!(events[1].rel_path.as_str(), "src/other.rs");
+        assert_eq!(events[2].rel_path.as_str(), "src/lib.rs");
+        assert_eq!(events[2].op, OpKind::Create);
+        assert_eq!(events[2].meta.coalesced_count, 3);
+
+        // Trip error circuit-breaker via an oversized WAL frame (> 16 MiB).
+        let mut oversized =
+            sample_draft("src/huge.rs", "user:local", "local", OpKind::Write, b"x", 9)
+                .into_workspace_event();
+        oversized.meta.audit_reason = Some("x".repeat(MAX_PAYLOAD_LEN + 64));
+        assert!(engine.commit_events(vec![oversized]).is_err());
+        assert!(engine.has_error());
+        assert!(engine.last_error().is_some());
+
+        // Subsequent operations fail fast while halted.
+        let blocked = sample_draft(
+            "src/after.rs",
+            "user:local",
+            "local",
+            OpKind::Write,
+            b"y",
+            10,
+        );
+        assert!(engine.submit_write(blocked).is_err());
+        assert!(
+            engine
+                .flush_path_or_prefix(&BranchId::new("main"), &RelPath::root())
+                .is_err()
+        );
+
+        engine.shutdown(Some(flusher));
+    }
+
+    #[test]
+    fn pid_lru_cache_enforces_ttl_lru_eviction_and_starttime_anti_reuse() {
+        let mut cache = PidLruCache::new(3, Duration::from_secs(5));
+        assert_eq!(cache.capacity(), 3);
+        assert_eq!(cache.ttl(), Duration::from_secs(5));
+        assert!(cache.is_empty());
+
+        let t0 = Instant::now();
+        for pid in 1..=3 {
+            cache.put(
+                pid,
+                CachedPidEntry {
+                    starttime: u64::from(pid) * 100,
+                    tool: sample_tool(pid),
+                    actor_session: Some((ActorId::new("agent:test"), SessionId::new("s1"))),
+                    cached_at: t0,
+                },
+            );
+        }
+        assert_eq!(cache.len(), 3);
+
+        // Touch PID 1 so PID 2 becomes the LRU tail, then insert PID 4.
+        assert!(cache.get_if_starttime(1, 100, t0).is_some());
+        cache.put(
+            4,
+            CachedPidEntry {
+                starttime: 400,
+                tool: sample_tool(4),
+                actor_session: None,
+                cached_at: t0,
+            },
+        );
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get(2, t0).is_none());
+        assert!(cache.get(1, t0).is_some());
+        assert!(cache.get(3, t0).is_some());
+        assert!(cache.get(4, t0).is_some());
+
+        // PID reuse (`starttime` mismatch) evicts stale cached identity immediately.
+        assert!(cache.get_if_starttime(3, 999, t0).is_none());
+        assert!(cache.get(3, t0).is_none());
+        assert_eq!(cache.len(), 2);
+
+        // TTL expiration (> 5s) invalidates entries automatically.
+        let expired_now = t0 + Duration::from_millis(5001);
+        assert!(cache.get(1, expired_now).is_none());
+        assert!(cache.get(4, expired_now).is_none());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn session_record_and_daemon_protocol_serde_roundtrip_and_validation() {
+        assert!(is_valid_session_token("0123456789abcdef"));
+        assert!(is_valid_session_token(&"f".repeat(64)));
+        for invalid in [
+            "",
+            "0123456789abcde",
+            &"a".repeat(65),
+            "0123456789ABCDEF",
+            "../0123456789abcdef",
+        ] {
+            assert!(!is_valid_session_token(invalid));
+        }
+
+        let rec = ControlledSessionRecord {
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s1"),
+            root_pid: 4242,
+            root_starttime: 987_654,
+            cgroup_scope: Some("epochfs-run-0123456789abcdef0123456789abcdef.scope".to_string()),
+            created_ns: 1_700_000_000_000_000_000,
+            ended_ns: None,
+        };
+        rec.validate().unwrap();
+        let rec_json = serde_json::to_string(&rec).unwrap();
+        let rec_back: ControlledSessionRecord = serde_json::from_str(&rec_json).unwrap();
+        rec_back.validate().unwrap();
+        assert_eq!(rec_back, rec);
+
+        // Reject invalid token, empty actor, or control characters on `validate()`.
+        let mut bad_tok = rec.clone();
+        bad_tok.token = "SHORT".to_string();
+        assert!(bad_tok.validate().is_err());
+
+        let mut bad_actor = rec.clone();
+        bad_actor.actor_id = ActorId::new("");
+        assert!(bad_actor.validate().is_err());
+
+        let mut bad_ctrl = rec;
+        bad_ctrl.session_id = SessionId::new("bad\0session");
+        assert!(bad_ctrl.validate().is_err());
+
+        let reg = ViewRegistration {
+            view_id: "agy-s1".to_string(),
+            mount_point: PathBuf::from("/tmp/ws_agy_a"),
+            kind: ViewKind::IsolatedSession,
+            default_actor: ActorId::new("agent:antigravity"),
+            default_session: SessionId::new("agy-s1"),
+        };
+        assert_eq!(
+            serde_json::from_str::<ViewRegistration>(&serde_json::to_string(&reg).unwrap())
+                .unwrap(),
+            reg
+        );
+
+        let view = ActiveViewInfo {
+            view_id: "agy-s1".to_string(),
+            mountpoint: PathBuf::from("/tmp/ws_agy_a"),
+            is_primary: false,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s1"),
+            trust_level: TrustLevel::L3,
+        };
+        let in_flight = WireInFlightHandle {
+            pid: 4242,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-s1"),
+            rel_path: RelPath::new("src/main.rs").unwrap(),
+            dirty: true,
+        };
+        let checkpoint = WireCheckpointInfo {
+            cp_id: 7,
+            name: "pre-refactor".to_string(),
+            branch_id: BranchId::new("main"),
+            seq: 42,
+            tree_root: ContentHash::of(b"tree-root"),
+            in_flight_handles: vec![in_flight.clone()],
+            note: Some("baseline checkpoint".to_string()),
+            created_ns: 1_700_000_000_000_000_000,
+        };
+        let report = WireRestoreReport {
+            branch_id: BranchId::new("main"),
+            target_rev: "pre-refactor".to_string(),
+            target_seq: 42,
+            audit_seq: 55,
+            restored_files: 3,
+            deleted_files: 1,
+            skipped_git: true,
+            skipped_bypass: true,
+            detached_handles: 1,
+        };
+        let requests = [
+            DaemonRequest::Ping,
+            DaemonRequest::ListViews,
+            DaemonRequest::CreateView {
+                view_id: Some("agy-s1".to_string()),
+                mountpoint: PathBuf::from("/tmp/ws_agy_a"),
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("agy-s1"),
+            },
+            DaemonRequest::RemoveView {
+                target: "agy-s1".to_string(),
+            },
+            DaemonRequest::Flush,
+            DaemonRequest::CheckpointCreate {
+                name: "pre-refactor".to_string(),
+                note: Some("baseline checkpoint".to_string()),
+                actor_id: Some(ActorId::new("agent:antigravity")),
+                session_id: Some(SessionId::new("agy-s1")),
+            },
+            DaemonRequest::CheckpointCreate {
+                name: "minimal".to_string(),
+                note: None,
+                actor_id: None,
+                session_id: None,
+            },
+            DaemonRequest::Restore {
+                rev: "pre-refactor".to_string(),
+                paths: vec![RelPath::new("src/main.rs").unwrap()],
+                force: true,
+                is_rollback: false,
+                actor_id: Some(ActorId::new("user:local")),
+                session_id: None,
+            },
+            DaemonRequest::Restore {
+                rev: "@5".to_string(),
+                paths: Vec::new(),
+                force: false,
+                is_rollback: true,
+                actor_id: None,
+                session_id: None,
+            },
+            DaemonRequest::ResolveConflict {
+                conflict: "cfl-7".to_string(),
+                strategy: ConflictKeepStrategy::Prev,
+                force: true,
+                actor_id: Some(ActorId::new("user:local")),
+                session_id: Some(SessionId::new("human-main")),
+            },
+        ];
+        for req in requests {
+            let encoded = serde_json::to_string(&req).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DaemonRequest>(&encoded).unwrap(),
+                req
+            );
+        }
+
+        let conflict_report = ConflictResolveReport {
+            conflict_id: "cfl-7".to_string(),
+            branch_id: BranchId::new("main"),
+            event_seq: 7,
+            rel_path: RelPath::new("src/main.rs").unwrap(),
+            strategy: ConflictKeepStrategy::Prev,
+            audit_seq: 56,
+            kept_hash: Some(ContentHash::of(b"prev")),
+            removed_sidecar: Some(RelPath::new("src/main.rs.epochfs-conflict.s1.123").unwrap()),
+            deleted_target: false,
+            detached_handles: 0,
+        };
+        let responses = [
+            DaemonResponse::Pong {
+                pid: 100,
+                ws_id: "demo".to_string(),
+                lower_dir: PathBuf::from("/home/user/repo"),
+                branch: "main".to_string(),
+            },
+            DaemonResponse::Views {
+                views: vec![view.clone()],
+            },
+            DaemonResponse::ViewCreated { view },
+            DaemonResponse::ViewRemoved {
+                view_id: "agy-s1".to_string(),
+                mountpoint: PathBuf::from("/tmp/ws_agy_a"),
+            },
+            DaemonResponse::Flushed,
+            DaemonResponse::CheckpointCreated { checkpoint },
+            DaemonResponse::Restored { report },
+            DaemonResponse::ConflictResolved {
+                report: conflict_report,
+            },
+            DaemonResponse::Error {
+                message: "already exists".to_string(),
+            },
+        ];
+        for resp in responses {
+            let encoded = serde_json::to_string(&resp).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DaemonResponse>(&encoded).unwrap(),
+                resp
+            );
+        }
+    }
+
+    #[test]
+    fn mountinfo_unescape_and_epochfs_parser_handle_octal_and_utf8() {
+        assert_eq!(
+            unescape_mountinfo_path(r"/home/user/my\040ws\011tab\012nl\134slash"),
+            "/home/user/my ws\ttab\nnl\\slash"
+        );
+        // Raw multi-byte UTF-8 mixed with octal space, plus octal-encoded UTF-8 ("中文" = \344\270\255\346\226\207).
+        assert_eq!(
+            unescape_mountinfo_path(r"/tmp/工作区\040\344\270\255\346\226\207"),
+            "/tmp/工作区 中文"
+        );
+        // Incomplete or out-of-range escapes remain literal.
+        assert_eq!(
+            unescape_mountinfo_path(r"/tmp/trailing\04"),
+            r"/tmp/trailing\04"
+        );
+        assert_eq!(
+            unescape_mountinfo_path(r"/tmp/out\400range"),
+            r"/tmp/out\400range"
+        );
+
+        let mountinfo = "\
+28 1 8:16 / / rw,relatime - ext4 /dev/sdb rw\n\
+91 28 0:55 / /home/titi/ws rw,nosuid,nodev,relatime shared:1 - fuse.epochfs epochfs:demo rw,user_id=1000\n\
+92 28 0:56 / /home/titi/ws\\040中文\\134a rw,nosuid,nodev,relatime - fuse.epochfs epochfs:demo rw,user_id=1000\n\
+93 28 0:57 / /tmp/other_ws rw,nosuid,nodev - fuse.epochfs epochfs:alpha rw\n\
+94 28 0:58 / /tmp/empty_src rw - fuse.epochfs epochfs: rw\n\
+95 28 0:59 / /tmp/ssh rw - fuse.sshfs host:/dir rw\n";
+
+        let all = parse_epochfs_mountinfo(mountinfo, None);
+        assert_eq!(
+            all,
+            vec![
+                ("demo".to_string(), "/home/titi/ws".to_string()),
+                ("demo".to_string(), "/home/titi/ws 中文\\a".to_string()),
+                ("alpha".to_string(), "/tmp/other_ws".to_string()),
+            ]
+        );
+
+        let demo_only = parse_epochfs_mountinfo(mountinfo, Some("demo"));
+        assert_eq!(
+            demo_only,
+            vec![
+                ("demo".to_string(), "/home/titi/ws".to_string()),
+                ("demo".to_string(), "/home/titi/ws 中文\\a".to_string()),
+            ]
+        );
+        assert!(parse_epochfs_mountinfo(mountinfo, Some("missing")).is_empty());
+    }
+
+    #[test]
+    fn shared_inode_table_is_live_and_get_live_rel_across_multiview_unlink_rename_and_exchange() {
+        let table = SharedInodeTable::new();
+        assert!(table.is_live(ROOT_INODE_ID));
+        assert_eq!(table.get_live_rel(ROOT_INODE_ID), Some(PathBuf::new()));
+        assert!(!table.is_live(9999));
+        assert_eq!(table.get_live_rel(9999), None);
+
+        // View A and View B both pin `shared.rs`.
+        let ino_a = table.get_or_alloc(PathBuf::from("shared.rs"));
+        table.pin(ino_a);
+        table.pin(ino_a);
+        assert!(table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), Some(PathBuf::from("shared.rs")));
+
+        // Normal rename keeps `ino_a` live at its updated path.
+        assert!(
+            table
+                .rename(Path::new("shared.rs"), Path::new("renamed.rs"), false)
+                .is_empty()
+        );
+        assert!(table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), Some(PathBuf::from("renamed.rs")));
+
+        // `RENAME_EXCHANGE` keeps both inodes live at their swapped paths.
+        let ino_b = table.get_or_alloc(PathBuf::from("other.rs"));
+        table.pin(ino_b);
+        assert!(
+            table
+                .rename(Path::new("renamed.rs"), Path::new("other.rs"), true)
+                .is_empty()
+        );
+        assert!(table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), Some(PathBuf::from("other.rs")));
+        assert!(table.is_live(ino_b));
+        assert_eq!(table.get_live_rel(ino_b), Some(PathBuf::from("renamed.rs")));
+
+        // View A unlinks `other.rs` while View B still holds pins:
+        // `get_rel` retains diagnostic path, while `is_live` / `get_live_rel` become false/None immediately!
+        assert_eq!(table.remove_path(Path::new("other.rs")), Some(ino_a));
+        assert!(!table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), None);
+        assert_eq!(table.get_rel(ino_a), Some(PathBuf::from("other.rs")));
+
+        // Recreating `other.rs` allocates a new inode; `ino_a` STILL stays non-live!
+        let ino_c = table.get_or_alloc(PathBuf::from("other.rs"));
+        assert_ne!(ino_c, ino_a);
+        assert!(table.is_live(ino_c));
+        assert_eq!(table.get_live_rel(ino_c), Some(PathBuf::from("other.rs")));
+        assert!(!table.is_live(ino_a));
+        assert_eq!(table.get_live_rel(ino_a), None);
+
+        // Rename overwrite (`renamed.rs` -> `other.rs`) orphans `ino_c` even while pinned!
+        table.pin(ino_c);
+        let overwritten = table.rename(Path::new("renamed.rs"), Path::new("other.rs"), false);
+        assert_eq!(overwritten, vec![ino_c]);
+        assert!(!table.is_live(ino_c));
+        assert_eq!(table.get_live_rel(ino_c), None);
+        assert_eq!(table.get_rel(ino_c), Some(PathBuf::from("other.rs")));
+        assert!(table.is_live(ino_b));
+        assert_eq!(table.get_live_rel(ino_b), Some(PathBuf::from("other.rs")));
+
+        table.unpin(ino_a);
+        table.unpin(ino_a);
+        table.unpin(ino_b);
+        table.unpin(ino_c);
+        assert_eq!(table.get_rel(ino_a), None);
+        assert_eq!(table.get_rel(ino_c), None);
+    }
+
+    #[test]
+    fn validate_ws_id_enforces_charset_bounds_and_rejects_mount_option_breakers() {
+        for valid in [
+            "a",
+            "demo",
+            "ws-1.0_rc2",
+            "0123456789abcdef",
+            &"x".repeat(128),
+        ] {
+            assert!(validate_ws_id(valid).is_ok(), "expected valid: {valid:?}");
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            &"x".repeat(129),
+            "ws,suid",
+            "ws with space",
+            "ws\ttab",
+            "ws\nnewline",
+            r"ws\backslash",
+            "ws/slash",
+            "../escape",
+            "epochfs:nested",
+            "ws\0nul",
+            "工作区",
+        ] {
+            assert!(
+                validate_ws_id(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_state_and_coalescer_has_pending_write_distinguish_write_vs_bypass() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(5));
+        let main = BranchId::new("main");
+        let rel = RelPath::new("src/main.rs").unwrap();
+        let bypass_rel = RelPath::new("target").unwrap();
+
+        assert!(!engine.has_pending_write(&main, &rel));
+        engine
+            .record_bypass_event(
+                main.clone(),
+                bypass_rel.clone(),
+                AttributedIdentity {
+                    actor_id: ActorId::new("user:local"),
+                    session_id: SessionId::new("local"),
+                    tool: sample_tool(10),
+                    trust_level: TrustLevel::L1,
+                    evidence: EvidenceSource::UntrackedUid,
+                },
+                1_700_000_000_000_000_000,
+                "**/target/**",
+            )
+            .unwrap();
+        assert!(!engine.has_pending_write(&main, &bypass_rel));
+
+        engine
+            .submit_write(sample_draft(
+                "src/main.rs",
+                "agent:agy",
+                "s1",
+                OpKind::Write,
+                b"fn main() {}",
+                2,
+            ))
+            .unwrap();
+        assert!(engine.has_pending_write(&main, &rel));
+        assert!(!engine.has_pending_write(&BranchId::new("other"), &rel));
+
+        engine.flush_all().unwrap();
+        assert!(!engine.has_pending_write(&main, &rel));
+    }
+
+    #[test]
+    fn pid_lru_cache_preserves_resolved_trust_and_clears() {
+        let mut cache = PidLruCache::new(4, Duration::from_secs(5));
+        let now = Instant::now();
+        cache.put_with_trust(
+            77,
+            CachedPidEntry {
+                starttime: 555,
+                tool: sample_tool(77),
+                actor_session: Some((ActorId::new("agent:codex"), SessionId::new("c1"))),
+                cached_at: now,
+            },
+            Some((TrustLevel::L3, EvidenceSource::CgroupScope)),
+        );
+
+        let hit = cache.get_if_starttime_with_trust(77, 555, now).unwrap();
+        assert_eq!(
+            hit.resolved_trust,
+            Some((TrustLevel::L3, EvidenceSource::CgroupScope))
+        );
+        assert_eq!(cache.get_if_starttime_with_trust(77, 556, now), None);
+        assert!(cache.is_empty());
+
+        cache.put(
+            88,
+            CachedPidEntry {
+                starttime: 111,
+                tool: sample_tool(88),
+                actor_session: None,
+                cached_at: now,
+            },
+        );
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn engine_state_with_journal_mut_flushes_and_preserves_health_on_user_errors() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(10));
+        let main = BranchId::new("main");
+        let rel = RelPath::new("src/app.rs").unwrap();
+
+        engine
+            .submit_write(sample_draft(
+                "src/app.rs",
+                "agent:agy",
+                "s1",
+                OpKind::Write,
+                b"v1",
+                2,
+            ))
+            .unwrap();
+        assert!(engine.has_pending_write(&main, &rel));
+
+        // `flush_coalescer = false` leaves pending coalescer draft buffered.
+        let max_before = engine
+            .with_journal_mut(false, |j| j.db().max_seq())
+            .unwrap();
+        assert_eq!(max_before, None);
+        assert!(engine.has_pending_write(&main, &rel));
+
+        // User validation/lookup errors must NOT poison the engine.
+        for err in [
+            EpochError::NotFound("cp-missing".into()),
+            EpochError::Conflict("dirty handle".into()),
+            EpochError::InvalidArgument("bad rev".into()),
+        ] {
+            let res: Result<()> = engine.with_journal_mut(false, |_| Err(err));
+            assert!(res.is_err());
+            assert!(!engine.has_error());
+            assert_eq!(engine.last_error(), None);
+        }
+
+        // `flush_coalescer = true` drains & commits coalescer before running `f`.
+        let max_after = engine.with_journal_mut(true, |j| j.db().max_seq()).unwrap();
+        assert_eq!(max_after, Some(1));
+        assert!(!engine.has_pending_write(&main, &rel));
+
+        // Storage errors trip the circuit breaker and block subsequent calls.
+        let storage_err: Result<()> =
+            engine.with_journal_mut(false, |_| Err(EpochError::Storage("wal io failed".into())));
+        assert!(storage_err.is_err());
+        assert!(engine.has_error());
+        assert!(engine.last_error().is_some());
+        assert!(
+            engine
+                .with_journal_mut(false, |j| j.db().max_seq())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_inode_table_remove_path_or_subtree_reclaims_unpinned_and_keeps_pinned() {
+        let table = SharedInodeTable::new();
+        assert!(table.remove_path_or_subtree(Path::new("")).is_empty());
+
+        let ino_dir = table.get_or_alloc(PathBuf::from("dir"));
+        let ino_a = table.get_or_alloc(PathBuf::from("dir/a.txt"));
+        let ino_b = table.get_or_alloc(PathBuf::from("dir/sub/b.txt"));
+        let ino_sibling = table.get_or_alloc(PathBuf::from("dir2/keep.txt"));
+        table.pin(ino_a);
+
+        let mut expected = vec![ino_dir, ino_a, ino_b];
+        expected.sort_unstable();
+        let removed = table.remove_path_or_subtree(Path::new("dir"));
+        assert_eq!(removed, expected);
+
+        assert_eq!(table.get_ino(Path::new("dir")), None);
+        assert_eq!(table.get_ino(Path::new("dir/a.txt")), None);
+        assert_eq!(table.get_ino(Path::new("dir/sub/b.txt")), None);
+        assert_eq!(table.get_rel(ino_dir), None);
+        assert_eq!(table.get_rel(ino_b), None);
+        assert_eq!(table.get_rel(ino_a), Some(PathBuf::from("dir/a.txt")));
+        assert!(!table.is_live(ino_a));
+
+        table.unpin(ino_a);
+        assert_eq!(table.get_rel(ino_a), None);
+
+        // Sibling prefix `dir2` must stay completely intact.
+        assert_eq!(table.get_ino(Path::new("dir2/keep.txt")), Some(ino_sibling));
+        assert!(table.is_live(ino_sibling));
+    }
+}

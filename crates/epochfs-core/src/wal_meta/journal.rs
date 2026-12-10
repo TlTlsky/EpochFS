@@ -1,0 +1,984 @@
+//! Durable WAL -> SQLite journal pipeline with crash replay on open.
+
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::cas::CasStore;
+use crate::coalesce::PathRouter;
+use crate::failpoint;
+use crate::fsutil;
+use crate::model::{BranchId, EpochError, OpKind, RelPath, Result, Seq, TxId, WorkspaceEvent};
+use crate::runtime::validate_ws_id;
+use crate::version::seed_workspace_baseline;
+use crate::wal_meta::frame::{
+    FrameKind, ScanReport, TailState, WalWriter, decode_event, encode_event, scan,
+};
+use crate::wal_meta::sqlite::MetaDb;
+
+const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
+const LOCK_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
+const LOCK_CONFLICT_MSG: &str =
+    "workspace state dir is locked by another epochfs process (already mounted?)";
+
+/// Summary produced when opening a [`Journal`] and replaying any un-materialized committed WAL txs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JournalOpenReport {
+    pub wal_frames: usize,
+    pub wal_valid_len: u64,
+    pub torn_tail_repaired: bool,
+    pub replayed_txs: usize,
+    pub incomplete_txs: Vec<TxId>,
+    pub invalid_txs: Vec<TxId>,
+}
+
+/// Receipt returned by [`Journal::commit`] after the transaction is durable in the WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitReceipt {
+    pub tx_id: TxId,
+    pub seqs: Vec<Seq>,
+    pub materialized: bool,
+}
+
+/// Read-only diagnostic snapshot of a workspace's WAL, `meta.db`, and lock state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JournalStatus {
+    pub wal_frames: usize,
+    pub wal_valid_len: u64,
+    pub wal_file_len: u64,
+    pub tail: String,
+    pub committed_txs: usize,
+    pub incomplete_txs: Vec<TxId>,
+    pub invalid_txs: Vec<TxId>,
+    pub unmaterialized_txs: usize,
+    pub event_count: u64,
+    pub max_seq: Option<Seq>,
+    pub schema_version: Option<String>,
+    pub locked: bool,
+}
+
+/// Intent payload recorded inside a `FrameKind::Prepare` frame for two-phase restore commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreIntent {
+    pub branch_id: BranchId,
+    pub target_rev: String,
+    pub target_seq: Seq,
+    #[serde(default)]
+    pub paths: Vec<RelPath>,
+}
+
+/// Coordinates durable `Prepare -> Payload* -> Commit -> fsync` WAL writes with SQLite indexing.
+pub struct Journal {
+    state_dir: PathBuf,
+    wal: WalWriter,
+    db: MetaDb,
+    next_seq: Seq,
+    pending: VecDeque<(TxId, Vec<WorkspaceEvent>)>,
+    #[cfg(unix)]
+    _lock_file: Option<File>,
+}
+
+impl Journal {
+    /// Acquires the exclusive state-dir lock (`<state_dir>/lock`), opens WAL and `meta.db`, and replays committed WAL txs.
+    pub fn open(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
+        Self::open_for_branch(state_dir, &BranchId::new("main"))
+    }
+
+    /// Acquires the branch-scoped exclusive lock (`<state_dir>/lock` for `"main"`,
+    /// `<state_dir>/locks/<branch>.lock` otherwise), opens WAL and `meta.db`, and replays committed WAL txs.
+    pub fn open_for_branch(
+        state_dir: impl AsRef<Path>,
+        branch_id: &BranchId,
+    ) -> Result<(Self, JournalOpenReport)> {
+        let state_dir = state_dir.as_ref();
+        fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
+        if branch_id.as_str() != "main" {
+            validate_ws_id(branch_id.as_str())?;
+        }
+
+        #[cfg(unix)]
+        let lock_file = if branch_id.as_str() == "main" {
+            acquire_state_lock(&state_dir.join("lock"), state_dir)?
+        } else {
+            let locks_dir = state_dir.join("locks");
+            fsutil::ensure_private_dir(&locks_dir, DIR_MODE)?;
+            let lock_path = locks_dir.join(format!("{}.lock", branch_id.as_str()));
+            acquire_state_lock(&lock_path, &locks_dir)?
+        };
+
+        Self::open_inner(
+            state_dir,
+            #[cfg(unix)]
+            Some(lock_file),
+        )
+    }
+
+    /// Opens a shared writer without acquiring a long-lived branch lock (used by `fork` and shared ops).
+    ///
+    /// WAL mutations remain serialized across processes via `<state_dir>/wal/commit.lock`.
+    pub fn open_shared_writer(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
+        let state_dir = state_dir.as_ref();
+        fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
+        Self::open_inner(
+            state_dir,
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    fn open_inner(
+        state_dir: &Path,
+        #[cfg(unix)] lock_file: Option<File>,
+    ) -> Result<(Self, JournalOpenReport)> {
+        let _commit_lock = acquire_commit_lock(state_dir)?;
+
+        let (wal, scan_report) = WalWriter::open(state_dir.join("wal").join("wal.log"))?;
+        let mut db = MetaDb::open(state_dir.join("meta.db"))?;
+        let replayed_txs = db.apply_committed(&scan_report)?;
+
+        let next_seq = compute_next_seq(&db, &scan_report)?;
+
+        let report = JournalOpenReport {
+            wal_frames: scan_report.frames.len(),
+            wal_valid_len: scan_report.valid_len,
+            torn_tail_repaired: matches!(scan_report.tail, TailState::Torn { .. }),
+            replayed_txs,
+            incomplete_txs: scan_report.incomplete_txs,
+            invalid_txs: scan_report.invalid_txs,
+        };
+
+        Ok((
+            Self {
+                state_dir: state_dir.to_path_buf(),
+                wal,
+                db,
+                next_seq,
+                pending: VecDeque::new(),
+                #[cfg(unix)]
+                _lock_file: lock_file,
+            },
+            report,
+        ))
+    }
+
+    /// Assigns `tx_id` and consecutive `seq`s, persists to WAL + `fsync`, then materializes to SQLite.
+    ///
+    /// Once WAL `fsync` succeeds the commit is durable and `next_seq` advances immediately; any
+    /// SQLite error queues the transaction in memory and returns `Ok` with `materialized: false`.
+    pub fn commit(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<CommitReceipt> {
+        if events.is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "cannot commit empty event batch".into(),
+            ));
+        }
+        if self.wal.is_poisoned() {
+            return Err(EpochError::Storage(
+                "WAL writer poisoned; reopen the journal".into(),
+            ));
+        }
+
+        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        self.sync_with_external()?;
+
+        let new_next_seq = self
+            .next_seq
+            .checked_add(events.len() as u64)
+            .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))?;
+
+        let tx_id = self.wal.next_tx_id()?;
+        let mut seqs = Vec::with_capacity(events.len());
+        let mut payloads = Vec::with_capacity(events.len());
+        for (idx, ev) in events.iter_mut().enumerate() {
+            let seq = self.next_seq + idx as u64;
+            ev.seq = seq;
+            ev.tx_id = tx_id;
+            seqs.push(seq);
+            payloads.push(encode_event(ev)?);
+        }
+
+        let has_checkpoint = events.iter().any(|e| e.op == OpKind::Checkpoint);
+        let pos = self.wal.position();
+        if let Err(err) = self.write_wal_frames(tx_id, &payloads, has_checkpoint) {
+            self.wal.rollback(pos)?;
+            return Err(err);
+        }
+        self.wal.sync()?;
+        self.next_seq = new_next_seq;
+        failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
+
+        let materialized = self.materialize_committed_tx(tx_id, events);
+        Ok(CommitReceipt {
+            tx_id,
+            seqs,
+            materialized,
+        })
+    }
+
+    /// Executes a two-phase restore transaction:
+    /// `Prepare(RestoreIntent)` + `fsync` -> `prepare_fn(&MetaDb, audit_seq)` ->
+    /// `Abort` + `fsync` on error, or `Payload(audit_event)` + `Commit` + `fsync` + `db.insert_tx` on ok.
+    pub fn commit_restore_with_prepare<F>(
+        &mut self,
+        intent: &RestoreIntent,
+        prepare_fn: F,
+    ) -> Result<CommitReceipt>
+    where
+        F: FnOnce(&MetaDb, Seq) -> Result<WorkspaceEvent>,
+    {
+        if self.wal.is_poisoned() {
+            return Err(EpochError::Storage(
+                "WAL writer poisoned; reopen the journal".into(),
+            ));
+        }
+
+        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        self.sync_with_external()?;
+
+        let audit_seq = self.next_seq;
+        let new_next_seq = audit_seq
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))?;
+        let intent_bytes = serde_json::to_vec(intent)?;
+        let tx_id = self.wal.next_tx_id()?;
+
+        let before_prepare = self.wal.position();
+        if let Err(err) = self.wal.append(FrameKind::Prepare, tx_id, &intent_bytes) {
+            self.wal.rollback(before_prepare)?;
+            return Err(err);
+        }
+        self.wal.sync()?;
+
+        let after_prepare = self.wal.position();
+        let mut ev = match prepare_fn(&self.db, audit_seq) {
+            Ok(ev) => ev,
+            Err(err) => {
+                self.wal.append(FrameKind::Abort, tx_id, &[])?;
+                self.wal.sync()?;
+                return Err(err);
+            }
+        };
+
+        ev.seq = audit_seq;
+        ev.tx_id = tx_id;
+        let payload = match encode_event(&ev) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.wal.append(FrameKind::Abort, tx_id, &[])?;
+                self.wal.sync()?;
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.write_restore_commit_frames(tx_id, &payload) {
+            self.wal.rollback(after_prepare)?;
+            self.wal.append(FrameKind::Abort, tx_id, &[])?;
+            self.wal.sync()?;
+            return Err(err);
+        }
+        self.wal.sync()?;
+        self.next_seq = new_next_seq;
+        failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
+
+        let materialized = self.materialize_committed_tx(tx_id, vec![ev]);
+        Ok(CommitReceipt {
+            tx_id,
+            seqs: vec![audit_seq],
+            materialized,
+        })
+    }
+
+    fn write_restore_commit_frames(&mut self, tx_id: TxId, payload: &[u8]) -> Result<()> {
+        self.wal.append(FrameKind::Payload, tx_id, payload)?;
+        self.wal.append(FrameKind::Commit, tx_id, &[])?;
+        Ok(())
+    }
+
+    /// Atomically promotes a staged fork directory (`tmp_fork_dir` -> `final_fork_dir`) and
+    /// commits the `OpKind::Fork` event under `wal/commit.lock`, preventing TOCTOU races.
+    ///
+    /// On WAL failure before durable commit, cleans up `final_fork_dir` best-effort.
+    pub fn commit_fork_with_dir(
+        &mut self,
+        tmp_fork_dir: &Path,
+        final_fork_dir: &Path,
+        mut fork_event: WorkspaceEvent,
+    ) -> Result<CommitReceipt> {
+        if self.wal.is_poisoned() {
+            return Err(EpochError::Storage(
+                "WAL writer poisoned; reopen the journal".into(),
+            ));
+        }
+
+        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        self.sync_with_external()?;
+
+        if self.db.get_branch(&fork_event.branch_id)?.is_some() {
+            return Err(EpochError::Conflict(format!(
+                "branch '{}' already exists",
+                fork_event.branch_id
+            )));
+        }
+        match fs::symlink_metadata(final_fork_dir) {
+            Ok(_) => {
+                return Err(EpochError::Conflict(format!(
+                    "fork directory already exists: {}",
+                    final_fork_dir.display()
+                )));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+
+        let new_next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))?;
+        let tx_id = self.wal.next_tx_id()?;
+        let seq = self.next_seq;
+        fork_event.seq = seq;
+        fork_event.tx_id = tx_id;
+        let payload = encode_event(&fork_event)?;
+
+        fs::rename(tmp_fork_dir, final_fork_dir)?;
+        if let Some(parent) = final_fork_dir.parent() {
+            fsutil::fsync_dir(parent)?;
+        }
+
+        let pos = self.wal.position();
+        if let Err(err) = self.write_wal_frames(tx_id, &[payload], false) {
+            let _ = self.wal.rollback(pos);
+            cleanup_dir_best_effort(final_fork_dir);
+            return Err(err);
+        }
+        if let Err(err) = self.wal.sync() {
+            cleanup_dir_best_effort(final_fork_dir);
+            return Err(err);
+        }
+        self.next_seq = new_next_seq;
+        failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
+
+        let materialized = self.materialize_committed_tx(tx_id, vec![fork_event]);
+        Ok(CommitReceipt {
+            tx_id,
+            seqs: vec![seq],
+            materialized,
+        })
+    }
+
+    pub(crate) fn sync_with_external(&mut self) -> Result<()> {
+        if let Some(scan_report) = self.wal.sync_external_growth()? {
+            let ext_next = compute_next_seq(&self.db, &scan_report)?;
+            self.next_seq = self.next_seq.max(ext_next);
+            if !self.pending.is_empty() {
+                let _ = self.materialize_pending();
+            }
+            self.db.apply_committed(&scan_report)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wal_mut(&mut self) -> &mut WalWriter {
+        &mut self.wal
+    }
+
+    fn materialize_committed_tx(&mut self, tx_id: TxId, events: Vec<WorkspaceEvent>) -> bool {
+        if !self.pending.is_empty() && self.materialize_pending().is_err() {
+            self.pending.push_back((tx_id, events));
+            return false;
+        }
+        match self.db.insert_tx(tx_id, &events) {
+            Ok(()) => true,
+            Err(_) => {
+                self.pending.push_back((tx_id, events));
+                false
+            }
+        }
+    }
+
+    fn write_wal_frames(
+        &mut self,
+        tx_id: TxId,
+        payloads: &[Vec<u8>],
+        has_checkpoint: bool,
+    ) -> Result<()> {
+        self.wal.append(FrameKind::Prepare, tx_id, &[])?;
+        for payload in payloads {
+            self.wal.append(FrameKind::Payload, tx_id, payload)?;
+        }
+        if has_checkpoint && failpoint::armed(failpoint::CHECKPOINT_MID_WRITE) {
+            self.wal.sync()?;
+            failpoint::hit(failpoint::CHECKPOINT_MID_WRITE);
+        }
+        if failpoint::armed(failpoint::BEFORE_WAL_COMMIT) {
+            self.wal.sync()?;
+            failpoint::hit(failpoint::BEFORE_WAL_COMMIT);
+        }
+        self.wal.append(FrameKind::Commit, tx_id, &[])?;
+        Ok(())
+    }
+
+    /// Drains pending durable WAL transactions into `meta.db` in FIFO order, skipping any
+    /// transactions already materialized by another writer.
+    pub fn materialize_pending(&mut self) -> Result<usize> {
+        let mut applied = 0usize;
+        while let Some((tx_id, events)) = self.pending.front() {
+            if self.db.tx_exists(*tx_id)? {
+                self.pending.pop_front();
+                continue;
+            }
+            self.db.insert_tx(*tx_id, events)?;
+            self.pending.pop_front();
+            applied += 1;
+        }
+        Ok(applied)
+    }
+
+    /// Returns the number of durable WAL transactions waiting to be materialized into SQLite.
+    #[must_use]
+    pub fn pending_txs(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Inspects WAL, `meta.db`, and lock status read-only without taking the lock or mutating files.
+    pub fn inspect(state_dir: &Path) -> Result<JournalStatus> {
+        let mut locked = probe_state_lock(&state_dir.join("lock"))?;
+        if !locked {
+            locked = probe_branch_locks(&state_dir.join("locks"))?;
+        }
+
+        let wal_path = state_dir.join("wal").join("wal.log");
+        let (
+            wal_frames,
+            wal_valid_len,
+            wal_file_len,
+            tail,
+            committed_tx_ids,
+            incomplete_txs,
+            invalid_txs,
+        ) = match fs::symlink_metadata(&wal_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "WAL path must be a regular non-symlink file: {}",
+                        wal_path.display()
+                    )));
+                }
+                let report = scan(&wal_path)?;
+                let tail = format_tail(report.tail);
+                (
+                    report.frames.len(),
+                    report.valid_len,
+                    report.file_len,
+                    tail,
+                    report.committed_txs,
+                    report.incomplete_txs,
+                    report.invalid_txs,
+                )
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (
+                0,
+                0,
+                0,
+                "clean".to_string(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+
+        let db_path = state_dir.join("meta.db");
+        let (schema_version, event_count, max_seq, unmaterialized_txs) =
+            match fs::symlink_metadata(&db_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(EpochError::Storage(format!(
+                            "meta.db path must be a regular non-symlink file: {}",
+                            db_path.display()
+                        )));
+                    }
+                    MetaDb::inspect_read_only(&db_path, &committed_tx_ids)?
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    (None, 0, None, committed_tx_ids.len())
+                }
+                Err(e) => return Err(EpochError::Io(e)),
+            };
+
+        Ok(JournalStatus {
+            wal_frames,
+            wal_valid_len,
+            wal_file_len,
+            tail,
+            committed_txs: committed_tx_ids.len(),
+            incomplete_txs,
+            invalid_txs,
+            unmaterialized_txs,
+            event_count,
+            max_seq,
+            schema_version,
+            locked,
+        })
+    }
+
+    /// Seeds baseline `tree_entries` from `lower_dir` if the journal has no events and no tree entries on `branch_id`.
+    pub fn ensure_baseline_seeded(
+        &mut self,
+        lower_dir: &Path,
+        cas: &CasStore,
+        router: &PathRouter,
+        branch_id: &BranchId,
+    ) -> Result<usize> {
+        if self.db.event_count()? == 0 && self.db.list_tree_entries(branch_id)?.is_empty() {
+            let entries = seed_workspace_baseline(lower_dir, cas, router, branch_id)?;
+            return self.db.replace_baseline_entries(branch_id, &entries);
+        }
+        Ok(0)
+    }
+
+    /// Returns a reference to the materialized [`MetaDb`].
+    #[must_use]
+    pub fn db(&self) -> &MetaDb {
+        &self.db
+    }
+
+    /// Returns the next event `Seq` that will be assigned by [`Journal::commit`].
+    #[must_use]
+    pub const fn next_seq(&self) -> Seq {
+        self.next_seq
+    }
+}
+
+fn compute_next_seq(db: &MetaDb, scan_report: &ScanReport) -> Result<Seq> {
+    let mut max_seq = db.max_seq()?;
+    for (_tx_id, payloads) in scan_report.committed_tx_payloads() {
+        for payload in payloads {
+            let ev = decode_event(payload)
+                .map_err(|e| EpochError::Storage(format!("corrupt WAL event payload: {e}")))?;
+            max_seq = Some(max_seq.map_or(ev.seq, |m| m.max(ev.seq)));
+        }
+    }
+    match max_seq {
+        Some(m) => m
+            .checked_add(1)
+            .ok_or_else(|| EpochError::Storage("event sequence overflow".into())),
+        None => Ok(1),
+    }
+}
+
+fn probe_branch_locks(locks_dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(locks_dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(EpochError::Storage(format!(
+                "locks path must be a regular non-symlink directory: {}",
+                locks_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+    for entry in fs::read_dir(locks_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("lock") && probe_state_lock(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+type InodeMutexMap = Mutex<HashMap<(u64, u64), Arc<InodeMutex>>>;
+
+#[cfg(unix)]
+static COMMIT_INODE_LOCKS: OnceLock<InodeMutexMap> = OnceLock::new();
+
+#[cfg(unix)]
+#[derive(Default)]
+struct InodeMutex {
+    locked: Mutex<bool>,
+    cv: Condvar,
+}
+
+#[cfg(unix)]
+impl InodeMutex {
+    fn lock_arc(self: &Arc<Self>) -> InodeLockGuard {
+        let mut guard = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard = true;
+        InodeLockGuard {
+            mutex: Arc::clone(self),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct InodeLockGuard {
+    mutex: Arc<InodeMutex>,
+}
+
+#[cfg(unix)]
+impl Drop for InodeLockGuard {
+    fn drop(&mut self) {
+        let mut guard = self.mutex.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+        self.mutex.cv.notify_one();
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct CommitLockGuard {
+    file: Option<File>,
+    _in_proc_guard: InodeLockGuard,
+}
+
+#[cfg(not(unix))]
+pub(crate) struct CommitLockGuard {
+    _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for CommitLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = fcntl_lock(&file, libc::F_SETLK, libc::F_UNLCK as libc::c_short);
+            drop(file);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+    let wal_dir = state_dir.join("wal");
+    fsutil::ensure_private_dir(&wal_dir, DIR_MODE)?;
+    let lock_path = wal_dir.join("commit.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "commit lock path must be a regular non-symlink file: {}",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(EpochError::Storage(format!(
+            "commit lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+    file.lock().map_err(EpochError::Io)?;
+    Ok(CommitLockGuard { _file: file })
+}
+
+#[cfg(unix)]
+pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let wal_dir = state_dir.join("wal");
+    fsutil::ensure_private_dir(&wal_dir, DIR_MODE)?;
+    let lock_path = wal_dir.join("commit.lock");
+
+    // Resolve `(st_dev, st_ino)` and obtain the per-inode mutex without leaving any FD open across
+    // threads that might hold an `fcntl` record lock (closing any FD to that inode releases locks).
+    let (dev, ino, inode_mutex) = {
+        let map_mutex = COMMIT_INODE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        let meta = match fs::symlink_metadata(&lock_path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "commit lock path must be a regular non-symlink file: {}",
+                        lock_path.display()
+                    )));
+                }
+                m
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut create_opts = OpenOptions::new();
+                create_opts
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(LOCK_FILE_MODE);
+                fsutil::open_nofollow(&mut create_opts);
+                match create_opts.open(&lock_path) {
+                    Ok(created) => {
+                        fsutil::set_file_mode(&created, LOCK_FILE_MODE)?;
+                        let m = created.metadata()?;
+                        drop(created);
+                        fsutil::fsync_dir(&wal_dir)?;
+                        m
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                        let m = fs::symlink_metadata(&lock_path)?;
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            return Err(EpochError::Storage(format!(
+                                "commit lock path must be a regular non-symlink file: {}",
+                                lock_path.display()
+                            )));
+                        }
+                        m
+                    }
+                    Err(err) => return Err(EpochError::Io(err)),
+                }
+            }
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+
+        let key = (meta.dev(), meta.ino());
+        let mutex = Arc::clone(map.entry(key).or_default());
+        (key.0, key.1, mutex)
+    };
+
+    let in_proc_guard = inode_mutex.lock_arc();
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    fsutil::open_nofollow(&mut opts);
+    let file = opts.open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || (meta.dev(), meta.ino()) != (dev, ino) {
+        return Err(EpochError::Storage(format!(
+            "commit lock path changed or is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+    fsutil::set_file_mode(&file, LOCK_FILE_MODE)?;
+    fcntl_lock(&file, libc::F_SETLKW, libc::F_WRLCK as libc::c_short)?;
+
+    Ok(CommitLockGuard {
+        file: Some(file),
+        _in_proc_guard: in_proc_guard,
+    })
+}
+
+#[cfg(unix)]
+fn fcntl_lock(file: &File, cmd: libc::c_int, l_type: libc::c_short) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        let mut fl = libc::flock {
+            l_type,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), cmd, &mut fl) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(EpochError::Io(err));
+    }
+}
+
+fn cleanup_dir_best_effort(dir: &Path) {
+    let _ = make_dir_tree_writable(dir);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn make_dir_tree_writable(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cur = meta.permissions().mode() & 0o7777;
+        if (cur & 0o700) != 0o700 {
+            let _ = fsutil::set_path_mode(dir, cur | 0o700);
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if fs::symlink_metadata(&p)?.is_dir() {
+            let _ = make_dir_tree_writable(&p);
+        }
+    }
+    Ok(())
+}
+
+fn format_tail(tail: TailState) -> String {
+    match tail {
+        TailState::Clean => "clean".to_string(),
+        TailState::Torn { offset, reason } => format!("torn@{offset}:{reason:?}"),
+        TailState::Corrupt { offset, reason } => format!("corrupt@{offset}:{reason:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn acquire_state_lock(lock_path: &Path, state_dir: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let existed = match fs::symlink_metadata(lock_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "lock path must be a regular non-symlink file: {}",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .mode(LOCK_FILE_MODE);
+    fsutil::open_nofollow(&mut opts);
+    let file = opts.open(lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(EpochError::Storage(format!(
+            "lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+
+    flock_nonblocking(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(|err| match err {
+        EpochError::Conflict(_) => EpochError::Conflict(LOCK_CONFLICT_MSG.into()),
+        other => other,
+    })?;
+
+    fsutil::set_file_mode(&file, LOCK_FILE_MODE)?;
+    if !existed {
+        fsutil::fsync_dir(state_dir)?;
+    }
+    Ok(file)
+}
+
+fn probe_state_lock(lock_path: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(lock_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "lock path must be a regular non-symlink file: {}",
+                    lock_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        fsutil::open_nofollow(&mut opts);
+        let file = match opts.open(lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(EpochError::Storage(format!(
+                "lock path is not a regular file: {}",
+                lock_path.display()
+            )));
+        }
+
+        match flock_nonblocking(&file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => {
+                use std::os::fd::AsRawFd;
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                Ok(false)
+            }
+            Err(EpochError::Conflict(_)) => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn flock_nonblocking(file: &File, operation: libc::c_int) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.kind() == ErrorKind::WouldBlock {
+            return Err(EpochError::Conflict(LOCK_CONFLICT_MSG.into()));
+        }
+        return Err(EpochError::Io(err));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    #[test]
+    fn commit_lock_serializes_concurrent_threads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let barrier = Arc::new(Barrier::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sd = state_dir.clone();
+            let bar = Arc::clone(&barrier);
+            let act = Arc::clone(&active);
+            let max_act = Arc::clone(&max_active);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..15 {
+                    let _guard = acquire_commit_lock(&sd).unwrap();
+                    let now = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_act.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                    act.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert!(state_dir.join("wal").join("commit.lock").is_file());
+    }
+}

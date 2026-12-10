@@ -1,0 +1,14 @@
+//! Binary CRC32C WAL frames, SQLite WAL index (`meta.db`), crash recovery, and `fsck`.
+//!
+//! provides `frame.rs` (binary CRC32C WAL frames); adds `sqlite.rs` (`MetaDb`) and
+//! `journal.rs` (`Journal` WAL -> SQLite durability pipeline).
+
+mod frame;
+mod journal;
+pub mod recovery;
+mod sqlite;
+
+pub use frame::*;
+pub use journal::*;
+pub use recovery::*;
+pub use sqlite::*;
