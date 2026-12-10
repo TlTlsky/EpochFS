@@ -1,11 +1,13 @@
 //! Platform-independent core engine for EpochFS.
 
+pub mod attribution;
 pub mod cas;
 pub mod coalesce;
 pub mod concurrency;
 pub mod failpoint;
 mod fsutil;
 pub mod git_bridge;
+pub mod intercept;
 pub mod model;
 pub mod platform;
 pub mod readset;
@@ -17,4 +19,5 @@ pub mod wal_meta;
 pub mod workspace;
 
 pub use fsutil::ensure_private_dir;
+pub use intercept::LocalBackingIo;
 pub use platform::{AttributionProbe, BackingIo, LauncherRuntime, VfsSessionHost};

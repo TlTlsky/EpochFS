@@ -1,0 +1,798 @@
+//! Platform-independent VFS write interception runtime, backing I/O adapter, handle table,
+//! and intercepted VFS operation state machine.
+
+pub mod backing;
+pub mod handles;
+pub mod ops;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::attribution::{resolve_with_probe, resolve_with_probe_and_handle};
+use crate::cas::CasStore;
+use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
+use crate::concurrency::{
+    ConcurrencyManager, commit_prepared_conflict_resolve, prepare_conflict_resolve,
+};
+use crate::git_bridge::{GitHeadTracker, build_git_transition_event};
+use crate::model::{
+    ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
+    EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport, Result as CoreResult,
+    SessionId, WorkspaceEvent,
+};
+use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo};
+use crate::runtime::{EngineState, SharedInodeTable};
+use crate::staging::StagingManager;
+use crate::version::{
+    CheckpointOptions, HistoryFilterExt, RestoreOptions, create_checkpoint_with_journal,
+    restore_with_journal,
+};
+use crate::wal_meta::Journal;
+
+pub use backing::{
+    LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, capture_state_from_path,
+    capture_tracked_state, errno, io_errno, map_vfs_entry_kind, metadata_to_vfs_attr, open_flags,
+    open_with_raw_flags, set_non_symlink_permissions,
+};
+pub use handles::{
+    ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, OpenHandle, SetattrSpec,
+    TrackedOpenMode, ViewSessionCore,
+};
+
+pub(crate) fn now_timestamp_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
+}
+
+pub(crate) fn now_timestamp_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// Configuration for write-intercepted EpochFS VFS sessions.
+#[derive(Debug, Clone)]
+pub struct InterceptConfig {
+    pub state_dir: PathBuf,
+    pub branch_id: BranchId,
+    pub coalesce_window: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct GitPassthroughHandle {
+    dirty: bool,
+    open_identity: AttributedIdentity,
+}
+
+/// Shared multi-view interception runtime hosting shared logical inodes, CAS, staging, router,
+/// WAL/SQLite engine, [`BackingIo`], and [`AttributionProbe`].
+pub struct SharedInterceptRuntime {
+    pub inodes: Arc<SharedInodeTable>,
+    pub(crate) branch_id: BranchId,
+    pub(crate) lower_dir: PathBuf,
+    pub(crate) cas: CasStore,
+    pub(crate) staging: Arc<StagingManager>,
+    router: RwLock<PathRouter>,
+    pub(crate) engine: Arc<EngineState>,
+    pub(crate) probe: Arc<dyn AttributionProbe>,
+    pub(crate) backing: Arc<dyn BackingIo>,
+    pub(crate) active_handles: ActiveHandleRegistry,
+    pub(crate) concurrency: Arc<ConcurrencyManager>,
+    git_tracker: Mutex<GitHeadTracker>,
+    git_passthrough_handles: Mutex<HashMap<u64, GitPassthroughHandle>>,
+    restore_barrier: RwLock<()>,
+    flusher: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for SharedInterceptRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedInterceptRuntime")
+            .field("branch_id", &self.branch_id)
+            .field("lower_dir", &self.lower_dir)
+            .field("inodes", &self.inodes)
+            .field("staging", &self.staging)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedInterceptRuntime {
+    /// Creates a shared multi-view interception runtime backed by [`LocalBackingIo`] and starts
+    /// its background coalescer flusher.
+    pub fn new(
+        lower_dir: PathBuf,
+        journal: Journal,
+        cas: CasStore,
+        cfg: InterceptConfig,
+        probe: Arc<dyn AttributionProbe>,
+    ) -> CoreResult<Arc<Self>> {
+        Self::with_backing(
+            lower_dir,
+            journal,
+            cas,
+            cfg,
+            probe,
+            Arc::new(LocalBackingIo),
+        )
+    }
+
+    /// Creates a shared multi-view interception runtime with an explicit [`BackingIo`] adapter.
+    pub fn with_backing(
+        lower_dir: PathBuf,
+        journal: Journal,
+        cas: CasStore,
+        cfg: InterceptConfig,
+        probe: Arc<dyn AttributionProbe>,
+        backing: Arc<dyn BackingIo>,
+    ) -> CoreResult<Arc<Self>> {
+        let staging = Arc::new(StagingManager::open_for_branch(
+            &cfg.state_dir,
+            &cfg.branch_id,
+        )?);
+        let router = RwLock::new(PathRouter::load(&lower_dir)?);
+        let git_tracker = Mutex::new(GitHeadTracker::new(&lower_dir));
+        let (engine, flusher) = EngineState::spawn(journal, cfg.coalesce_window)?;
+
+        Ok(Arc::new(Self {
+            inodes: Arc::new(SharedInodeTable::new()),
+            branch_id: cfg.branch_id,
+            lower_dir,
+            cas,
+            staging,
+            router,
+            engine,
+            probe,
+            backing,
+            active_handles: ActiveHandleRegistry::new(),
+            concurrency: Arc::new(ConcurrencyManager::default()),
+            git_tracker,
+            git_passthrough_handles: Mutex::new(HashMap::new()),
+            restore_barrier: RwLock::new(()),
+            flusher: Mutex::new(Some(flusher)),
+        }))
+    }
+
+    /// Returns the workspace branch bound to this runtime.
+    #[must_use]
+    pub fn branch_id(&self) -> &BranchId {
+        &self.branch_id
+    }
+
+    /// Returns the backing `lower_dir` path.
+    #[must_use]
+    pub fn lower_dir(&self) -> &Path {
+        &self.lower_dir
+    }
+
+    /// Returns the content-addressed object store.
+    #[must_use]
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    /// Returns the shared [`StagingManager`].
+    #[must_use]
+    pub fn staging(&self) -> &Arc<StagingManager> {
+        &self.staging
+    }
+
+    /// Returns the shared [`EngineState`].
+    #[must_use]
+    pub fn engine(&self) -> &Arc<EngineState> {
+        &self.engine
+    }
+
+    /// Returns the shared [`AttributionProbe`].
+    #[must_use]
+    pub fn probe(&self) -> &Arc<dyn AttributionProbe> {
+        &self.probe
+    }
+
+    /// Returns the shared [`BackingIo`] implementation.
+    #[must_use]
+    pub fn backing(&self) -> &Arc<dyn BackingIo> {
+        &self.backing
+    }
+
+    /// Evaluates the current routing policy for `rel_path`.
+    #[must_use]
+    pub fn route(&self, rel_path: &RelPath) -> PathRoute {
+        let guard = self.router.read().unwrap_or_else(|e| e.into_inner());
+        guard.route(rel_path)
+    }
+
+    /// Reloads `.epochfsignore` across all views sharing this runtime.
+    pub fn reload_router(&self) {
+        let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = guard.reload(&self.lower_dir) {
+            eprintln!("epochfs: failed to reload .epochfsignore: {err}");
+        }
+    }
+
+    /// Configures rule-based bypass routing across all views sharing this runtime.
+    pub fn set_bypass_enabled(&self, enabled: bool) -> CoreResult<()> {
+        let mut guard = self.router.write().unwrap_or_else(|e| e.into_inner());
+        guard.set_bypass_enabled(&self.lower_dir, enabled)
+    }
+
+    /// Returns `true` when rule-based bypass routing is enabled.
+    #[must_use]
+    pub fn bypass_enabled(&self) -> bool {
+        let guard = self.router.read().unwrap_or_else(|e| e.into_inner());
+        guard.bypass_enabled()
+    }
+
+    /// Returns the shared registry of open `TrackedWritable` handles across all views.
+    #[must_use]
+    pub fn active_handles(&self) -> &ActiveHandleRegistry {
+        &self.active_handles
+    }
+
+    /// Returns the shared [`ConcurrencyManager`].
+    #[must_use]
+    pub fn concurrency(&self) -> &Arc<ConcurrencyManager> {
+        &self.concurrency
+    }
+
+    /// Returns the active write-write [`ConflictMode`] (`Sidecar` by default or `Reject`).
+    #[must_use]
+    pub fn conflict_mode(&self) -> ConflictMode {
+        self.concurrency.conflict_mode()
+    }
+
+    /// Configures the active write-write [`ConflictMode`].
+    pub fn set_conflict_mode(&self, mode: ConflictMode) {
+        self.concurrency.set_conflict_mode(mode);
+    }
+
+    /// Acquires the shared read side of `restore_barrier` for mutating VFS operations.
+    pub fn read_restore_barrier(&self) -> RwLockReadGuard<'_, ()> {
+        self.restore_barrier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Acquires the exclusive write side of `restore_barrier`, pausing concurrent mutating VFS ops.
+    pub fn write_restore_barrier(&self) -> RwLockWriteGuard<'_, ()> {
+        self.restore_barrier
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drains and commits all buffered write-coalescer events into the WAL/SQLite journal.
+    pub fn flush_coalescer(&self) -> CoreResult<()> {
+        self.engine.flush_all()
+    }
+
+    /// Captures a snapshot of currently active, non-detached `TrackedWritable` handles across all
+    /// views, resolving each handle's `ino` to its live workspace-relative path.
+    #[must_use]
+    pub fn snapshot_in_flight_handles(&self) -> Vec<InFlightHandleInfo> {
+        let mut handles: Vec<InFlightHandleInfo> = self
+            .active_handles
+            .snapshot()
+            .into_iter()
+            .filter(|entry| !entry.detached.load(Ordering::Acquire))
+            .filter_map(|entry| {
+                let rel = self.inodes.get_live_rel(entry.ino)?;
+                let rel_path = handles::path_to_relpath(&rel).ok()?;
+                Some(InFlightHandleInfo {
+                    pid: entry.owner_pid,
+                    actor_id: entry.open_identity.actor_id,
+                    session_id: entry.open_identity.session_id,
+                    rel_path,
+                    dirty: entry.dirty.load(Ordering::Acquire),
+                })
+            })
+            .collect();
+        handles.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.pid.cmp(&b.pid)));
+        handles
+    }
+
+    /// Returns active, non-detached `TrackedWritable` handles overlapping `target_paths`
+    /// (or all active handles when `target_paths` is empty).
+    #[must_use]
+    pub fn overlapping_in_flight_handles(
+        &self,
+        target_paths: &[RelPath],
+    ) -> Vec<InFlightHandleInfo> {
+        self.snapshot_in_flight_handles()
+            .into_iter()
+            .filter(|h| rel_path_overlaps_targets(&h.rel_path, target_paths))
+            .collect()
+    }
+
+    /// Marks all active `TrackedWritable` handles overlapping `target_paths` (or all when empty)
+    /// as `detached` so subsequent writes/flushes fail with `ESTALE`, returning the count newly detached.
+    pub fn detach_overlapping_handles(&self, target_paths: &[RelPath]) -> usize {
+        let mut detached_count = 0usize;
+        for entry in self.active_handles.snapshot() {
+            if entry.detached.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(rel) = self.inodes.get_live_rel(entry.ino) else {
+                continue;
+            };
+            let Ok(rel_path) = handles::path_to_relpath(&rel) else {
+                continue;
+            };
+            if rel_path_overlaps_targets(&rel_path, target_paths)
+                && !entry.detached.swap(true, Ordering::AcqRel)
+            {
+                detached_count += 1;
+            }
+        }
+        detached_count
+    }
+
+    /// Checks for active `TrackedWritable` handles overlapping `target_paths` (or all when empty).
+    ///
+    /// When `force == false` and any overlapping handle is active, returns `Err(EpochError::Conflict)`
+    /// without detaching any handles. When `force == true`, atomically detaches all overlapping
+    /// handles and returns the count detached.
+    pub fn check_or_detach_handles_for_restore(
+        &self,
+        target_paths: &[RelPath],
+        force: bool,
+    ) -> CoreResult<usize> {
+        let overlapping = self.overlapping_in_flight_handles(target_paths);
+        if overlapping.is_empty() {
+            return Ok(0);
+        }
+        if !force {
+            return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+        }
+        Ok(self.detach_overlapping_handles(target_paths))
+    }
+
+    /// Removes unlinked or type-changed paths (and any subtrees under them) from `self.inodes`
+    /// so subsequent lookups allocate fresh logical inodes matching the restored backing tree.
+    pub fn remove_inodes_for_paths(&self, paths: &[RelPath]) {
+        for rel_path in paths {
+            if !rel_path.is_root() {
+                self.inodes
+                    .remove_path_or_subtree(Path::new(rel_path.as_str()));
+            }
+        }
+    }
+
+    /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, snapshots active
+    /// in-flight `TrackedWritable` handles, and commits an [`OpKind::Checkpoint`] event.
+    pub fn create_checkpoint_live(
+        &self,
+        name: &str,
+        note: Option<String>,
+        actor: Option<(ActorId, SessionId)>,
+    ) -> CoreResult<CheckpointRecord> {
+        let _barrier = self.write_restore_barrier();
+        let in_flight_handles = self.snapshot_in_flight_handles();
+        let (actor_id, session_id) = match actor {
+            Some((a, s)) => (Some(a), Some(s)),
+            None => (None, None),
+        };
+        let opts = CheckpointOptions {
+            name: name.to_string(),
+            note,
+            in_flight_handles,
+            actor_id,
+            session_id,
+            ..Default::default()
+        };
+        self.engine.with_journal_mut(true, |journal| {
+            create_checkpoint_with_journal(journal, &self.branch_id, &opts)
+        })
+    }
+
+    /// Acquires `restore_barrier.write()`, validates/detaches overlapping `TrackedWritable` handles,
+    /// flushes the coalescer, restores `lower_dir` to `opts.rev`, clears stale `self.inodes`
+    /// entries for deleted or type-changed paths, and reloads `.epochfsignore`.
+    pub fn restore_live(&self, opts: RestoreOptions) -> CoreResult<RestoreReport> {
+        let _barrier = self.write_restore_barrier();
+        let overlapping = self.overlapping_in_flight_handles(&opts.paths);
+        if !overlapping.is_empty() && !opts.force {
+            return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+        }
+
+        let router = self
+            .router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (mut report, invalidated_paths) = self.engine.with_journal_mut(true, |journal| {
+            let report = restore_with_journal(
+                journal,
+                &self.lower_dir,
+                &self.branch_id,
+                &self.cas,
+                &router,
+                &opts,
+            )?;
+            let events = journal.db().query_history_ext(&HistoryFilterExt {
+                branch: Some(self.branch_id.as_str().to_string()),
+                op: Some(OpKind::Restore),
+                since_seq: Some(report.audit_seq),
+                until_seq: Some(report.audit_seq),
+                limit: 1,
+                ..Default::default()
+            })?;
+            let invalidated = events
+                .first()
+                .and_then(|ev| ev.meta.restore.as_ref())
+                .map(|rm| {
+                    rm.deltas
+                        .iter()
+                        .filter(|d| {
+                            d.after.is_none()
+                                || d.before
+                                    .as_ref()
+                                    .zip(d.after.as_ref())
+                                    .is_some_and(|(b, a)| b.kind != a.kind)
+                        })
+                        .map(|d| d.rel_path.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok((report, invalidated))
+        })?;
+
+        if opts.force {
+            report.detached_handles = self.detach_overlapping_handles(&opts.paths);
+        }
+        self.concurrency
+            .clear_tombstones_for_paths(&self.branch_id, &opts.paths);
+        self.remove_inodes_for_paths(&invalidated_paths);
+        self.reload_router();
+        Ok(report)
+    }
+
+    /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, validates or detaches
+    /// overlapping active handles according to `force`, resolves an open conflict on `self.branch_id`,
+    /// and prunes invalidated sidecar/deleted path inodes.
+    pub fn resolve_conflict_live(
+        &self,
+        conflict_selector: &str,
+        strategy: ConflictKeepStrategy,
+        force: bool,
+        actor: Option<(ActorId, SessionId)>,
+    ) -> CoreResult<ConflictResolveReport> {
+        let _barrier = self.write_restore_barrier();
+        let (mut report, kind_changed) = self.engine.with_journal_preflight_then_commit(
+            true,
+            |db| {
+                if !force
+                    && let Some(ref rec) =
+                        db.get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?
+                    && rec.status == "Open"
+                {
+                    let overlapping =
+                        self.overlapping_in_flight_handles(std::slice::from_ref(&rec.rel_path));
+                    if !overlapping.is_empty() {
+                        return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+                    }
+                }
+                prepare_conflict_resolve(
+                    db,
+                    &self.lower_dir,
+                    &self.branch_id,
+                    &self.cas,
+                    conflict_selector,
+                    strategy,
+                    actor,
+                )
+            },
+            |journal, prepared| {
+                commit_prepared_conflict_resolve(journal, &self.lower_dir, prepared)
+            },
+        )?;
+        if force {
+            report.detached_handles =
+                self.detach_overlapping_handles(std::slice::from_ref(&report.rel_path));
+        }
+        self.concurrency
+            .clear_tombstones_for_paths(&self.branch_id, std::slice::from_ref(&report.rel_path));
+        let mut invalidated = Vec::new();
+        if report.deleted_target || kind_changed {
+            invalidated.push(report.rel_path.clone());
+        }
+        if let Some(ref sidecar) = report.removed_sidecar {
+            invalidated.push(sidecar.clone());
+        }
+        if !invalidated.is_empty() {
+            self.remove_inodes_for_paths(&invalidated);
+        }
+        Ok(report)
+    }
+
+    /// Resolves caller attribution for `(view_id, pid, uid)`, falling back safely on probe errors.
+    #[must_use]
+    pub fn resolve_caller(&self, view_id: &str, pid: u32, uid: u32) -> AttributedIdentity {
+        resolve_with_probe(self.probe.as_ref(), view_id, pid, uid)
+    }
+
+    /// Commits finalized workspace events to the journal, mapping storage errors to `EIO`.
+    pub fn commit_events_errno(
+        &self,
+        events: Vec<WorkspaceEvent>,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.engine.commit_events(events).map_err(|_| errno::EIO)
+    }
+
+    /// Submits a write draft to the coalescer, mapping storage errors to `EIO`.
+    pub fn submit_write_errno(&self, draft: DraftEvent) -> std::result::Result<(), VfsErrno> {
+        self.engine.submit_write(draft).map_err(|_| errno::EIO)
+    }
+
+    /// Submits a write draft to the coalescer with `absorb_create_unit`, mapping errors to `EIO`.
+    pub fn submit_write_with_create_flag_errno(
+        &self,
+        draft: DraftEvent,
+        absorb_create_unit: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.engine
+            .submit_write_with_create_flag(draft, absorb_create_unit)
+            .map_err(|_| errno::EIO)
+    }
+
+    /// Flushes any buffered coalescer drafts touching `prefix`, mapping errors to `EIO`.
+    pub fn flush_path_or_prefix_errno(
+        &self,
+        prefix: &RelPath,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.engine
+            .flush_path_or_prefix(&self.branch_id, prefix)
+            .map_err(|_| errno::EIO)
+    }
+
+    pub(crate) fn register_git_passthrough(
+        &self,
+        fh: u64,
+        dirty: bool,
+        open_identity: AttributedIdentity,
+    ) {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            fh,
+            GitPassthroughHandle {
+                dirty,
+                open_identity,
+            },
+        );
+    }
+
+    pub(crate) fn mark_git_passthrough_dirty(&self, fh: u64) {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&fh) {
+            entry.dirty = true;
+        }
+    }
+
+    pub(crate) fn take_dirty_git_passthrough(&self, fh: u64) -> Option<AttributedIdentity> {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(&fh)?;
+        if entry.dirty {
+            entry.dirty = false;
+            Some(entry.open_identity.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn unregister_git_passthrough(&self, fh: u64) {
+        let mut guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&fh);
+    }
+
+    /// Checks `lower_dir/.git` under the shared tracker lock and emits an
+    /// [`OpKind::GitTransition`] event if `HEAD` changed outside an active rebase.
+    pub fn observe_git_change(
+        &self,
+        ident: AttributedIdentity,
+        is_rebase_dir_removal: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let mut guard = self.git_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(transition) = guard.check_transition(is_rebase_dir_removal) else {
+            return Ok(());
+        };
+        let after = transition.after.clone();
+        let ev = build_git_transition_event(
+            self.branch_id.clone(),
+            ident,
+            now_timestamp_ns(),
+            &transition,
+        );
+        self.engine
+            .record_git_transition_event(ev)
+            .map_err(|_| errno::EIO)?;
+        guard.mark_committed(after);
+        Ok(())
+    }
+
+    /// Idempotently stops the background coalescer flusher and commits all buffered events to WAL/SQLite.
+    pub fn shutdown(&self) {
+        let handle = {
+            let mut flusher_guard = self.flusher.lock().unwrap_or_else(|e| e.into_inner());
+            flusher_guard.take()
+        };
+        self.engine.shutdown(handle);
+    }
+}
+
+impl Drop for SharedInterceptRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Per-view interception binding attaching a `view_id` to a [`SharedInterceptRuntime`].
+#[derive(Debug, Clone)]
+pub struct ViewInterceptContext {
+    pub view_id: String,
+    pub shared: Arc<SharedInterceptRuntime>,
+}
+
+impl ViewInterceptContext {
+    /// Resolves caller attribution against this view without open-handle context.
+    #[must_use]
+    pub fn resolve_caller(&self, pid: u32, uid: u32) -> AttributedIdentity {
+        self.shared.resolve_caller(&self.view_id, pid, uid)
+    }
+
+    /// Resolves caller attribution combining live probing with optional `open_identity` fallback/tool backfill.
+    #[must_use]
+    pub fn resolve_with_handle(
+        &self,
+        pid: u32,
+        uid: u32,
+        open_identity: Option<&AttributedIdentity>,
+    ) -> AttributedIdentity {
+        resolve_with_probe_and_handle(
+            self.shared.probe.as_ref(),
+            &self.view_id,
+            pid,
+            uid,
+            open_identity,
+        )
+    }
+
+    /// Records a bypassed write summary event under `group_prefix` for `matched_rule`.
+    pub fn record_bypass_write(
+        &self,
+        group_prefix: RelPath,
+        caller_pid: u32,
+        caller_uid: u32,
+        open_identity: Option<&AttributedIdentity>,
+        matched_rule: &str,
+    ) -> std::result::Result<(), VfsErrno> {
+        let ident = match open_identity {
+            Some(open_id)
+                if caller_pid != 0
+                    && open_id.tool.tool_name != "unknown"
+                    && caller_pid == open_id.tool.pid =>
+            {
+                open_id.clone()
+            }
+            _ => self.resolve_with_handle(caller_pid, caller_uid, open_identity),
+        };
+        self.shared
+            .engine
+            .record_bypass_event(
+                self.shared.branch_id.clone(),
+                group_prefix,
+                ident,
+                now_timestamp_ns(),
+                matched_rule,
+            )
+            .map_err(|_| errno::EIO)
+    }
+
+    /// Observes potential `.git` milestone state changes and emits a `GitTransition` event if
+    /// `HEAD` changed outside an active rebase.
+    pub fn observe_git_change(
+        &self,
+        caller_pid: u32,
+        caller_uid: u32,
+        open_identity: Option<&AttributedIdentity>,
+        is_rebase_dir_removal: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let ident = self.resolve_with_handle(caller_pid, caller_uid, open_identity);
+        self.shared.observe_git_change(ident, is_rebase_dir_removal)
+    }
+
+    /// Flushes a pending coalesced write on `rel_path` if accessed by a different actor/session.
+    pub fn on_external_access(
+        &self,
+        rel_path: &RelPath,
+        caller_pid: u32,
+        caller_uid: u32,
+    ) -> std::result::Result<(), VfsErrno> {
+        if !self
+            .shared
+            .engine
+            .has_pending_write(&self.shared.branch_id, rel_path)
+        {
+            return Ok(());
+        }
+        let ident = self.resolve_caller(caller_pid, caller_uid);
+        self.shared
+            .engine
+            .on_external_access(
+                &self.shared.branch_id,
+                rel_path,
+                &ident.actor_id,
+                &ident.session_id,
+            )
+            .map_err(|_| errno::EIO)
+    }
+
+    /// Flushes a pending coalesced write on `rel_path` using an already-resolved caller `ident`.
+    pub fn on_external_access_with_identity(
+        &self,
+        rel_path: &RelPath,
+        ident: &AttributedIdentity,
+    ) -> std::result::Result<(), VfsErrno> {
+        if !self
+            .shared
+            .engine
+            .has_pending_write(&self.shared.branch_id, rel_path)
+        {
+            return Ok(());
+        }
+        self.shared
+            .engine
+            .on_external_access(
+                &self.shared.branch_id,
+                rel_path,
+                &ident.actor_id,
+                &ident.session_id,
+            )
+            .map_err(|_| errno::EIO)
+    }
+}
+
+fn rel_path_overlaps_targets(handle_rel: &RelPath, target_paths: &[RelPath]) -> bool {
+    if target_paths.is_empty() {
+        return true;
+    }
+    let h = handle_rel.as_str();
+    target_paths.iter().any(|target| {
+        if target.is_root() {
+            return true;
+        }
+        let t = target.as_str();
+        h == t
+            || (h.starts_with(t) && h.as_bytes().get(t.len()) == Some(&b'/'))
+            || (t.starts_with(h) && t.as_bytes().get(h.len()) == Some(&b'/'))
+    })
+}
+
+fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
+    let summary = overlapping
+        .iter()
+        .map(|h| {
+            format!(
+                "{} (pid={}, actor={}, session={}, dirty={})",
+                h.rel_path, h.pid, h.actor_id, h.session_id, h.dirty
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
+}
