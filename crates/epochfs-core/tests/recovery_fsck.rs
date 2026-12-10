@@ -1,0 +1,845 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use epochfs_core::cas::{CasConfig, CasStore};
+use epochfs_core::coalesce::PathRouter;
+use epochfs_core::model::{
+    ActorId, BranchId, ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId,
+    OpKind, RelPath, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+};
+use epochfs_core::version::{
+    CheckpointOptions, ForkOptions, HistoryFilterExt, RestoreOptions,
+    create_checkpoint_with_journal, fork_branch, restore_with_journal,
+};
+use epochfs_core::wal_meta::recovery::{
+    FsckMode, LostFoundManifest, RecoveryOptions, clear_mounted, mark_mounted, recover_branch,
+    verify_online,
+};
+use epochfs_core::wal_meta::{FrameKind, Journal, RestoreIntent, WalWriter, encode_event, scan};
+use tempfile::tempdir;
+
+fn test_tool() -> ToolContext {
+    ToolContext {
+        tool_name: "test".into(),
+        pid: 1001,
+        ppid: 1,
+        exe_basename: "epochfs-test".into(),
+    }
+}
+
+fn file_state(data: &[u8], mode: u32) -> FileState {
+    FileState {
+        exists: true,
+        kind: Some(FileKind::File),
+        size: data.len() as u64,
+        mode,
+        content_hash: Some(ContentHash::of(data)),
+    }
+}
+
+fn make_event(
+    op: OpKind,
+    branch: &str,
+    rel_path: &str,
+    before_state: FileState,
+    after_state: FileState,
+) -> WorkspaceEvent {
+    WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("agy-s1"),
+        tool: test_tool(),
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op,
+        branch_id: BranchId::new(branch),
+        rel_path: RelPath::parse_or_root(rel_path).unwrap(),
+        dst_path: None,
+        inode_id: InodeId(1),
+        before_state,
+        after_state,
+        meta: EventMeta {
+            coalesced_count: 1,
+            ..EventMeta::default()
+        },
+    }
+}
+
+fn write_and_commit_file(
+    journal: &mut Journal,
+    cas: &CasStore,
+    work_dir: &Path,
+    branch: &str,
+    rel: &str,
+    bytes: &[u8],
+) {
+    let abs = work_dir.join(rel);
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let before = if abs.exists() {
+        let prev = fs::read(&abs).unwrap();
+        cas.put_bytes(&prev).unwrap();
+        file_state(&prev, 0o644)
+    } else {
+        FileState::default()
+    };
+    fs::write(&abs, bytes).unwrap();
+    fs::set_permissions(&abs, fs::Permissions::from_mode(0o644)).unwrap();
+    cas.put_bytes(bytes).unwrap();
+    let op = if before.exists {
+        OpKind::Write
+    } else {
+        OpKind::Create
+    };
+    let ev = make_event(op, branch, rel, before, file_state(bytes, 0o644));
+    journal.commit(vec![ev]).unwrap();
+}
+
+#[test]
+fn prepare_only_wal_tx_is_aborted_lower_reverted_and_second_recovery_is_noop() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"v1").unwrap();
+    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    let aborted_tx_id;
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp0".into(),
+                note: None,
+                in_flight_handles: Vec::new(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Fabricate FI-2 crash: write dirty bytes to lower + Prepare + Payload without Commit.
+    {
+        fs::write(work_dir.join("a.txt"), b"dirty-v2").unwrap();
+        cas.put_bytes(b"dirty-v2").unwrap();
+        let (mut wal, _) = WalWriter::open(state_dir.join("wal").join("wal.log")).unwrap();
+        aborted_tx_id = wal.next_tx_id().unwrap();
+        let mut ev = make_event(
+            OpKind::Write,
+            "main",
+            "a.txt",
+            file_state(b"v1", 0o644),
+            file_state(b"dirty-v2", 0o644),
+        );
+        ev.seq = 2;
+        ev.tx_id = aborted_tx_id;
+        wal.append(FrameKind::Prepare, aborted_tx_id, &[]).unwrap();
+        wal.append(
+            FrameKind::Payload,
+            aborted_tx_id,
+            &encode_event(&ev).unwrap(),
+        )
+        .unwrap();
+        wal.sync().unwrap();
+    }
+
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    assert_eq!(open_report.incomplete_txs, vec![aborted_tx_id]);
+
+    let report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+
+    assert!(report.ok, "unexpected errors: {:?}", report.errors);
+    assert_eq!(report.wal.incomplete_txs, 1);
+    assert_eq!(report.wal.aborted_txs, 1);
+    assert_eq!(report.wal.invalid_txs, 0);
+    assert_eq!(report.dangling_refs, 0);
+    assert!(report.lower_sync.triggered);
+    assert_eq!(report.lower_sync.reason.as_deref(), Some("incomplete_tx"));
+    assert_eq!(report.lower_sync.reverted_paths, 1);
+    assert_eq!(report.lower_sync.quarantined_paths, 1);
+    let rec_seq = report
+        .lower_sync
+        .recovery_event_seq
+        .expect("RecoverySync seq");
+
+    // Lower file is reverted back to committed v1.
+    assert_eq!(fs::read(work_dir.join("a.txt")).unwrap(), b"v1");
+
+    // Quarantined dirty bytes and manifest exist with strict permissions.
+    let lf_dir = Path::new(report.lower_sync.lost_found_dir.as_ref().unwrap());
+    assert_eq!(fs::read(lf_dir.join("lower/a.txt")).unwrap(), b"dirty-v2");
+    let manifest: LostFoundManifest =
+        serde_json::from_slice(&fs::read(lf_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest.items.len(), 1);
+    assert_eq!(manifest.items[0].kind, "lower_dirty");
+    assert_eq!(manifest.items[0].original_path, "a.txt");
+    assert_eq!(manifest.items[0].reason, "incomplete_tx");
+    assert_eq!(manifest.items[0].tx_id, Some(aborted_tx_id));
+    assert_eq!(manifest.items[0].blake3, ContentHash::of(b"dirty-v2"));
+
+    // RecoverySync event recorded without mutating tree_entries.
+    let events = journal
+        .db()
+        .query_history_ext(&HistoryFilterExt {
+            branch: Some("main".into()),
+            op: Some(OpKind::RecoverySync),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, rec_seq);
+    assert_eq!(
+        events[0].meta.audit_reason.as_deref(),
+        Some("RecoverySync(reverted_uncommitted)")
+    );
+    let rec_meta = events[0].meta.recovery.as_ref().unwrap();
+    assert_eq!(rec_meta.aborted_txs, vec![aborted_tx_id]);
+    assert_eq!(
+        rec_meta.reverted_paths,
+        vec![RelPath::new("a.txt").unwrap()]
+    );
+    assert!(!rec_meta.reverted_paths_truncated);
+    assert_eq!(rec_meta.quarantined_count, 1);
+
+    let entry = journal
+        .db()
+        .get_tree_entry(&main_branch, &RelPath::new("a.txt").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.content_hash, Some(ContentHash::of(b"v1")));
+
+    // Subsequent commit never reuses the aborted tx_id.
+    drop(journal);
+    let (mut journal2, open_report2) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    assert!(open_report2.incomplete_txs.is_empty());
+
+    // Idempotency: second recovery is a complete no-op.
+    let report2 = recover_branch(
+        &mut journal2,
+        &open_report2,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+    assert!(report2.ok);
+    assert_eq!(report2.wal.incomplete_txs, 0);
+    assert_eq!(report2.wal.aborted_txs, 0);
+    assert!(!report2.lower_sync.triggered);
+    assert_eq!(report2.lower_sync.reverted_paths, 0);
+    assert!(report2.lower_sync.lost_found_dir.is_none());
+    assert!(report2.lower_sync.recovery_event_seq.is_none());
+
+    // New commit allocates strictly greater tx_id.
+    write_and_commit_file(&mut journal2, &cas, &work_dir, "main", "b.txt", b"ok");
+    let wal_scan = scan(state_dir.join("wal").join("wal.log")).unwrap();
+    assert!(*wal_scan.committed_txs.last().unwrap() > aborted_tx_id);
+}
+
+#[test]
+fn restore_prepare_without_commit_and_half_applied_tree_converges_and_retries() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"cp0-a").unwrap();
+    fs::write(work_dir.join("b.txt"), b"cp0-b").unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp0".into(),
+                note: None,
+                in_flight_handles: Vec::new(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "a.txt", b"v2-a");
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "b.txt", b"v2-b");
+        write_and_commit_file(
+            &mut journal,
+            &cas,
+            &work_dir,
+            "main",
+            "extra.txt",
+            b"v2-extra",
+        );
+    }
+
+    // Fabricate FI-4: WAL has Prepare(RestoreIntent) without Commit, and lower has a.txt half-reverted.
+    let restore_tx_id;
+    {
+        let (mut wal, _) = WalWriter::open(state_dir.join("wal").join("wal.log")).unwrap();
+        restore_tx_id = wal.next_tx_id().unwrap();
+        let intent = RestoreIntent {
+            branch_id: main_branch.clone(),
+            target_rev: "cp0".into(),
+            target_seq: 1,
+            paths: Vec::new(),
+        };
+        wal.append(
+            FrameKind::Prepare,
+            restore_tx_id,
+            &serde_json::to_vec(&intent).unwrap(),
+        )
+        .unwrap();
+        wal.sync().unwrap();
+        fs::write(work_dir.join("a.txt"), b"cp0-a").unwrap();
+    }
+
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    let report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+
+    assert!(report.ok);
+    assert_eq!(report.wal.aborted_txs, 1);
+    assert!(report.lower_sync.triggered);
+    assert_eq!(
+        report.lower_sync.reason.as_deref(),
+        Some("interrupted_restore")
+    );
+    assert_eq!(fs::read(work_dir.join("a.txt")).unwrap(), b"v2-a");
+    assert_eq!(fs::read(work_dir.join("b.txt")).unwrap(), b"v2-b");
+    assert_eq!(fs::read(work_dir.join("extra.txt")).unwrap(), b"v2-extra");
+
+    // Retrying restore cp0 converges cleanly to cp0.
+    let rr = restore_with_journal(
+        &mut journal,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RestoreOptions {
+            rev: "cp0".into(),
+            ..RestoreOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rr.target_rev, "cp0");
+    assert_eq!(fs::read(work_dir.join("a.txt")).unwrap(), b"cp0-a");
+    assert_eq!(fs::read(work_dir.join("b.txt")).unwrap(), b"cp0-b");
+    assert!(!work_dir.join("extra.txt").exists());
+}
+
+#[test]
+fn stale_temp_files_cleaned_quarantined_and_live_cas_part_skipped() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("keep.txt"), b"hello").unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    journal
+        .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+        .unwrap();
+
+    // Fabricate stale temp files + live parent-pid .part + protected .git/bypass files.
+    let dead_part = cas.tmp_dir().join("999999999-123-1.part");
+    fs::write(&dead_part, b"partial-cas").unwrap();
+    let parent_pid = unsafe { libc::getppid() as u32 };
+    let live_part = cas.tmp_dir().join(format!("{parent_pid}-123-2.part"));
+    fs::write(&live_part, b"live-cas").unwrap();
+
+    let stage_dir = state_dir.join("staging").join("main");
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::write(stage_dir.join("77.stage"), b"staged-bytes").unwrap();
+
+    fs::create_dir_all(work_dir.join("sub")).unwrap();
+    fs::write(work_dir.join(".epochfs-promote.999999999.1"), b"prom1").unwrap();
+    fs::write(work_dir.join("sub/.epochfs-promote.999999999.2"), b"prom2").unwrap();
+
+    let fork_tmp = state_dir.join("forks").join(".fork-tmp-999999999-1");
+    fs::create_dir_all(&fork_tmp).unwrap();
+    fs::write(fork_tmp.join("f.txt"), b"x").unwrap();
+    fs::write(state_dir.join(".workspace.json.tmp.999999999.1"), b"{}").unwrap();
+    let sessions_dir = state_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::write(sessions_dir.join(".tok.json.tmp.999999999.1"), b"{}").unwrap();
+
+    fs::create_dir_all(work_dir.join(".git")).unwrap();
+    fs::write(work_dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(work_dir.join("target")).unwrap();
+    fs::write(work_dir.join("target/build.o"), b"obj").unwrap();
+
+    let report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+
+    assert!(report.ok, "errors: {:?}", report.errors);
+    assert_eq!(report.temp.cas_tmp_removed, 1);
+    assert_eq!(report.temp.skipped_live, 1);
+    assert_eq!(report.temp.staging_quarantined, 1);
+    assert_eq!(report.temp.promote_quarantined, 2);
+    assert_eq!(report.temp.state_tmp_removed, 3);
+    assert!(!dead_part.exists());
+    assert!(live_part.exists());
+    assert!(!stage_dir.join("77.stage").exists());
+    assert!(!work_dir.join(".epochfs-promote.999999999.1").exists());
+    assert!(!work_dir.join("sub/.epochfs-promote.999999999.2").exists());
+    assert!(!fork_tmp.exists());
+    assert!(work_dir.join(".git/HEAD").exists());
+    assert!(work_dir.join("target/build.o").exists());
+
+    let lf_dir = Path::new(report.lower_sync.lost_found_dir.as_ref().unwrap());
+    assert_eq!(
+        fs::read(lf_dir.join("staging/77.stage")).unwrap(),
+        b"staged-bytes"
+    );
+    assert_eq!(
+        fs::read(lf_dir.join("promote/.epochfs-promote.999999999.1")).unwrap(),
+        b"prom1"
+    );
+    assert_eq!(
+        fs::read(lf_dir.join("promote/sub/.epochfs-promote.999999999.2")).unwrap(),
+        b"prom2"
+    );
+    let manifest: LostFoundManifest =
+        serde_json::from_slice(&fs::read(lf_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest.items.len(), 3);
+    assert_eq!(
+        fs::metadata(lf_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(lf_dir.join("manifest.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn leftover_mounted_marker_offline_check_vs_repair_and_bypass_preservation() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join(".epochfsignore"), b"*.tmp\n").unwrap();
+    fs::write(work_dir.join("a.txt"), b"v1").unwrap();
+    fs::write(work_dir.join("mode.sh"), b"echo hi").unwrap();
+    fs::set_permissions(work_dir.join("mode.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    journal
+        .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+        .unwrap();
+
+    // Simulate active mount then kill -9 with coalesce-buffered dirty changes.
+    mark_mounted(&state_dir, &main_branch).unwrap();
+    fs::write(work_dir.join("a.txt"), b"coalesced-dirty").unwrap();
+    fs::set_permissions(work_dir.join("mode.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(work_dir.join("untracked_dir")).unwrap();
+    fs::write(work_dir.join("untracked_dir/new.txt"), b"extra").unwrap();
+    fs::create_dir_all(work_dir.join("bypass_dir")).unwrap();
+    fs::write(work_dir.join("bypass_dir/scratch.tmp"), b"keep-bypass").unwrap();
+
+    // OfflineCheck must compute drift without mutating anything.
+    let check_report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+    assert!(check_report.ok);
+    assert_eq!(check_report.mode, FsckMode::OfflineCheck);
+    assert!(check_report.lower_sync.triggered);
+    assert!(check_report.lower_sync.drifted_paths >= 3);
+    assert_eq!(check_report.lower_sync.reverted_paths, 0);
+    assert_eq!(check_report.lower_sync.quarantined_paths, 0);
+    assert!(check_report.lower_sync.lost_found_dir.is_none());
+    assert!(!check_report.warnings.is_empty());
+    assert_eq!(
+        fs::read(work_dir.join("a.txt")).unwrap(),
+        b"coalesced-dirty"
+    );
+    assert!(state_dir.join("recovery/main.mounted").exists());
+
+    // OfflineRepair quarantines dirty files, fixes mode-only without quarantine, keeps bypass dir, clears .mounted.
+    let repair_report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+    assert!(repair_report.ok, "errors: {:?}", repair_report.errors);
+    assert!(repair_report.lower_sync.triggered);
+    assert_eq!(
+        repair_report.lower_sync.reason.as_deref(),
+        Some("unclean_shutdown")
+    );
+    assert_eq!(repair_report.lower_sync.quarantined_paths, 2);
+    assert!(repair_report.lower_sync.reverted_paths >= 3);
+    assert_eq!(fs::read(work_dir.join("a.txt")).unwrap(), b"v1");
+    assert_eq!(
+        fs::metadata(work_dir.join("mode.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(!work_dir.join("untracked_dir").exists());
+    assert_eq!(
+        fs::read(work_dir.join("bypass_dir/scratch.tmp")).unwrap(),
+        b"keep-bypass"
+    );
+    assert!(!state_dir.join("recovery/main.mounted").exists());
+
+    // clear_mounted is idempotent.
+    clear_mounted(&state_dir, &main_branch).unwrap();
+}
+
+#[test]
+fn deleted_and_corrupt_cas_object_detected_and_bypass_ignored() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"alpha").unwrap();
+    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    let alpha_hash = ContentHash::of(b"alpha");
+    let beta_hash = ContentHash::of(b"beta");
+
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp0".into(),
+                note: None,
+                in_flight_handles: Vec::new(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "a.txt", b"beta");
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp1".into(),
+                note: None,
+                in_flight_handles: Vec::new(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+
+        // BypassWrite with a hash that is NOT in CAS must never be flagged as dangling.
+        let bypass_ev = make_event(
+            OpKind::BypassWrite,
+            "main",
+            "target/out.o",
+            FileState::default(),
+            file_state(b"not-stored-in-cas", 0o644),
+        );
+        journal.commit(vec![bypass_ev]).unwrap();
+    }
+
+    // Delete alpha object from CAS.
+    let alpha_obj = cas.object_path(&alpha_hash);
+    fs::set_permissions(&alpha_obj, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&alpha_obj).unwrap();
+
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    let dangling_report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+    assert!(!dangling_report.ok);
+    assert_eq!(dangling_report.dangling_refs, 1);
+    assert_eq!(dangling_report.dangling[0].hash, alpha_hash);
+    assert!(
+        dangling_report
+            .damaged_checkpoints
+            .contains(&"cp0".to_string())
+    );
+    assert!(
+        !dangling_report
+            .damaged_checkpoints
+            .contains(&"cp1".to_string())
+    );
+
+    // Restore alpha, then corrupt beta bytes in CAS to test verify_content.
+    cas.put_bytes(b"alpha").unwrap();
+    let beta_obj = cas.object_path(&beta_hash);
+    fs::set_permissions(&beta_obj, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&beta_obj, b"corrupted").unwrap();
+
+    let fast_ok = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: false,
+        },
+    )
+    .unwrap();
+    assert!(fast_ok.ok);
+    assert_eq!(fast_ok.cas.objects_verified, 0);
+
+    let verified = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+    assert!(!verified.ok);
+    assert_eq!(verified.cas.hash_mismatches, 1);
+    assert!(verified.damaged_checkpoints.contains(&"cp1".to_string()));
+}
+
+#[test]
+fn unknown_branch_tx_marks_needs_sync_for_other_branches_and_verify_online_is_readonly() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"v1").unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp0".into(),
+                note: None,
+                in_flight_handles: Vec::new(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fork_branch(
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &ForkOptions {
+            new_branch: "feat".into(),
+            source_rev: "cp0".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    // Append an empty Prepare frame (unknown branch).
+    {
+        let (mut wal, _) = WalWriter::open(state_dir.join("wal").join("wal.log")).unwrap();
+        let tx = wal.next_tx_id().unwrap();
+        wal.append(FrameKind::Prepare, tx, &[]).unwrap();
+        wal.sync().unwrap();
+    }
+
+    {
+        let (mut journal, open_report) =
+            Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        let report = recover_branch(
+            &mut journal,
+            &open_report,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: false,
+            },
+        )
+        .unwrap();
+        assert!(report.ok);
+        assert_eq!(report.wal.aborted_txs, 1);
+        assert!(state_dir.join("recovery/feat.needs_sync").exists());
+
+        // Now simulate mounted online verification with coalescer drift + temp residue.
+        mark_mounted(&state_dir, &main_branch).unwrap();
+        fs::write(work_dir.join("a.txt"), b"online-coalesce-lag").unwrap();
+        fs::write(cas.tmp_dir().join("999999999-1-1.part"), b"tmp").unwrap();
+
+        let online = verify_online(
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &RecoveryOptions {
+                mode: FsckMode::OnlineVerify,
+                verify_content: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            online.ok,
+            "online verify should warn, not fail: {:?}",
+            online.errors
+        );
+        assert_eq!(online.mode, FsckMode::OnlineVerify);
+        assert!(!online.lower_sync.triggered);
+        assert_eq!(online.lower_sync.drifted_paths, 1);
+        assert_eq!(online.temp.residue_remaining, 1);
+        assert!(!online.warnings.is_empty());
+        // Nothing was mutated by verify_online.
+        assert_eq!(
+            fs::read(work_dir.join("a.txt")).unwrap(),
+            b"online-coalesce-lag"
+        );
+        assert!(cas.tmp_dir().join("999999999-1-1.part").exists());
+    }
+}
