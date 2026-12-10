@@ -1,0 +1,226 @@
+//! Runtime failpoint injection for crash-recovery testing.
+//!
+//! Configured once per process via `EPOCHFS_FAILPOINT`, a comma-separated list of
+//! `name[@N]` entries where `N` (1-based, default `1`) specifies which hit triggers
+//! immediate process termination (`SIGKILL`, with `std::process::abort()` fallback).
+//!
+//! Supported failpoint names and aliases:
+//! - [`CAS_TMP_PARTIAL`] (`"cas_tmp_partial"`, alias `"FI-1"`)
+//! - [`BEFORE_WAL_COMMIT`] (`"before_wal_commit"`, alias `"FI-2"`)
+//! - [`CHECKPOINT_MID_WRITE`] (`"checkpoint_mid_write"`, alias `"FI-3"`)
+//! - [`RESTORE_MID_APPLY`] (`"restore_mid_apply"`, alias `"FI-4"`)
+//! - [`AFTER_WAL_COMMIT_BEFORE_SQLITE`] (`"after_wal_commit_before_sqlite"`)
+
+use std::io::Write;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// FI-1: inside `CasStore::finalize_tmp_file` before `sync_all` and `hard_link`.
+pub const CAS_TMP_PARTIAL: &str = "cas_tmp_partial";
+/// FI-2: inside `Journal::write_wal_frames` after `Prepare`/`Payload` frames and before `Commit`.
+pub const BEFORE_WAL_COMMIT: &str = "before_wal_commit";
+/// FI-3: same WAL point as FI-2, only when the transaction batch contains `OpKind::Checkpoint`.
+pub const CHECKPOINT_MID_WRITE: &str = "checkpoint_mid_write";
+/// FI-4: inside `materialize_tree` after roughly half of planned entries are applied.
+pub const RESTORE_MID_APPLY: &str = "restore_mid_apply";
+/// Extra failpoint: after WAL `Commit` + `fsync`, before SQLite `meta.db` materialization.
+pub const AFTER_WAL_COMMIT_BEFORE_SQLITE: &str = "after_wal_commit_before_sqlite";
+
+const SLOT_COUNT: usize = 5;
+
+#[derive(Debug)]
+struct FailpointSlot {
+    target_hit: AtomicU64,
+    hits: AtomicU64,
+}
+
+impl FailpointSlot {
+    const fn disabled() -> Self {
+        Self {
+            target_hit: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FailpointConfig {
+    slots: [FailpointSlot; SLOT_COUNT],
+}
+
+impl FailpointConfig {
+    fn empty() -> Self {
+        Self {
+            slots: [
+                FailpointSlot::disabled(),
+                FailpointSlot::disabled(),
+                FailpointSlot::disabled(),
+                FailpointSlot::disabled(),
+                FailpointSlot::disabled(),
+            ],
+        }
+    }
+}
+
+static CONFIG: OnceLock<Option<FailpointConfig>> = OnceLock::new();
+
+fn slot_index(name: &str) -> Option<(usize, &'static str)> {
+    match name {
+        CAS_TMP_PARTIAL | "FI-1" | "fi-1" => Some((0, CAS_TMP_PARTIAL)),
+        BEFORE_WAL_COMMIT | "FI-2" | "fi-2" => Some((1, BEFORE_WAL_COMMIT)),
+        CHECKPOINT_MID_WRITE | "FI-3" | "fi-3" => Some((2, CHECKPOINT_MID_WRITE)),
+        RESTORE_MID_APPLY | "FI-4" | "fi-4" => Some((3, RESTORE_MID_APPLY)),
+        AFTER_WAL_COMMIT_BEFORE_SQLITE => Some((4, AFTER_WAL_COMMIT_BEFORE_SQLITE)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedConfig {
+    targets: [u64; SLOT_COUNT],
+    unknown: Vec<String>,
+}
+
+fn parse_spec(raw: &str) -> ParsedConfig {
+    let mut targets = [0u64; SLOT_COUNT];
+    let mut unknown = Vec::new();
+    for item in raw.split(',') {
+        let token = item.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (name_raw, nth) = match token.split_once('@') {
+            Some((name_part, count_part)) => {
+                let name_trimmed = name_part.trim();
+                let Ok(n) = count_part.trim().parse::<u64>() else {
+                    unknown.push(token.to_string());
+                    continue;
+                };
+                if n == 0 {
+                    unknown.push(token.to_string());
+                    continue;
+                }
+                (name_trimmed, n)
+            }
+            None => (token, 1u64),
+        };
+        if let Some((idx, _)) = slot_index(name_raw) {
+            targets[idx] = nth;
+        } else {
+            unknown.push(token.to_string());
+        }
+    }
+    ParsedConfig { targets, unknown }
+}
+
+fn active_config() -> Option<&'static FailpointConfig> {
+    CONFIG
+        .get_or_init(|| {
+            let raw = std::env::var("EPOCHFS_FAILPOINT").ok()?;
+            if raw.trim().is_empty() {
+                return None;
+            }
+            let parsed = parse_spec(&raw);
+            for bad in &parsed.unknown {
+                eprintln!("epochfs: warning: ignoring unknown failpoint spec '{bad}'");
+            }
+            if parsed.targets.iter().all(|&n| n == 0) {
+                return None;
+            }
+            let cfg = FailpointConfig::empty();
+            for (idx, &target) in parsed.targets.iter().enumerate() {
+                cfg.slots[idx].target_hit.store(target, Ordering::Relaxed);
+            }
+            Some(cfg)
+        })
+        .as_ref()
+}
+
+/// Returns `true` if failpoint `name` is configured and has not yet passed its trigger count.
+#[must_use]
+pub fn armed(name: &str) -> bool {
+    let Some(cfg) = active_config() else {
+        return false;
+    };
+    let Some((idx, _)) = slot_index(name) else {
+        return false;
+    };
+    let slot = &cfg.slots[idx];
+    let target = slot.target_hit.load(Ordering::Relaxed);
+    if target == 0 {
+        return false;
+    }
+    slot.hits.load(Ordering::Acquire) < target
+}
+
+/// Records a failpoint hit for `name` and terminates the process with `SIGKILL` if its hit count matches.
+pub fn hit(name: &str) {
+    let Some(cfg) = active_config() else {
+        return;
+    };
+    let Some((idx, canonical)) = slot_index(name) else {
+        return;
+    };
+    let slot = &cfg.slots[idx];
+    let target = slot.target_hit.load(Ordering::Relaxed);
+    if target == 0 {
+        return;
+    }
+    let count = slot.hits.fetch_add(1, Ordering::AcqRel) + 1;
+    if count == target {
+        trigger_crash(canonical);
+    }
+}
+
+#[cold]
+fn trigger_crash(canonical: &str) -> ! {
+    eprintln!(
+        "epochfs: FAILPOINT {canonical} triggered pid={}",
+        std::process::id()
+    );
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGKILL);
+    }
+    std::process::abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_spec_supports_aliases_counts_and_unknown_warnings() {
+        let parsed = parse_spec("FI-1, before_wal_commit@3 , fi-3@2, FI-4, unknown_fp, bad@0");
+        assert_eq!(parsed.targets[0], 1);
+        assert_eq!(parsed.targets[1], 3);
+        assert_eq!(parsed.targets[2], 2);
+        assert_eq!(parsed.targets[3], 1);
+        assert_eq!(parsed.targets[4], 0);
+        assert_eq!(parsed.unknown, vec!["unknown_fp", "bad@0"]);
+    }
+
+    #[test]
+    fn parse_spec_handles_empty_and_extra_failpoint() {
+        let empty = parse_spec(" , , ");
+        assert_eq!(empty.targets, [0; SLOT_COUNT]);
+        assert!(empty.unknown.is_empty());
+
+        let extra = parse_spec("after_wal_commit_before_sqlite@4");
+        assert_eq!(extra.targets[4], 4);
+        assert!(extra.unknown.is_empty());
+    }
+
+    #[test]
+    fn armed_and_hit_are_noops_when_unset() {
+        assert!(!armed(CAS_TMP_PARTIAL));
+        assert!(!armed(BEFORE_WAL_COMMIT));
+        assert!(!armed(CHECKPOINT_MID_WRITE));
+        assert!(!armed(RESTORE_MID_APPLY));
+        assert!(!armed(AFTER_WAL_COMMIT_BEFORE_SQLITE));
+        assert!(!armed("nonexistent"));
+        hit(CAS_TMP_PARTIAL);
+        hit("nonexistent");
+    }
+}
