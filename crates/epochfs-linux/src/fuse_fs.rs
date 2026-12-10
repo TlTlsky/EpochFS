@@ -1,0 +1,1107 @@
+//! Thin Linux `fuser::Filesystem` protocol adapter delegating VFS handle/staging state and write
+//! interception to [`epochfs_core::intercept::ViewSessionCore`].
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use epochfs_core::cas::CasStore;
+pub use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime, ViewInterceptContext};
+use epochfs_core::intercept::{SetattrSpec, VfsAttr, VfsEntryKind, ViewSessionCore, open_flags};
+use epochfs_core::model::Result as CoreResult;
+use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
+pub use epochfs_core::runtime::EngineState;
+use epochfs_core::staging::PendingFileTime;
+use epochfs_core::wal_meta::Journal;
+use fuser::{
+    FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+};
+use nix::sys::statvfs::statvfs;
+
+pub use crate::LinuxBackingIo;
+use crate::proc_probe::probe_caller;
+
+const TTL: Duration = Duration::ZERO;
+const _: () = assert!(open_flags::VFS_FOPEN_DIRECT_IO == fuser::consts::FOPEN_DIRECT_IO);
+
+/// Returns the standard mount options for an EpochFS workspace view.
+#[must_use]
+pub fn mount_options(ws_id: &str) -> Vec<MountOption> {
+    vec![
+        MountOption::FSName(format!("epochfs:{ws_id}")),
+        MountOption::Subtype("epochfs".to_string()),
+        MountOption::DefaultPermissions,
+        MountOption::RW,
+    ]
+}
+
+/// Default [`AttributionProbe`] adapter wrapping [`crate::proc_probe::probe_caller`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultProcProbe;
+
+impl AttributionProbe for DefaultProcProbe {
+    fn resolve(&self, _view_id: &str, pid: u32, uid: u32) -> CoreResult<AttributedIdentity> {
+        let (actor_id, session_id, tool, trust_level, evidence) = probe_caller(pid, uid);
+        Ok(AttributedIdentity {
+            actor_id,
+            session_id,
+            tool,
+            trust_level,
+            evidence,
+        })
+    }
+}
+
+/// FUSE filesystem adapter backed by `lower_dir` (pass-through via `new`, write-intercepted via
+/// `with_interception` or `with_shared_runtime`).
+#[derive(Debug)]
+pub struct EpochFuseFs {
+    core: ViewSessionCore,
+}
+
+impl EpochFuseFs {
+    /// Creates a new pure pass-through `EpochFuseFs` backed by `lower_dir` (`Control-Passthrough`).
+    #[must_use]
+    pub fn new(lower_dir: PathBuf) -> Self {
+        Self {
+            core: ViewSessionCore::new(lower_dir),
+        }
+    }
+
+    /// Creates a write-intercepted `EpochFuseFs` view bound to a shared [`SharedInterceptRuntime`].
+    #[must_use]
+    pub fn with_shared_runtime(
+        shared: Arc<SharedInterceptRuntime>,
+        view_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            core: ViewSessionCore::with_shared_runtime(shared, view_id),
+        }
+    }
+
+    /// Creates a single-view write-intercepted `EpochFuseFs` (`view_id = "primary"`) using [`DefaultProcProbe`].
+    pub fn with_interception(
+        lower_dir: PathBuf,
+        journal: Journal,
+        cas: CasStore,
+        cfg: InterceptConfig,
+    ) -> CoreResult<Self> {
+        let shared = SharedInterceptRuntime::with_backing(
+            lower_dir,
+            journal,
+            cas,
+            cfg,
+            Arc::new(DefaultProcProbe),
+            Arc::new(LinuxBackingIo::default()),
+        )?;
+        Ok(Self::with_shared_runtime(shared, "primary"))
+    }
+
+    /// Returns this view's identifier (`"primary"` by default).
+    #[must_use]
+    pub fn view_id(&self) -> &str {
+        self.core.view_id()
+    }
+
+    /// Borrows the underlying OS-neutral [`ViewSessionCore`].
+    #[must_use]
+    pub fn core(&self) -> &ViewSessionCore {
+        &self.core
+    }
+
+    /// Mutably borrows the underlying OS-neutral [`ViewSessionCore`].
+    pub fn core_mut(&mut self) -> &mut ViewSessionCore {
+        &mut self.core
+    }
+}
+
+fn to_fuse_kind(kind: VfsEntryKind) -> FileType {
+    match kind {
+        VfsEntryKind::RegularFile => FileType::RegularFile,
+        VfsEntryKind::Directory => FileType::Directory,
+        VfsEntryKind::Symlink => FileType::Symlink,
+        VfsEntryKind::BlockDevice => FileType::BlockDevice,
+        VfsEntryKind::CharDevice => FileType::CharDevice,
+        VfsEntryKind::NamedPipe => FileType::NamedPipe,
+        VfsEntryKind::Socket => FileType::Socket,
+    }
+}
+
+fn to_fuse_attr(attr: VfsAttr) -> FileAttr {
+    FileAttr {
+        ino: attr.ino,
+        size: attr.size,
+        blocks: attr.blocks,
+        atime: attr.atime,
+        mtime: attr.mtime,
+        ctime: attr.ctime,
+        crtime: attr.crtime,
+        kind: to_fuse_kind(attr.kind),
+        perm: attr.perm,
+        nlink: attr.nlink,
+        uid: attr.uid,
+        gid: attr.gid,
+        rdev: attr.rdev,
+        blksize: attr.blksize,
+        flags: attr.flags,
+    }
+}
+
+fn to_pending_time(ts: Option<TimeOrNow>) -> PendingFileTime {
+    match ts {
+        None => PendingFileTime::Omit,
+        Some(TimeOrNow::Now) => PendingFileTime::Now,
+        Some(TimeOrNow::SpecificTime(st)) => PendingFileTime::from_system_time(st),
+    }
+}
+
+impl Filesystem for EpochFuseFs {
+    fn init(
+        &mut self,
+        _req: &Request<'_>,
+        config: &mut KernelConfig,
+    ) -> std::result::Result<(), libc::c_int> {
+        let _ = config.add_capabilities(fuser::consts::FUSE_ATOMIC_O_TRUNC);
+        let _ = config.add_capabilities(fuser::consts::FUSE_FILE_OPS);
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        self.core.destroy();
+    }
+
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        match self.core.lookup_op(parent, name) {
+            Ok(attr) => reply.entry(&TTL, &to_fuse_attr(attr), 0),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        self.core.forget_op(ino, nlookup);
+    }
+
+    fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        match self.core.getattr_op(req.pid(), ino, fh) {
+            Ok(attr) => reply.attr(&TTL, &to_fuse_attr(attr)),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn setattr(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        let spec = SetattrSpec {
+            mode,
+            uid,
+            gid,
+            size,
+            atime: to_pending_time(atime),
+            mtime: to_pending_time(mtime),
+            fh,
+        };
+        match self.core.setattr_op(req.pid(), req.uid(), ino, spec) {
+            Ok(attr) => reply.attr(&TTL, &to_fuse_attr(attr)),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        match self.core.readlink_op(ino) {
+            Ok(target) => reply.data(target.as_os_str().as_bytes()),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn mkdir(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        match self
+            .core
+            .mkdir_op(req.pid(), req.uid(), parent, name, mode, umask)
+        {
+            Ok(attr) => reply.entry(&TTL, &to_fuse_attr(attr), 0),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        match self
+            .core
+            .remove_entry_op(req.pid(), req.uid(), parent, name, false)
+        {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        match self
+            .core
+            .remove_entry_op(req.pid(), req.uid(), parent, name, true)
+        {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn symlink(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        match self
+            .core
+            .symlink_op(req.pid(), req.uid(), parent, link_name, target)
+        {
+            Ok(attr) => reply.entry(&TTL, &to_fuse_attr(attr), 0),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn rename(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        match self.core.rename_op(
+            req.pid(),
+            req.uid(),
+            parent,
+            name,
+            newparent,
+            newname,
+            flags,
+        ) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn link(&mut self, _: &Request<'_>, _: u64, _: u64, _: &OsStr, reply: ReplyEntry) {
+        reply.error(libc::ENOSYS);
+    }
+
+    fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
+            Ok((fh, reply_flags)) => reply.opened(fh, reply_flags),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn create(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        match self
+            .core
+            .create_file(req.pid(), req.uid(), parent, name, mode, umask, flags)
+        {
+            Ok((attr, fh, reply_flags)) => {
+                reply.created(&TTL, &to_fuse_attr(attr), 0, fh, reply_flags);
+            }
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn read(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        _: i32,
+        _: Option<u64>,
+        reply: ReplyData,
+    ) {
+        match self.core.read_handle(fh, offset, size) {
+            Ok(data) => reply.data(&data),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn write(
+        &mut self,
+        req: &Request<'_>,
+        _: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        _: u32,
+        _: i32,
+        _: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        match self.core.write_handle(req.pid(), fh, offset, data) {
+            Ok(written) => reply.written(written),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
+        match self.core.flush_handle(req.pid(), req.uid(), fh) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn release(
+        &mut self,
+        req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        match self.core.release_handle(req.pid(), req.uid(), fh) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn fsync(&mut self, req: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        match self.core.opendir_op(ino) {
+            Ok(fh) => reply.opened(fh, 0),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: fuser::ReplyDirectory,
+    ) {
+        let res = self
+            .core
+            .readdir_op(ino, fh, offset, |child_ino, next_off, kind, name| {
+                reply.add(child_ino, next_off, to_fuse_kind(kind), name)
+            });
+        match res {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn releasedir(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, reply: ReplyEmpty) {
+        self.core.releasedir_op(fh);
+        reply.ok();
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        match statvfs(self.core.lower_dir()) {
+            Ok(st) => reply.statfs(
+                st.blocks(),
+                st.blocks_free(),
+                st.blocks_available(),
+                st.files(),
+                st.files_free(),
+                st.block_size() as u32,
+                st.name_max() as u32,
+                st.fragment_size() as u32,
+            ),
+            Err(e) => reply.error(e as libc::c_int),
+        }
+    }
+
+    fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
+        reply.ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::fs::MetadataExt;
+    use std::thread;
+
+    use epochfs_core::attribution::{fallback_identity, resolve_with_probe_and_handle};
+    use epochfs_core::cas::CasConfig;
+    use epochfs_core::coalesce::PathRouter;
+    use epochfs_core::intercept::{
+        HandleKind, OpenHandle, TrackedOpenMode, capture_tracked_state, open_with_raw_flags,
+    };
+    use epochfs_core::model::{
+        ActorId, BranchId, EpochError, EvidenceSource, FileKind, OpKind, RelPath, SessionId,
+        ToolContext, TrustLevel,
+    };
+    use epochfs_core::platform::BackingIo;
+    use epochfs_core::runtime::ROOT_INODE_ID;
+    use epochfs_core::version::HistoryFilter;
+    use epochfs_core::wal_meta::MetaDb;
+
+    use super::*;
+
+    #[test]
+    fn linux_backing_io_exercises_all_trait_methods() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backing = LinuxBackingIo::default();
+
+        let sub = dir.path().join("nested/dir");
+        backing.mkdir_all(&sub, 0o750).unwrap();
+        let dir_meta = backing.metadata(&sub).unwrap();
+        assert!(dir_meta.exists);
+        assert_eq!(dir_meta.kind, Some(FileKind::Dir));
+        assert_eq!(dir_meta.mode, 0o750);
+
+        let target = sub.join("data.bin");
+        backing
+            .write_atomic(&target, b"linux-atomic", 0o640)
+            .unwrap();
+        assert_eq!(backing.read_file(&target).unwrap(), b"linux-atomic");
+        assert_eq!(backing.metadata(&target).unwrap().mode, 0o640);
+
+        backing.set_mode(&target, 0o600).unwrap();
+        assert_eq!(backing.metadata(&target).unwrap().mode, 0o600);
+
+        let staged = dir.path().join("staged.tmp");
+        backing
+            .write_atomic(&staged, b"promoted-payload", 0o644)
+            .unwrap();
+        backing.promote_staged(&staged, &target).unwrap();
+        assert_eq!(backing.read_file(&target).unwrap(), b"promoted-payload");
+        assert_ne!(
+            fs::metadata(&staged).unwrap().ino(),
+            fs::metadata(&target).unwrap().ino()
+        );
+
+        let moved = sub.join("moved.bin");
+        backing.rename(&target, &moved).unwrap();
+        assert!(!target.exists());
+        assert_eq!(backing.read_file(&moved).unwrap(), b"promoted-payload");
+
+        let link = sub.join("moved.lnk");
+        backing.symlink(Path::new("moved.bin"), &link).unwrap();
+        assert_eq!(
+            backing.read_link(&link).unwrap(),
+            PathBuf::from("moved.bin")
+        );
+        assert_eq!(
+            backing.metadata(&link).unwrap().kind,
+            Some(FileKind::Symlink)
+        );
+        assert!(backing.set_mode(&link, 0o777).is_err());
+
+        backing.remove_file(&link).unwrap();
+        assert!(!link.exists());
+        assert!(backing.remove_file(&sub).is_err());
+        backing.remove_file(&moved).unwrap();
+        assert!(!backing.metadata(&moved).unwrap().exists);
+    }
+
+    struct MockViewProbe;
+
+    impl AttributionProbe for MockViewProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            if view_id == "fail-probe" {
+                return Err(EpochError::Platform("simulated probe failure".into()));
+            }
+            if pid == 0 {
+                return Ok(AttributedIdentity {
+                    actor_id: ActorId::new("user:local"),
+                    session_id: SessionId::new("local"),
+                    tool: ToolContext {
+                        tool_name: "kernel".into(),
+                        pid: 0,
+                        ppid: 0,
+                        exe_basename: "kernel".into(),
+                    },
+                    trust_level: TrustLevel::L1,
+                    evidence: EvidenceSource::UntrackedUid,
+                });
+            }
+            match view_id {
+                "agy-s1" | "agy-s2" => Ok(AttributedIdentity {
+                    actor_id: ActorId::new("agent:antigravity"),
+                    session_id: SessionId::new(view_id),
+                    tool: ToolContext {
+                        tool_name: "language_server".into(),
+                        pid,
+                        ppid: 1,
+                        exe_basename: "language_server".into(),
+                    },
+                    trust_level: TrustLevel::L3,
+                    evidence: EvidenceSource::MountView,
+                }),
+                _ => Ok(AttributedIdentity {
+                    actor_id: ActorId::new("user:local"),
+                    session_id: SessionId::new("local"),
+                    tool: ToolContext {
+                        tool_name: "bash".into(),
+                        pid,
+                        ppid: 1,
+                        exe_basename: "bash".into(),
+                    },
+                    trust_level: TrustLevel::L1,
+                    evidence: EvidenceSource::UntrackedUid,
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn pid_zero_triggers_open_handle_fallback_and_probe_error_falls_back_safely() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(lower_dir.join("target")).unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+
+        let err_fallback = shared.resolve_caller("fail-probe", 777, 1000);
+        assert_eq!(err_fallback.actor_id.as_str(), "user:local");
+        assert_eq!(err_fallback.session_id.as_str(), "local");
+        assert_eq!(err_fallback.tool.tool_name, "unknown");
+        assert_eq!(err_fallback.trust_level, TrustLevel::L1);
+        assert_eq!(err_fallback.evidence, EvidenceSource::UntrackedUid);
+
+        let mut fs_view = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+
+        let tracked_path = lower_dir.join("mmap_doc.rs");
+        fs::write(&tracked_path, b"v0\n").unwrap();
+        let ino = fs_view
+            .core()
+            .inodes
+            .get_or_alloc(PathBuf::from("mmap_doc.rs"));
+        let before = capture_tracked_state(
+            &tracked_path,
+            &RelPath::new("mmap_doc.rs").unwrap(),
+            shared.cas(),
+            shared.engine(),
+            shared.branch_id(),
+        )
+        .unwrap();
+        let open_id = fs_view
+            .core()
+            .intercept
+            .as_ref()
+            .unwrap()
+            .resolve_caller(4242, 1000);
+        assert_eq!(open_id.trust_level, TrustLevel::L3);
+        assert_eq!(open_id.evidence, EvidenceSource::MountView);
+
+        let (fh, _) = fs_view
+            .core_mut()
+            .open_tracked_writable(
+                ino,
+                &tracked_path,
+                libc::O_RDWR,
+                TrackedOpenMode::Existing,
+                before,
+                4242,
+                open_id.clone(),
+            )
+            .unwrap();
+        {
+            let h = fs_view.core_mut().handles.get_mut(&fh).unwrap();
+            if let HandleKind::TrackedWritable {
+                lower_file,
+                staged,
+                dirty,
+                write_ops,
+                ..
+            } = &mut h.kind
+            {
+                let mut st = shared
+                    .staging()
+                    .materialize_from_file(fh, lower_file.as_ref().unwrap(), false)
+                    .unwrap();
+                st.write_at(0, b"mmap-updated\n").unwrap();
+                *staged = Some(st);
+                *dirty = true;
+                *write_ops = 1;
+            }
+        }
+        fs_view
+            .core_mut()
+            .seal_handle_caller(0, 1000, fh, true)
+            .unwrap();
+
+        let bypass_abs = lower_dir.join("target/app.o");
+        fs::write(&bypass_abs, b"elf").unwrap();
+        let bypass_ino = fs_view
+            .core()
+            .inodes
+            .get_or_alloc(PathBuf::from("target/app.o"));
+        let bypass_file = open_with_raw_flags(&bypass_abs, libc::O_RDWR, None, 0).unwrap();
+        let bypass_fh = fs_view.core_mut().alloc_fh();
+        fs_view.core_mut().insert_handle(
+            bypass_fh,
+            OpenHandle {
+                ino: bypass_ino,
+                kind: HandleKind::Bypassed {
+                    file: bypass_file,
+                    matched_rule: "**/target/**".to_string(),
+                    group_prefix: RelPath::new("target").unwrap(),
+                    dirty: true,
+                    owner_pid: 4242,
+                    writer_pids: vec![0],
+                    open_identity: Some(open_id),
+                },
+            },
+        );
+        fs_view
+            .core_mut()
+            .seal_handle_caller(0, 1000, bypass_fh, true)
+            .unwrap();
+
+        drop(fs_view);
+        shared.shutdown();
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                limit: 20,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 2);
+
+        let write_ev = events
+            .iter()
+            .find(|e| e.op == OpKind::Write)
+            .expect("tracked write event");
+        assert_eq!(write_ev.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(write_ev.session_id.as_str(), "agy-s1");
+        assert_eq!(write_ev.tool.pid, 4242);
+        assert_eq!(write_ev.trust_level, TrustLevel::L3);
+        assert_eq!(write_ev.evidence, EvidenceSource::OpenHandle);
+
+        let bypass_ev = events
+            .iter()
+            .find(|e| e.op == OpKind::BypassWrite)
+            .expect("bypass write event");
+        assert_eq!(bypass_ev.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(bypass_ev.session_id.as_str(), "agy-s1");
+        assert_eq!(bypass_ev.trust_level, TrustLevel::L3);
+        assert_eq!(bypass_ev.evidence, EvidenceSource::OpenHandle);
+    }
+
+    #[test]
+    fn exited_or_live_untracked_kworker_pid_falls_back_to_open_handle_identity() {
+        use crate::proc_probe::{
+            ControlledSessionRecord, LinuxAttributionProbe as MultiViewAttributionProbe, ViewKind,
+            ViewRegistration, generate_token, now_unix_ns,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let fake_proc = dir.path().join("proc");
+        let rt_dir = dir.path().join("runtime");
+        let lower_dir = dir.path().join("lower");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&fake_proc).unwrap();
+        fs::create_dir_all(&lower_dir).unwrap();
+
+        let probe = Arc::new(MultiViewAttributionProbe::with_roots_and_ttl(
+            fake_proc.clone(),
+            rt_dir,
+            Duration::from_millis(20),
+        ));
+        probe.register_view(ViewRegistration {
+            view_id: "primary".to_string(),
+            mount_point: dir.path().join("mnt_primary"),
+            kind: ViewKind::PrimaryShared,
+            default_actor: ActorId::new("user:local"),
+            default_session: SessionId::new("local"),
+        });
+        probe.register_view(ViewRegistration {
+            view_id: "agy-s1".to_string(),
+            mount_point: dir.path().join("mnt_agy_s1"),
+            kind: ViewKind::IsolatedSession,
+            default_actor: ActorId::new("agent:antigravity"),
+            default_session: SessionId::new("agy-s1"),
+        });
+
+        let tok = generate_token();
+        let scope = format!("epochfs-run-{tok}.scope");
+        probe
+            .registry()
+            .register(&ControlledSessionRecord {
+                token: tok,
+                actor_id: ActorId::new("agent:codex"),
+                session_id: SessionId::new("codex-long-handle"),
+                root_pid: 500,
+                root_starttime: 1000,
+                cgroup_scope: Some(scope.clone()),
+                created_ns: now_unix_ns(),
+                ended_ns: None,
+            })
+            .unwrap();
+
+        // 1. Shared ("primary") view: PID 501 alive at open() time (`L3` + `CgroupScope`).
+        let pid_dir = fake_proc.join("501");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::write(
+            pid_dir.join("stat"),
+            "501 (python3) S 500 501 501 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 1010 0 0",
+        )
+        .unwrap();
+        fs::write(pid_dir.join("exe"), "/usr/bin/python3\n").unwrap();
+        fs::write(pid_dir.join("cgroup"), format!("0::/user.slice/{scope}\n")).unwrap();
+
+        let open_id = probe.resolve("primary", 501, 1000).unwrap();
+        assert_eq!(open_id.evidence, EvidenceSource::CgroupScope);
+        assert_eq!(open_id.trust_level, TrustLevel::L3);
+
+        // Live untracked kernel worker PID 88 (`tool_name = "kworker/u16:2"`, `ppid = 2`)
+        let kw_dir = fake_proc.join("88");
+        fs::create_dir_all(&kw_dir).unwrap();
+        fs::write(
+            kw_dir.join("stat"),
+            "88 (kworker/u16:2) I 2 0 0 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 50 0 0",
+        )
+        .unwrap();
+        fs::write(kw_dir.join("cgroup"), "0::/\n").unwrap();
+        let kw_direct = probe.resolve("primary", 88, 0).unwrap();
+        assert_eq!(kw_direct.tool.tool_name, "kworker/u16:2");
+        assert_eq!(kw_direct.tool.ppid, 2);
+        assert_eq!(kw_direct.evidence, EvidenceSource::UntrackedUid);
+
+        // Process 501 exits and TTL expires (> 20ms).
+        fs::remove_dir_all(&pid_dir).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        for release_pid in [501, u32::MAX, 88] {
+            let sealed_id = resolve_with_probe_and_handle(
+                probe.as_ref(),
+                "primary",
+                release_pid,
+                1000,
+                Some(&open_id),
+            );
+            assert_eq!(sealed_id.actor_id.as_str(), "agent:codex");
+            assert_eq!(sealed_id.session_id.as_str(), "codex-long-handle");
+            assert_eq!(sealed_id.tool.tool_name, "python3");
+            assert_eq!(sealed_id.trust_level, TrustLevel::L3);
+            assert_eq!(sealed_id.evidence, EvidenceSource::OpenHandle);
+        }
+
+        let untracked_open = fallback_identity(u32::MAX);
+        for release_pid in [u32::MAX, 88] {
+            let untracked_sealed = resolve_with_probe_and_handle(
+                probe.as_ref(),
+                "primary",
+                release_pid,
+                1000,
+                Some(&untracked_open),
+            );
+            assert_eq!(untracked_sealed.evidence, EvidenceSource::UntrackedUid);
+        }
+
+        // 2. IsolatedSession ("agy-s1") end-to-end VFS handle-close regression test:
+        // Open & write two tracked files as live `"python3"` caller PID 601, then seal/release via:
+        // (a) post-TTL exited PID 601 (`tool_name == "unknown"`), and
+        // (b) live `kworker/u16:2` PID 88 (`ppid == 2`),
+        // verifying both produce `WorkspaceEvent`s with `L3`, `MountView`, `agent:antigravity`, `agy-s1`, and `tool_name == "python3"`.
+        let iso_pid_dir = fake_proc.join("601");
+        fs::create_dir_all(&iso_pid_dir).unwrap();
+        fs::write(
+            iso_pid_dir.join("stat"),
+            "601 (python3) S 600 601 601 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 2020 0 0",
+        )
+        .unwrap();
+        fs::write(iso_pid_dir.join("exe"), "/usr/bin/python3\n").unwrap();
+        fs::write(iso_pid_dir.join("cmdline"), b"python3\0edit_agent.py\0").unwrap();
+
+        fs::write(lower_dir.join("iso_exited.py"), b"v0\n").unwrap();
+        fs::write(lower_dir.join("iso_kworker.py"), b"v0\n").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::clone(&probe) as Arc<dyn AttributionProbe>,
+        )
+        .unwrap();
+        let mut iso_fs = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+
+        let attr_exited = iso_fs
+            .core_mut()
+            .lookup_op(ROOT_INODE_ID, OsStr::new("iso_exited.py"))
+            .unwrap();
+        let (fh_exited, _) = iso_fs
+            .core_mut()
+            .open_existing(601, 1000, attr_exited.ino, libc::O_WRONLY | libc::O_TRUNC)
+            .unwrap();
+        iso_fs
+            .core_mut()
+            .write_handle(601, fh_exited, 0, b"print('exited')\n")
+            .unwrap();
+
+        let attr_kworker = iso_fs
+            .core_mut()
+            .lookup_op(ROOT_INODE_ID, OsStr::new("iso_kworker.py"))
+            .unwrap();
+        let (fh_kworker, _) = iso_fs
+            .core_mut()
+            .open_existing(601, 1000, attr_kworker.ino, libc::O_WRONLY | libc::O_TRUNC)
+            .unwrap();
+        iso_fs
+            .core_mut()
+            .write_handle(601, fh_kworker, 0, b"print('kworker')\n")
+            .unwrap();
+
+        // PID 601 exits and PID cache TTL (20ms) expires before close/release.
+        fs::remove_dir_all(&iso_pid_dir).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            probe.resolve("agy-s1", 601, 1000).unwrap().tool.tool_name,
+            "unknown"
+        );
+
+        // (a) Release via post-TTL exited PID 601 (`tool_name == "unknown"`).
+        iso_fs
+            .core_mut()
+            .release_handle(601, 1000, fh_exited)
+            .unwrap();
+        // (b) Release via live `kworker/u16:2` PID 88 (`ppid == 2`).
+        iso_fs.core_mut().release_handle(88, 0, fh_kworker).unwrap();
+
+        drop(iso_fs);
+        shared.shutdown();
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                limit: 20,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+
+        for target_rel in ["iso_exited.py", "iso_kworker.py"] {
+            let ev = events
+                .iter()
+                .find(|e| e.rel_path.as_str() == target_rel && e.op == OpKind::Write)
+                .unwrap_or_else(|| panic!("missing Write event for {target_rel}: {events:?}"));
+            assert_eq!(ev.trust_level, TrustLevel::L3);
+            assert_eq!(ev.evidence, EvidenceSource::MountView);
+            assert_eq!(ev.actor_id.as_str(), "agent:antigravity");
+            assert_eq!(ev.session_id.as_str(), "agy-s1");
+            assert_eq!(ev.tool.tool_name, "python3");
+            assert_eq!(ev.tool.pid, 601);
+        }
+    }
+
+    #[test]
+    fn shared_runtime_dual_mounts_concurrent_writes_and_shared_router_reload() {
+        use std::io::Write as _;
+        use std::process::Command;
+
+        let fuse_ok = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok()
+            && Command::new("fusermount3")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !fuse_ok {
+            eprintln!("skipping dual-mount test: FUSE unavailable");
+            return;
+        }
+
+        let root = tempfile::TempDir::new().unwrap();
+        let lower = root.path().join("lower");
+        let mnt_a = root.path().join("mnt_a");
+        let mnt_b = root.path().join("mnt_b");
+        let state_dir = root.path().join("state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&mnt_a).unwrap();
+        fs::create_dir_all(&mnt_b).unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+            .unwrap();
+
+        let shared = SharedInterceptRuntime::new(
+            lower.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id,
+                coalesce_window: Duration::from_millis(80),
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+
+        let sess_a = fuser::spawn_mount2(
+            EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1"),
+            &mnt_a,
+            &mount_options("dual-ws"),
+        )
+        .unwrap();
+        let sess_b = fuser::spawn_mount2(
+            EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2"),
+            &mnt_b,
+            &mount_options("dual-ws"),
+        )
+        .unwrap();
+
+        let mut f_a = File::create(mnt_a.join("from_a.txt")).unwrap();
+        let mut f_b = File::create(mnt_b.join("from_b.txt")).unwrap();
+        f_a.write_all(b"payload-from-view-a").unwrap();
+        f_b.write_all(b"payload-from-view-b").unwrap();
+        drop(f_a);
+        drop(f_b);
+
+        let mnt_a_bg = mnt_a.clone();
+        let mnt_b_bg = mnt_b.clone();
+        let ta = thread::spawn(move || {
+            for i in 0..5 {
+                fs::write(mnt_a_bg.join(format!("a_{i}.txt")), format!("a-{i}")).unwrap();
+            }
+        });
+        let tb = thread::spawn(move || {
+            for i in 0..5 {
+                fs::write(mnt_b_bg.join(format!("b_{i}.txt")), format!("b-{i}")).unwrap();
+            }
+        });
+        ta.join().unwrap();
+        tb.join().unwrap();
+
+        fs::write(mnt_a.join(".epochfsignore"), b"custom_out/**\n").unwrap();
+        fs::create_dir_all(mnt_b.join("custom_out")).unwrap();
+        fs::write(mnt_b.join("custom_out/artifact.bin"), b"ignored-bytes").unwrap();
+
+        sess_b.join();
+        fs::write(mnt_a.join("after_b_unmount.txt"), b"still-alive").unwrap();
+
+        sess_a.join();
+        shared.shutdown();
+
+        assert_eq!(
+            fs::read(lower.join("from_a.txt")).unwrap(),
+            b"payload-from-view-a"
+        );
+        assert_eq!(
+            fs::read(lower.join("from_b.txt")).unwrap(),
+            b"payload-from-view-b"
+        );
+        assert_eq!(
+            fs::read(lower.join("after_b_unmount.txt")).unwrap(),
+            b"still-alive"
+        );
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                limit: 100,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+
+        let ev_a = events
+            .iter()
+            .find(|e| e.rel_path.as_str() == "from_a.txt")
+            .unwrap();
+        assert_eq!(ev_a.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(ev_a.session_id.as_str(), "agy-s1");
+        assert_eq!(ev_a.trust_level, TrustLevel::L3);
+        assert_eq!(ev_a.evidence, EvidenceSource::MountView);
+
+        let ev_b = events
+            .iter()
+            .find(|e| e.rel_path.as_str() == "from_b.txt")
+            .unwrap();
+        assert_eq!(ev_b.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(ev_b.session_id.as_str(), "agy-s2");
+        assert_eq!(ev_b.trust_level, TrustLevel::L3);
+        assert_eq!(ev_b.evidence, EvidenceSource::MountView);
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.rel_path.as_str() == "custom_out/artifact.bin"),
+            "custom_out/artifact.bin should be bypassed after .epochfsignore reload"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op == OpKind::BypassWrite && e.session_id.as_str() == "agy-s2"),
+            "expected BypassWrite attributed to agy-s2"
+        );
+    }
+}
