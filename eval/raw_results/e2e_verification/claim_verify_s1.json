@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "branch_id": "main",
+      "claim_id": 1,
+      "coverage_note": "Coverage applies only to controlled-workspace files read through EpochFS by this session; reads outside the mount, bypassed paths (.git/**, ignore rules), and unregistered reasoning are not tracked.",
+      "covered_dependencies_count": 3,
+      "display_id": "clm-1",
+      "kind": "TestResult",
+      "session_id": "agy-s1",
+      "stale_reasons": [
+        {
+          "bound_hash": "ca1bff1125c208b2e471b4fb8030807d477e9937383676c35e2cf94538c5d631",
+          "changed_at_seq": 31,
+          "changed_by": "agent:antigravity/agy-s2",
+          "changed_by_actor": "agent:antigravity",
+          "changed_by_session": "agy-s2",
+          "changed_by_tool": "static_patcher",
+          "current_hash": "e2702bb427d6741f4f8e33400e1fb1d1a21100c0ec87014bc28833bd638e08ea",
+          "op": "Write",
+          "path": "py_audit/shared_core.py",
+          "reason": "Modified"
+        }
+      ],
+      "status": "Stale",
+      "stored_status": "Stale",
+      "summary": "TC-FAIL-1 fixed; pytest 4/4 passed"
+    }
+  ],
+  "stale_count": 1,
+  "status": "Stale",
+  "verified_count": 1
+}

@@ -1,0 +1,43 @@
+[
+  {
+    "seq": 51,
+    "tx_id": 48,
+    "timestamp_ns": 1796979855598613104,
+    "actor_id": "agent:antigravity",
+    "session_id": "antigravity-shared",
+    "tool": {
+      "tool_name": "git",
+      "pid": 2083085,
+      "ppid": 2082137,
+      "exe_basename": "git"
+    },
+    "trust_level": "L2",
+    "evidence": "ProcLineage",
+    "op": "GitTransition",
+    "branch_id": "main",
+    "rel_path": ".git/HEAD",
+    "dst_path": null,
+    "inode_id": 0,
+    "before_state": {
+      "exists": false,
+      "kind": null,
+      "size": 0,
+      "mode": 0,
+      "content_hash": null
+    },
+    "after_state": {
+      "exists": false,
+      "kind": null,
+      "size": 0,
+      "mode": 0,
+      "content_hash": null
+    },
+    "meta": {
+      "coalesced_count": 1,
+      "conflict_status": "None",
+      "audit_reason": "git_op=Commit;branch_before=main;branch_after=main",
+      "git_head_before": "824a7c1471b7ca2102eb9cd2e74ebd0cef8aa057",
+      "git_head_after": "c3c3f3b3da892ca671c244047fde274754b23783"
+    }
+  }
+]

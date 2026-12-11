@@ -1,0 +1,14 @@
+{
+  "windows_ver": "Microsoft Windows [\u7248\u672c 10.0.22631.6199]",
+  "wsl_kernel": "Linux 6.18.33.2-microsoft-standard-WSL2 x86_64 GNU/Linux",
+  "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "zig_version": "0.17.1",
+  "cargo_zigbuild_version": "cargo-zigbuild 0.24.1",
+  "target": "x86_64-pc-windows-gnu",
+  "git_commit": "4f0179335a43d5248d9ea7933c65f3d7bd4394f6",
+  "git_dirty": false,
+  "epochfs_win_exe_sha256": "1d8732a7eaa7f67432d74f9011ee03c24ce018d7adcf7f893ada6c65aa071d2e",
+  "winfsp_installed": false,
+  "winfsp_mount_verified": false,
+  "in_process_dispatcher_verified": true
+}

@@ -1,0 +1,732 @@
+{
+  "schema_version": "1",
+  "provenance": {
+    "collected_at_utc": "2026-12-11T09:03:36Z",
+    "git_commit": "4f0179335a43d5248d9ea7933c65f3d7bd4394f6",
+    "git_branch": "main",
+    "git_dirty": false,
+    "git_dirty_paths": [],
+    "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
+    "epochfs_sha256": "09abd1b5208659721f23510392bf8eaba80bfaf9a3452d7afd8240608abde51c"
+  },
+  "rounds": 3,
+  "total_runs": 15,
+  "passed_runs": 15,
+  "manifest_verified_total_items": 21,
+  "all_passed": true,
+  "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
+  "scenarios": [
+    {
+      "scenario": "FI-1",
+      "failpoint": "cas_tmp_partial",
+      "rounds_run": 3,
+      "rounds_passed": 3,
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 3,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 3,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
+      "continue_ok": true,
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "round_details": [
+        {
+          "round": 1,
+          "scenario": "FI-1",
+          "failpoint": "cas_tmp_partial",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 1,
+            "staging_quarantined": 0,
+            "aborted_txs": 0,
+            "lost_found_items": 1,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
+          "continue_ok": true,
+          "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+          "elapsed_ms": 348.346
+        },
+        {
+          "round": 2,
+          "scenario": "FI-1",
+          "failpoint": "cas_tmp_partial",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 1,
+            "staging_quarantined": 0,
+            "aborted_txs": 0,
+            "lost_found_items": 1,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
+          "continue_ok": true,
+          "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+          "elapsed_ms": 349.637
+        },
+        {
+          "round": 3,
+          "scenario": "FI-1",
+          "failpoint": "cas_tmp_partial",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 1,
+            "staging_quarantined": 0,
+            "aborted_txs": 0,
+            "lost_found_items": 1,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
+          "continue_ok": true,
+          "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+          "elapsed_ms": 353.124
+        }
+      ]
+    },
+    {
+      "scenario": "FI-2",
+      "failpoint": "before_wal_commit",
+      "rounds_run": 3,
+      "rounds_passed": 3,
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 3,
+        "aborted_txs": 3,
+        "lost_found_items": 6,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 6,
+      "continue_ok": true,
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "round_details": [
+        {
+          "round": 1,
+          "scenario": "FI-2",
+          "failpoint": "before_wal_commit",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 1,
+            "aborted_txs": 1,
+            "lost_found_items": 2,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 2,
+          "continue_ok": true,
+          "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+          "elapsed_ms": 344.101
+        },
+        {
+          "round": 2,
+          "scenario": "FI-2",
+          "failpoint": "before_wal_commit",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 1,
+            "aborted_txs": 1,
+            "lost_found_items": 2,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 2,
+          "continue_ok": true,
+          "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+          "elapsed_ms": 337.642
+        },
+        {
+          "round": 3,
+          "scenario": "FI-2",
+          "failpoint": "before_wal_commit",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 1,
+            "aborted_txs": 1,
+            "lost_found_items": 2,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 2,
+          "continue_ok": true,
+          "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+          "elapsed_ms": 338.117
+        }
+      ]
+    },
+    {
+      "scenario": "FI-3",
+      "failpoint": "checkpoint_mid_write",
+      "rounds_run": 3,
+      "rounds_passed": 3,
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 3,
+        "lost_found_items": 0,
+        "ok": true
+      },
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
+      "continue_ok": true,
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "round_details": [
+        {
+          "round": 1,
+          "scenario": "FI-3",
+          "failpoint": "checkpoint_mid_write",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 1,
+            "lost_found_items": 0,
+            "ok": true
+          },
+          "manifest_status": "not_applicable",
+          "manifest_verified_items": 0,
+          "continue_ok": true,
+          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+          "elapsed_ms": 609.753
+        },
+        {
+          "round": 2,
+          "scenario": "FI-3",
+          "failpoint": "checkpoint_mid_write",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 1,
+            "lost_found_items": 0,
+            "ok": true
+          },
+          "manifest_status": "not_applicable",
+          "manifest_verified_items": 0,
+          "continue_ok": true,
+          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+          "elapsed_ms": 600.851
+        },
+        {
+          "round": 3,
+          "scenario": "FI-3",
+          "failpoint": "checkpoint_mid_write",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 1,
+            "lost_found_items": 0,
+            "ok": true
+          },
+          "manifest_status": "not_applicable",
+          "manifest_verified_items": 0,
+          "continue_ok": true,
+          "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+          "elapsed_ms": 594.644
+        }
+      ]
+    },
+    {
+      "scenario": "FI-4",
+      "failpoint": "restore_mid_apply",
+      "rounds_run": 3,
+      "rounds_passed": 3,
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 3,
+        "lost_found_items": 9,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 9,
+      "continue_ok": true,
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "round_details": [
+        {
+          "round": 1,
+          "scenario": "FI-4",
+          "failpoint": "restore_mid_apply",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 1,
+            "lost_found_items": 3,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 3,
+          "continue_ok": true,
+          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+          "elapsed_ms": 672.182
+        },
+        {
+          "round": 2,
+          "scenario": "FI-4",
+          "failpoint": "restore_mid_apply",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 1,
+            "lost_found_items": 3,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 3,
+          "continue_ok": true,
+          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+          "elapsed_ms": 660.76
+        },
+        {
+          "round": 3,
+          "scenario": "FI-4",
+          "failpoint": "restore_mid_apply",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 1,
+            "lost_found_items": 3,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 3,
+          "continue_ok": true,
+          "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+          "elapsed_ms": 665.245
+        }
+      ]
+    },
+    {
+      "scenario": "FI-5",
+      "failpoint": "SIGKILL",
+      "rounds_run": 3,
+      "rounds_passed": 3,
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 3,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
+      "continue_ok": true,
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "round_details": [
+        {
+          "round": 1,
+          "scenario": "FI-5",
+          "failpoint": "SIGKILL",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 0,
+            "lost_found_items": 1,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
+          "continue_ok": true,
+          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+          "elapsed_ms": 229.465
+        },
+        {
+          "round": 2,
+          "scenario": "FI-5",
+          "failpoint": "SIGKILL",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 0,
+            "lost_found_items": 1,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
+          "continue_ok": true,
+          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+          "elapsed_ms": 217.891
+        },
+        {
+          "round": 3,
+          "scenario": "FI-5",
+          "failpoint": "SIGKILL",
+          "pass": true,
+          "fsck": {
+            "dangling_refs": 0,
+            "residue_remaining": 0,
+            "cas_tmp_removed": 0,
+            "staging_quarantined": 0,
+            "aborted_txs": 0,
+            "lost_found_items": 1,
+            "ok": true
+          },
+          "manifest_status": "verified",
+          "manifest_verified_items": 1,
+          "continue_ok": true,
+          "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+          "elapsed_ms": 226.766
+        }
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "round": 1,
+      "scenario": "FI-1",
+      "failpoint": "cas_tmp_partial",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 1,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 1,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
+      "continue_ok": true,
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "elapsed_ms": 348.346
+    },
+    {
+      "round": 1,
+      "scenario": "FI-2",
+      "failpoint": "before_wal_commit",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 1,
+        "aborted_txs": 1,
+        "lost_found_items": 2,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 2,
+      "continue_ok": true,
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "elapsed_ms": 344.101
+    },
+    {
+      "round": 1,
+      "scenario": "FI-3",
+      "failpoint": "checkpoint_mid_write",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 1,
+        "lost_found_items": 0,
+        "ok": true
+      },
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
+      "continue_ok": true,
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "elapsed_ms": 609.753
+    },
+    {
+      "round": 1,
+      "scenario": "FI-4",
+      "failpoint": "restore_mid_apply",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 1,
+        "lost_found_items": 3,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
+      "continue_ok": true,
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "elapsed_ms": 672.182
+    },
+    {
+      "round": 1,
+      "scenario": "FI-5",
+      "failpoint": "SIGKILL",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 1,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
+      "continue_ok": true,
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "elapsed_ms": 229.465
+    },
+    {
+      "round": 2,
+      "scenario": "FI-1",
+      "failpoint": "cas_tmp_partial",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 1,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 1,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
+      "continue_ok": true,
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "elapsed_ms": 349.637
+    },
+    {
+      "round": 2,
+      "scenario": "FI-2",
+      "failpoint": "before_wal_commit",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 1,
+        "aborted_txs": 1,
+        "lost_found_items": 2,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 2,
+      "continue_ok": true,
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "elapsed_ms": 337.642
+    },
+    {
+      "round": 2,
+      "scenario": "FI-3",
+      "failpoint": "checkpoint_mid_write",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 1,
+        "lost_found_items": 0,
+        "ok": true
+      },
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
+      "continue_ok": true,
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "elapsed_ms": 600.851
+    },
+    {
+      "round": 2,
+      "scenario": "FI-4",
+      "failpoint": "restore_mid_apply",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 1,
+        "lost_found_items": 3,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
+      "continue_ok": true,
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "elapsed_ms": 660.76
+    },
+    {
+      "round": 2,
+      "scenario": "FI-5",
+      "failpoint": "SIGKILL",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 1,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
+      "continue_ok": true,
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "elapsed_ms": 217.891
+    },
+    {
+      "round": 3,
+      "scenario": "FI-1",
+      "failpoint": "cas_tmp_partial",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 1,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 1,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
+      "continue_ok": true,
+      "notes": "cas/tmp/*.part cleaned, cp0 intact, manifest_status=verified (1 items)",
+      "elapsed_ms": 353.124
+    },
+    {
+      "round": 3,
+      "scenario": "FI-2",
+      "failpoint": "before_wal_commit",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 1,
+        "aborted_txs": 1,
+        "lost_found_items": 2,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 2,
+      "continue_ok": true,
+      "notes": "incomplete tx aborted, dirty a.txt quarantined & verified (2 items), RecoverySync logged",
+      "elapsed_ms": 338.117
+    },
+    {
+      "round": 3,
+      "scenario": "FI-3",
+      "failpoint": "checkpoint_mid_write",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 1,
+        "lost_found_items": 0,
+        "ok": true
+      },
+      "manifest_status": "not_applicable",
+      "manifest_verified_items": 0,
+      "continue_ok": true,
+      "notes": "partial cpX aborted and absent from list, cp0 intact, retry cpX succeeded (manifest_status=not_applicable)",
+      "elapsed_ms": 594.644
+    },
+    {
+      "round": 3,
+      "scenario": "FI-4",
+      "failpoint": "restore_mid_apply",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 1,
+        "lost_found_items": 3,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 3,
+      "continue_ok": true,
+      "notes": "RestorePrepare aborted, pre-restore tree restored, retry restore cp0 converged (manifest_status=verified, items=3)",
+      "elapsed_ms": 665.245
+    },
+    {
+      "round": 3,
+      "scenario": "FI-5",
+      "failpoint": "SIGKILL",
+      "pass": true,
+      "fsck": {
+        "dangling_refs": 0,
+        "residue_remaining": 0,
+        "cas_tmp_removed": 0,
+        "staging_quarantined": 0,
+        "aborted_txs": 0,
+        "lost_found_items": 1,
+        "ok": true
+      },
+      "manifest_status": "verified",
+      "manifest_verified_items": 1,
+      "continue_ok": true,
+      "notes": "plain kill -9 inside 5000ms coalesce window: committed survived, dirty quarantined & verified (1 items)",
+      "elapsed_ms": 226.766
+    }
+  ]
+}

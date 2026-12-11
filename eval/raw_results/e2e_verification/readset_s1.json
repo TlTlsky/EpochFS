@@ -1,0 +1,92 @@
+[
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "config.toml",
+    "content_hash": "504883d345974b368f1749339428b09b7016e61f2cbc61806889e18916211a7f",
+    "first_seq": 1,
+    "last_read_ns": 1796979849126118123,
+    "current_hash": "504883d345974b368f1749339428b09b7016e61f2cbc61806889e18916211a7f",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "py_audit/__init__.py",
+    "content_hash": "33f1bc966a4ac810b10c5b7fefba0f663d2217330112e96e805b049e71275487",
+    "first_seq": 1,
+    "last_read_ns": 1796979849265350745,
+    "current_hash": "33f1bc966a4ac810b10c5b7fefba0f663d2217330112e96e805b049e71275487",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "py_audit/module_a.py",
+    "content_hash": "70301f77675f0d44ca0b8a09c12d90b7e73145f19a69fd11e0e1d573343c37ff",
+    "first_seq": 1,
+    "last_read_ns": 1796979849130212484,
+    "current_hash": "70301f77675f0d44ca0b8a09c12d90b7e73145f19a69fd11e0e1d573343c37ff",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "py_audit/module_b.py",
+    "content_hash": "9e6a2231e4c5d6fd030a9b9546ca473ff524dff76f5bfe25a6ae9b19c706c6a7",
+    "first_seq": 1,
+    "last_read_ns": 1796979849281967178,
+    "current_hash": "9e6a2231e4c5d6fd030a9b9546ca473ff524dff76f5bfe25a6ae9b19c706c6a7",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "py_audit/parser.py",
+    "content_hash": "6422940adfb2373a41e8ebed9a4c0a5380332a5676d8ac6cdfdaa41f12172c9c",
+    "first_seq": 1,
+    "last_read_ns": 1796979849288553630,
+    "current_hash": "6422940adfb2373a41e8ebed9a4c0a5380332a5676d8ac6cdfdaa41f12172c9c",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "py_audit/policy.py",
+    "content_hash": "95e22f38ca0d843210532ed696d7b6becf6e2e90cce76cd5dfbefe5ec1f731b7",
+    "first_seq": 1,
+    "last_read_ns": 1796979849294577845,
+    "current_hash": "95e22f38ca0d843210532ed696d7b6becf6e2e90cce76cd5dfbefe5ec1f731b7",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "py_audit/shared_core.py",
+    "content_hash": "ca1bff1125c208b2e471b4fb8030807d477e9937383676c35e2cf94538c5d631",
+    "first_seq": 11,
+    "last_read_ns": 1796979849510565907,
+    "current_hash": "e2702bb427d6741f4f8e33400e1fb1d1a21100c0ec87014bc28833bd638e08ea",
+    "status": "Stale"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "pyproject.toml",
+    "content_hash": "3b62aac027f6db4c956c298cb1d86417ee9adf1a35ae4b814464931734dd5480",
+    "first_seq": 1,
+    "last_read_ns": 1796979849227402527,
+    "current_hash": "3b62aac027f6db4c956c298cb1d86417ee9adf1a35ae4b814464931734dd5480",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s1",
+    "branch_id": "main",
+    "rel_path": "tests/test_py_audit.py",
+    "content_hash": "c15df1d26c1d78f2d7c2f5fdc30c25ffb32d41190f0cadfd1d284abdd138e95e",
+    "first_seq": 1,
+    "last_read_ns": 1796979849253913567,
+    "current_hash": "c15df1d26c1d78f2d7c2f5fdc30c25ffb32d41190f0cadfd1d284abdd138e95e",
+    "status": "Fresh"
+  }
+]

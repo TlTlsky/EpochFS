@@ -1,0 +1,171 @@
+{
+  "ok": true,
+  "platform": "windows",
+  "root": "C:\\Users\\SKYWU~1\\AppData\\Local\\Temp\\epochfs-win\\demo-IVu4s7\\ws",
+  "winfsp_installed": false,
+  "winfsp_mount_status": "i/o error: WinFsp is not installed (winfsp-x64.dll not found); cannot mount. See docs/WINDOWS.md for WinFsp setup and in-process dispatcher usage.",
+  "job_attribution": {
+    "launched_live_child": true,
+    "caller_pid_injected": true,
+    "io_dispatch_mode": "in_process_dispatcher_with_live_job_pid",
+    "child_pid": 166296,
+    "exit_code": 0,
+    "actor": "agent:win-job",
+    "session": "job-run-1",
+    "tool": "cmd",
+    "exe_basename": "cmd.exe",
+    "trust_level": "L3",
+    "evidence": "CgroupScope"
+  },
+  "checkpoint_restore": {
+    "checkpoint_name": "cp1",
+    "checkpoint_seq": 7,
+    "restore_audit_seq": 9,
+    "restored_files": 1,
+    "content_before_restore": "mutated after cp1\n",
+    "content_after_restore": "v2 from view-b\n",
+    "matches_expected": true
+  },
+  "probes": {
+    "sharing_violation_status": -1073741757,
+    "sharing_violation_matched": true,
+    "delete_pending_status": -1073741738,
+    "delete_pending_matched": true,
+    "deleted_after_last_close": true,
+    "case_insensitive_view_b_read_ok": true
+  },
+  "history": [
+    {
+      "seq": 11,
+      "op": "Unlink",
+      "rel_path": "probe_lock.txt",
+      "before_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "after_blake3": null,
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 10,
+      "op": "Create",
+      "rel_path": "probe_lock.txt",
+      "before_blake3": null,
+      "after_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 9,
+      "op": "Restore",
+      "rel_path": ".",
+      "before_blake3": null,
+      "after_blake3": null,
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-restore",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 8,
+      "op": "Write",
+      "rel_path": "src/hello.txt",
+      "before_blake3": "c05315ae274c99bfece46c0f690fcd61ac47dc1e3512c1a4e4bf8976c16078ab",
+      "after_blake3": "f34bbac5df56d044345e080e1b618fda2a2efbb4353b8d5a2d9c7970d9e13afd",
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 7,
+      "op": "Checkpoint",
+      "rel_path": ".",
+      "before_blake3": null,
+      "after_blake3": null,
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-checkpoint",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 6,
+      "op": "Write",
+      "rel_path": "job_child.txt",
+      "before_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "after_blake3": "49948da3e7c0ce2351861e94a32896cd39b8054254a1af393fe33ef96ac3696d",
+      "actor": "agent:win-job",
+      "session": "job-run-1",
+      "tool": "cmd",
+      "trust": "L3",
+      "evidence": "CgroupScope"
+    },
+    {
+      "seq": 5,
+      "op": "Create",
+      "rel_path": "job_child.txt",
+      "before_blake3": null,
+      "after_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "actor": "agent:win-job",
+      "session": "job-run-1",
+      "tool": "cmd",
+      "trust": "L3",
+      "evidence": "CgroupScope"
+    },
+    {
+      "seq": 4,
+      "op": "Write",
+      "rel_path": "src/hello.txt",
+      "before_blake3": "88a3d2bf67b381cc9b8909d24ccc8b9b3a889ed1cebf8553a80a4b6e2027f7e0",
+      "after_blake3": "c05315ae274c99bfece46c0f690fcd61ac47dc1e3512c1a4e4bf8976c16078ab",
+      "actor": "agent:b",
+      "session": "s-b",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 3,
+      "op": "Write",
+      "rel_path": "src/hello.txt",
+      "before_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "after_blake3": "88a3d2bf67b381cc9b8909d24ccc8b9b3a889ed1cebf8553a80a4b6e2027f7e0",
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 2,
+      "op": "Create",
+      "rel_path": "src/hello.txt",
+      "before_blake3": null,
+      "after_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    },
+    {
+      "seq": 1,
+      "op": "Mkdir",
+      "rel_path": "src",
+      "before_blake3": null,
+      "after_blake3": null,
+      "actor": "agent:a",
+      "session": "s-a",
+      "tool": "epochfs-win",
+      "trust": "L3",
+      "evidence": "MountView"
+    }
+  ]
+}

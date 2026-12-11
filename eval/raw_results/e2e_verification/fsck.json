@@ -1,0 +1,48 @@
+{
+  "ws_id": "demo-e2e-2082137",
+  "state_dir": "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/state/epochfs/workspaces/demo-e2e-2082137",
+  "branch": "main",
+  "mode": "offline_check",
+  "wal": {
+    "frames": 147,
+    "valid_len": 39322,
+    "torn_tail_repaired": false,
+    "committed_txs": 48,
+    "replayed_txs": 0,
+    "incomplete_txs": 0,
+    "aborted_txs": 0,
+    "invalid_txs": 0
+  },
+  "temp": {
+    "cas_tmp_removed": 0,
+    "staging_quarantined": 0,
+    "promote_quarantined": 0,
+    "state_tmp_removed": 0,
+    "skipped_live": 0,
+    "residue_remaining": 0
+  },
+  "cas": {
+    "referenced_hashes": 35,
+    "objects_scanned": 36,
+    "objects_verified": 35,
+    "hash_mismatches": 0
+  },
+  "dangling_refs": 0,
+  "tombstoned_refs": 0,
+  "dangling": [],
+  "damaged_checkpoints": [],
+  "lower_sync": {
+    "triggered": false,
+    "reason": null,
+    "checked_paths": 0,
+    "drifted_paths": 0,
+    "reverted_paths": 0,
+    "quarantined_paths": 0,
+    "lost_found_dir": null,
+    "recovery_event_seq": null
+  },
+  "errors": [],
+  "warnings": [],
+  "ok": true,
+  "duration_ms": 4
+}

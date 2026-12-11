@@ -1,0 +1,159 @@
+{
+  "e2": {
+    "alignment_rule": "Mount with --coalesce-ms 50; per-(rel_path, session) ops are spaced >= 75ms so each Open-Write-Seal emits exactly 1 history event, create folds Create+Seal into 1 Create event, and reads are recorded in readset (--all-versions) once per unique (session, path, hash).",
+    "boundary_ops_per_run": 50,
+    "coalesce_ms": 50,
+    "op_types": [
+      "create",
+      "write",
+      "delete",
+      "rename",
+      "read"
+    ],
+    "ops_per_run": 300,
+    "probes_per_run": 10,
+    "quick": false,
+    "runs": 3,
+    "same_key_spacing_ms": 75,
+    "seed": 20261128,
+    "tools": [
+      "python3",
+      "bash",
+      "git",
+      "static_patcher",
+      "touch",
+      "rm",
+      "mv",
+      "cat"
+    ],
+    "views": [
+      {
+        "actor": "user:local",
+        "session": "user-main",
+        "view": "ws"
+      },
+      {
+        "actor": "agent:antigravity",
+        "session": "agy-s1",
+        "view": "ws_agy_a"
+      },
+      {
+        "actor": "agent:antigravity",
+        "session": "agy-s2",
+        "view": "ws_agy_b"
+      }
+    ]
+  },
+  "e3_e4": {
+    "coalesce_ms_default": 200,
+    "e4_runs": 3,
+    "fork3_base_files": 40,
+    "fork3_branch_edits": 10,
+    "fork3_file_bytes": 16384,
+    "fork3_main_updates": 20,
+    "gc_grace_secs": 0,
+    "gc_keep_events": 1,
+    "include_passthrough": true,
+    "limits_disclosed": [
+      "Linux page cache is not dropped between iterations (no sudo).",
+      "MA-2 patches the 2 preset fixture bugs (TC-FAIL-1, TC-FAIL-2) in scratch copies so cargo test and pytest exit 0.",
+      "E4 CAS directory is <state_dir>/cas (EpochFS implementation path) and WAL/SQLite includes <state_dir>/wal/wal.log + meta.db*.",
+      "E4 raw_write_syscalls is counted directly in Python for MA-3/fork-3way and taken from FUSE stats (raw_write_ops, excluding bypass_raw_ops) for external cargo/pytest in MA-2 so coalescing_ratio reflects tracked writes only.",
+      "In MA-2 EpochFS-Default, epochfs init seeds ~148 KB of agent_bugfix_repo baseline files into cas/ at seq=0 without write events while target/ is bypassed; under V_naive = sum(after_state.size over write events), only src/lib.rs (~1 KB) is counted in v_naive_bytes, yielding negative dedup_saving_pct."
+    ],
+    "ma1_files": 2000,
+    "ma1_modify_files": 20,
+    "ma2_patch_preset_bugs": true,
+    "ma2_runs": 3,
+    "ma3_edits_per_round": 4,
+    "ma3_file_bytes": 16384,
+    "ma3_files": 20,
+    "ma3_reads_per_round": 5,
+    "ma3_rounds": 300,
+    "mb1_chunk_bytes": 1048576,
+    "mb1_size_bytes": 134217728,
+    "mb2_file_bytes": 4096,
+    "mb2_files": 1000,
+    "mb2_updates_per_file": 3,
+    "mb3_file_bytes": 4096,
+    "mb3_files": 2000,
+    "mb3_read_bytes": 512,
+    "op1_base_files": 50,
+    "op1_depths": [
+      500,
+      2000
+    ],
+    "quick": false,
+    "runs": 5,
+    "seed": 20261128,
+    "selected_targets": [
+      "E4",
+      "MA-1",
+      "MA-2",
+      "MA-3",
+      "MB-1",
+      "MB-2",
+      "MB-3",
+      "OP-1"
+    ]
+  },
+  "e6_scaling": {
+    "bypass_rules_default": true,
+    "coalesce_ms": 0,
+    "dimensions": [
+      "files",
+      "views",
+      "history"
+    ],
+    "lock_wait_share": {
+      "instrumented": false,
+      "reason": "epochfs daemon does not expose WAL/SQLite lock-wait timers; omitted rather than estimated"
+    },
+    "p95_method": "linear_interpolation",
+    "population_strategy": "Populate lower_dir directly on native ext4 before `epochfs init` for baseline seeding; commit baseline git repository prior to `epochfs init` in `files` dimension; mount with `--coalesce-ms 0` and overwrite existing files via os.O_WRONLY without O_TRUNC on fixed-length payloads (1 Write event per overwrite; 2 events [Create+Write] per O_CREAT|O_EXCL+write; 1 Unlink per delete; 1 Checkpoint per checkpoint), verified via epochfs stats/history.",
+    "quick": false,
+    "runs": 3,
+    "seed": 20261128,
+    "state_dir_size_metric": "state_dir_bytes uses disk allocated bytes (du -s --block-size=1); state_dir_apparent_bytes uses apparent bytes (du -sb)",
+    "tiers": {
+      "files": {
+        "file_counts": [
+          1000,
+          5000,
+          20000
+        ],
+        "file_size_max": 16384,
+        "file_size_min": 4096,
+        "history_depth": 100
+      },
+      "history": {
+        "num_files": 2000,
+        "pairs": [
+          [
+            100,
+            10
+          ],
+          [
+            1000,
+            50
+          ],
+          [
+            10000,
+            200
+          ]
+        ]
+      },
+      "views": {
+        "num_files": 2000,
+        "ops_per_view": 200,
+        "view_counts": [
+          1,
+          2,
+          4,
+          8
+        ]
+      }
+    }
+  },
+  "seed": 20261128
+}

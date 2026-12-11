@@ -1,0 +1,27 @@
+{
+  "branch_id": "main",
+  "bypass_events": 27,
+  "bypass_raw_ops": 1851,
+  "bypass_rules": [
+    "**/target/**",
+    "**/node_modules/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**",
+    "*.o",
+    "*.d",
+    "*.epochfs-conflict.*",
+    ".epochfs-conflict.*",
+    "*.pyc"
+  ],
+  "cas_dedup_ratio": 0.0,
+  "cas_logical_bytes": 28929,
+  "cas_objects": 36,
+  "cas_physical_bytes": 29292,
+  "coalescing_ratio": 1.5,
+  "raw_write_ops": 18,
+  "total_events": 49,
+  "tree_entries": 27,
+  "tree_logical_bytes": 25667,
+  "tree_root": "a4e7e1107728302779aa5f091689b59004ce719cb6f4d1bfe0df08c8f34cc9d3",
+  "write_events": 12
+}

@@ -1,0 +1,112 @@
+[
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "Cargo.lock",
+    "content_hash": "fae130276e70dafd1340882608c8d748d209f31920d345dfa901445aa8138f32",
+    "first_seq": 22,
+    "last_read_ns": 1796979851132838799,
+    "current_hash": "fae130276e70dafd1340882608c8d748d209f31920d345dfa901445aa8138f32",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "Cargo.toml",
+    "content_hash": "41be83757aef5476bdecd32ffb497ba423d45560b543696175700918961846e2",
+    "first_seq": 14,
+    "last_read_ns": 1796979849601740665,
+    "current_hash": "41be83757aef5476bdecd32ffb497ba423d45560b543696175700918961846e2",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "py_audit/shared_core.py",
+    "content_hash": "ca1bff1125c208b2e471b4fb8030807d477e9937383676c35e2cf94538c5d631",
+    "first_seq": 14,
+    "last_read_ns": 1796979849588609441,
+    "current_hash": "e2702bb427d6741f4f8e33400e1fb1d1a21100c0ec87014bc28833bd638e08ea",
+    "status": "Stale"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "shared_notes.md",
+    "content_hash": "d7633be79ab115f1db56257be5a7cd2ddc179cbbd49691fc9f73b8a720adf8e6",
+    "first_seq": 14,
+    "last_read_ns": 1796979849586466366,
+    "current_hash": "ddf308f5ddc37348acb29b087820fbfac78d1b924e0757be7d89fec420247aa1",
+    "status": "Stale"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "src/checksum.rs",
+    "content_hash": "cab88a9f42f62cee976debfd14d5ae34b1c063ecd46c8e6a6f4008858cf5643c",
+    "first_seq": 18,
+    "last_read_ns": 1796979849699023867,
+    "current_hash": "cab88a9f42f62cee976debfd14d5ae34b1c063ecd46c8e6a6f4008858cf5643c",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "src/lib.rs",
+    "content_hash": "25bc640de87818dc4f1aeb79f210f50b3fd4f7b822504ccf213897b1a0fffaed",
+    "first_seq": 18,
+    "last_read_ns": 1796979849689684562,
+    "current_hash": "25bc640de87818dc4f1aeb79f210f50b3fd4f7b822504ccf213897b1a0fffaed",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "src/manifest.rs",
+    "content_hash": "7904247fa1998f4f057026c7bde6ed89a88975df12f03ba1e4c964eb9fb9669d",
+    "first_seq": 18,
+    "last_read_ns": 1796979849702750254,
+    "current_hash": "7904247fa1998f4f057026c7bde6ed89a88975df12f03ba1e4c964eb9fb9669d",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "src/quota.rs",
+    "content_hash": "025921b75a11666a41326e16ed4d95e43ca9f5ee188646b93cd4b8bf98699375",
+    "first_seq": 24,
+    "last_read_ns": 1796979851204050984,
+    "current_hash": "025921b75a11666a41326e16ed4d95e43ca9f5ee188646b93cd4b8bf98699375",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "src/report.rs",
+    "content_hash": "6e8271032b779e1f16e0adbf4046ae6a1a5dc96c99ef3105c386484e7506196b",
+    "first_seq": 18,
+    "last_read_ns": 1796979849708630754,
+    "current_hash": "6e8271032b779e1f16e0adbf4046ae6a1a5dc96c99ef3105c386484e7506196b",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "src/router_sim.rs",
+    "content_hash": "2cce783761a79b608309f8b6fe2b933d5d35142d1e2f1dccdf420d5ca155c5b3",
+    "first_seq": 18,
+    "last_read_ns": 1796979849712042531,
+    "current_hash": "2cce783761a79b608309f8b6fe2b933d5d35142d1e2f1dccdf420d5ca155c5b3",
+    "status": "Fresh"
+  },
+  {
+    "session_id": "agy-s2",
+    "branch_id": "main",
+    "rel_path": "tests/integration_quota.rs",
+    "content_hash": "fd6a481e25483c9389adcacaaf68a8c0f51f5644aeea537d38eb37b5f3ddcbee",
+    "first_seq": 20,
+    "last_read_ns": 1796979850239548114,
+    "current_hash": "fd6a481e25483c9389adcacaaf68a8c0f51f5644aeea537d38eb37b5f3ddcbee",
+    "status": "Fresh"
+  }
+]

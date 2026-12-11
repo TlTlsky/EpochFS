@@ -1,0 +1,46 @@
+[
+  {
+    "claim_id": 1,
+    "display_id": "clm-1",
+    "branch_id": "main",
+    "session_id": "agy-s1",
+    "actor_id": null,
+    "kind": "TestResult",
+    "summary": "TC-FAIL-1 fixed; pytest 4/4 passed",
+    "dependencies": [
+      {
+        "rel_path": "config.toml",
+        "bound_hash": "504883d345974b368f1749339428b09b7016e61f2cbc61806889e18916211a7f",
+        "bound_seq": 1
+      },
+      {
+        "rel_path": "py_audit/module_a.py",
+        "bound_hash": "70301f77675f0d44ca0b8a09c12d90b7e73145f19a69fd11e0e1d573343c37ff",
+        "bound_seq": 1
+      },
+      {
+        "rel_path": "py_audit/shared_core.py",
+        "bound_hash": "ca1bff1125c208b2e471b4fb8030807d477e9937383676c35e2cf94538c5d631",
+        "bound_seq": 11
+      }
+    ],
+    "status": "Stale",
+    "created_seq": 14,
+    "created_ns": 1796979849563815275,
+    "stale_seq": 31,
+    "stale_reasons": [
+      {
+        "path": "py_audit/shared_core.py",
+        "bound_hash": "ca1bff1125c208b2e471b4fb8030807d477e9937383676c35e2cf94538c5d631",
+        "current_hash": "e2702bb427d6741f4f8e33400e1fb1d1a21100c0ec87014bc28833bd638e08ea",
+        "reason": "Modified",
+        "changed_by": "agent:antigravity/agy-s2",
+        "changed_by_actor": "agent:antigravity",
+        "changed_by_session": "agy-s2",
+        "changed_by_tool": "static_patcher",
+        "changed_at_seq": 31,
+        "op": "Write"
+      }
+    ]
+  }
+]

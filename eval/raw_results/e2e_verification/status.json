@@ -1,0 +1,55 @@
+{
+  "attribution_boundary": {
+    "isolated_views_count": 2,
+    "shared_mount_pid_note": "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs."
+  },
+  "committed_txs": 48,
+  "event_count": 51,
+  "incomplete_txs": [],
+  "invalid_txs": [],
+  "locked": true,
+  "lower_dir": "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/lower",
+  "max_seq": 51,
+  "mounts": [
+    "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/ws",
+    "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/ws_agy_a",
+    "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/ws_agy_b"
+  ],
+  "schema_version": "1",
+  "state_dir": "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/state/epochfs/workspaces/demo-e2e-2082137",
+  "tail": "clean",
+  "unmaterialized_txs": 0,
+  "views": [
+    {
+      "actor_id": "user:local",
+      "is_primary": true,
+      "mode": "shared",
+      "mountpoint": "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/ws",
+      "session_id": "local",
+      "trust_level": "L1",
+      "view_id": "primary"
+    },
+    {
+      "actor_id": "agent:antigravity",
+      "is_primary": false,
+      "mode": "isolated",
+      "mountpoint": "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/ws_agy_a",
+      "session_id": "agy-s1",
+      "trust_level": "L3",
+      "view_id": "agy-s1"
+    },
+    {
+      "actor_id": "agent:antigravity",
+      "is_primary": false,
+      "mode": "isolated",
+      "mountpoint": "/home/titi/competition_operatingsystem/target/demo-e2e-2082137/ws_agy_b",
+      "session_id": "agy-s2",
+      "trust_level": "L3",
+      "view_id": "agy-s2"
+    }
+  ],
+  "wal_file_len": 39322,
+  "wal_frames": 147,
+  "wal_valid_len": 39322,
+  "ws_id": "demo-e2e-2082137"
+}
