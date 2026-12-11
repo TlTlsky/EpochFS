@@ -186,7 +186,7 @@ printf 'pub fn val() -> i32 { 99 }\n' > "$MNT/src/lib.rs"
 grep -q "$ENV_SECRET" "$MNT/.env"
 echo "PASS: restore @cp:cp-base preserved .git HEAD and .env"
 
-echo "=== 4. MCP stdio server: handshake, 8 tools, live claim invalidation ==="
+echo "=== 4. MCP stdio server: handshake, 14 tools, live claim invalidation ==="
 "$BIN" handoff export --mount "$MNT" --session "agy-s1" --out "$BUNDLE" --json >/dev/null
 python3 - "$BIN" "$WS_NAME" "$VIEW_B/src/lib.rs" "$BUNDLE" <<'PYEOF'
 import json, pathlib, subprocess, sys
@@ -222,7 +222,7 @@ try:
     assert rpc("ping", {}) == {}
 
     tools = [t["name"] for t in rpc("tools/list", {})["tools"]]
-    assert len(tools) == 8, tools
+    assert len(tools) == 14, tools
 
     st = rpc("tools/call", {"name": "workspace_status", "arguments": {}})
     assert not st["isError"] and st["structuredContent"]["ws_id"] == ws_name, st
@@ -259,7 +259,7 @@ finally:
     proc.stdin.close()
     proc.terminate()
     proc.wait(timeout=5)
-print("PASS: epochfs mcp stdio server (8/8 tools + live Stale check)")
+print("PASS: epochfs mcp stdio server (14 tools listed + core tool calls & live Stale check)")
 PYEOF
 
 echo "=== 5. Purge tracked secret + GC + offline fsck ==="

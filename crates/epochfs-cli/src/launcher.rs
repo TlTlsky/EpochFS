@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use epochfs_core::attribution::generate_session_token;
+use epochfs_core::attribution::{classify_agent_process, generate_session_token};
 use epochfs_core::model::{ActorId, SessionId};
 use epochfs_core::platform::LaunchSpec;
 #[cfg(target_os = "linux")]
@@ -53,36 +53,21 @@ pub fn infer_run_identity(
         bail!("command must not be empty");
     }
     let raw_base = extract_command_basename(command)?;
-    let lower_base = raw_base.to_ascii_lowercase();
-    let is_gh_copilot = lower_base == "gh"
-        && command
-            .get(1)
-            .is_some_and(|sub| sub.eq_ignore_ascii_case("copilot"));
-    let session_base = if is_gh_copilot {
-        "copilot"
-    } else {
-        raw_base.as_str()
-    };
+    let matched_sig = classify_agent_process(Some(Path::new(&command[0])), &raw_base, None, command);
+    let session_base = matched_sig.map_or(raw_base.as_str(), |sig| {
+        if sig.exe_names.iter().any(|n| raw_base.eq_ignore_ascii_case(n)) {
+            raw_base.as_str()
+        } else {
+            sig.default_cmd
+        }
+    });
 
     let resolved_actor = match actor {
         Some(a) => {
             validate_identity_flag("--actor", &a)?;
             a
         }
-        None if is_gh_copilot => "agent:copilot-cli".to_string(),
-        None => match lower_base.as_str() {
-            "claude" | "claude-code" => "agent:claude-code".to_string(),
-            "codex" => "agent:codex".to_string(),
-            "gemini" | "gemini-cli" => "agent:gemini-cli".to_string(),
-            "opencode" => "agent:opencode".to_string(),
-            "aider" => "agent:aider".to_string(),
-            "cursor" => "agent:cursor".to_string(),
-            "windsurf" => "agent:windsurf".to_string(),
-            "zed" | "zed-editor" => "agent:zed".to_string(),
-            "copilot" | "copilot-cli" => "agent:copilot-cli".to_string(),
-            "code" | "code-insiders" => "agent:vscode".to_string(),
-            _ => format!("tool:{raw_base}"),
-        },
+        None => matched_sig.map_or_else(|| format!("tool:{raw_base}"), |sig| sig.actor.to_string()),
     };
 
     let resolved_session = match session {
