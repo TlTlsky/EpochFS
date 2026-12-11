@@ -781,7 +781,7 @@ fn build_tool_invocation(
             branch,
         } => CmdBuilder::new(&["diff"], &loc)
             .opt("--branch", branch.as_ref())
-            .opt("--path", path.as_ref())
+            .opt("--path-literal", path.as_ref())
             .arg("--json")
             .arg(&from)
             .opt_arg(to.as_ref())
@@ -840,9 +840,8 @@ fn build_tool_invocation(
                 .flag("--summary", &summary)
                 .arg("--json");
             if let Some(paths) = paths {
-                cmd = cmd.arg("--paths");
                 for p in &paths {
-                    cmd = cmd.arg(p);
+                    cmd = cmd.flag("--path-literal", p);
                 }
             }
             cmd.finish(OK_ONLY)
