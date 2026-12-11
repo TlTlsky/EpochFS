@@ -1735,3 +1735,158 @@ fn test_readset_a_b_a_content_revert_rebinds_latest_a_and_starts_fresh() {
         assert_eq!(claim.dependencies[0].bound_hash, hash_a);
     }
 }
+
+#[test]
+fn test_retained_rdonly_fd_rebinds_readset_on_a_b_a_and_detects_stale_reread_on_a_b() {
+    use epochfs_core::wal_meta::Journal;
+
+    struct RetainedFdProbe;
+    impl AttributionProbe for RetainedFdProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let sess = if pid == 101 {
+                "agy-reader"
+            } else {
+                "agy-writer"
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new(sess),
+                tool: test_tool("vfs-retained-fd"),
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    fs::write(lower_dir.join("versions.txt"), b"version-A").unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    let shared = SharedInterceptRuntime::new(
+        lower_dir,
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_millis(20),
+        },
+        Arc::new(RetainedFdProbe),
+    )
+    .unwrap();
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let attr = view
+        .lookup_op(ROOT_INODE_ID, OsStr::new("versions.txt"))
+        .unwrap();
+
+    let writer_commit = |v: &mut ViewSessionCore, bytes: &[u8]| {
+        let (wfh, _) = v
+            .open_existing(
+                202,
+                1000,
+                attr.ino,
+                open_flags::O_WRONLY | open_flags::O_TRUNC,
+            )
+            .unwrap();
+        v.write_handle(202, wfh, 0, bytes).unwrap();
+        v.flush_handle(202, 1000, wfh).unwrap();
+        v.release_handle(202, 1000, wfh).unwrap();
+        shared.flush_coalescer().unwrap();
+    };
+
+    let hash_a = ContentHash::of(b"version-A");
+    let hash_b = ContentHash::of(b"version-B");
+
+    // 1. Reader opens `fdA` (`O_RDONLY`), reads `A` (in two chunks to exercise sequential fast path),
+    // and keeps `fdA` open.
+    let (fd_a, _) = view
+        .open_existing(101, 1000, attr.ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(view.read_handle(fd_a, 0, 4).unwrap(), b"vers");
+    assert_eq!(view.read_handle(fd_a, 4, 64).unwrap(), b"ion-A");
+
+    // 2. Writer commits `B`. Reader opens `fdB`, reads `B`, and closes `fdB` (`ReadSet` -> `B`).
+    writer_commit(&mut view, b"version-B");
+    let (fd_b, _) = view
+        .open_existing(101, 1000, attr.ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(view.read_handle(fd_b, 0, 64).unwrap(), b"version-B");
+    view.release_handle(101, 1000, fd_b).unwrap();
+
+    // Case (b): While live workspace is still `B`, reader re-reads offset 0 on retained `fdA`
+    // (observing snapshot `A`!). `ReadSet` must rebind back to `A`, so a claim against live `B`
+    // is immediately `Stale` (NOT falsely `Fresh`).
+    assert_eq!(view.read_handle(fd_a, 0, 64).unwrap(), b"version-A");
+    {
+        let mut db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+        let rs_stale =
+            readset_status(&db, Some(&SessionId::new("agy-reader")), &branch, false).unwrap();
+        assert_eq!(rs_stale.len(), 1);
+        assert_eq!(rs_stale[0].content_hash, hash_a);
+        assert_eq!(rs_stale[0].current_hash, Some(hash_b));
+        assert_eq!(rs_stale[0].status, ClaimStatus::Stale);
+
+        let stale_claim = register_claim(
+            &mut db,
+            RegisterClaim {
+                branch_id: branch.clone(),
+                session_id: SessionId::new("agy-reader"),
+                actor_id: Some(ActorId::new("agent:antigravity")),
+                kind: ClaimKind::Summary,
+                summary: "Derived from stale snapshot fdA while workspace is at B".to_string(),
+                paths: Some(vec![RelPath::new("versions.txt").unwrap()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(stale_claim.status, ClaimStatus::Stale);
+        assert_eq!(stale_claim.dependencies[0].bound_hash, hash_a);
+    }
+
+    // Re-read `B` on a fresh fd so `ReadSet` is once again bound to `B` before testing `A -> B -> A`.
+    let (fd_b2, _) = view
+        .open_existing(101, 1000, attr.ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(view.read_handle(fd_b2, 0, 64).unwrap(), b"version-B");
+    view.release_handle(101, 1000, fd_b2).unwrap();
+
+    // Case (a): Writer restores `versions.txt` back to `A`. Reader reads offset 0 on retained `fdA`
+    // (returning `A`). `ReadSet` must rebind from `B` back to `A` and produce a `Fresh` claim!
+    writer_commit(&mut view, b"version-A");
+    assert_eq!(view.read_handle(fd_a, 0, 64).unwrap(), b"version-A");
+    view.release_handle(101, 1000, fd_a).unwrap();
+
+    {
+        let mut db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+        let rs_fresh =
+            readset_status(&db, Some(&SessionId::new("agy-reader")), &branch, false).unwrap();
+        assert_eq!(rs_fresh.len(), 1);
+        assert_eq!(rs_fresh[0].content_hash, hash_a);
+        assert_eq!(rs_fresh[0].current_hash, Some(hash_a));
+        assert_eq!(rs_fresh[0].status, ClaimStatus::Fresh);
+
+        let fresh_claim = register_claim(
+            &mut db,
+            RegisterClaim {
+                branch_id: branch.clone(),
+                session_id: SessionId::new("agy-reader"),
+                actor_id: Some(ActorId::new("agent:antigravity")),
+                kind: ClaimKind::Summary,
+                summary: "Claim after A -> B -> A via retained O_RDONLY fdA".to_string(),
+                paths: Some(vec![RelPath::new("versions.txt").unwrap()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(fresh_claim.status, ClaimStatus::Fresh);
+        assert_eq!(fresh_claim.dependencies[0].bound_hash, hash_a);
+    }
+}
