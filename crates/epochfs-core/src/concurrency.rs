@@ -57,6 +57,7 @@ pub struct ConcurrencyManager {
     conflict_mode: AtomicU8,
     tombstones: Mutex<HashMap<(BranchId, RelPath), TombstoneRecord>>,
     readset_seen: Mutex<HashMap<(SessionId, BranchId, RelPath), ContentHash>>,
+    readset_gen: AtomicU64,
     concurrent_read_seen: Mutex<HashSet<(SessionId, BranchId, RelPath, ContentHash)>>,
 }
 
@@ -75,6 +76,7 @@ impl ConcurrencyManager {
             conflict_mode: AtomicU8::new(encode_conflict_mode(conflict_mode)),
             tombstones: Mutex::new(HashMap::new()),
             readset_seen: Mutex::new(HashMap::new()),
+            readset_gen: AtomicU64::new(1),
             concurrent_read_seen: Mutex::new(HashSet::new()),
         }
     }
@@ -174,6 +176,29 @@ impl ConcurrencyManager {
         }
     }
 
+    /// Returns the current monotonic `ReadSet` cache generation counter (always `>= 1`).
+    #[must_use]
+    pub fn readset_generation(&self) -> u64 {
+        self.readset_gen.load(Ordering::Acquire)
+    }
+
+    /// Atomically checks whether `content_hash` is the most recently recorded `readsets` hash
+    /// for `(session_id, branch_id, rel_path)` and returns `(is_recorded, generation)`.
+    #[must_use]
+    pub fn check_readset_recorded(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: ContentHash,
+    ) -> (bool, u64) {
+        let seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let recorded = seen.get(&(session_id.clone(), branch_id.clone(), rel_path.clone()))
+            == Some(&content_hash);
+        let generation = self.readset_gen.load(Ordering::Relaxed);
+        (recorded, generation)
+    }
+
     /// Returns `true` if `content_hash` is the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
     #[must_use]
     pub fn is_readset_recorded(
@@ -183,23 +208,29 @@ impl ConcurrencyManager {
         rel_path: &RelPath,
         content_hash: ContentHash,
     ) -> bool {
-        let seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.get(&(session_id.clone(), branch_id.clone(), rel_path.clone())) == Some(&content_hash)
+        self.check_readset_recorded(session_id, branch_id, rel_path, content_hash)
+            .0
     }
 
-    /// Records `content_hash` as the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
+    /// Records `content_hash` as the most recently recorded `readsets` hash for
+    /// `(session_id, branch_id, rel_path)`, advancing and returning the settled generation.
     pub fn mark_readset_recorded(
         &self,
         session_id: &SessionId,
         branch_id: &BranchId,
         rel_path: &RelPath,
         content_hash: ContentHash,
-    ) {
+    ) -> u64 {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.insert(
+        let changed = seen.insert(
             (session_id.clone(), branch_id.clone(), rel_path.clone()),
             content_hash,
-        );
+        ) != Some(content_hash);
+        if changed {
+            self.readset_gen.fetch_add(1, Ordering::Release) + 1
+        } else {
+            self.readset_gen.load(Ordering::Relaxed)
+        }
     }
 
     /// Updates and returns `true` when `content_hash` differs from the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
@@ -211,15 +242,20 @@ impl ConcurrencyManager {
         content_hash: ContentHash,
     ) -> bool {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.insert(
+        let changed = seen.insert(
             (session_id.clone(), branch_id.clone(), rel_path.clone()),
             content_hash,
-        ) != Some(content_hash)
+        ) != Some(content_hash);
+        if changed {
+            self.readset_gen.fetch_add(1, Ordering::Release);
+        }
+        changed
     }
 
     /// Clears cached `readset_seen` entries matching `paths` (or all paths on `branch_id` when `paths` is empty).
     pub fn invalidate_readset_paths(&self, branch_id: &BranchId, paths: &[RelPath]) {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let before_len = seen.len();
         if paths.is_empty() {
             seen.retain(|(_, b, _), _| b != branch_id);
         } else {
@@ -235,6 +271,9 @@ impl ConcurrencyManager {
                             .is_some_and(|rest| rest.starts_with('/'))
                 })
             });
+        }
+        if seen.len() != before_len {
+            self.readset_gen.fetch_add(1, Ordering::Release);
         }
     }
 

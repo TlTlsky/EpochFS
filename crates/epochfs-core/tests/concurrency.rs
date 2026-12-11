@@ -4088,3 +4088,150 @@ fn same_session_concurrent_o_append_handles_preserve_all_appended_lines_without_
         "same-session O_APPEND must not record write-write conflicts: {conflicts:?}"
     );
 }
+
+#[test]
+fn o_append_post_rename_parent_fsync_eio_does_not_duplicate_on_retry_or_close() {
+    struct SameSessionProbe;
+    impl AttributionProbe for SameSessionProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("sess-append-eio"),
+                tool: ToolContext {
+                    tool_name: "append-eio".to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "append-eio".to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let lower_dir = dir.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    let (journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir,
+            branch_id: BranchId::new("main"),
+            coalesce_window: Duration::from_millis(200),
+        },
+        Arc::new(SameSessionProbe),
+    )
+    .unwrap();
+
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let ino = create_and_seal(&mut view, 101, "retry_append.log", b"seed\n");
+
+    // Prior write in the same session so `last_writer_for_path` matches `(actor, session)`.
+    let (fh_prior, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .unwrap();
+    view.write_handle(101, fh_prior, 0, b"prior\n").unwrap();
+    view.fsync_handle(101, 1000, fh_prior, false).unwrap();
+    view.release_handle(101, 1000, fh_prior).unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("retry_append.log")).unwrap(),
+        b"seed\nprior\n"
+    );
+
+    // (a) Post-rename parent-dir fsync fails with EIO -> retry fsync succeeds -> "once\n" written ONCE.
+    let (fh_a, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .unwrap();
+    view.write_handle(101, fh_a, 0, b"once\n").unwrap();
+    shared.staging().inject_parent_fsync_eio(1);
+
+    let err = view.fsync_handle(101, 1000, fh_a, false).unwrap_err();
+    assert_eq!(err, errno::EIO);
+    // `fs::rename` already replaced the lower file before parent-dir `fsync` returned EIO.
+    assert_eq!(
+        fs::read(lower_dir.join("retry_append.log")).unwrap(),
+        b"seed\nprior\nonce\n"
+    );
+
+    // Retrying `fsync` without another `write()` must retry parent-dir sync without duplicating `"once\n"`.
+    view.fsync_handle(101, 1000, fh_a, false).unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("retry_append.log")).unwrap(),
+        b"seed\nprior\nonce\n"
+    );
+
+    // Further writes on the same handle after recovery continue appending from the updated baseline.
+    view.write_handle(101, fh_a, 0, b"after-retry\n").unwrap();
+    view.fsync_handle(101, 1000, fh_a, false).unwrap();
+    view.flush_handle(101, 1000, fh_a).unwrap();
+    view.release_handle(101, 1000, fh_a).unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("retry_append.log")).unwrap(),
+        b"seed\nprior\nonce\nafter-retry\n"
+    );
+
+    // (b) Post-rename parent-dir fsync fails with EIO -> immediate close without retrying fsync
+    // must NOT duplicate the appended delta on `flush`/`release`.
+    let (fh_b, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .unwrap();
+    view.write_handle(101, fh_b, 0, b"close-after-eio\n")
+        .unwrap();
+    shared.staging().inject_parent_fsync_eio(1);
+    assert_eq!(
+        view.fsync_handle(101, 1000, fh_b, false).unwrap_err(),
+        errno::EIO
+    );
+    view.flush_handle(101, 1000, fh_b).unwrap();
+    view.release_handle(101, 1000, fh_b).unwrap();
+
+    let expected_final = b"seed\nprior\nonce\nafter-retry\nclose-after-eio\n";
+    assert_eq!(
+        fs::read(lower_dir.join("retry_append.log")).unwrap(),
+        expected_final
+    );
+
+    shared.flush_coalescer().unwrap();
+    let rel = RelPath::new("retry_append.log").unwrap();
+    let (tree_entry, history, conflicts) = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            let entry = j.db().get_tree_entry(&BranchId::new("main"), &rel)?;
+            let events = j.db().query_history_ext(&HistoryFilterExt {
+                branch: Some("main".to_string()),
+                path: Some(rel.clone()),
+                limit: 20,
+                ..Default::default()
+            })?;
+            let conflicts = j
+                .db()
+                .list_conflicts(None, ConflictStatusFilter::All, None)?;
+            Ok((entry, events, conflicts))
+        })
+        .unwrap();
+
+    assert!(conflicts.is_empty(), "unexpected conflicts: {conflicts:?}");
+    let entry = tree_entry.expect("retry_append.log tree entry");
+    assert_eq!(entry.size, expected_final.len() as u64);
+    assert_eq!(entry.content_hash, Some(ContentHash::of(expected_final)));
+
+    // Verify history before->after hash chain is unbroken (oldest-to-newest).
+    let mut chronological = history;
+    chronological.reverse();
+    for pair in chronological.windows(2) {
+        assert_eq!(
+            pair[0].after_state.content_hash, pair[1].before_state.content_hash,
+            "broken event hash chain between {:?} and {:?}",
+            pair[0].seq, pair[1].seq
+        );
+    }
+    assert_eq!(
+        chronological.last().unwrap().after_state.content_hash,
+        Some(ContentHash::of(expected_final))
+    );
+}

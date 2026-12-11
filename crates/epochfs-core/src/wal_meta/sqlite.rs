@@ -109,7 +109,68 @@ pub struct MetaDb {
     conn: Connection,
 }
 
+/// RAII cleanup guard removing the private temporary directory backing an ephemeral [`MetaDb`].
+pub struct EphemeralDbGuard {
+    dir: std::path::PathBuf,
+}
+
+impl Drop for EphemeralDbGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl MetaDb {
+    /// Opens an initialized in-memory `MetaDb` (used for read-only `fsck --check-only` replay when `meta.db` is absent).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
+            params![SCHEMA_VERSION],
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Snapshots this `MetaDb` (reading through `meta.db-wal` if present) into an isolated `0700`/`0600`
+    /// temporary SQLite file outside `state_dir` via `VACUUM INTO`, leaving the source `meta.db` untouched.
+    pub fn clone_to_ephemeral(&self) -> Result<(Self, EphemeralDbGuard)> {
+        static EPHEMERAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let dir = loop {
+            let seq = EPHEMERAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ns = fsutil::now_unix_ns();
+            let cand = base.join(format!("epochfs-fsck-ephemeral-{pid}-{ns}-{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(DIR_MODE);
+            }
+            match builder.create(&cand) {
+                Ok(()) => {
+                    fsutil::set_path_mode(&cand, DIR_MODE)?;
+                    break cand;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(EpochError::Io(e)),
+            }
+        };
+        let guard = EphemeralDbGuard { dir };
+        let dst_path = guard.dir.join("meta.db");
+        let dst_str = dst_path.to_str().ok_or_else(|| {
+            EpochError::Storage(format!(
+                "non-UTF-8 temporary path for ephemeral meta.db: {}",
+                dst_path.display()
+            ))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![dst_str])?;
+        let db = Self::open(&dst_path)?;
+        Ok((db, guard))
+    }
+
     /// Opens or creates `meta.db`, enforces mode `0600`, configures WAL PRAGMAs, and initializes schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();

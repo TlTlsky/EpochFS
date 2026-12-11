@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::coalesce::{DraftEvent, PathRoute};
 use crate::concurrency::{
@@ -66,13 +66,14 @@ fn record_readset_in_journal(
     rel_path: &RelPath,
     hash: ContentHash,
     seq: Seq,
-) -> crate::model::Result<()> {
-    if !ctx.shared.concurrency.is_readset_recorded(
+) -> crate::model::Result<u64> {
+    let (already, gen_before) = ctx.shared.concurrency.check_readset_recorded(
         session_id,
         &ctx.shared.branch_id,
         rel_path,
         hash,
-    ) {
+    );
+    if !already {
         journal.db().upsert_readset_entry(
             session_id,
             &ctx.shared.branch_id,
@@ -81,14 +82,15 @@ fn record_readset_in_journal(
             seq,
             now_unix_ns(),
         )?;
-        ctx.shared.concurrency.mark_readset_recorded(
+        Ok(ctx.shared.concurrency.mark_readset_recorded(
             session_id,
             &ctx.shared.branch_id,
             rel_path,
             hash,
-        );
+        ))
+    } else {
+        Ok(gen_before)
     }
-    Ok(())
 }
 
 const MAX_CREATE_RETRIES: usize = 64;
@@ -396,7 +398,7 @@ impl ViewSessionCore {
                         committed_state,
                         open_identity,
                         active_cross_writers,
-                        recorded_read: AtomicBool::new(false),
+                        recorded_read_gen: AtomicU64::new(0),
                     },
                 },
             );
@@ -576,6 +578,7 @@ impl ViewSessionCore {
                     pending_mode,
                     pending_atime: PendingFileTime::Omit,
                     pending_mtime: PendingFileTime::Omit,
+                    pending_parent_fsync: matches!(open_mode, TrackedOpenMode::CreatedEmpty),
                     unlinked: false,
                     wrote_after_unlink: false,
                     owner_pid,
@@ -1794,6 +1797,7 @@ impl ViewSessionCore {
                                 hash,
                                 seq,
                             )
+                            .map(|_| ())
                         })
                         .map_err(|_| errno::EIO)?;
                 }
@@ -1808,85 +1812,98 @@ impl ViewSessionCore {
                 committed_state,
                 open_identity,
                 active_cross_writers,
-                recorded_read,
+                recorded_read_gen,
             } => {
                 let bytes = read_up_to_at(file, offset as u64, size)?;
-                if !recorded_read.load(Ordering::Acquire)
-                    && let Some(ctx) = self.intercept.as_ref()
+                if let Some(ctx) = self.intercept.as_ref()
                     && let Some(hash) = committed_state.content_hash
                 {
-                    let need_readset = !ctx.shared.concurrency.is_readset_recorded(
-                        &open_identity.session_id,
-                        &ctx.shared.branch_id,
-                        rel_path,
-                        hash,
-                    );
-                    let need_read_ev = !active_cross_writers.is_empty()
-                        && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
-                            &open_identity.session_id,
-                            &ctx.shared.branch_id,
-                            rel_path,
-                            hash,
-                        );
-                    if need_readset || need_read_ev {
-                        let journal_res = ctx.shared.engine.with_journal_mut(false, |journal| {
-                            let emit_read_ev = need_read_ev
-                                && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
-                                    &open_identity.session_id,
-                                    &ctx.shared.branch_id,
-                                    rel_path,
-                                    hash,
-                                );
-                            let seq = if emit_read_ev {
-                                let ev = DraftEvent::from_identity(
-                                    open_identity,
-                                    OpKind::Read,
-                                    ctx.shared.branch_id.clone(),
-                                    rel_path.clone(),
-                                    InodeId(handle.ino),
-                                    committed_state.clone(),
-                                    committed_state.clone(),
-                                )
-                                .with_meta(EventMeta {
-                                    coalesced_count: 1,
-                                    audit_reason: Some("concurrent_active_writer".to_string()),
-                                    concurrency: Some(ConcurrencyEventMeta {
-                                        concurrent_active_writer: true,
-                                        active_writers: active_cross_writers.clone(),
-                                        ..Default::default()
-                                    }),
-                                    ..EventMeta::default()
-                                })
-                                .into_workspace_event();
-                                let receipt = journal.commit(vec![ev])?;
-                                ctx.shared.concurrency.mark_concurrent_read_event_emitted(
-                                    &open_identity.session_id,
-                                    &ctx.shared.branch_id,
-                                    rel_path,
-                                    hash,
-                                );
-                                receipt.seqs[0]
-                            } else {
-                                journal
-                                    .db()
-                                    .max_seq_for_branch(&ctx.shared.branch_id)?
-                                    .unwrap_or(0)
-                            };
-                            if need_readset {
-                                record_readset_in_journal(
-                                    ctx,
-                                    journal,
-                                    &open_identity.session_id,
-                                    rel_path,
-                                    hash,
-                                    seq,
-                                )?;
-                            }
-                            Ok(())
-                        });
-                        journal_res.map_err(|_| errno::EIO)?;
+                    let cur_gen = ctx.shared.concurrency.readset_generation();
+                    if recorded_read_gen.load(Ordering::Acquire) != cur_gen {
+                        let (already_recorded, checked_gen) =
+                            ctx.shared.concurrency.check_readset_recorded(
+                                &open_identity.session_id,
+                                &ctx.shared.branch_id,
+                                rel_path,
+                                hash,
+                            );
+                        let need_readset = !already_recorded;
+                        let need_read_ev = !active_cross_writers.is_empty()
+                            && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
+                                &open_identity.session_id,
+                                &ctx.shared.branch_id,
+                                rel_path,
+                                hash,
+                            );
+                        let settled_gen = if need_readset || need_read_ev {
+                            let journal_res =
+                                ctx.shared.engine.with_journal_mut(false, |journal| {
+                                    let emit_read_ev = need_read_ev
+                                        && !ctx
+                                            .shared
+                                            .concurrency
+                                            .is_concurrent_read_event_emitted(
+                                                &open_identity.session_id,
+                                                &ctx.shared.branch_id,
+                                                rel_path,
+                                                hash,
+                                            );
+                                    let seq = if emit_read_ev {
+                                        let ev = DraftEvent::from_identity(
+                                            open_identity,
+                                            OpKind::Read,
+                                            ctx.shared.branch_id.clone(),
+                                            rel_path.clone(),
+                                            InodeId(handle.ino),
+                                            committed_state.clone(),
+                                            committed_state.clone(),
+                                        )
+                                        .with_meta(EventMeta {
+                                            coalesced_count: 1,
+                                            audit_reason: Some(
+                                                "concurrent_active_writer".to_string(),
+                                            ),
+                                            concurrency: Some(ConcurrencyEventMeta {
+                                                concurrent_active_writer: true,
+                                                active_writers: active_cross_writers.clone(),
+                                                ..Default::default()
+                                            }),
+                                            ..EventMeta::default()
+                                        })
+                                        .into_workspace_event();
+                                        let receipt = journal.commit(vec![ev])?;
+                                        ctx.shared.concurrency.mark_concurrent_read_event_emitted(
+                                            &open_identity.session_id,
+                                            &ctx.shared.branch_id,
+                                            rel_path,
+                                            hash,
+                                        );
+                                        receipt.seqs[0]
+                                    } else {
+                                        journal
+                                            .db()
+                                            .max_seq_for_branch(&ctx.shared.branch_id)?
+                                            .unwrap_or(0)
+                                    };
+                                    if need_readset {
+                                        record_readset_in_journal(
+                                            ctx,
+                                            journal,
+                                            &open_identity.session_id,
+                                            rel_path,
+                                            hash,
+                                            seq,
+                                        )
+                                    } else {
+                                        Ok(checked_gen)
+                                    }
+                                });
+                            journal_res.map_err(|_| errno::EIO)?
+                        } else {
+                            checked_gen
+                        };
+                        recorded_read_gen.fetch_max(settled_gen, Ordering::Release);
                     }
-                    recorded_read.store(true, Ordering::Release);
                 }
                 Ok(bytes)
             }
@@ -2804,17 +2821,29 @@ fn seal_tracked_writable_with_retries(
             );
         }
         if !tw.dirty && !tw.is_new_file {
-            return Ok(
-                if fsync_requested
-                    && let Some(rel) = rel_opt
+            if fsync_requested {
+                if let Some(ref lf) = tw.lower_file {
+                    lf.sync_all().map_err(|e| io_errno(&e))?;
+                }
+                if tw.pending_parent_fsync {
+                    if let Some(ref rel) = rel_opt
+                        && let Some(parent) = lower_dir.join(rel).parent()
+                    {
+                        shared
+                            .staging
+                            .sync_parent_dir(parent)
+                            .map_err(|e| io_errno(&e))?;
+                    }
+                    tw.pending_parent_fsync = false;
+                }
+                if let Some(rel) = rel_opt
                     && let Ok(rel_path) = path_to_relpath(&rel)
                     && matches!(shared.route(&rel_path), PathRoute::Tracked)
                 {
-                    SealAction::SyncLowerAndFlushTracked(rel_path)
-                } else {
-                    SealAction::None
-                },
-            );
+                    return Ok(SealAction::SyncLowerAndFlushTracked(rel_path));
+                }
+            }
+            return Ok(SealAction::None);
         }
         if shared.engine.has_error() {
             return Err(errno::EIO);
@@ -3140,7 +3169,8 @@ fn seal_live_tracked_route(
         .ok_or(errno::EIO)?
         .store_in_cas(&shared.cas)
         .map_err(|_| errno::EIO)?;
-    tw.promote_staged_and_refresh_lower(&shared.staging, abs, fsync_requested)?;
+    let dir_sync_res =
+        tw.promote_staged_and_refresh_lower(&shared.staging, abs, fsync_requested)?;
 
     let after_state = FileState {
         exists: true,
@@ -3210,6 +3240,7 @@ fn seal_live_tracked_route(
     if rel_path.as_str() == ".epochfsignore" {
         shared.reload_router();
     }
+    dir_sync_res?;
     Ok(SealAction::None)
 }
 
@@ -3421,7 +3452,7 @@ mod tests {
                     committed_state: ro_state,
                     open_identity: ro_ident,
                     active_cross_writers: Vec::new(),
-                    recorded_read: AtomicBool::new(false),
+                    recorded_read_gen: AtomicU64::new(0),
                 },
             },
         );

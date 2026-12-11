@@ -135,6 +135,14 @@ pub struct StagingManager {
     staging_dir: PathBuf,
     promote_seq: AtomicU64,
     next_fh: AtomicU64,
+    inject_parent_fsync_eio: AtomicU64,
+}
+
+/// Post-`rename` directory-sync status returned once `lower_path` has already been replaced.
+#[derive(Debug)]
+pub(crate) enum PromoteOutcome {
+    Complete,
+    ParentDirSyncFailed(io::Error),
 }
 
 impl StagingManager {
@@ -147,6 +155,7 @@ impl StagingManager {
             staging_dir,
             promote_seq: AtomicU64::new(1),
             next_fh: AtomicU64::new(1),
+            inject_parent_fsync_eio: AtomicU64::new(0),
         })
     }
 
@@ -163,7 +172,35 @@ impl StagingManager {
             staging_dir,
             promote_seq: AtomicU64::new(1),
             next_fh: AtomicU64::new(1),
+            inject_parent_fsync_eio: AtomicU64::new(0),
         })
+    }
+
+    /// Arms `count` deterministic `EIO` failures on subsequent parent-directory `fsync` calls
+    /// after staged `rename` promotion (for fault-injection testing).
+    #[doc(hidden)]
+    pub fn inject_parent_fsync_eio(&self, count: u64) {
+        self.inject_parent_fsync_eio.store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn sync_parent_dir(&self, parent: &Path) -> io::Result<()> {
+        loop {
+            let cur = self.inject_parent_fsync_eio.load(Ordering::Relaxed);
+            if cur == 0 {
+                break;
+            }
+            if self
+                .inject_parent_fsync_eio
+                .compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                #[cfg(unix)]
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+                #[cfg(not(unix))]
+                return Err(io::Error::other("injected parent dir fsync EIO"));
+            }
+        }
+        fsutil::fsync_dir(parent).map_err(epoch_error_to_io)
     }
 
     /// Allocates a globally unique file-handle ID across all views sharing this `StagingManager`.
@@ -581,6 +618,21 @@ impl StagedFile {
         atime: impl Into<PendingFileTime>,
         mtime: impl Into<PendingFileTime>,
     ) -> io::Result<()> {
+        match self.promote_to_lower_outcome(mgr, lower_path, eff_mode, fsync, atime, mtime)? {
+            PromoteOutcome::Complete => Ok(()),
+            PromoteOutcome::ParentDirSyncFailed(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn promote_to_lower_outcome(
+        &self,
+        mgr: &StagingManager,
+        lower_path: &Path,
+        eff_mode: Option<u32>,
+        fsync: bool,
+        atime: impl Into<PendingFileTime>,
+        mtime: impl Into<PendingFileTime>,
+    ) -> io::Result<PromoteOutcome> {
         let lower_parent = lower_path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -626,10 +678,10 @@ impl StagedFile {
         fs::rename(&tmp_path, lower_path)?;
         tmp_guard.path = None;
 
-        if fsync {
-            fsutil::fsync_dir(lower_parent).map_err(epoch_error_to_io)?;
+        if fsync && let Err(err) = mgr.sync_parent_dir(lower_parent) {
+            return Ok(PromoteOutcome::ParentDirSyncFailed(err));
         }
-        Ok(())
+        Ok(PromoteOutcome::Complete)
     }
 
     /// Removes `<fh>.stage` from disk.

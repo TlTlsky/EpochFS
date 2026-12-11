@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::coalesce::PathRoute;
@@ -15,7 +15,9 @@ use crate::platform::AttributedIdentity;
 use crate::runtime::SharedInodeTable;
 #[cfg(unix)]
 use crate::staging::system_time_from_unix;
-use crate::staging::{PendingFileTime, StagedFile, StagingManager, apply_file_times};
+use crate::staging::{
+    PendingFileTime, PromoteOutcome, StagedFile, StagingManager, apply_file_times,
+};
 
 use super::backing::{
     VfsAttr, VfsEntryKind, VfsErrno, errno, io_errno, metadata_to_vfs_attr, open_flags,
@@ -48,6 +50,7 @@ pub struct TrackedWritableState {
     pub pending_mode: u32,
     pub pending_atime: PendingFileTime,
     pub pending_mtime: PendingFileTime,
+    pub pending_parent_fsync: bool,
     pub unlinked: bool,
     pub wrote_after_unlink: bool,
     pub owner_pid: u32,
@@ -139,23 +142,33 @@ impl TrackedWritableState {
         staging: &StagingManager,
         abs: &Path,
         fsync_requested: bool,
-    ) -> std::result::Result<(), VfsErrno> {
+    ) -> std::result::Result<std::result::Result<(), VfsErrno>, VfsErrno> {
         let st = self.staged.as_mut().ok_or(errno::EIO)?;
-        st.promote_to_lower(
-            staging,
-            abs,
-            Some(st.mode()),
-            fsync_requested,
-            self.pending_atime,
-            self.pending_mtime,
-        )
-        .map_err(|e| io_errno(&e))?;
+        let outcome = st
+            .promote_to_lower_outcome(
+                staging,
+                abs,
+                Some(st.mode()),
+                fsync_requested,
+                self.pending_atime,
+                self.pending_mtime,
+            )
+            .map_err(|e| io_errno(&e))?;
         self.staged_base_len = st.len();
         self.pending_atime = PendingFileTime::Omit;
         self.pending_mtime = PendingFileTime::Omit;
         self.lower_file =
             open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW).ok();
-        Ok(())
+        match outcome {
+            PromoteOutcome::Complete => {
+                self.pending_parent_fsync = !fsync_requested;
+                Ok(Ok(()))
+            }
+            PromoteOutcome::ParentDirSyncFailed(err) => {
+                self.pending_parent_fsync = true;
+                Ok(Err(io_errno(&err)))
+            }
+        }
     }
 
     pub(crate) fn promote_non_tracked_staged(
@@ -170,9 +183,9 @@ impl TrackedWritableState {
             .ensure_staged(staging, fh, false)
             .map_err(|e| io_errno(&e))?;
         st.set_mode(mode);
-        self.promote_staged_and_refresh_lower(staging, abs, fsync_requested)?;
+        let dir_sync_res = self.promote_staged_and_refresh_lower(staging, abs, fsync_requested)?;
         self.clear_dirty_flags();
-        Ok(())
+        dir_sync_res
     }
 }
 
@@ -197,7 +210,7 @@ pub enum HandleKind {
         committed_state: FileState,
         open_identity: AttributedIdentity,
         active_cross_writers: Vec<InFlightHandleInfo>,
-        recorded_read: AtomicBool,
+        recorded_read_gen: AtomicU64,
     },
     TrackedWritable(Box<TrackedWritableState>),
 }

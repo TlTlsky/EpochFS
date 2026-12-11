@@ -450,15 +450,40 @@ pub fn check_offline_read_only(
         &mut warnings,
     )?;
 
+    let mut _ephemeral_guard = None;
+    let mut ephemeral_db = None;
+    if unreplayed_committed > 0
+        && let Some(r) = scan_report.as_ref()
+    {
+        let mut replay_db = match db_opt.as_ref() {
+            Some(db) => {
+                let (cloned, guard) = db.clone_to_ephemeral()?;
+                _ephemeral_guard = Some(guard);
+                cloned
+            }
+            None => MetaDb::open_in_memory()?,
+        };
+        match replay_db.apply_committed(r) {
+            Ok(_) => ephemeral_db = Some(replay_db),
+            Err(err) => {
+                errors.push(err.to_string());
+                if db_opt.is_some() || replay_db.event_count().unwrap_or(0) > 0 {
+                    ephemeral_db = Some(replay_db);
+                }
+            }
+        }
+    }
+    let effective_db = ephemeral_db.as_ref().or(db_opt.as_ref());
+
     let cas = CasStore::open_read_only(state_dir, CasConfig::default());
-    let cas_phase = match db_opt.as_ref() {
+    let cas_phase = match effective_db {
         Some(db) => verify_cas_references(db, &cas, verify_content)?,
         None => CasPhaseResult::empty(),
     };
     errors.extend(cas_phase.errors);
 
     let mut lower_sync = LowerSyncReport::default();
-    if let (Some(reason), Some(db)) = (sync_reason, db_opt.as_ref()) {
+    if let (Some(reason), Some(db)) = (sync_reason, effective_db) {
         let target_entries = db.list_tree_entries(branch_id)?;
         let event_count = db.event_count()?;
         if !target_entries.is_empty() || event_count > 0 {
