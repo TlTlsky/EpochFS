@@ -1,26 +1,21 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Subcommand;
 use epochfs_core::model::BranchId;
-use epochfs_core::model::SessionId;
 use epochfs_core::readset::{
     HandoffBundle, HandoffExportRequest, HandoffVerdict, export_handoff, verify_handoff,
 };
 use epochfs_core::version::validate_checkpoint_name;
 use epochfs_core::wal_meta::MetaDb;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, detect_mounted_branch, resolve_target_branch, resolve_workspace,
-    try_flush_branch_daemon, validate_identity_flag, validate_ws_name,
+    WorkspaceLocator, detect_mounted_branch, resolve_required_session, resolve_workspace,
+    try_flush_branch_daemon, validate_ws_name, write_output_file_atomic,
 };
 use crate::output::{print_handoff_export_summary, print_handoff_verify_report};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Subcommand)]
 pub enum HandoffCommand {
@@ -30,8 +25,9 @@ pub enum HandoffCommand {
         locator: WorkspaceLocator,
         #[arg(long)]
         branch: Option<String>,
+        /// Session ID to export (falls back to EPOCHFS_SESSION)
         #[arg(long)]
-        session: String,
+        session: Option<String>,
         #[arg(long)]
         checkpoint: Option<String>,
         #[arg(long)]
@@ -74,16 +70,6 @@ pub fn run_handoff(cmd: HandoffCommand) -> Result<u8> {
     }
 }
 
-fn workspace_id_from_meta(meta: &Value) -> Result<String> {
-    let ws_id = meta
-        .get("ws_id")
-        .and_then(Value::as_str)
-        .context("workspace.json missing ws_id")?
-        .to_string();
-    validate_ws_name(&ws_id)?;
-    Ok(ws_id)
-}
-
 fn verdict_exit_code(verdict: HandoffVerdict) -> u8 {
     match verdict {
         HandoffVerdict::Accept => 0,
@@ -91,106 +77,34 @@ fn verdict_exit_code(verdict: HandoffVerdict) -> u8 {
     }
 }
 
-fn write_bundle_atomic_0600(out_path: &Path, bytes: &[u8]) -> Result<()> {
-    match fs::symlink_metadata(out_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            bail!(
-                "refusing to write handoff bundle through symlink '{}'",
-                out_path.display()
-            );
-        }
-        Ok(meta) if meta.is_dir() => {
-            bail!(
-                "handoff output path '{}' is a directory",
-                out_path.display()
-            );
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
-    }
-
-    let file_name = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("handoff.json");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, out_path).with_context(|| {
-            format!(
-                "failed to rename '{}' to '{}'",
-                tmp_path.display(),
-                out_path.display()
-            )
-        })?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
 fn run_handoff_export(
     locator: WorkspaceLocator,
     branch: Option<String>,
-    session: String,
+    session: Option<String>,
     checkpoint: Option<String>,
     out: Option<PathBuf>,
     json_out: bool,
 ) -> Result<u8> {
-    validate_identity_flag("--session", &session)?;
+    let session_id = resolve_required_session(session)?;
     if let Some(ref cp) = checkpoint {
         validate_checkpoint_name(cp)?;
     }
 
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let workspace_id = workspace_id_from_meta(&meta)?;
-    let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
-    try_flush_branch_daemon(&state_dir, &target_branch)?;
+    let ws = resolve_workspace(&locator)?;
+    let target_branch = ws.target_branch(branch)?;
+    try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
-    let mut db = MetaDb::open(state_dir.join("meta.db"))?;
+    let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
     let bundle = export_handoff(
         &mut db,
         HandoffExportRequest {
-            workspace_id,
+            workspace_id: ws.meta.ws_id,
             branch_id: BranchId::new(&target_branch),
-            session_id: SessionId::new(session),
+            session_id,
             checkpoint,
         },
     )?;
 
-    // redact
     let serialized = serde_json::to_string_pretty(&bundle)?;
 
     match out {
@@ -201,7 +115,7 @@ fn run_handoff_export(
         Some(out_path) => {
             let mut bytes = serialized.into_bytes();
             bytes.push(b'\n');
-            write_bundle_atomic_0600(&out_path, &bytes)?;
+            write_output_file_atomic(&out_path, &bytes, true)?;
 
             if json_out {
                 let summary = json!({
@@ -229,8 +143,7 @@ fn run_handoff_verify(
     strict_tree: bool,
     json_out: bool,
 ) -> Result<u8> {
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let workspace_id = workspace_id_from_meta(&meta)?;
+    let ws = resolve_workspace(&locator)?;
 
     let raw = fs::read(&bundle_path)
         .with_context(|| format!("failed to read handoff bundle '{}'", bundle_path.display()))?;
@@ -240,30 +153,30 @@ fn run_handoff_verify(
     let branch_override = match branch {
         Some(b) => {
             validate_ws_name(&b)?;
-            try_flush_branch_daemon(&state_dir, &b)?;
+            try_flush_branch_daemon(&ws.state_dir, &b)?;
             Some(BranchId::new(b))
         }
         None => {
             if validate_ws_name(bundle.branch_id.as_str()).is_ok() {
-                try_flush_branch_daemon(&state_dir, bundle.branch_id.as_str())?;
+                try_flush_branch_daemon(&ws.state_dir, bundle.branch_id.as_str())?;
             }
-            if let Some(ref mnt) = locator.mount
-                && let Some(mounted) = detect_mounted_branch(&state_dir, mnt)
+            if let Some(ref mnt) = ws.mount
+                && let Some(mounted) = detect_mounted_branch(&ws.state_dir, mnt)
                 && mounted != bundle.branch_id.as_str()
                 && validate_ws_name(&mounted).is_ok()
             {
-                try_flush_branch_daemon(&state_dir, &mounted)?;
+                try_flush_branch_daemon(&ws.state_dir, &mounted)?;
             }
             None
         }
     };
 
-    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     let report = verify_handoff(
         &db,
         &bundle,
         branch_override.as_ref(),
-        &workspace_id,
+        &ws.meta.ws_id,
         strict_tree,
     )?;
 
@@ -287,13 +200,13 @@ mod tests {
     }
 
     #[test]
-    fn write_bundle_atomic_sets_0600_and_refuses_symlinks() {
+    fn write_output_file_atomic_sets_0600_and_refuses_symlinks() {
         let dir = std::env::temp_dir().join(format!("epochfs_handoff_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let target = dir.join("nested/bundle.json");
-        write_bundle_atomic_0600(&target, b"{\"ok\":true}\n").unwrap();
+        write_output_file_atomic(&target, b"{\"ok\":true}\n", true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"{\"ok\":true}\n");
 
         #[cfg(unix)]
@@ -303,15 +216,14 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Overwrite works atomically too.
-        write_bundle_atomic_0600(&target, b"{\"ok\":2}\n").unwrap();
+        write_output_file_atomic(&target, b"{\"ok\":2}\n", true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"{\"ok\":2}\n");
 
         #[cfg(unix)]
         {
             let link = dir.join("link.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(write_bundle_atomic_0600(&link, b"{}").is_err());
+            assert!(write_output_file_atomic(&link, b"{}", true).is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -321,7 +233,7 @@ mod tests {
     fn offline_handoff_export_and_verify_returns_0_then_3_on_tamper_or_change() {
         use epochfs_core::cas::{CasConfig, CasStore};
         use epochfs_core::coalesce::PathRouter;
-        use epochfs_core::model::{ActorId, ContentHash, RelPath};
+        use epochfs_core::model::{ActorId, ContentHash, RelPath, SessionId};
         use epochfs_core::readset::{ClaimKind, RegisterClaim, register_claim};
         use epochfs_core::wal_meta::Journal;
         use epochfs_core::workspace::write_workspace_json;
@@ -375,12 +287,11 @@ mod tests {
         };
         let bundle_path = dir.join("out/handoff.json");
 
-        // Export with --out and --json -> exit 0, mode 0600.
         assert_eq!(
             run_handoff(HandoffCommand::Export {
                 locator: locator.clone(),
                 branch: None,
-                session: "agy-s1".to_string(),
+                session: Some("agy-s1".to_string()),
                 checkpoint: None,
                 out: Some(bundle_path.clone()),
                 json: true,
@@ -395,12 +306,11 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Export without --out -> exit 0.
         assert_eq!(
             run_handoff(HandoffCommand::Export {
                 locator: locator.clone(),
                 branch: None,
-                session: "agy-s1".to_string(),
+                session: Some("agy-s1".to_string()),
                 checkpoint: None,
                 out: None,
                 json: false,
@@ -409,7 +319,6 @@ mod tests {
             0
         );
 
-        // Verify valid bundle -> exit 0.
         assert_eq!(
             run_handoff(HandoffCommand::Verify {
                 locator: locator.clone(),
@@ -422,7 +331,6 @@ mod tests {
             0
         );
 
-        // Tamper summary inside bundle -> exit 3 (Reject).
         let tampered_path = dir.join("out/tampered.json");
         let raw = fs::read_to_string(&bundle_path).unwrap();
         fs::write(&tampered_path, raw.replace("read a.txt", "forged summary")).unwrap();
@@ -438,7 +346,6 @@ mod tests {
             3
         );
 
-        // Invalid JSON bundle -> error (exit 1 in main).
         let bad_path = dir.join("out/bad.json");
         fs::write(&bad_path, b"not json").unwrap();
         assert!(

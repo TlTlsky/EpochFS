@@ -1,7 +1,8 @@
-use std::fs;
-#[cfg(target_os = "linux")]
-use std::io;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -12,40 +13,40 @@ use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
 #[cfg(any(target_os = "linux", test))]
 use epochfs_core::ensure_private_dir;
-#[cfg(any(target_os = "linux", test))]
-use epochfs_core::model::EpochError;
-use epochfs_core::model::{ActorId, BranchId, RelPath, SessionId, TrustLevel};
-#[cfg(not(target_os = "linux"))]
-use epochfs_core::runtime::ActiveViewInfo;
-#[cfg(any(target_os = "linux", test))]
-use epochfs_core::runtime::parse_epochfs_mountinfo;
+use epochfs_core::model::{ActorId, BranchId, EpochError, RelPath, SessionId, TrustLevel};
+use epochfs_core::runtime::{
+    ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo,
+};
 use epochfs_core::security_gc::{
     policy::active_sensitive_rules_or_default, redact::RULE_NAMES as REDACTION_RULE_NAMES,
 };
 use epochfs_core::wal_meta::{Journal, JournalStatus};
 use epochfs_core::workspace as ws_core;
-#[cfg(target_os = "linux")]
-use epochfs_core::workspace::state_base_dir;
-#[cfg(any(target_os = "linux", test))]
+pub use epochfs_core::workspace::{
+    WorkspaceMeta, discover_state_dir, load_workspace_meta, register_workspace, validate_ws_name,
+    verify_workspace_lower,
+};
 use epochfs_core::workspace::{
     default_state_dir_in, default_ws_id, derive_state_dir_aliases, discover_state_dir_in,
-    register_workspace_in, resolve_init_ws_id, verify_reinit_ws_name, write_workspace_json,
+    register_workspace_in, resolve_init_ws_id, state_base_dir, verify_reinit_ws_name,
+    write_workspace_json,
 };
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
-    ActiveViewInfo, DaemonRequest, DaemonResponse, daemon_socket_for_branch,
-    discover_mounted_branch_for_mountpoint, query_daemon_views, send_branch_daemon_request,
-    validate_lower_dir, validate_state_dir_placement,
+    daemon_socket_for_branch, discover_mounted_branch_for_mountpoint, query_daemon_views,
+    send_branch_daemon_request, validate_lower_dir, validate_state_dir_placement,
 };
 use serde_json::{Value, json};
 
 use crate::output::{SecurityStateDirReport, SecurityStatusReport, print_security_status};
 
-pub const SHARED_MOUNT_PID_NOTE: &str = "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.";
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Unified four-way mutually exclusive workspace locator.
+pub const SHARED_MOUNT_PID_NOTE: &str = "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`, Cursor, Windsurf, or VS Code extension hosts) are honestly attributed to process/tool level (e.g. `agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.";
+
+/// Unified four-way mutually exclusive workspace locator (auto-discovers from env/CWD when omitted).
 #[derive(Debug, Clone, Default, Args)]
-#[group(id = "workspace_locator", required = true, multiple = false)]
+#[group(id = "workspace_locator", required = false, multiple = false)]
 pub struct WorkspaceLocator {
     /// Locate workspace by backing lower directory
     #[arg(long)]
@@ -64,57 +65,98 @@ pub struct WorkspaceLocator {
     pub mount: Option<PathBuf>,
 }
 
-/// Validates a workspace name or alias (`1..=128` ASCII `[A-Za-z0-9._-]`, not `.` or `..`).
-pub fn validate_ws_name(name: &str) -> Result<()> {
-    Ok(ws_core::validate_ws_name(name)?)
+/// Resolved workspace state directory, typed metadata, and active mountpoint (if located via mount).
+#[derive(Debug, Clone)]
+pub struct ResolvedWorkspace {
+    pub state_dir: PathBuf,
+    pub meta: WorkspaceMeta,
+    pub mount: Option<PathBuf>,
 }
 
-/// Loads and parses `<state_dir>/workspace.json`, refusing symlinks and non-regular files.
-pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
-    Ok(ws_core::load_workspace_json(state_dir)?)
-}
+impl ResolvedWorkspace {
+    pub fn work_dir(&self, branch: &str) -> Result<PathBuf> {
+        branch_work_dir(&self.state_dir, &self.meta, branch)
+    }
 
-/// Verifies `meta["lower_dir"] == canon_lower` and returns the validated `ws_id`.
-#[cfg(any(target_os = "linux", test))]
-pub fn verify_workspace_lower(meta: &Value, canon_lower: &Path) -> Result<String> {
-    Ok(ws_core::verify_workspace_lower(meta, canon_lower)?)
-}
+    pub fn target_branch(&self, branch: Option<String>) -> Result<String> {
+        if let Some(b) = branch {
+            validate_ws_name(&b)?;
+            return Ok(b);
+        }
+        if let Some(ref mnt) = self.mount
+            && let Some(detected) = detect_mounted_branch(&self.state_dir, mnt)
+        {
+            return Ok(detected);
+        }
+        Ok("main".to_string())
+    }
 
-/// Idempotently registers or updates `(ws_id, canon_lower, state_dir, aliases)` in
-/// `<state_base_dir>/registry.json`.
-#[cfg(target_os = "linux")]
-pub fn register_workspace(
-    ws_id: &str,
-    canon_lower: &Path,
-    state_dir: &Path,
-    aliases: &[String],
-) -> Result<()> {
-    Ok(ws_core::register_workspace(
-        ws_id,
-        canon_lower,
-        state_dir,
-        aliases,
-    )?)
-}
-
-/// Discovers the unique `state_dir` associated with `canon_lower`.
-pub fn discover_state_dir(canon_lower: &Path) -> Result<PathBuf> {
-    Ok(ws_core::discover_state_dir(canon_lower)?)
+    /// Resolves an optional branch filter and flushes the relevant live daemon(s) beforehand.
+    ///
+    /// When `filter_on_main_mount` is `false` (used by `checkpoint list`), a primary `"main"`
+    /// mount lists checkpoints across all branches unless `--branch main` was passed explicitly.
+    pub fn resolve_branch_filter_and_flush(
+        &self,
+        branch: Option<String>,
+        all: bool,
+        filter_on_main_mount: bool,
+    ) -> Result<Option<BranchId>> {
+        if all {
+            try_flush_all_reachable_daemons(&self.state_dir)?;
+            return Ok(None);
+        }
+        if let Some(b) = branch {
+            validate_ws_name(&b)?;
+            try_flush_branch_daemon(&self.state_dir, &b)?;
+            return Ok(Some(BranchId::new(b)));
+        }
+        if let Some(ref mnt) = self.mount {
+            let detected = detect_mounted_branch(&self.state_dir, mnt);
+            if filter_on_main_mount {
+                let target = detected.unwrap_or_else(|| "main".to_string());
+                try_flush_branch_daemon(&self.state_dir, &target)?;
+                return Ok(Some(BranchId::new(target)));
+            }
+            if let Some(target) = detected.filter(|b| b != "main") {
+                try_flush_branch_daemon(&self.state_dir, &target)?;
+                return Ok(Some(BranchId::new(target)));
+            }
+        }
+        try_flush_all_reachable_daemons(&self.state_dir)?;
+        Ok(None)
+    }
 }
 
 /// Resolves a workspace `state_dir` by `ws_id` or alias.
 pub fn resolve_state_dir_by_ws_id(ws_id_or_alias: &str) -> Result<PathBuf> {
-    validate_ws_name(ws_id_or_alias)?;
     Ok(ws_core::resolve_state_dir_by_ws_id(ws_id_or_alias, false)?)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn parse_ws_id_from_mountinfo(mountinfo: &str, canon_mnt: &Path) -> Option<String> {
+pub fn parse_ws_id_from_mountinfo(mountinfo: &str, canon_mnt: &Path) -> Option<String> {
     parse_epochfs_mountinfo(mountinfo, None)
         .into_iter()
         .rev()
         .find(|(_, mnt)| Path::new(mnt) == canon_mnt)
         .map(|(ws_id, _)| ws_id)
+}
+
+/// Finds the deepest active EpochFS mountpoint in `mountinfo` that is equal to or an ancestor of
+/// `canon_cwd`, returning `(ws_id, mountpoint)`.
+pub fn find_mount_ancestor_in_mountinfo(
+    mountinfo: &str,
+    canon_cwd: &Path,
+) -> Option<(String, PathBuf)> {
+    let mut best: Option<(usize, String, PathBuf)> = None;
+    for (ws_id, mnt_str) in parse_epochfs_mountinfo(mountinfo, None).into_iter().rev() {
+        let mnt_path = PathBuf::from(&mnt_str);
+        if canon_cwd.starts_with(&mnt_path) {
+            let depth = mnt_path.components().count();
+            if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                best = Some((depth, ws_id, mnt_path));
+            }
+        }
+    }
+    best.map(|(_, ws_id, mnt_path)| (ws_id, mnt_path))
 }
 
 #[cfg(target_os = "linux")]
@@ -141,22 +183,28 @@ fn normalize_mountpoint_arg(mnt: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_state_dir_by_mount(mnt: &Path) -> Result<PathBuf> {
+fn resolve_state_dir_by_mount_in(
+    base_dir: &Path,
+    mountinfo: &str,
+    mnt: &Path,
+) -> Result<(PathBuf, PathBuf)> {
     let canon_mnt = normalize_mountpoint_arg(mnt)?;
-    let raw = fs::read_to_string("/proc/self/mountinfo")
-        .context("failed to read /proc/self/mountinfo")?;
-    let ws_id = parse_ws_id_from_mountinfo(&raw, &canon_mnt).with_context(|| {
+    let ws_id = parse_ws_id_from_mountinfo(mountinfo, &canon_mnt).with_context(|| {
         format!(
             "mountpoint '{}' is not an active EpochFS mount in /proc/self/mountinfo",
             canon_mnt.display()
         )
     })?;
-    Ok(ws_core::resolve_state_dir_by_ws_id(&ws_id, true)?)
+    let sd = ws_core::resolve_state_dir_by_ws_id_in(base_dir, &ws_id, true)?;
+    Ok((sd, canon_mnt))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn resolve_state_dir_by_mount(mnt: &Path) -> Result<PathBuf> {
-    let _ = mnt;
+fn resolve_state_dir_by_mount_in(
+    _base_dir: &Path,
+    _mountinfo: &str,
+    _mnt: &Path,
+) -> Result<(PathBuf, PathBuf)> {
     bail!("locating workspace by active mount (`--mount`) is only supported on Linux")
 }
 
@@ -174,7 +222,7 @@ fn resolve_init_state_dir_in(
         Some(dir) => Ok((dir, true)),
         None => match discover_state_dir_in(base_dir, canon_lower) {
             Ok(existing_dir) => {
-                let meta = load_workspace_json(&existing_dir)?;
+                let meta = load_workspace_meta(&existing_dir)?;
                 let existing_ws_id = verify_workspace_lower(&meta, canon_lower)?;
                 verify_reinit_ws_name(&existing_ws_id, requested_name)?;
                 Ok((existing_dir, false))
@@ -268,8 +316,35 @@ pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>
     bail!("workspace initialization (`epochfs init`) is only supported on Linux")
 }
 
-pub fn resolve_workspace(locator: &WorkspaceLocator) -> Result<(PathBuf, Value)> {
-    let state_dir = match (
+/// Pure, testable workspace resolution supporting explicit flags and deterministic env/mount/CWD fallback.
+pub fn resolve_workspace_with<F>(
+    locator: &WorkspaceLocator,
+    base_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    mountinfo: Option<&str>,
+    mut env_lookup: F,
+) -> Result<ResolvedWorkspace>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let need_base = || -> Result<PathBuf> {
+        match base_dir {
+            Some(b) => Ok(b.to_path_buf()),
+            None => Ok(state_base_dir()?),
+        }
+    };
+    let read_mountinfo = || -> Result<String> {
+        match mountinfo {
+            Some(m) => Ok(m.to_string()),
+            #[cfg(target_os = "linux")]
+            None => fs::read_to_string("/proc/self/mountinfo")
+                .context("failed to read /proc/self/mountinfo"),
+            #[cfg(not(target_os = "linux"))]
+            None => Ok(String::new()),
+        }
+    };
+
+    let (state_dir, mount) = match (
         &locator.lower,
         &locator.state_dir,
         &locator.workspace,
@@ -278,15 +353,90 @@ pub fn resolve_workspace(locator: &WorkspaceLocator) -> Result<(PathBuf, Value)>
         (Some(l), None, None, None) => {
             let canon = fs::canonicalize(l)
                 .with_context(|| format!("invalid lower dir '{}'", l.display()))?;
-            discover_state_dir(&canon)?
+            (discover_state_dir_in(&need_base()?, &canon)?, None)
         }
-        (None, Some(s), None, None) => s.clone(),
-        (None, None, Some(ws), None) => resolve_state_dir_by_ws_id(ws)?,
-        (None, None, None, Some(mnt)) => resolve_state_dir_by_mount(mnt)?,
-        _ => bail!("specify exactly one of --lower, --state-dir, --workspace, or --mount"),
+        (None, Some(s), None, None) => (s.clone(), None),
+        (None, None, Some(ws), None) => (
+            ws_core::resolve_state_dir_by_ws_id_in(&need_base()?, ws, false)?,
+            None,
+        ),
+        (None, None, None, Some(mnt)) => {
+            let (sd, canon_mnt) =
+                resolve_state_dir_by_mount_in(&need_base()?, &read_mountinfo()?, mnt)?;
+            (sd, Some(canon_mnt))
+        }
+        (None, None, None, None) => {
+            let non_empty_env = |f: &mut F, key: &str| f(key).filter(|v| !v.is_empty());
+            if let Some(mnt) = non_empty_env(&mut env_lookup, "EPOCHFS_MOUNT") {
+                let mnt_path = PathBuf::from(mnt);
+                let (sd, canon_mnt) =
+                    resolve_state_dir_by_mount_in(&need_base()?, &read_mountinfo()?, &mnt_path)?;
+                (sd, Some(canon_mnt))
+            } else if let Some(sd) = non_empty_env(&mut env_lookup, "EPOCHFS_STATE_DIR") {
+                (PathBuf::from(sd), None)
+            } else if let Some(ws) = non_empty_env(&mut env_lookup, "EPOCHFS_WORKSPACE") {
+                let ws_str = ws
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("EPOCHFS_WORKSPACE must be valid UTF-8"))?;
+                (
+                    ws_core::resolve_state_dir_by_ws_id_in(&need_base()?, ws_str, false)?,
+                    None,
+                )
+            } else if let Some(lower) = non_empty_env(&mut env_lookup, "EPOCHFS_LOWER") {
+                let lower_path = PathBuf::from(lower);
+                let canon = fs::canonicalize(&lower_path).with_context(|| {
+                    format!("invalid EPOCHFS_LOWER '{}'", lower_path.display())
+                })?;
+                (discover_state_dir_in(&need_base()?, &canon)?, None)
+            } else {
+                let base = need_base()?;
+                let cur_dir = match cwd {
+                    Some(c) => c.to_path_buf(),
+                    None => std::env::current_dir()
+                        .context("failed to determine current working directory")?,
+                };
+                let canon_cwd =
+                    fs::canonicalize(&cur_dir).unwrap_or_else(|_| cur_dir.clone());
+
+                let mut discovered: Option<(PathBuf, Option<PathBuf>)> = None;
+                if let Ok(raw_mi) = read_mountinfo()
+                    && !raw_mi.is_empty()
+                    && let Some((ws_id, mnt_path)) =
+                        find_mount_ancestor_in_mountinfo(&raw_mi, &canon_cwd)
+                {
+                    match ws_core::resolve_state_dir_by_ws_id_in(&base, &ws_id, true) {
+                        Ok(sd) => discovered = Some((sd, Some(mnt_path))),
+                        Err(EpochError::NotFound(_)) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+
+                match discovered {
+                    Some(pair) => pair,
+                    None => match ws_core::discover_state_dir_for_ancestor_in(&base, &canon_cwd) {
+                        Ok(sd) => (sd, None),
+                        Err(EpochError::NotFound(_)) => bail!(
+                            "no EpochFS workspace found for '{}' (checked EPOCHFS_MOUNT/EPOCHFS_STATE_DIR/EPOCHFS_WORKSPACE/EPOCHFS_LOWER, active mounts, and registered workspaces); run `epochfs init --lower <DIR>` or pass --mount/--workspace/--lower/--state-dir",
+                            canon_cwd.display()
+                        ),
+                        Err(err) => return Err(err.into()),
+                    },
+                }
+            }
+        }
+        _ => bail!("specify at most one of --lower, --state-dir, --workspace, or --mount"),
     };
-    let meta = load_workspace_json(&state_dir)?;
-    Ok((state_dir, meta))
+
+    let meta = load_workspace_meta(&state_dir)?;
+    Ok(ResolvedWorkspace {
+        state_dir,
+        meta,
+        mount,
+    })
+}
+
+pub fn resolve_workspace(locator: &WorkspaceLocator) -> Result<ResolvedWorkspace> {
+    resolve_workspace_with(locator, None, None, None, |k| std::env::var_os(k))
 }
 
 pub fn validate_identity_flag(flag: &str, value: &str) -> Result<()> {
@@ -314,31 +464,76 @@ pub fn validate_identity_pair(
     }
 }
 
-pub fn parse_rel_paths(raw_paths: &[String]) -> Result<Vec<RelPath>> {
-    let mut parsed = Vec::with_capacity(raw_paths.len());
-    for raw in raw_paths {
-        let rel = if raw == "." {
-            RelPath::root()
-        } else {
-            RelPath::new(raw)?
-        };
-        parsed.push(rel);
+fn resolve_identity_with(
+    cli_val: Option<String>,
+    env_val: Option<String>,
+    cli_flag: &str,
+    env_key: &str,
+) -> Result<Option<String>> {
+    if let Some(v) = cli_val {
+        validate_identity_flag(cli_flag, &v)?;
+        return Ok(Some(v));
     }
-    Ok(parsed)
+    if let Some(v) = env_val.filter(|s| !s.is_empty()) {
+        validate_identity_flag(env_key, &v)?;
+        return Ok(Some(v));
+    }
+    Ok(None)
 }
 
-pub fn meta_lower_dir(meta: &Value) -> Result<PathBuf> {
-    let lower = meta
-        .get("lower_dir")
-        .and_then(Value::as_str)
-        .context("workspace.json missing lower_dir")?;
-    Ok(PathBuf::from(lower))
+pub fn resolve_optional_session_with(
+    cli_session: Option<String>,
+    env_session: Option<String>,
+) -> Result<Option<SessionId>> {
+    Ok(
+        resolve_identity_with(cli_session, env_session, "--session", "EPOCHFS_SESSION")?
+            .map(SessionId::new),
+    )
 }
 
-pub fn branch_work_dir(state_dir: &Path, meta: &Value, branch: &str) -> Result<PathBuf> {
+pub fn resolve_optional_session(cli_session: Option<String>) -> Result<Option<SessionId>> {
+    resolve_optional_session_with(cli_session, std::env::var("EPOCHFS_SESSION").ok())
+}
+
+pub fn resolve_required_session_with(
+    cli_session: Option<String>,
+    env_session: Option<String>,
+) -> Result<SessionId> {
+    resolve_optional_session_with(cli_session, env_session)?.ok_or_else(|| {
+        anyhow::anyhow!("missing session ID: pass --session <SESSION> or set EPOCHFS_SESSION")
+    })
+}
+
+pub fn resolve_required_session(cli_session: Option<String>) -> Result<SessionId> {
+    resolve_required_session_with(cli_session, std::env::var("EPOCHFS_SESSION").ok())
+}
+
+pub fn resolve_optional_actor_with(
+    cli_actor: Option<String>,
+    env_actor: Option<String>,
+) -> Result<Option<ActorId>> {
+    Ok(
+        resolve_identity_with(cli_actor, env_actor, "--actor", "EPOCHFS_ACTOR")?
+            .map(ActorId::new),
+    )
+}
+
+pub fn resolve_optional_actor(cli_actor: Option<String>) -> Result<Option<ActorId>> {
+    resolve_optional_actor_with(cli_actor, std::env::var("EPOCHFS_ACTOR").ok())
+}
+
+pub fn parse_rel_path_or_root(raw: &str) -> Result<RelPath> {
+    Ok(RelPath::parse_or_root(if raw == "." { "" } else { raw })?)
+}
+
+pub fn parse_rel_paths(raw_paths: &[String]) -> Result<Vec<RelPath>> {
+    raw_paths.iter().map(|s| parse_rel_path_or_root(s)).collect()
+}
+
+pub fn branch_work_dir(state_dir: &Path, meta: &WorkspaceMeta, branch: &str) -> Result<PathBuf> {
     validate_ws_name(branch)?;
     if branch == "main" {
-        meta_lower_dir(meta)
+        Ok(meta.lower_dir.clone())
     } else {
         Ok(state_dir.join("forks").join(branch))
     }
@@ -355,24 +550,6 @@ pub fn detect_mounted_branch(_state_dir: &Path, _mnt: &Path) -> Option<String> {
     None
 }
 
-pub fn resolve_target_branch(
-    state_dir: &Path,
-    locator: &WorkspaceLocator,
-    branch: Option<String>,
-) -> Result<String> {
-    if let Some(b) = branch {
-        validate_ws_name(&b)?;
-        return Ok(b);
-    }
-    if let Some(ref mnt) = locator.mount
-        && let Some(detected) = detect_mounted_branch(state_dir, mnt)
-    {
-        return Ok(detected);
-    }
-    Ok("main".to_string())
-}
-
-#[cfg(target_os = "linux")]
 pub enum BranchDaemonCall {
     Responded(DaemonResponse),
     Unreachable,
@@ -403,7 +580,44 @@ pub fn try_send_branch_daemon_request(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "linux"))]
+pub fn try_send_branch_daemon_request(
+    _state_dir: &Path,
+    branch: &str,
+    _req: &DaemonRequest,
+) -> Result<BranchDaemonCall> {
+    validate_ws_name(branch)?;
+    Ok(BranchDaemonCall::Unreachable)
+}
+
+pub fn list_fork_branches(state_dir: &Path) -> Result<Vec<String>> {
+    let forks_dir = state_dir.join("forks");
+    let Ok(meta) = fs::symlink_metadata(&forks_dir) else {
+        return Ok(Vec::new());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut branches = Vec::new();
+    for entry in fs::read_dir(&forks_dir)? {
+        let entry = entry?;
+        let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && name != "main"
+            && validate_ws_name(name).is_ok()
+        {
+            branches.push(name.to_owned());
+        }
+    }
+    branches.sort();
+    Ok(branches)
+}
+
 pub fn try_flush_branch_daemon(state_dir: &Path, branch: &str) -> Result<()> {
     match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::Flush)? {
         BranchDaemonCall::Responded(DaemonResponse::Flushed) | BranchDaemonCall::Unreachable => {
@@ -418,48 +632,11 @@ pub fn try_flush_branch_daemon(state_dir: &Path, branch: &str) -> Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn try_flush_branch_daemon(_state_dir: &Path, branch: &str) -> Result<()> {
-    validate_ws_name(branch)?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 pub fn try_flush_all_reachable_daemons(state_dir: &Path) -> Result<()> {
     try_flush_branch_daemon(state_dir, "main")?;
-    let forks_dir = state_dir.join("forks");
-    let Ok(meta) = fs::symlink_metadata(&forks_dir) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    let mut branches = Vec::new();
-    for entry in fs::read_dir(&forks_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str()
-            && name != "main"
-            && validate_ws_name(name).is_ok()
-        {
-            branches.push(name.to_owned());
-        }
-    }
-    branches.sort();
-    for branch in branches {
+    for branch in list_fork_branches(state_dir)? {
         try_flush_branch_daemon(state_dir, &branch)?;
     }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn try_flush_all_reachable_daemons(_state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -484,6 +661,105 @@ pub fn open_offline_branch_journal(state_dir: &Path, branch_id: &BranchId) -> Re
     }
 }
 
+/// Sends `req` to the live branch daemon if reachable, falling back to an offline [`Journal`]
+/// (verifying non-`main` branches exist in `meta.db`) when the daemon socket is unreachable.
+pub fn run_branch_daemon_or_offline<T, E, F>(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    req: &DaemonRequest,
+    extract: E,
+    offline: F,
+) -> Result<T>
+where
+    E: FnOnce(DaemonResponse) -> Result<T>,
+    F: FnOnce(&mut Journal) -> Result<T>,
+{
+    match try_send_branch_daemon_request(state_dir, branch_id.as_str(), req)? {
+        BranchDaemonCall::Responded(DaemonResponse::Error { message }) => bail!("{message}"),
+        BranchDaemonCall::Responded(resp) => extract(resp),
+        BranchDaemonCall::Unreachable => {
+            let mut journal = open_offline_branch_journal(state_dir, branch_id)?;
+            if branch_id.as_str() != "main" && journal.db().get_branch(branch_id)?.is_none() {
+                bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
+            }
+            offline(&mut journal)
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `out_path` via a sibling `.tmp` file, refusing symlinks and
+/// directories and creating missing parent directories if needed.
+pub fn write_output_file_atomic(out_path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
+    let check_dst = || -> Result<()> {
+        match fs::symlink_metadata(out_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to write through symlink '{}'", out_path.display());
+            }
+            Ok(meta) if meta.is_dir() => {
+                bail!("output path '{}' is a directory", out_path.display());
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    };
+    check_dst()?;
+
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
+    }
+
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode_0600;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        check_dst()?;
+        fs::rename(&tmp_path, out_path).with_context(|| {
+            format!(
+                "failed to rename '{}' to '{}'",
+                tmp_path.display(),
+                out_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn find_mounts_for_ws_in(mountinfo: &str, ws_id: &str) -> Vec<String> {
     parse_epochfs_mountinfo(mountinfo, Some(ws_id))
@@ -492,28 +768,30 @@ fn find_mounts_for_ws_in(mountinfo: &str, ws_id: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
 fn find_mounts_for_ws(ws_id: &str) -> Result<Vec<String>> {
-    let raw = fs::read_to_string("/proc/self/mountinfo")
-        .context("failed to read /proc/self/mountinfo")?;
-    Ok(find_mounts_for_ws_in(&raw, ws_id))
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string("/proc/self/mountinfo")
+            .context("failed to read /proc/self/mountinfo")?;
+        Ok(find_mounts_for_ws_in(&raw, ws_id))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ws_id;
+        Ok(Vec::new())
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn find_mounts_for_ws(ws_id: &str) -> Result<Vec<String>> {
-    let _ = ws_id;
-    Ok(Vec::new())
-}
-
-#[cfg(target_os = "linux")]
 fn query_active_views(state_dir: &Path) -> Vec<ActiveViewInfo> {
-    query_daemon_views(state_dir).unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn query_active_views(state_dir: &Path) -> Vec<ActiveViewInfo> {
-    let _ = state_dir;
-    Vec::new()
+    #[cfg(target_os = "linux")]
+    {
+        query_daemon_views(state_dir).unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state_dir;
+        Vec::new()
+    }
 }
 
 pub fn is_isolated_view(view: &ActiveViewInfo) -> bool {
@@ -585,31 +863,24 @@ pub fn build_security_status_report(state_dir: &Path, lower_dir: &Path) -> Secur
 }
 
 pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> Result<()> {
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let ws_id = meta
-        .get("ws_id")
-        .and_then(Value::as_str)
-        .context("workspace.json missing ws_id")?
-        .to_string();
-    validate_ws_name(&ws_id)?;
-    let lower_dir = meta
-        .get("lower_dir")
-        .and_then(Value::as_str)
-        .context("workspace.json missing lower_dir")?
-        .to_string();
+    let ResolvedWorkspace {
+        state_dir, meta, ..
+    } = resolve_workspace(&locator)?;
 
     if security {
-        let report = build_security_status_report(&state_dir, Path::new(&lower_dir));
+        let report = build_security_status_report(&state_dir, &meta.lower_dir);
         if json_out {
-            println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             print_security_status(&report);
         }
         return Ok(());
     }
 
+    let ws_id = &meta.ws_id;
+    let lower_str = meta.lower_dir.to_string_lossy();
     let status: JournalStatus = Journal::inspect(&state_dir)?;
-    let mounts = find_mounts_for_ws(&ws_id)?;
+    let mounts = find_mounts_for_ws(ws_id)?;
     let active_views = query_active_views(&state_dir);
     let isolated_views_count = active_views.iter().filter(|v| is_isolated_view(v)).count();
 
@@ -617,7 +888,7 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
         let views_json: Vec<Value> = active_views.iter().map(view_to_json).collect();
         let payload = json!({
             "ws_id": ws_id,
-            "lower_dir": lower_dir,
+            "lower_dir": lower_str,
             "state_dir": state_dir.to_string_lossy(),
             "wal_frames": status.wal_frames,
             "wal_valid_len": status.wal_valid_len,
@@ -641,7 +912,7 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ws_id: {ws_id}\nlower: {lower_dir}\nstate_dir: {}\nlocked: {}\nschema_version: {}\nwal_frames: {} (valid_len={}, file_len={}, tail={})\ntxs: committed={}, unmaterialized={}, incomplete={}, invalid={}\nevents: {} (max_seq={:?})\nmounts: {}",
+            "ws_id: {ws_id}\nlower: {lower_str}\nstate_dir: {}\nlocked: {}\nschema_version: {}\nwal_frames: {} (valid_len={}, file_len={}, tail={})\ntxs: committed={}, unmaterialized={}, incomplete={}, invalid={}\nevents: {} (max_seq={:?})\nmounts: {}",
             state_dir.display(),
             status.locked,
             status.schema_version.as_deref().unwrap_or("(none)"),
@@ -824,7 +1095,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                resolve_workspace(&locator).is_err(),
+                resolve_workspace_with(&locator, Some(&base_dir), None, None, |_| None).is_err(),
                 "expected resolve_workspace(--workspace) to reject '{bad:?}'"
             );
             assert!(
@@ -895,8 +1166,8 @@ mod tests {
         let err_msg = err.to_string();
         assert!(err_msg.contains("alpha-ws"), "{err_msg}");
         assert!(err_msg.contains("beta-ws"), "{err_msg}");
-        let meta = load_workspace_json(&explicit_state).unwrap();
-        assert_eq!(meta.get("ws_id").and_then(Value::as_str), Some("alpha-ws"));
+        let meta = load_workspace_meta(&explicit_state).unwrap();
+        assert_eq!(meta.ws_id, "alpha-ws");
 
         // 2. Default `--lower` mode (without `--state-dir`) via `resolve_init_state_dir_in`.
         let lower_default = dir.0.join("lower_default");
@@ -920,7 +1191,6 @@ mod tests {
             "orig-ws"
         );
 
-        // Same `--name` and omitted `--name` resolve to the existing directory and pass idempotently.
         let (re_dir_same, _) =
             resolve_init_state_dir_in(&base_dir, &canon_lower_default, None, Some("orig-ws"))
                 .unwrap();
@@ -954,7 +1224,6 @@ mod tests {
             "orig-ws"
         );
 
-        // Conflicting `--name` without `--state-dir` returns an error instead of creating a duplicate workspace.
         let conflict_err =
             resolve_init_state_dir_in(&base_dir, &canon_lower_default, None, Some("other-ws"))
                 .unwrap_err();
@@ -993,7 +1262,6 @@ mod tests {
         let canon_lower_custom = fs::canonicalize(&lower_custom).unwrap();
         let canon_lower_default = fs::canonicalize(&lower_default).unwrap();
 
-        // 1. Custom --state-dir outside workspaces/ (e.g. .../custom/demo) without --name.
         let custom_state = dir.0.join("custom/demo");
         let (custom_ws_id, _) = init_workspace_in(
             &epochfs_root,
@@ -1005,7 +1273,6 @@ mod tests {
         .unwrap();
         let canon_custom_state = fs::canonicalize(&custom_state).unwrap();
 
-        // Re-running init idempotently preserves alias and does not duplicate registry entries.
         let (reinit_ws_id, _) = init_workspace_in(
             &epochfs_root,
             &canon_lower_custom,
@@ -1016,7 +1283,6 @@ mod tests {
         .unwrap();
         assert_eq!(custom_ws_id, reinit_ws_id);
 
-        // Mount-style registry refresh (no explicit --state-dir) preserves existing "demo" alias.
         let mount_auto_aliases = derive_state_dir_aliases(&canon_custom_state, false, None);
         assert!(mount_auto_aliases.is_empty());
         register_workspace_in(
@@ -1028,7 +1294,6 @@ mod tests {
         )
         .unwrap();
 
-        // Mount with explicit `--state-dir` into a fresh registry also derives leaf alias ("mount_leaf").
         let fresh_root = dir.0.join("fresh_state/epochfs");
         let mount_leaf_state = dir.0.join("ext/mount_leaf");
         let lower_mount_ext = dir.0.join("lower_mount_ext");
@@ -1071,7 +1336,6 @@ mod tests {
             .unwrap(),
             canon_custom_state
         );
-        // --mount lookup requires exact ws_id match (matches real ws_id, rejects alias-only).
         assert_eq!(
             fs::canonicalize(
                 resolve_state_dir_by_ws_id_in(&epochfs_root, &custom_ws_id, true).unwrap()
@@ -1081,8 +1345,6 @@ mod tests {
         );
         assert!(resolve_state_dir_by_ws_id_in(&epochfs_root, "demo", true).is_err());
 
-        // 2. Default state_dir under workspaces/<default_ws_id> also written to registry.json
-        // must deduplicate cleanly and NOT trigger a multiple-workspaces error.
         let def_ws_id = default_ws_id(&canon_lower_default);
         let def_state = default_state_dir_in(&epochfs_root, &def_ws_id).unwrap();
         init_workspace_in(&epochfs_root, &canon_lower_default, &def_state, false, None).unwrap();
@@ -1101,7 +1363,6 @@ mod tests {
             canon_def_state
         );
 
-        // 3. Explicit ws_id ("demo") takes priority over an alias ("demo") in registry.json.
         let lower_named = dir.0.join("lower_named");
         fs::create_dir_all(&lower_named).unwrap();
         let canon_lower_named = fs::canonicalize(&lower_named).unwrap();
@@ -1141,29 +1402,35 @@ mod tests {
             assert_eq!(root_mode, 0o700);
             assert_eq!(reg_mode, 0o600);
 
-            // Symlinked workspace.json is refused by CLI load_workspace_json / resolve_workspace.
             let sym_state = dir.0.join("sym_state");
             fs::create_dir_all(&sym_state).unwrap();
             let victim = dir.0.join("victim.json");
             fs::write(&victim, b"{\"ws_id\":\"v\",\"lower_dir\":\"/tmp\"}").unwrap();
             symlink(&victim, sym_state.join("workspace.json")).unwrap();
             assert!(
-                resolve_workspace(&WorkspaceLocator {
-                    state_dir: Some(sym_state),
-                    ..Default::default()
-                })
+                resolve_workspace_with(
+                    &WorkspaceLocator {
+                        state_dir: Some(sym_state),
+                        ..Default::default()
+                    },
+                    Some(&epochfs_root),
+                    None,
+                    None,
+                    |_| None
+                )
                 .is_err()
             );
         }
     }
 
     #[test]
-    fn parse_ws_id_from_mountinfo_matches_escaped_and_multi_view_mounts() {
+    fn parse_ws_id_and_ancestor_from_mountinfo_match_escaped_and_nested_mounts() {
         let mountinfo = "\
 28 1 8:16 / / rw,relatime - ext4 /dev/sdb rw\n\
 91 28 0:55 / /home/titi/ws rw,nosuid,nodev,relatime - fuse.epochfs epochfs:demo rw,user_id=1000,group_id=1000,default_permissions\n\
 92 28 0:56 / /home/titi/ws\\040agy\\040a rw,nosuid,nodev,relatime - fuse.epochfs epochfs:demo rw,user_id=1000,group_id=1000,default_permissions\n\
-93 28 0:57 / /tmp/other rw,nosuid,nodev - fuse.sshfs host:/dir rw\n";
+93 28 0:57 / /home/titi/ws/nested rw,nosuid,nodev,relatime - fuse.epochfs epochfs:nested-ws rw,user_id=1000,group_id=1000,default_permissions\n\
+94 28 0:58 / /tmp/other rw,nosuid,nodev - fuse.sshfs host:/dir rw\n";
 
         assert_eq!(
             parse_ws_id_from_mountinfo(mountinfo, Path::new("/home/titi/ws")).as_deref(),
@@ -1177,8 +1444,23 @@ mod tests {
             parse_ws_id_from_mountinfo(mountinfo, Path::new("/tmp/other")),
             None
         );
+
         assert_eq!(
-            parse_ws_id_from_mountinfo(mountinfo, Path::new("/nonexistent")),
+            find_mount_ancestor_in_mountinfo(mountinfo, Path::new("/home/titi/ws/src/lib.rs")),
+            Some(("demo".to_string(), PathBuf::from("/home/titi/ws")))
+        );
+        assert_eq!(
+            find_mount_ancestor_in_mountinfo(
+                mountinfo,
+                Path::new("/home/titi/ws/nested/src/main.rs")
+            ),
+            Some((
+                "nested-ws".to_string(),
+                PathBuf::from("/home/titi/ws/nested")
+            ))
+        );
+        assert_eq!(
+            find_mount_ancestor_in_mountinfo(mountinfo, Path::new("/home/titi/ws_sibling")),
             None
         );
 
@@ -1187,7 +1469,156 @@ mod tests {
     }
 
     #[test]
-    fn cli_helpers_validate_paths_identities_and_branch_locks() {
+    fn resolve_workspace_auto_discovers_env_mount_and_cwd_registry_in_priority_order() {
+        let dir = TestDir::new("auto_discover_order");
+        let base_dir = dir.0.join("state/epochfs");
+        let lower_env = dir.0.join("lower_env");
+        let lower_mnt = dir.0.join("lower_mnt");
+        let lower_cwd = dir.0.join("lower_cwd");
+        let mnt_dir = dir.0.join("mnt_live");
+        let mnt_sub = mnt_dir.join("src/deep");
+        let cwd_sub = lower_cwd.join("crates/app");
+        let outside = dir.0.join("untracked");
+        for p in [&lower_env, &lower_mnt, &mnt_sub, &cwd_sub, &outside] {
+            fs::create_dir_all(p).unwrap();
+        }
+
+        let canon_env = fs::canonicalize(&lower_env).unwrap();
+        let canon_mnt_lower = fs::canonicalize(&lower_mnt).unwrap();
+        let canon_cwd_lower = fs::canonicalize(&lower_cwd).unwrap();
+        let canon_mnt = fs::canonicalize(&mnt_dir).unwrap();
+
+        let state_env = dir.0.join("states/env");
+        let state_mnt = dir.0.join("states/mnt");
+        let state_cwd = dir.0.join("states/cwd");
+        init_workspace_in(&base_dir, &canon_env, &state_env, true, Some("ws-env")).unwrap();
+        init_workspace_in(
+            &base_dir,
+            &canon_mnt_lower,
+            &state_mnt,
+            true,
+            Some("ws-mnt"),
+        )
+        .unwrap();
+        init_workspace_in(
+            &base_dir,
+            &canon_cwd_lower,
+            &state_cwd,
+            true,
+            Some("ws-cwd"),
+        )
+        .unwrap();
+
+        let fake_mountinfo = format!(
+            "91 28 0:55 / {} rw,nosuid,nodev - fuse.epochfs epochfs:ws-mnt rw\n",
+            canon_mnt.display()
+        );
+        let empty_loc = WorkspaceLocator::default();
+
+        // 1. Env var priority: EPOCHFS_MOUNT > EPOCHFS_STATE_DIR > EPOCHFS_WORKSPACE > EPOCHFS_LOWER.
+        #[cfg(target_os = "linux")]
+        {
+            let resolved_env_mnt = resolve_workspace_with(
+                &empty_loc,
+                Some(&base_dir),
+                Some(&cwd_sub),
+                Some(&fake_mountinfo),
+                |k| match k {
+                    "EPOCHFS_MOUNT" => Some(canon_mnt.clone().into_os_string()),
+                    "EPOCHFS_WORKSPACE" => Some(OsString::from("ws-env")),
+                    _ => None,
+                },
+            )
+            .unwrap();
+            assert_eq!(resolved_env_mnt.meta.ws_id, "ws-mnt");
+            assert_eq!(resolved_env_mnt.mount.as_deref(), Some(canon_mnt.as_path()));
+        }
+
+        let resolved_env_sd = resolve_workspace_with(
+            &empty_loc,
+            Some(&base_dir),
+            Some(&cwd_sub),
+            Some(&fake_mountinfo),
+            |k| match k {
+                "EPOCHFS_STATE_DIR" => Some(state_env.clone().into_os_string()),
+                "EPOCHFS_WORKSPACE" => Some(OsString::from("ws-cwd")),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_env_sd.meta.ws_id, "ws-env");
+        assert!(resolved_env_sd.mount.is_none());
+
+        let resolved_env_ws = resolve_workspace_with(
+            &empty_loc,
+            Some(&base_dir),
+            Some(&cwd_sub),
+            Some(&fake_mountinfo),
+            |k| match k {
+                "EPOCHFS_WORKSPACE" => Some(OsString::from("ws-env")),
+                "EPOCHFS_LOWER" => Some(canon_cwd_lower.clone().into_os_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_env_ws.meta.ws_id, "ws-env");
+
+        let resolved_env_lower = resolve_workspace_with(
+            &empty_loc,
+            Some(&base_dir),
+            Some(&outside),
+            Some(""),
+            |k| match k {
+                "EPOCHFS_LOWER" => Some(canon_env.clone().into_os_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_env_lower.meta.ws_id, "ws-env");
+
+        // 2. Active mount ancestor of CWD beats registry lower_dir and populates `mount`.
+        let resolved_mount_cwd = resolve_workspace_with(
+            &empty_loc,
+            Some(&base_dir),
+            Some(&mnt_sub),
+            Some(&fake_mountinfo),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved_mount_cwd.meta.ws_id, "ws-mnt");
+        assert_eq!(
+            resolved_mount_cwd.mount.as_deref(),
+            Some(canon_mnt.as_path())
+        );
+
+        // 3. Registered lower_dir ancestor of CWD in registry.json.
+        let resolved_reg_cwd = resolve_workspace_with(
+            &empty_loc,
+            Some(&base_dir),
+            Some(&cwd_sub),
+            Some(&fake_mountinfo),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved_reg_cwd.meta.ws_id, "ws-cwd");
+        assert!(resolved_reg_cwd.mount.is_none());
+
+        // 4. Clear actionable error when outside any workspace.
+        let err = resolve_workspace_with(
+            &empty_loc,
+            Some(&base_dir),
+            Some(&outside),
+            Some(&fake_mountinfo),
+            |_| None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no EpochFS workspace found"), "{msg}");
+        assert!(msg.contains("epochfs init"), "{msg}");
+    }
+
+    #[test]
+    fn cli_helpers_validate_paths_identities_env_fallbacks_and_branch_locks() {
         let parsed = parse_rel_paths(&[".".into(), "src/lib.rs".into()]).unwrap();
         assert_eq!(
             parsed,
@@ -1205,12 +1636,37 @@ mod tests {
         assert!(validate_identity_pair(Some("   ".into()), Some("s1".into())).is_err());
         assert!(validate_identity_pair(Some("a\nb".into()), Some("s1".into())).is_err());
 
+        // EPOCHFS_SESSION / EPOCHFS_ACTOR fallback helpers.
+        assert_eq!(
+            resolve_required_session_with(Some("cli-s".into()), Some("env-s".into()))
+                .unwrap()
+                .as_str(),
+            "cli-s"
+        );
+        assert_eq!(
+            resolve_required_session_with(None, Some("env-s".into()))
+                .unwrap()
+                .as_str(),
+            "env-s"
+        );
+        assert!(resolve_required_session_with(None, None).is_err());
+        assert!(resolve_required_session_with(None, Some(String::new())).is_err());
+        assert!(resolve_required_session_with(None, Some("bad\nsess".into())).is_err());
+        assert_eq!(
+            resolve_optional_actor_with(None, Some("agent:claude-code".into()))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "agent:claude-code"
+        );
+        assert!(resolve_optional_actor_with(None, None).unwrap().is_none());
+
         let dir = TestDir::new("cli_helpers");
         let lower = dir.0.join("lower");
         let state = dir.0.join("state");
         fs::create_dir_all(&lower).unwrap();
         write_workspace_json(&state, "demo", &lower).unwrap();
-        let meta = load_workspace_json(&state).unwrap();
+        let meta = load_workspace_meta(&state).unwrap();
 
         assert_eq!(branch_work_dir(&state, &meta, "main").unwrap(), lower);
         assert_eq!(
@@ -1219,11 +1675,16 @@ mod tests {
         );
         assert!(branch_work_dir(&state, &meta, "../bad").is_err());
 
-        // Reachable flush on unmounted workspace is a clean no-op.
+        fs::create_dir_all(state.join("forks/branch-b")).unwrap();
+        fs::create_dir_all(state.join("forks/branch-a")).unwrap();
+        assert_eq!(
+            list_fork_branches(&state).unwrap(),
+            vec!["branch-a".to_string(), "branch-b".to_string()]
+        );
+
         try_flush_branch_daemon(&state, "main").unwrap();
         try_flush_all_reachable_daemons(&state).unwrap();
 
-        // Holding a branch lock without a reachable socket must fail offline open with Conflict.
         let branch = BranchId::new("branch-a");
         let _held = Journal::open_for_branch(&state, &branch).unwrap();
         let Err(err) = open_offline_branch_journal(&state, &branch) else {
@@ -1253,8 +1714,8 @@ mod tests {
 
         init_workspace_in(&base_dir, &canon_lower, &state, true, Some("sec-ws")).unwrap();
         let report = build_security_status_report(&state, &canon_lower);
-        let json = report.to_json();
-        assert_eq!(json["redaction_rule_count"], 5);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["redaction_rule_count"], REDACTION_RULE_NAMES.len());
         assert_eq!(json["env_capture"], "whitelist:EPOCHFS_SESSION_TOKEN");
         assert_eq!(
             json["large_file_threshold_bytes"],
@@ -1268,7 +1729,6 @@ mod tests {
             assert!(report.state_dir.mode_ok);
             assert!(report.meta_db_mode_ok);
 
-            // Loosening permissions must flip mode_ok / meta_db_mode_ok to false.
             fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(state.join("meta.db"), fs::Permissions::from_mode(0o644)).unwrap();
             let degraded = build_security_status_report(&state, &canon_lower);
@@ -1276,7 +1736,6 @@ mod tests {
             assert!(!degraded.state_dir.mode_ok);
             assert!(!degraded.meta_db_mode_ok);
 
-            // Restore 0700 so TestDir Drop cleanup succeeds cleanly.
             fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }

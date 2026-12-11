@@ -529,7 +529,7 @@ try:
     mcp_proc.stdin.flush()
     assert mcp_rpc("ping", {}) == {}
     tools = [t["name"] for t in mcp_rpc("tools/list", {})["tools"]]
-    assert len(tools) == 8, tools
+    assert len(tools) == 14, tools
 
     for step in trace["steps"]:
         sid = step["id"]

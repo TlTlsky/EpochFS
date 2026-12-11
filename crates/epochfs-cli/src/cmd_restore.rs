@@ -1,98 +1,107 @@
 use anyhow::{Result, bail};
+use clap::Args;
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
-use epochfs_core::model::{BranchId, RestoreReport};
+use epochfs_core::model::BranchId;
+use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::version::{RestoreOptions, RevisionSpec, RevisionTarget, restore_with_journal};
-#[cfg(target_os = "linux")]
-use epochfs_linux::mount::{DaemonRequest, DaemonResponse};
 
-#[cfg(target_os = "linux")]
-use crate::cmd_workspace::{BranchDaemonCall, try_send_branch_daemon_request};
 use crate::cmd_workspace::{
-    WorkspaceLocator, branch_work_dir, open_offline_branch_journal, parse_rel_paths,
-    resolve_target_branch, resolve_workspace, validate_identity_pair,
+    WorkspaceLocator, parse_rel_paths, resolve_workspace, run_branch_daemon_or_offline,
+    validate_identity_pair,
 };
 use crate::output::print_restore_report;
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_restore(
-    locator: WorkspaceLocator,
-    rev: String,
-    branch: Option<String>,
-    paths: Vec<String>,
-    force: bool,
-    is_rollback: bool,
-    actor: Option<String>,
-    session: Option<String>,
-    json_out: bool,
-) -> Result<()> {
-    let identity = validate_identity_pair(actor, session)?;
-    let spec = RevisionSpec::parse(&rev)?;
+#[derive(Debug, Clone, Args)]
+pub struct RollbackArgs {
+    #[command(flatten)]
+    pub locator: WorkspaceLocator,
+    pub rev: String,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long, requires = "session")]
+    pub actor: Option<String>,
+    #[arg(long, requires = "actor")]
+    pub session: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RestoreArgs {
+    #[command(flatten)]
+    pub base: RollbackArgs,
+    #[arg(long, value_delimiter = ',')]
+    pub paths: Vec<String>,
+}
+
+impl From<RollbackArgs> for RestoreArgs {
+    fn from(base: RollbackArgs) -> Self {
+        Self {
+            base,
+            paths: Vec::new(),
+        }
+    }
+}
+
+pub fn run_restore(args: RestoreArgs, is_rollback: bool) -> Result<()> {
+    let base = args.base;
+    let identity = validate_identity_pair(base.actor, base.session)?;
+    let spec = RevisionSpec::parse(&base.rev)?;
     if spec.target == RevisionTarget::Work {
         bail!("cannot restore working tree to @work");
     }
-    let parsed_paths = parse_rel_paths(&paths)?;
+    let parsed_paths = parse_rel_paths(&args.paths)?;
 
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
+    let ws = resolve_workspace(&base.locator)?;
+    let target_branch = ws.target_branch(base.branch)?;
     let branch_id = BranchId::new(&target_branch);
-
     let (actor_id, session_id) = match identity {
         Some((a, s)) => (Some(a), Some(s)),
         None => (None, None),
     };
 
-    #[cfg(target_os = "linux")]
-    let report_opt: Option<RestoreReport> = {
-        let req = DaemonRequest::Restore {
-            rev: rev.clone(),
-            paths: parsed_paths.clone(),
-            force,
-            is_rollback,
-            actor_id: actor_id.clone(),
-            session_id: session_id.clone(),
-        };
-        match try_send_branch_daemon_request(&state_dir, &target_branch, &req)? {
-            BranchDaemonCall::Responded(DaemonResponse::Restored { report }) => Some(report),
-            BranchDaemonCall::Responded(DaemonResponse::Error { message }) => {
-                bail!("{message}")
-            }
-            BranchDaemonCall::Responded(other) => {
-                bail!("unexpected daemon response to Restore: {other:?}")
-            }
-            BranchDaemonCall::Unreachable => None,
-        }
+    let req = DaemonRequest::Restore {
+        rev: base.rev.clone(),
+        paths: parsed_paths.clone(),
+        force: base.force,
+        is_rollback,
+        actor_id: actor_id.clone(),
+        session_id: session_id.clone(),
     };
-    #[cfg(not(target_os = "linux"))]
-    let report_opt: Option<RestoreReport> = None;
-
-    let report = match report_opt {
-        Some(r) => r,
-        None => {
-            let mut journal = open_offline_branch_journal(&state_dir, &branch_id)?;
-            if target_branch != "main" && journal.db().get_branch(&branch_id)?.is_none() {
-                bail!("branch '{target_branch}' does not exist; run `epochfs fork` first");
-            }
-            let work_dir = branch_work_dir(&state_dir, &meta, &target_branch)?;
-            let cas = CasStore::open(&state_dir, CasConfig::default())?;
+    let report = run_branch_daemon_or_offline(
+        &ws.state_dir,
+        &branch_id,
+        &req,
+        |resp| match resp {
+            DaemonResponse::Restored { report } => Ok(report),
+            other => bail!("unexpected daemon response to Restore: {other:?}"),
+        },
+        |journal| {
+            let work_dir = ws.work_dir(&target_branch)?;
+            let cas = CasStore::open(&ws.state_dir, CasConfig::default())?;
             let router = PathRouter::load(&work_dir)?;
             let opts = RestoreOptions {
-                rev,
+                rev: base.rev,
                 paths: parsed_paths,
-                force,
+                force: base.force,
                 is_rollback,
                 actor_id,
                 session_id,
                 ..Default::default()
             };
-            restore_with_journal(&mut journal, &work_dir, &branch_id, &cas, &router, &opts)?
-        }
-    };
+            Ok(restore_with_journal(
+                journal, &work_dir, &branch_id, &cas, &router, &opts,
+            )?)
+        },
+    )?;
 
-    if json_out {
+    if base.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_restore_report(&report, force);
+        print_restore_report(&report, base.force);
     }
     Ok(())
 }

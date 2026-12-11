@@ -3,8 +3,7 @@ use epochfs_core::model::BranchId;
 use epochfs_core::version::{RevisionSpec, diff_revisions_with_context};
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, meta_lower_dir, parse_rel_paths, resolve_target_branch, resolve_workspace,
-    try_flush_branch_daemon,
+    WorkspaceLocator, parse_rel_paths, resolve_workspace, try_flush_branch_daemon,
 };
 
 const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
@@ -18,9 +17,8 @@ pub fn run_diff(
     context: Option<usize>,
     json_out: bool,
 ) -> Result<()> {
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let lower_dir = meta_lower_dir(&meta)?;
-    let current_branch = resolve_target_branch(&state_dir, &locator, branch)?;
+    let ws = resolve_workspace(&locator)?;
+    let current_branch = ws.target_branch(branch)?;
     let current_branch_id = BranchId::new(&current_branch);
 
     let to_rev = rev2.unwrap_or_else(|| "@work".to_string());
@@ -45,14 +43,14 @@ pub fn run_diff(
         branches_to_flush.push(b2);
     }
     for b in &branches_to_flush {
-        try_flush_branch_daemon(&state_dir, b)?;
+        try_flush_branch_daemon(&ws.state_dir, b)?;
     }
 
     let parsed_paths = parse_rel_paths(&paths)?;
     let context_lines = context.unwrap_or(DEFAULT_DIFF_CONTEXT_LINES);
     let result = diff_revisions_with_context(
-        &state_dir,
-        &lower_dir,
+        &ws.state_dir,
+        &ws.meta.lower_dir,
         &current_branch_id,
         &rev1,
         &to_rev,
