@@ -886,3 +886,228 @@ fn check_offline_read_only_leaves_three_byte_torn_wal_and_meta_db_untouched() {
     assert!(!state_dir.join("lock").exists());
     assert!(!state_dir.join("wal").join("commit.lock").exists());
 }
+
+#[test]
+fn check_offline_read_only_detects_missing_cas_in_unreplayed_committed_wal_without_mutating_disk() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"v1").unwrap();
+    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+    }
+
+    let wal_path = state_dir.join("wal").join("wal.log");
+    let db_path = state_dir.join("meta.db");
+    let missing_payload = b"missing-cas-for-pending-wal";
+    let missing_hash = ContentHash::of(missing_payload);
+    assert!(!cas.contains(&missing_hash));
+
+    {
+        let (mut wal, _) = WalWriter::open(&wal_path).unwrap();
+        let mut ev = make_event(
+            OpKind::Create,
+            "main",
+            "pending.txt",
+            FileState::default(),
+            file_state(missing_payload, 0o644),
+        );
+        ev.seq = 1;
+        ev.tx_id = 1;
+        let tx_id = wal.append_tx(&[encode_event(&ev).unwrap()]).unwrap();
+        assert_eq!(tx_id, 1);
+    }
+
+    let _ = fs::remove_file(state_dir.join("lock"));
+    let _ = fs::remove_file(state_dir.join("wal").join("commit.lock"));
+
+    let db_bytes_before = fs::read(&db_path).unwrap();
+    let db_mtime_before = fs::metadata(&db_path).unwrap().modified().unwrap();
+    let wal_bytes_before = fs::read(&wal_path).unwrap();
+    let wal_mtime_before = fs::metadata(&wal_path).unwrap().modified().unwrap();
+
+    for verify_content in [false, true] {
+        let report =
+            check_offline_read_only(&state_dir, &work_dir, &main_branch, verify_content).unwrap();
+        assert!(!report.ok, "expected failure for missing CAS: {report:?}");
+        assert_eq!(report.mode, FsckMode::OfflineCheck);
+        assert_eq!(report.wal.committed_txs, 1);
+        assert_eq!(report.wal.replayed_txs, 0);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("pending replay into meta.db")),
+            "expected pending replay warning, got {:?}",
+            report.warnings
+        );
+        assert_eq!(report.dangling_refs, 1);
+        assert_eq!(report.dangling.len(), 1);
+        assert_eq!(report.dangling[0].hash, missing_hash);
+        assert_eq!(
+            report.dangling[0].references,
+            vec![
+                "event:1:after:pending.txt".to_string(),
+                "tree:main:pending.txt".to_string(),
+            ]
+        );
+    }
+
+    assert_eq!(fs::read(&db_path).unwrap(), db_bytes_before);
+    assert_eq!(
+        fs::metadata(&db_path).unwrap().modified().unwrap(),
+        db_mtime_before
+    );
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes_before);
+    assert_eq!(
+        fs::metadata(&wal_path).unwrap().modified().unwrap(),
+        wal_mtime_before
+    );
+    assert!(!state_dir.join("lock").exists());
+    assert!(!state_dir.join("wal").join("commit.lock").exists());
+
+    // Normal OfflineRepair replays the tx and reports identical dangling references.
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    assert_eq!(open_report.replayed_txs, 1);
+    let repair_report = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+    assert!(!repair_report.ok);
+    assert_eq!(repair_report.wal.replayed_txs, 1);
+    assert_eq!(repair_report.dangling_refs, 1);
+    assert_eq!(repair_report.dangling[0].hash, missing_hash);
+    assert_eq!(
+        repair_report.dangling[0].references,
+        vec![
+            "event:1:after:pending.txt".to_string(),
+            "tree:main:pending.txt".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn check_offline_read_only_catches_corrupt_cas_and_undecodable_wal_and_projects_lower_sync() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"v1").unwrap();
+    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+    }
+
+    // Simulate crash after WAL commit + lower write (`AFTER_WAL_COMMIT_BEFORE_SQLITE`) while mounted.
+    mark_mounted(&state_dir, &main_branch).unwrap();
+    let pending_bytes = b"committed-in-wal-only";
+    let pending_hash = ContentHash::of(pending_bytes);
+    cas.put_bytes(pending_bytes).unwrap();
+    fs::write(work_dir.join("pending.txt"), pending_bytes).unwrap();
+    fs::set_permissions(
+        work_dir.join("pending.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    let wal_path = state_dir.join("wal").join("wal.log");
+    let db_path = state_dir.join("meta.db");
+    {
+        let (mut wal, _) = WalWriter::open(&wal_path).unwrap();
+        let mut ev = make_event(
+            OpKind::Create,
+            "main",
+            "pending.txt",
+            FileState::default(),
+            file_state(pending_bytes, 0o644),
+        );
+        ev.seq = 1;
+        ev.tx_id = 1;
+        wal.append_tx(&[encode_event(&ev).unwrap()]).unwrap();
+    }
+
+    // Projected lower_sync sees pending.txt as WAL-committed (0 drifted paths), and CAS verify passes.
+    let clean_check = check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+    assert!(
+        clean_check.ok,
+        "unexpected errors: {:?}",
+        clean_check.errors
+    );
+    assert!(clean_check.lower_sync.triggered);
+    assert_eq!(clean_check.lower_sync.drifted_paths, 0);
+
+    // Corrupt the CAS blob referenced solely by the unreplayed committed WAL tx.
+    let pending_obj = cas.object_path(&pending_hash);
+    fs::set_permissions(&pending_obj, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&pending_obj, b"corrupted-wal-only-blob").unwrap();
+
+    let db_before = fs::read(&db_path).unwrap();
+    let wal_before = fs::read(&wal_path).unwrap();
+
+    let fast_check = check_offline_read_only(&state_dir, &work_dir, &main_branch, false).unwrap();
+    assert!(fast_check.ok);
+    assert_eq!(fast_check.cas.objects_verified, 0);
+
+    let verified_check =
+        check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+    assert!(!verified_check.ok);
+    assert_eq!(verified_check.cas.hash_mismatches, 1);
+    assert!(
+        verified_check
+            .errors
+            .iter()
+            .any(|e| e.contains("CAS content hash mismatch")),
+        "expected hash mismatch error, got {:?}",
+        verified_check.errors
+    );
+    assert_eq!(fs::read(&db_path).unwrap(), db_before);
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+
+    // Restore valid CAS blob, then append a committed WAL tx with undecodable event payload.
+    fs::write(&pending_obj, pending_bytes).unwrap();
+    {
+        let (mut wal, _) = WalWriter::open(&wal_path).unwrap();
+        wal.append_tx(&[b"not-valid-event-json".to_vec()]).unwrap();
+    }
+    let corrupt_payload_check =
+        check_offline_read_only(&state_dir, &work_dir, &main_branch, false).unwrap();
+    assert!(!corrupt_payload_check.ok);
+    assert!(
+        corrupt_payload_check
+            .errors
+            .iter()
+            .any(|e| e.contains("undecodable WAL event payload")),
+        "expected undecodable payload error, got {:?}",
+        corrupt_payload_check.errors
+    );
+}
