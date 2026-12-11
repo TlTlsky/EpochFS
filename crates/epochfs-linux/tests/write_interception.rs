@@ -1540,3 +1540,79 @@ fn test14_cross_route_rename_exchange_returns_exdev() {
         "failed cross-route RENAME_EXCHANGE must not emit history events: {tracked_events:?}"
     );
 }
+
+#[test]
+fn test15_same_session_concurrent_o_append_preserves_all_lines_without_conflicts() {
+    use epochfs_core::model::ConflictStatusFilter;
+
+    if !fuse_available() {
+        eprintln!(
+            "skipping test15_same_session_concurrent_o_append_preserves_all_lines_without_conflicts: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let (lower, mnt, state_dir, session) = setup_intercepted_mount(
+        root.path(),
+        "t15",
+        Duration::from_millis(100),
+        &[("append_shared.log", b"init\n")],
+    );
+
+    let target = mnt.join("append_shared.log");
+    let mut expected = String::from("init\n");
+
+    for round in 0..5usize {
+        let mut h1 = OpenOptions::new().append(true).open(&target).unwrap();
+        let mut h2 = OpenOptions::new().append(true).open(&target).unwrap();
+
+        let l1 = format!("round-{round}-handle-1\n");
+        let l2 = format!("round-{round}-handle-2\n");
+
+        h1.write_all(l1.as_bytes()).unwrap();
+        h2.write_all(l2.as_bytes()).unwrap();
+
+        if round % 2 == 0 {
+            drop(h1);
+            drop(h2);
+            expected.push_str(&l1);
+            expected.push_str(&l2);
+        } else {
+            drop(h2);
+            drop(h1);
+            expected.push_str(&l2);
+            expected.push_str(&l1);
+        }
+
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            expected,
+            "mount content mismatch at round {round}"
+        );
+        assert_eq!(
+            fs::read_to_string(lower.join("append_shared.log")).unwrap(),
+            expected,
+            "lower content mismatch at round {round}"
+        );
+    }
+
+    thread::sleep(Duration::from_millis(180));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let conflicts = db
+        .list_conflicts(None, ConflictStatusFilter::All, None)
+        .unwrap();
+    assert!(
+        conflicts.is_empty(),
+        "expected zero conflicts for same-session O_APPEND, got {conflicts:?}"
+    );
+    for entry in fs::read_dir(&lower).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".epochfs-conflict."),
+            "unexpected conflict sidecar in lower_dir: {name}"
+        );
+    }
+}

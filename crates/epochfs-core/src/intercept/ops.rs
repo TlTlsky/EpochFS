@@ -23,7 +23,7 @@ use crate::model::{
 };
 use crate::platform::{AttributedIdentity, BackingIo};
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
-use crate::staging::{PendingFileTime, is_internal_promote_name, metadata_mode};
+use crate::staging::{PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode};
 use crate::wal_meta::Journal;
 
 use super::backing::{
@@ -547,6 +547,7 @@ impl ViewSessionCore {
         let base_exists = before_state.exists;
         let base_mode = before_state.exists.then_some(before_state.mode);
         let base_size = before_state.exists.then_some(before_state.size);
+        let staged_base_len = staged.as_ref().map_or(0, crate::staging::StagedFile::len);
 
         self.insert_handle(
             fh,
@@ -555,6 +556,7 @@ impl ViewSessionCore {
                 kind: HandleKind::TrackedWritable(Box::new(TrackedWritableState {
                     lower_file,
                     staged,
+                    staged_base_len,
                     append_mode,
                     had_trunc,
                     is_new_file: false,
@@ -2501,6 +2503,7 @@ impl ViewSessionCore {
                                 .expect("staged initialized above")
                                 .set_len(new_size)
                                 .map_err(|e| io_errno(&e))?;
+                            tw.had_trunc = true;
                             tw.mark_dirty();
                             tw.write_ops = tw.write_ops.saturating_add(1);
                             tw.pending_mtime = PendingFileTime::Omit;
@@ -2594,6 +2597,7 @@ impl ViewSessionCore {
                         if let Some(st) = tw.staged.take() {
                             let _ = st.discard();
                         }
+                        tw.staged_base_len = 0;
                         if tw.lower_file.is_none() {
                             if let Some(new_after) = updated_after_state {
                                 tw.staged = rematerialize_unreadable_truncated_stage(
@@ -2603,6 +2607,10 @@ impl ViewSessionCore {
                                     tw.pending_mode,
                                     new_after,
                                 );
+                                tw.staged_base_len = tw
+                                    .staged
+                                    .as_ref()
+                                    .map_or(0, crate::staging::StagedFile::len);
                             }
                             tw.dirty = false;
                             tw.dirty_flag.store(false, Ordering::Release);
@@ -3049,11 +3057,69 @@ fn seal_live_tracked_route(
         capture_runtime_tracked_state(abs, rel_path, shared).map_err(|e| io_errno(&e))?;
 
     let pending_mode = tw.pending_mode;
-    let (curr_hash, curr_mode, curr_size) = {
+    {
         let st = tw
             .ensure_staged(&shared.staging, fh, false)
             .map_err(|e| io_errno(&e))?;
         st.set_mode(pending_mode);
+    }
+
+    if tw.append_mode
+        && !tw.had_trunc
+        && (prev_state.exists != tw.base_exists || prev_state.content_hash != tw.base_hash)
+    {
+        shared.flush_path_or_prefix_errno(rel_path)?;
+        let last_writer = shared
+            .engine
+            .with_journal_mut(false, |j| {
+                j.db().last_writer_for_path(&shared.branch_id, rel_path)
+            })
+            .map_err(|_| errno::EIO)?;
+        let is_same_session = last_writer
+            .as_ref()
+            .is_some_and(|(prev_actor, prev_sess, _)| {
+                (prev_actor, prev_sess) == (&ident.actor_id, &ident.session_id)
+            });
+        if is_same_session && prev_state.exists && prev_state.kind == Some(FileKind::File) {
+            let base_file = if prev_state.size == 0 {
+                None
+            } else {
+                match open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW) {
+                    Ok(f) => Some(f),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        if let Some(prev_hash) = prev_state.content_hash {
+                            Some(shared.cas.open_object(&prev_hash).map_err(|_| errno::EIO)?)
+                        } else {
+                            return Err(io_errno(&e));
+                        }
+                    }
+                    Err(e) => return Err(io_errno(&e)),
+                }
+            };
+            let (new_staged, rebased_base_len) = {
+                let old_staged = tw.staged.as_ref().ok_or(errno::EIO)?;
+                shared
+                    .staging
+                    .rebase_append_stage(
+                        base_file.as_ref(),
+                        old_staged,
+                        tw.staged_base_len,
+                        pending_mode,
+                    )
+                    .map_err(|e| io_errno(&e))?
+            };
+            apply_file_times(new_staged.file(), tw.pending_atime, tw.pending_mtime)
+                .map_err(|e| io_errno(&e))?;
+            if let Some(old) = tw.staged.replace(new_staged) {
+                let _ = old.discard();
+            }
+            tw.staged_base_len = rebased_base_len;
+            tw.update_committed_baseline(&prev_state);
+        }
+    }
+
+    let (curr_hash, curr_mode, curr_size) = {
+        let st = tw.staged.as_ref().ok_or(errno::EIO)?;
         let (h, _) = hash_file_blake3(st.file()).map_err(|e| io_errno(&e))?;
         (h, st.mode(), st.len())
     };
@@ -3243,7 +3309,6 @@ mod tests {
         ContentHash, EvidenceSource, Result as CoreResult, ToolContext, TrustLevel,
     };
     use crate::platform::AttributionProbe;
-    use crate::staging::apply_file_times;
     use crate::wal_meta::Journal;
 
     use super::*;

@@ -759,3 +759,38 @@ fn fi5_sigkill_in_coalesce_window_preserves_committed_and_quarantines_uncommitte
 
     ws.verify_continue_working("after_fi5.txt", "cp1");
 }
+
+#[test]
+fn fi6_offline_fsck_check_only_preserves_three_byte_torn_wal_without_mutation() {
+    let ws = TestWorkspace::new("fi6");
+    ws.init_git_and_epochfs("fi6-ws", &[("a.txt", "baseline-fi6\n")]);
+
+    let lower_str = ws.lower.to_str().unwrap().to_string();
+    let status = ws.run_json(&["status", "--lower", &lower_str, "--json"]);
+    let state_dir = PathBuf::from(status["state_dir"].as_str().expect("state_dir"));
+    let wal_path = state_dir.join("wal").join("wal.log");
+    let db_path = state_dir.join("meta.db");
+
+    fs::write(&wal_path, b"EPO").expect("write 3-byte torn wal.log");
+    let db_before = fs::read(&db_path).expect("read meta.db before check-only");
+
+    let fsck = ws.run_json(&["fsck", "--lower", &lower_str, "--check-only", "--json"]);
+    assert_eq!(fsck["ok"], Value::Bool(true), "fsck: {fsck}");
+    assert_eq!(fsck["mode"], Value::from("offline_check"), "fsck: {fsck}");
+    assert_eq!(
+        fsck["wal"]["torn_tail_repaired"],
+        Value::Bool(false),
+        "fsck: {fsck}"
+    );
+    assert_eq!(
+        fs::metadata(&wal_path).expect("stat wal.log").len(),
+        3,
+        "fsck --check-only must not truncate 3-byte torn wal.log"
+    );
+    assert_eq!(fs::read(&wal_path).expect("read wal.log"), b"EPO");
+    assert_eq!(
+        fs::read(&db_path).expect("read meta.db after check-only"),
+        db_before,
+        "fsck --check-only must not mutate meta.db"
+    );
+}

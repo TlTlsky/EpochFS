@@ -448,6 +448,22 @@ impl Journal {
         self.pending.len()
     }
 
+    /// Probes whether the branch-scoped lock (`<state_dir>/lock` for `"main"`,
+    /// `<state_dir>/locks/<branch>.lock` otherwise) is currently held by another open handle,
+    /// without creating or mutating any files or directories.
+    pub fn is_branch_locked(state_dir: &Path, branch_id: &BranchId) -> Result<bool> {
+        if branch_id.as_str() == "main" {
+            probe_state_lock(&state_dir.join("lock"))
+        } else {
+            validate_ws_id(branch_id.as_str())?;
+            probe_state_lock(
+                &state_dir
+                    .join("locks")
+                    .join(format!("{}.lock", branch_id.as_str())),
+            )
+        }
+    }
+
     /// Inspects WAL, `meta.db`, and lock status read-only without taking the lock or mutating files.
     pub fn inspect(state_dir: &Path) -> Result<JournalStatus> {
         let mut locked = probe_state_lock(&state_dir.join("lock"))?;

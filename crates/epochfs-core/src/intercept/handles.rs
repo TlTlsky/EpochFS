@@ -28,6 +28,7 @@ use super::{SharedInterceptRuntime, ViewInterceptContext};
 pub struct TrackedWritableState {
     pub lower_file: Option<File>,
     pub staged: Option<StagedFile>,
+    pub staged_base_len: u64,
     pub append_mode: bool,
     pub had_trunc: bool,
     pub is_new_file: bool,
@@ -127,6 +128,7 @@ impl TrackedWritableState {
             };
             apply_file_times(st.file(), self.pending_atime, self.pending_mtime)?;
             st.set_mode(self.pending_mode);
+            self.staged_base_len = st.len();
             self.staged = Some(st);
         }
         Ok(self.staged.as_mut().expect("staged initialized above"))
@@ -148,6 +150,7 @@ impl TrackedWritableState {
             self.pending_mtime,
         )
         .map_err(|e| io_errno(&e))?;
+        self.staged_base_len = st.len();
         self.pending_atime = PendingFileTime::Omit;
         self.pending_mtime = PendingFileTime::Omit;
         self.lower_file =

@@ -3950,3 +3950,141 @@ fn conc7_bypassed_and_git_create_mkdir_symlink_vs_rename_unlink_no_zombie_inodes
         );
     }
 }
+
+#[test]
+fn same_session_concurrent_o_append_handles_preserve_all_appended_lines_without_conflict() {
+    struct SameSessionProbe;
+    impl AttributionProbe for SameSessionProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new("sess-same"),
+                tool: ToolContext {
+                    tool_name: "append-worker".to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "append-worker".to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let lower_dir = dir.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    let (journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir,
+            branch_id: BranchId::new("main"),
+            coalesce_window: Duration::from_millis(200),
+        },
+        Arc::new(SameSessionProbe),
+    )
+    .unwrap();
+
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let ino = create_and_seal(&mut view, 101, "append_log.txt", b"seed\n");
+
+    let mut expected = b"seed\n".to_vec();
+    for round in 0..5u32 {
+        let (fh1, _) = view
+            .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+            .unwrap();
+        let (fh2, _) = view
+            .open_existing(102, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+            .unwrap();
+
+        let line1 = format!("r{round}-h1\n");
+        let line2 = format!("r{round}-h2\n");
+
+        if round % 2 == 0 {
+            // Both stage writes before either closes; close fh1 then fh2.
+            view.write_handle(101, fh1, 0, line1.as_bytes()).unwrap();
+            view.write_handle(102, fh2, 0, line2.as_bytes()).unwrap();
+            view.flush_handle(101, 1000, fh1).unwrap();
+            view.release_handle(101, 1000, fh1).unwrap();
+            view.flush_handle(102, 1000, fh2).unwrap();
+            view.release_handle(102, 1000, fh2).unwrap();
+            expected.extend_from_slice(line1.as_bytes());
+            expected.extend_from_slice(line2.as_bytes());
+        } else {
+            // Reverse close order: fh2 seals before fh1 even writes or closes.
+            view.write_handle(102, fh2, 0, line2.as_bytes()).unwrap();
+            view.flush_handle(102, 1000, fh2).unwrap();
+            view.release_handle(102, 1000, fh2).unwrap();
+            view.write_handle(101, fh1, 0, line1.as_bytes()).unwrap();
+            view.flush_handle(101, 1000, fh1).unwrap();
+            view.release_handle(101, 1000, fh1).unwrap();
+            expected.extend_from_slice(line2.as_bytes());
+            expected.extend_from_slice(line1.as_bytes());
+        }
+
+        assert_eq!(
+            fs::read(lower_dir.join("append_log.txt")).unwrap(),
+            expected,
+            "mismatch after round {round}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use epochfs_core::intercept::SetattrSpec;
+
+        // Also verify write-only mode 0o200 CAS fallback during same-session O_APPEND rebase.
+        view.setattr_op(
+            101,
+            1000,
+            ino,
+            SetattrSpec {
+                mode: Some(0o200),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (fh_a, _) = view
+            .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+            .unwrap();
+        let (fh_b, _) = view
+            .open_existing(102, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+            .unwrap();
+        view.write_handle(101, fh_a, 0, b"mode200-a\n").unwrap();
+        view.write_handle(102, fh_b, 0, b"mode200-b\n").unwrap();
+        view.release_handle(101, 1000, fh_a).unwrap();
+        view.release_handle(102, 1000, fh_b).unwrap();
+        expected.extend_from_slice(b"mode200-a\nmode200-b\n");
+        view.setattr_op(
+            101,
+            1000,
+            ino,
+            SetattrSpec {
+                mode: Some(0o644),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("append_log.txt")).unwrap(),
+            expected
+        );
+    }
+
+    shared.flush_coalescer().unwrap();
+    let conflicts = shared
+        .engine()
+        .with_journal_mut(false, |j| {
+            j.db().list_conflicts(None, ConflictStatusFilter::All, None)
+        })
+        .unwrap();
+    assert!(
+        conflicts.is_empty(),
+        "same-session O_APPEND must not record write-write conflicts: {conflicts:?}"
+    );
+}

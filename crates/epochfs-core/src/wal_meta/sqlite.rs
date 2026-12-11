@@ -916,7 +916,9 @@ impl MetaDb {
         list_claims_conn(&self.conn, filter)
     }
 
-    /// Inserts or refreshes a `(session_id, branch_id, rel_path, content_hash)` entry in `readsets`.
+    /// Inserts or refreshes a `(session_id, branch_id, rel_path, content_hash)` entry in `readsets`,
+    /// guaranteeing monotonic `last_read_ns` advancement across content transitions (such as `A -> B -> A`)
+    /// even under coarse or identical clock ticks.
     pub fn upsert_readset_entry(
         &self,
         session_id: &SessionId,
@@ -929,7 +931,18 @@ impl MetaDb {
         self.conn
             .execute(
                 "INSERT INTO readsets (session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 VALUES ( \
+                   ?1, ?2, ?3, ?4, ?5, \
+                   MAX(?6, ( \
+                     SELECT CASE \
+                       WHEN MAX(last_read_ns) IS NULL THEN ?6 \
+                       WHEN MAX(last_read_ns) < 9223372036854775807 THEN MAX(last_read_ns) + 1 \
+                       ELSE 9223372036854775807 \
+                     END \
+                     FROM readsets \
+                     WHERE session_id = ?1 AND branch_id = ?2 AND rel_path = ?3 AND content_hash != ?4 \
+                   )) \
+                 ) \
                  ON CONFLICT(session_id, branch_id, rel_path, content_hash) \
                  DO UPDATE SET last_read_ns = MAX(readsets.last_read_ns, excluded.last_read_ns)",
                 params![

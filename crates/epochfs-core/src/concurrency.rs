@@ -56,7 +56,7 @@ pub struct ConcurrencyManager {
     locks: Mutex<HashMap<LockKey, LockEntry>>,
     conflict_mode: AtomicU8,
     tombstones: Mutex<HashMap<(BranchId, RelPath), TombstoneRecord>>,
-    readset_seen: Mutex<HashSet<(SessionId, BranchId, RelPath, ContentHash)>>,
+    readset_seen: Mutex<HashMap<(SessionId, BranchId, RelPath), ContentHash>>,
     concurrent_read_seen: Mutex<HashSet<(SessionId, BranchId, RelPath, ContentHash)>>,
 }
 
@@ -74,7 +74,7 @@ impl ConcurrencyManager {
             locks: Mutex::new(HashMap::new()),
             conflict_mode: AtomicU8::new(encode_conflict_mode(conflict_mode)),
             tombstones: Mutex::new(HashMap::new()),
-            readset_seen: Mutex::new(HashSet::new()),
+            readset_seen: Mutex::new(HashMap::new()),
             concurrent_read_seen: Mutex::new(HashSet::new()),
         }
     }
@@ -174,7 +174,7 @@ impl ConcurrencyManager {
         }
     }
 
-    /// Returns `true` if `(session_id, branch_id, rel_path, content_hash)` has already been recorded for `readsets`.
+    /// Returns `true` if `content_hash` is the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
     #[must_use]
     pub fn is_readset_recorded(
         &self,
@@ -184,15 +184,10 @@ impl ConcurrencyManager {
         content_hash: ContentHash,
     ) -> bool {
         let seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.contains(&(
-            session_id.clone(),
-            branch_id.clone(),
-            rel_path.clone(),
-            content_hash,
-        ))
+        seen.get(&(session_id.clone(), branch_id.clone(), rel_path.clone())) == Some(&content_hash)
     }
 
-    /// Marks `(session_id, branch_id, rel_path, content_hash)` as recorded for `readsets`.
+    /// Records `content_hash` as the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
     pub fn mark_readset_recorded(
         &self,
         session_id: &SessionId,
@@ -201,15 +196,13 @@ impl ConcurrencyManager {
         content_hash: ContentHash,
     ) {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.insert((
-            session_id.clone(),
-            branch_id.clone(),
-            rel_path.clone(),
+        seen.insert(
+            (session_id.clone(), branch_id.clone(), rel_path.clone()),
             content_hash,
-        ));
+        );
     }
 
-    /// Returns `true` the first time `(session_id, branch_id, rel_path, content_hash)` is recorded for `readsets`.
+    /// Updates and returns `true` when `content_hash` differs from the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
     pub fn should_record_readset(
         &self,
         session_id: &SessionId,
@@ -218,12 +211,31 @@ impl ConcurrencyManager {
         content_hash: ContentHash,
     ) -> bool {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.insert((
-            session_id.clone(),
-            branch_id.clone(),
-            rel_path.clone(),
+        seen.insert(
+            (session_id.clone(), branch_id.clone(), rel_path.clone()),
             content_hash,
-        ))
+        ) != Some(content_hash)
+    }
+
+    /// Clears cached `readset_seen` entries matching `paths` (or all paths on `branch_id` when `paths` is empty).
+    pub fn invalidate_readset_paths(&self, branch_id: &BranchId, paths: &[RelPath]) {
+        let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if paths.is_empty() {
+            seen.retain(|(_, b, _), _| b != branch_id);
+        } else {
+            seen.retain(|(_, b, p), _| {
+                if b != branch_id {
+                    return true;
+                }
+                !paths.iter().any(|target| {
+                    target.is_root()
+                        || p == target
+                        || p.as_str()
+                            .strip_prefix(target.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+            });
+        }
     }
 
     /// Returns `true` if `(session_id, branch_id, rel_path, content_hash)` has already emitted a
