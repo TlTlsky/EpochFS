@@ -1,18 +1,14 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::{BranchId, EpochError};
+use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::{
     FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions, recover_branch, verify_online,
 };
-#[cfg(target_os = "linux")]
-use epochfs_linux::mount::{DaemonRequest, DaemonResponse};
-use serde_json::Value;
 
-#[cfg(target_os = "linux")]
-use crate::cmd_workspace::{BranchDaemonCall, try_send_branch_daemon_request};
 use crate::cmd_workspace::{
-    WorkspaceLocator, branch_work_dir, resolve_target_branch, resolve_workspace, validate_ws_name,
+    BranchDaemonCall, WorkspaceLocator, resolve_workspace, try_send_branch_daemon_request,
 };
 use crate::output::print_fsck_report;
 
@@ -23,20 +19,13 @@ pub fn run_fsck(
     check_only: bool,
     verify_content: bool,
 ) -> Result<bool> {
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let ws_id = meta
-        .get("ws_id")
-        .and_then(Value::as_str)
-        .context("workspace.json missing ws_id")?
-        .to_string();
-    validate_ws_name(&ws_id)?;
-
-    let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
+    let ws = resolve_workspace(&locator)?;
+    let target_branch = ws.target_branch(branch)?;
     let branch_id = BranchId::new(&target_branch);
-    let work_dir = branch_work_dir(&state_dir, &meta, &target_branch)?;
+    let work_dir = ws.work_dir(&target_branch)?;
 
     let (mut report, online_mounted) = execute_fsck(
-        &state_dir,
+        &ws.state_dir,
         &work_dir,
         &branch_id,
         check_only,
@@ -44,7 +33,7 @@ pub fn run_fsck(
     )?;
 
     if report.ws_id.is_none() {
-        report.ws_id = Some(ws_id);
+        report.ws_id = Some(ws.meta.ws_id);
     }
 
     if online_mounted {
@@ -74,13 +63,10 @@ fn execute_fsck(
     check_only: bool,
     verify_content: bool,
 ) -> Result<(FsckReport, bool)> {
-    #[cfg(target_os = "linux")]
     let daemon_alive = matches!(
         try_send_branch_daemon_request(state_dir, branch_id.as_str(), &DaemonRequest::Ping)?,
         BranchDaemonCall::Responded(DaemonResponse::Pong { .. })
     );
-    #[cfg(not(target_os = "linux"))]
-    let daemon_alive = false;
 
     if daemon_alive {
         let report = verify_online(
@@ -195,19 +181,16 @@ mod tests {
         write_workspace_json(&state, "demo-fsck", &lower).unwrap();
         drop(journal);
 
-        // Offline repair when lock is free.
         let (rep_repair, online) = execute_fsck(&state, &lower, &branch_id, false, false).unwrap();
         assert!(!online);
         assert_eq!(rep_repair.mode, FsckMode::OfflineRepair);
         assert!(rep_repair.ok);
 
-        // Offline check-only when lock is free.
         let (rep_check, online) = execute_fsck(&state, &lower, &branch_id, true, true).unwrap();
         assert!(!online);
         assert_eq!(rep_check.mode, FsckMode::OfflineCheck);
         assert!(rep_check.ok);
 
-        // Busy branch lock falls back to OnlineVerify without mutating.
         let (_held_journal, _) = Journal::open_for_branch(&state, &branch_id).unwrap();
         let (rep_online, online) = execute_fsck(&state, &lower, &branch_id, false, false).unwrap();
         assert!(online);

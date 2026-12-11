@@ -1,20 +1,14 @@
-#[cfg(target_os = "linux")]
-use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
-#[cfg(target_os = "linux")]
-use anyhow::bail;
+use anyhow::{Result, bail};
 use epochfs_core::model::BranchId;
+use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::security_gc::gc::{GcOptions, GcReport, run_gc as run_gc_core};
-#[cfg(target_os = "linux")]
-use epochfs_linux::mount::{DaemonRequest, DaemonResponse};
 
-#[cfg(target_os = "linux")]
 use crate::cmd_workspace::{
-    BranchDaemonCall, try_flush_all_reachable_daemons, try_send_branch_daemon_request,
+    BranchDaemonCall, WorkspaceLocator, list_fork_branches, resolve_workspace,
+    try_flush_all_reachable_daemons, try_send_branch_daemon_request, validate_ws_name,
 };
-use crate::cmd_workspace::{WorkspaceLocator, resolve_workspace, validate_ws_name};
 
 pub fn run_gc(
     locator: WorkspaceLocator,
@@ -24,7 +18,7 @@ pub fn run_gc(
     keep_events: Option<u64>,
     json_out: bool,
 ) -> Result<()> {
-    let (state_dir, _meta) = resolve_workspace(&locator)?;
+    let ws = resolve_workspace(&locator)?;
     let branch_id = match branch {
         Some(b) => {
             validate_ws_name(&b)?;
@@ -34,10 +28,9 @@ pub fn run_gc(
     };
 
     if dry_run {
-        #[cfg(target_os = "linux")]
-        try_flush_all_reachable_daemons(&state_dir)?;
+        try_flush_all_reachable_daemons(&ws.state_dir)?;
     } else {
-        ensure_no_live_daemon(&state_dir)?;
+        ensure_no_live_daemon(&ws.state_dir)?;
     }
 
     let opts = GcOptions {
@@ -46,7 +39,7 @@ pub fn run_gc(
         grace_secs,
         keep_events,
     };
-    let report = run_gc_core(&state_dir, &opts)?;
+    let report = run_gc_core(&ws.state_dir, &opts)?;
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -57,53 +50,16 @@ pub fn run_gc(
 }
 
 pub(crate) fn ensure_no_live_daemon(state_dir: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(live_branch) = find_live_daemon_branch(state_dir)? {
-            bail!(
-                "workspace is currently mounted (branch '{live_branch}' daemon is live); unmount before running gc/purge"
-            );
-        }
+    if let Some(live_branch) = find_live_daemon_branch(state_dir)? {
+        bail!(
+            "workspace is currently mounted (branch '{live_branch}' daemon is live); unmount before running gc/purge"
+        );
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = state_dir;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn find_live_daemon_branch(state_dir: &Path) -> Result<Option<String>> {
-    if matches!(
-        try_send_branch_daemon_request(state_dir, "main", &DaemonRequest::Ping)?,
-        BranchDaemonCall::Responded(DaemonResponse::Pong { .. })
-    ) {
-        return Ok(Some("main".to_string()));
-    }
-    let forks_dir = state_dir.join("forks");
-    let Ok(meta) = fs::symlink_metadata(&forks_dir) else {
-        return Ok(None);
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(None);
-    }
-    let mut branches = Vec::new();
-    for entry in fs::read_dir(&forks_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str()
-            && name != "main"
-            && validate_ws_name(name).is_ok()
-        {
-            branches.push(name.to_owned());
-        }
-    }
-    branches.sort();
-    for branch in branches {
+    for branch in std::iter::once("main".to_string()).chain(list_fork_branches(state_dir)?) {
         if matches!(
             try_send_branch_daemon_request(state_dir, &branch, &DaemonRequest::Ping)?,
             BranchDaemonCall::Responded(DaemonResponse::Pong { .. })

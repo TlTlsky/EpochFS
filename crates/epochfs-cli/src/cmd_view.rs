@@ -4,7 +4,7 @@
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use crate::cmd_workspace::WorkspaceLocator;
 #[cfg(target_os = "linux")]
 use crate::cmd_workspace::{
-    detect_mounted_branch, resolve_target_branch, resolve_workspace, validate_identity_flag,
-    validate_ws_name, view_mode_label, view_to_json,
+    detect_mounted_branch, resolve_workspace, validate_identity_flag, validate_ws_name,
+    view_mode_label, view_to_json,
 };
 
 #[derive(Debug, Subcommand)]
@@ -169,8 +169,8 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                 validate_identity_flag("--view-id", id)?;
             }
 
-            let (state_dir, _meta) = resolve_workspace(&locator)?;
-            let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
+            let ws = resolve_workspace(&locator)?;
+            let target_branch = ws.target_branch(branch)?;
             let mountpoint = absolutize_client_path(dir)?;
             let req = DaemonRequest::CreateView {
                 view_id,
@@ -179,7 +179,7 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                 session_id: SessionId::new(session),
             };
 
-            match send_view_branch_daemon_request(&state_dir, &target_branch, &req)? {
+            match send_view_branch_daemon_request(&ws.state_dir, &target_branch, &req)? {
                 DaemonResponse::ViewCreated { view } => {
                     if json_out {
                         println!("{}", serde_json::to_string_pretty(&view_to_json(&view))?);
@@ -207,13 +207,13 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
             branch,
             json: json_out,
         } => {
-            let (state_dir, _meta) = resolve_workspace(&locator)?;
-            if branch.is_none() && locator.mount.is_none() {
-                if let Some(views) = query_daemon_views(&state_dir) {
+            let ws = resolve_workspace(&locator)?;
+            if branch.is_none() && ws.mount.is_none() {
+                if let Some(views) = query_daemon_views(&ws.state_dir) {
                     return print_views_output(&views, json_out);
                 }
                 match send_view_branch_daemon_request(
-                    &state_dir,
+                    &ws.state_dir,
                     "main",
                     &DaemonRequest::ListViews,
                 )? {
@@ -223,9 +223,9 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                 }
             }
 
-            let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
+            let target_branch = ws.target_branch(branch)?;
             match send_view_branch_daemon_request(
-                &state_dir,
+                &ws.state_dir,
                 &target_branch,
                 &DaemonRequest::ListViews,
             )? {
@@ -241,17 +241,19 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
             view_id,
             json: json_out,
         } => {
-            let (state_dir, _meta) = resolve_workspace(&locator)?;
+            let ws = resolve_workspace(&locator)?;
             let target_branch = match branch {
                 Some(b) => {
                     validate_ws_name(&b)?;
                     b
                 }
                 None => {
-                    if let Some(ref mnt) = locator.mount {
-                        detect_mounted_branch(&state_dir, mnt).unwrap_or_else(|| "main".to_string())
+                    if let Some(ref mnt) = ws.mount {
+                        detect_mounted_branch(&ws.state_dir, mnt)
+                            .unwrap_or_else(|| "main".to_string())
                     } else if let Some(ref d) = dir {
-                        detect_mounted_branch(&state_dir, d).unwrap_or_else(|| "main".to_string())
+                        detect_mounted_branch(&ws.state_dir, d)
+                            .unwrap_or_else(|| "main".to_string())
                     } else {
                         "main".to_string()
                     }
@@ -268,7 +270,7 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
             };
 
             match send_view_branch_daemon_request(
-                &state_dir,
+                &ws.state_dir,
                 &target_branch,
                 &DaemonRequest::RemoveView { target },
             )? {

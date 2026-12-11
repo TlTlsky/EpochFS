@@ -1,8 +1,11 @@
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use clap::{ArgGroup, Args};
 #[cfg(target_os = "linux")]
 use epochfs_core::cas::{CasConfig, CasStore};
 #[cfg(target_os = "linux")]
@@ -24,143 +27,165 @@ use epochfs_linux::mount::{
 
 #[cfg(target_os = "linux")]
 use crate::cmd_workspace::{
-    discover_state_dir, load_workspace_json, meta_lower_dir, register_workspace,
-    resolve_state_dir_by_ws_id, validate_identity_pair, validate_ws_name, verify_workspace_lower,
+    WorkspaceLocator, discover_state_dir, load_workspace_meta, register_workspace,
+    resolve_state_dir_by_ws_id, resolve_workspace, validate_identity_pair, validate_ws_name,
+    verify_workspace_lower,
 };
 
+#[derive(Debug, Clone, Args)]
+#[command(group(
+    ArgGroup::new("mount_source")
+        .required(false)
+        .multiple(false)
+        .args(["lower", "workspace"])
+))]
+pub struct MountArgs {
+    #[arg(long)]
+    pub lower: Option<PathBuf>,
+    #[arg(long)]
+    pub workspace: Option<String>,
+    #[arg(long)]
+    pub mountpoint: PathBuf,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub ready_file: Option<PathBuf>,
+    #[arg(long, default_value_t = 200)]
+    pub coalesce_ms: u64,
+    #[arg(long, default_value = "main")]
+    pub branch: String,
+    #[arg(long, requires = "session")]
+    pub actor: Option<String>,
+    #[arg(long, requires = "actor")]
+    pub session: Option<String>,
+    #[arg(long, default_value_t = ConflictMode::Sidecar, value_name = "MODE")]
+    pub conflict_mode: ConflictMode,
+    #[arg(long)]
+    pub no_bypass: bool,
+    /// Pure FUSE pass-through control mode (no WAL/CAS/SQLite state; `--coalesce-ms` and `--conflict-mode` are ignored)
+    #[arg(long, conflicts_with_all = ["no_bypass", "actor", "session"])]
+    pub passthrough: bool,
+}
+
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-pub fn run_mount(
-    lower: Option<PathBuf>,
-    workspace: Option<String>,
-    mountpoint: PathBuf,
-    state_dir: Option<PathBuf>,
-    ready_file: Option<PathBuf>,
-    coalesce_ms: u64,
-    branch: String,
-    actor: Option<String>,
-    session: Option<String>,
-    conflict_mode: ConflictMode,
-    no_bypass: bool,
-    passthrough: bool,
-) -> Result<()> {
-    validate_ws_name(&branch)?;
-    if passthrough {
-        if branch != "main" {
+fn resolve_mount_by_ws_name(
+    ws: &str,
+    state_dir: Option<&Path>,
+) -> Result<(PathBuf, PathBuf, String)> {
+    if state_dir.is_some() {
+        bail!("--state-dir cannot be combined with --workspace");
+    }
+    let sd = resolve_state_dir_by_ws_id(ws)?;
+    let meta = load_workspace_meta(&sd)?;
+    let canon_lower = validate_lower_dir(&meta.lower_dir)?;
+    Ok((canon_lower, sd, meta.ws_id))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_mount_auto(state_dir: Option<PathBuf>) -> Result<(PathBuf, PathBuf, bool, String)> {
+    let explicit = state_dir.is_some();
+    let resolved = resolve_workspace(&WorkspaceLocator {
+        state_dir,
+        ..Default::default()
+    })?;
+    let canon_lower = validate_lower_dir(&resolved.meta.lower_dir)?;
+    Ok((
+        canon_lower,
+        resolved.state_dir,
+        explicit,
+        resolved.meta.ws_id,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_mount(args: MountArgs) -> Result<()> {
+    validate_ws_name(&args.branch)?;
+    if args.passthrough {
+        if args.branch != "main" {
             bail!("--passthrough only supports the default 'main' branch");
         }
-        let (canon_lower, ws_id) = match (lower, workspace) {
+        let (canon_lower, ws_id) = match (args.lower, args.workspace) {
             (Some(l), None) => {
                 let canon_lower = validate_lower_dir(&l)?;
-                let ws_id = match state_dir {
-                    Some(sd) => match load_workspace_json(&sd) {
-                        Ok(meta) => verify_workspace_lower(&meta, &canon_lower)?,
-                        Err(err)
-                            if matches!(
-                                err.downcast_ref::<EpochError>(),
-                                Some(EpochError::NotFound(_))
-                            ) =>
-                        {
-                            "passthrough".to_string()
-                        }
-                        Err(err) => return Err(err),
-                    },
-                    None => match discover_state_dir(&canon_lower) {
-                        Ok(sd) => {
-                            let meta = load_workspace_json(&sd)?;
-                            verify_workspace_lower(&meta, &canon_lower)?
-                        }
-                        Err(err)
-                            if matches!(
-                                err.downcast_ref::<EpochError>(),
-                                Some(EpochError::NotFound(_))
-                            ) =>
-                        {
-                            "passthrough".to_string()
-                        }
-                        Err(err) => return Err(err),
-                    },
+                let sd_res = match args.state_dir {
+                    Some(sd) => Ok(sd),
+                    None => discover_state_dir(&canon_lower),
+                };
+                let ws_id = match sd_res.and_then(|sd| load_workspace_meta(&sd)) {
+                    Ok(meta) => verify_workspace_lower(&meta, &canon_lower)?,
+                    Err(EpochError::NotFound(_)) => "passthrough".to_string(),
+                    Err(err) => return Err(err.into()),
                 };
                 (canon_lower, ws_id)
             }
             (None, Some(ws)) => {
-                if state_dir.is_some() {
-                    bail!("--state-dir cannot be combined with --workspace");
-                }
-                let sd = resolve_state_dir_by_ws_id(&ws)?;
-                let meta = load_workspace_json(&sd)?;
-                let ws_id = meta
-                    .get("ws_id")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("workspace.json missing ws_id"))?
-                    .to_string();
-                validate_ws_name(&ws_id)?;
-                let main_lower = meta_lower_dir(&meta)?;
-                let canon_lower = validate_lower_dir(&main_lower)?;
+                let (canon_lower, _, ws_id) =
+                    resolve_mount_by_ws_name(&ws, args.state_dir.as_deref())?;
                 (canon_lower, ws_id)
             }
-            _ => bail!("specify exactly one of --lower or --workspace"),
+            (None, None) => {
+                let (canon_lower, _, _, ws_id) = resolve_mount_auto(args.state_dir)?;
+                (canon_lower, ws_id)
+            }
+            _ => bail!("specify at most one of --lower or --workspace"),
         };
-        let (canon_lower, canon_mnt) = validate_mount_paths(&canon_lower, &mountpoint)?;
+        let (canon_lower, canon_mnt) = validate_mount_paths(&canon_lower, &args.mountpoint)?;
         eprintln!(
             "epochfs: mode=passthrough lower={} mountpoint={} ws_id={}",
             canon_lower.display(),
             canon_mnt.display(),
             ws_id
         );
-        run_passthrough_mount(&canon_lower, &canon_mnt, &ws_id, ready_file.as_deref())?;
+        run_passthrough_mount(&canon_lower, &canon_mnt, &ws_id, args.ready_file.as_deref())?;
         return Ok(());
     }
 
-    let primary_isolated = validate_identity_pair(actor, session)?;
-    let bypass_enabled = !no_bypass;
+    let primary_isolated = validate_identity_pair(args.actor, args.session)?;
+    let bypass_enabled = !args.no_bypass;
 
-    let (canon_main_lower, state_dir, explicit_state_dir, ws_id) = match (lower, workspace) {
+    let (canon_main_lower, state_dir, explicit_state_dir, ws_id) = match (args.lower, args.workspace)
+    {
         (Some(l), None) => {
             let canon_lower = validate_lower_dir(&l)?;
-            let explicit = state_dir.is_some();
-            let sd = match state_dir {
+            let explicit = args.state_dir.is_some();
+            let sd = match args.state_dir {
                 Some(dir) => dir,
                 None => discover_state_dir(&canon_lower)?,
             };
-            let meta = load_workspace_json(&sd)?;
+            let meta = load_workspace_meta(&sd)?;
             let ws_id = verify_workspace_lower(&meta, &canon_lower)?;
             (canon_lower, sd, explicit, ws_id)
         }
         (None, Some(ws)) => {
-            if state_dir.is_some() {
-                bail!("--state-dir cannot be combined with --workspace");
-            }
-            let sd = resolve_state_dir_by_ws_id(&ws)?;
-            let meta = load_workspace_json(&sd)?;
-            let ws_id = meta
-                .get("ws_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("workspace.json missing ws_id"))?
-                .to_string();
-            validate_ws_name(&ws_id)?;
-            let main_lower = meta_lower_dir(&meta)?;
-            let canon_lower = validate_lower_dir(&main_lower)?;
+            let (canon_lower, sd, ws_id) =
+                resolve_mount_by_ws_name(&ws, args.state_dir.as_deref())?;
             (canon_lower, sd, false, ws_id)
         }
-        _ => bail!("specify exactly one of --lower or --workspace"),
+        (None, None) => resolve_mount_auto(args.state_dir)?,
+        _ => bail!("specify at most one of --lower or --workspace"),
     };
 
-    let branch_id = BranchId::new(&branch);
-    let branch_lower = if branch == "main" {
+    let branch_id = BranchId::new(&args.branch);
+    let branch_lower = if args.branch == "main" {
         canon_main_lower.clone()
     } else {
         let db = match MetaDb::open_read_only(state_dir.join("meta.db")) {
             Ok(db) => db,
             Err(EpochError::NotFound(_)) => {
-                bail!("branch '{branch}' does not exist; run `epochfs fork` first");
+                bail!(
+                    "branch '{}' does not exist; run `epochfs fork` first",
+                    args.branch
+                );
             }
             Err(err) => return Err(err.into()),
         };
         if db.get_branch(&branch_id)?.is_none() {
-            bail!("branch '{branch}' does not exist; run `epochfs fork` first");
+            bail!(
+                "branch '{}' does not exist; run `epochfs fork` first",
+                args.branch
+            );
         }
-        let fork_dir = state_dir.join("forks").join(&branch);
+        let fork_dir = state_dir.join("forks").join(&args.branch);
         if !fork_dir.is_dir() {
             bail!(
                 "forked branch directory '{}' is missing; run `epochfs fork` first",
@@ -170,12 +195,12 @@ pub fn run_mount(
         fork_dir
     };
 
-    let (canon_branch_lower, canon_mnt) = validate_mount_paths(&branch_lower, &mountpoint)?;
+    let (canon_branch_lower, canon_mnt) = validate_mount_paths(&branch_lower, &args.mountpoint)?;
     let state_dir = validate_state_dir_placement_for_branch(
         &state_dir,
         &canon_branch_lower,
         Some(&canon_mnt),
-        &branch,
+        &args.branch,
     )?;
 
     let (mut journal, report) = Journal::open_for_branch(&state_dir, &branch_id)?;
@@ -215,7 +240,7 @@ pub fn run_mount(
     }
     mark_mounted(&state_dir, &branch_id)?;
 
-    let seeded = if branch == "main" {
+    let seeded = if args.branch == "main" {
         journal.ensure_baseline_seeded(&canon_branch_lower, &cas, &router, &branch_id)?
     } else {
         0
@@ -235,28 +260,28 @@ pub fn run_mount(
         report.incomplete_txs.len(),
         report.invalid_txs.len(),
         seeded,
-        coalesce_ms,
+        args.coalesce_ms,
         branch_id,
-        conflict_mode,
+        args.conflict_mode,
         bypass_enabled
     );
 
     let cfg = InterceptConfig {
         state_dir: state_dir.clone(),
         branch_id: branch_id.clone(),
-        coalesce_window: Duration::from_millis(coalesce_ms),
+        coalesce_window: Duration::from_millis(args.coalesce_ms),
     };
     run_mount_multiview_with_options(
         &canon_branch_lower,
         &canon_mnt,
         &ws_id,
-        ready_file.as_deref(),
+        args.ready_file.as_deref(),
         journal,
         cas,
         cfg,
         probe,
         callbacks,
-        conflict_mode,
+        args.conflict_mode,
         bypass_enabled,
     )?;
     clear_mounted(&state_dir, &branch_id)?;
@@ -264,35 +289,8 @@ pub fn run_mount(
 }
 
 #[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
-pub fn run_mount(
-    lower: Option<PathBuf>,
-    workspace: Option<String>,
-    mountpoint: PathBuf,
-    state_dir: Option<PathBuf>,
-    ready_file: Option<PathBuf>,
-    coalesce_ms: u64,
-    branch: String,
-    actor: Option<String>,
-    session: Option<String>,
-    conflict_mode: ConflictMode,
-    no_bypass: bool,
-    passthrough: bool,
-) -> Result<()> {
-    let _ = (
-        lower,
-        workspace,
-        mountpoint,
-        state_dir,
-        ready_file,
-        coalesce_ms,
-        branch,
-        actor,
-        session,
-        conflict_mode,
-        no_bypass,
-        passthrough,
-    );
+pub fn run_mount(args: MountArgs) -> Result<()> {
+    let _ = args;
     bail!("FUSE mount (`epochfs mount`) is only supported on Linux")
 }
 

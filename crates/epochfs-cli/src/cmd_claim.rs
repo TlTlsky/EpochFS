@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
-use clap::Subcommand;
-use epochfs_core::model::{ActorId, BranchId, RelPath, SessionId};
+use clap::{Args, Subcommand};
+use epochfs_core::model::{BranchId, RelPath, SessionId};
 use epochfs_core::readset::{
     ClaimFilter, ClaimKind, ClaimStatus, RegisterClaim, list_claims, parse_claim_id,
     register_claim, verify_claims,
@@ -9,32 +9,37 @@ use epochfs_core::wal_meta::MetaDb;
 use serde_json::json;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, resolve_target_branch, resolve_workspace, try_flush_all_reachable_daemons,
-    try_flush_branch_daemon, validate_identity_flag,
+    WorkspaceLocator, resolve_optional_actor, resolve_optional_session, resolve_required_session,
+    resolve_workspace, try_flush_branch_daemon, validate_identity_flag,
 };
 use crate::output::{print_claim_record, print_claim_verify_reports, print_claims_list};
+
+#[derive(Debug, Clone, Args)]
+pub struct ClaimAddArgs {
+    #[command(flatten)]
+    pub locator: WorkspaceLocator,
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// Session ID whose ReadSet binds the claim (falls back to EPOCHFS_SESSION)
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Actor ID recording the claim (falls back to EPOCHFS_ACTOR)
+    #[arg(long)]
+    pub actor: Option<String>,
+    #[arg(long)]
+    pub kind: ClaimKind,
+    #[arg(long)]
+    pub summary: String,
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub paths: Vec<String>,
+    #[arg(long)]
+    pub json: bool,
+}
 
 #[derive(Debug, Subcommand)]
 pub enum ClaimCommand {
     /// Register a derived claim bound to the session's current ReadSet
-    Add {
-        #[command(flatten)]
-        locator: WorkspaceLocator,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        session: String,
-        #[arg(long)]
-        actor: Option<String>,
-        #[arg(long, value_parser = parse_claim_kind)]
-        kind: ClaimKind,
-        #[arg(long)]
-        summary: String,
-        #[arg(long, num_args = 1.., value_delimiter = ',')]
-        paths: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Add(ClaimAddArgs),
     /// List stored derived claims
     List {
         #[command(flatten)]
@@ -43,7 +48,7 @@ pub enum ClaimCommand {
         branch: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long, value_parser = parse_claim_status)]
+        #[arg(long)]
         status: Option<ClaimStatus>,
         #[arg(long)]
         json: bool,
@@ -63,57 +68,13 @@ pub enum ClaimCommand {
     },
 }
 
-pub fn parse_claim_kind(raw: &str) -> std::result::Result<ClaimKind, String> {
-    let normalized: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_'))
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    match normalized.as_str() {
-        "summary" => Ok(ClaimKind::Summary),
-        "riskanalysis" => Ok(ClaimKind::RiskAnalysis),
-        "testresult" => Ok(ClaimKind::TestResult),
-        "codereview" => Ok(ClaimKind::CodeReview),
-        _ => Err(format!(
-            "unknown claim kind '{raw}'; expected one of: Summary, RiskAnalysis, TestResult, CodeReview (or kebab-case aliases like test-result)"
-        )),
-    }
-}
-
-pub fn parse_claim_status(raw: &str) -> std::result::Result<ClaimStatus, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "fresh" => Ok(ClaimStatus::Fresh),
-        "stale" => Ok(ClaimStatus::Stale),
-        _ => Err(format!(
-            "unknown claim status '{raw}'; expected 'Fresh' or 'Stale'"
-        )),
-    }
-}
-
 pub fn normalize_claim_paths(raw_paths: &[String]) -> Result<Vec<RelPath>> {
-    let mut out = Vec::with_capacity(raw_paths.len());
-    for raw in raw_paths {
-        let stripped = raw.strip_prefix("./").unwrap_or(raw);
-        out.push(RelPath::new(stripped)?);
-    }
-    Ok(out)
+    raw_paths.iter().map(|s| Ok(RelPath::new(s)?)).collect()
 }
 
 pub fn run_claim(cmd: ClaimCommand) -> Result<u8> {
     match cmd {
-        ClaimCommand::Add {
-            locator,
-            branch,
-            session,
-            actor,
-            kind,
-            summary,
-            paths,
-            json: json_out,
-        } => run_claim_add(
-            locator, branch, session, actor, kind, summary, paths, json_out,
-        ),
+        ClaimCommand::Add(args) => run_claim_add(args),
         ClaimCommand::List {
             locator,
             branch,
@@ -131,44 +92,28 @@ pub fn run_claim(cmd: ClaimCommand) -> Result<u8> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_claim_add(
-    locator: WorkspaceLocator,
-    branch: Option<String>,
-    session: String,
-    actor: Option<String>,
-    kind: ClaimKind,
-    summary: String,
-    paths: Vec<String>,
-    json_out: bool,
-) -> Result<u8> {
-    validate_identity_flag("--session", &session)?;
-    let actor_id = match actor {
-        Some(a) => {
-            validate_identity_flag("--actor", &a)?;
-            Some(ActorId::new(a))
-        }
-        None => None,
-    };
-    let parsed_paths = if paths.is_empty() {
+fn run_claim_add(args: ClaimAddArgs) -> Result<u8> {
+    let session_id = resolve_required_session(args.session)?;
+    let actor_id = resolve_optional_actor(args.actor)?;
+    let parsed_paths = if args.paths.is_empty() {
         None
     } else {
-        Some(normalize_claim_paths(&paths)?)
+        Some(normalize_claim_paths(&args.paths)?)
     };
 
-    let (state_dir, _meta) = resolve_workspace(&locator)?;
-    let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
-    try_flush_branch_daemon(&state_dir, &target_branch)?;
+    let ws = resolve_workspace(&args.locator)?;
+    let target_branch = ws.target_branch(args.branch)?;
+    try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
-    let mut db = MetaDb::open(state_dir.join("meta.db"))?;
+    let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
     let rec = register_claim(
         &mut db,
         RegisterClaim {
             branch_id: BranchId::new(&target_branch),
-            session_id: SessionId::new(session),
+            session_id,
             actor_id,
-            kind,
-            summary,
+            kind: args.kind,
+            summary: args.summary,
             paths: parsed_paths,
         },
     )?;
@@ -181,27 +126,12 @@ fn run_claim_add(
         );
     }
 
-    if json_out {
+    if args.json {
         println!("{}", serde_json::to_string_pretty(&rec)?);
     } else {
         print_claim_record(&rec);
     }
     Ok(0)
-}
-
-fn resolve_optional_branch_filter(
-    state_dir: &std::path::Path,
-    locator: &WorkspaceLocator,
-    branch: Option<String>,
-) -> Result<Option<BranchId>> {
-    if branch.is_some() || locator.mount.is_some() {
-        let target_branch = resolve_target_branch(state_dir, locator, branch)?;
-        try_flush_branch_daemon(state_dir, &target_branch)?;
-        Ok(Some(BranchId::new(target_branch)))
-    } else {
-        try_flush_all_reachable_daemons(state_dir)?;
-        Ok(None)
-    }
 }
 
 fn run_claim_list(
@@ -219,10 +149,10 @@ fn run_claim_list(
         None => None,
     };
 
-    let (state_dir, _meta) = resolve_workspace(&locator)?;
-    let branch_id = resolve_optional_branch_filter(&state_dir, &locator, branch)?;
+    let ws = resolve_workspace(&locator)?;
+    let branch_id = ws.resolve_branch_filter_and_flush(branch, false, true)?;
 
-    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     let claims = list_claims(
         &db,
         &ClaimFilter {
@@ -248,12 +178,16 @@ fn run_claim_verify(
     claim_ids: Vec<String>,
     json_out: bool,
 ) -> Result<u8> {
-    let session_id = match session {
-        Some(s) => {
-            validate_identity_flag("--session", &s)?;
-            Some(SessionId::new(s))
+    let session_id = if claim_ids.is_empty() {
+        resolve_optional_session(session)?
+    } else {
+        match session {
+            Some(s) => {
+                validate_identity_flag("--session", &s)?;
+                Some(SessionId::new(s))
+            }
+            None => None,
         }
-        None => None,
     };
 
     let mut ids = Vec::with_capacity(claim_ids.len());
@@ -261,10 +195,10 @@ fn run_claim_verify(
         ids.push(parse_claim_id(raw)?);
     }
 
-    let (state_dir, _meta) = resolve_workspace(&locator)?;
-    let branch_id = resolve_optional_branch_filter(&state_dir, &locator, branch)?;
+    let ws = resolve_workspace(&locator)?;
+    let branch_id = ws.resolve_branch_filter_and_flush(branch, false, true)?;
 
-    let mut db = MetaDb::open(state_dir.join("meta.db"))?;
+    let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
     let reports = verify_claims(
         &mut db,
         &ClaimFilter {
@@ -307,54 +241,68 @@ fn run_claim_verify(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     #[test]
-    fn parse_claim_kind_accepts_pascal_case_and_aliases() {
-        assert_eq!(parse_claim_kind("Summary").unwrap(), ClaimKind::Summary);
-        assert_eq!(parse_claim_kind("summary").unwrap(), ClaimKind::Summary);
+    fn claim_kind_from_str_accepts_pascal_case_and_aliases() {
+        assert_eq!(ClaimKind::from_str("Summary").unwrap(), ClaimKind::Summary);
+        assert_eq!(ClaimKind::from_str("summary").unwrap(), ClaimKind::Summary);
         assert_eq!(
-            parse_claim_kind("RiskAnalysis").unwrap(),
+            ClaimKind::from_str("RiskAnalysis").unwrap(),
             ClaimKind::RiskAnalysis
         );
         assert_eq!(
-            parse_claim_kind("risk-analysis").unwrap(),
+            ClaimKind::from_str("risk-analysis").unwrap(),
             ClaimKind::RiskAnalysis
         );
         assert_eq!(
-            parse_claim_kind("risk_analysis").unwrap(),
+            ClaimKind::from_str("risk_analysis").unwrap(),
             ClaimKind::RiskAnalysis
         );
         assert_eq!(
-            parse_claim_kind("TestResult").unwrap(),
+            ClaimKind::from_str("TestResult").unwrap(),
             ClaimKind::TestResult
         );
         assert_eq!(
-            parse_claim_kind("test-result").unwrap(),
+            ClaimKind::from_str("test-result").unwrap(),
             ClaimKind::TestResult
         );
         assert_eq!(
-            parse_claim_kind("TEST-RESULT").unwrap(),
+            ClaimKind::from_str("TEST-RESULT").unwrap(),
             ClaimKind::TestResult
         );
         assert_eq!(
-            parse_claim_kind("CodeReview").unwrap(),
+            ClaimKind::from_str("CodeReview").unwrap(),
             ClaimKind::CodeReview
         );
         assert_eq!(
-            parse_claim_kind("code-review").unwrap(),
+            ClaimKind::from_str("code-review").unwrap(),
             ClaimKind::CodeReview
         );
-        assert!(parse_claim_kind("unknown").is_err());
+        assert!(ClaimKind::from_str("unknown").is_err());
     }
 
     #[test]
-    fn parse_claim_status_accepts_case_insensitive_variants() {
-        assert_eq!(parse_claim_status("Fresh").unwrap(), ClaimStatus::Fresh);
-        assert_eq!(parse_claim_status("fresh").unwrap(), ClaimStatus::Fresh);
-        assert_eq!(parse_claim_status("Stale").unwrap(), ClaimStatus::Stale);
-        assert_eq!(parse_claim_status("stale").unwrap(), ClaimStatus::Stale);
-        assert!(parse_claim_status("pending").is_err());
+    fn claim_status_from_str_accepts_case_insensitive_variants() {
+        assert_eq!(
+            ClaimStatus::from_str("Fresh").unwrap(),
+            ClaimStatus::Fresh
+        );
+        assert_eq!(
+            ClaimStatus::from_str("fresh").unwrap(),
+            ClaimStatus::Fresh
+        );
+        assert_eq!(
+            ClaimStatus::from_str("Stale").unwrap(),
+            ClaimStatus::Stale
+        );
+        assert_eq!(
+            ClaimStatus::from_str("stale").unwrap(),
+            ClaimStatus::Stale
+        );
+        assert!(ClaimStatus::from_str("pending").is_err());
     }
 
     #[test]
@@ -395,8 +343,8 @@ mod tests {
         use epochfs_core::cas::{CasConfig, CasStore};
         use epochfs_core::coalesce::PathRouter;
         use epochfs_core::model::{
-            ContentHash, EvidenceSource, FileKind, FileState, InodeId, OpKind, ToolContext,
-            TrustLevel, WorkspaceEvent,
+            ActorId, ContentHash, EvidenceSource, FileKind, FileState, InodeId, OpKind,
+            ToolContext, TrustLevel, WorkspaceEvent,
         };
         use epochfs_core::wal_meta::Journal;
         use epochfs_core::workspace::write_workspace_json;
@@ -428,7 +376,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 0 claims matched -> error (maps to exit 1 in main).
         assert!(
             run_claim(ClaimCommand::Verify {
                 locator: locator.clone(),
@@ -440,21 +387,19 @@ mod tests {
             .is_err()
         );
 
-        // Add Fresh claim -> exit 0.
-        let add_code = run_claim(ClaimCommand::Add {
+        let add_code = run_claim(ClaimCommand::Add(ClaimAddArgs {
             locator: locator.clone(),
             branch: None,
-            session: "agy-s1".to_string(),
+            session: Some("agy-s1".to_string()),
             actor: Some("agent:antigravity".to_string()),
             kind: ClaimKind::TestResult,
             summary: "pass".to_string(),
             paths: vec!["./a.txt".to_string()],
             json: true,
-        })
+        }))
         .unwrap();
         assert_eq!(add_code, 0);
 
-        // Verify Fresh -> exit 0.
         let verify_fresh = run_claim(ClaimCommand::Verify {
             locator: locator.clone(),
             branch: None,
@@ -465,22 +410,20 @@ mod tests {
         .unwrap();
         assert_eq!(verify_fresh, 0);
 
-        // Unread path refused.
         assert!(
-            run_claim(ClaimCommand::Add {
+            run_claim(ClaimCommand::Add(ClaimAddArgs {
                 locator: locator.clone(),
                 branch: None,
-                session: "agy-s1".to_string(),
+                session: Some("agy-s1".to_string()),
                 actor: None,
                 kind: ClaimKind::Summary,
                 summary: "unread".to_string(),
                 paths: vec!["unread.txt".to_string()],
                 json: false,
-            })
+            }))
             .is_err()
         );
 
-        // Mutate a.txt via journal commit -> clm-1 becomes Stale.
         let h_v2 = cas.put_bytes(b"v2").unwrap().hash;
         journal
             .commit(vec![WorkspaceEvent {
@@ -521,7 +464,6 @@ mod tests {
             .unwrap();
         drop(journal);
 
-        // List Stale -> exit 0.
         assert_eq!(
             run_claim(ClaimCommand::List {
                 locator: locator.clone(),
@@ -534,7 +476,6 @@ mod tests {
             0
         );
 
-        // Verify Stale -> exit 3.
         let verify_stale = run_claim(ClaimCommand::Verify {
             locator: locator.clone(),
             branch: None,
@@ -545,17 +486,16 @@ mod tests {
         .unwrap();
         assert_eq!(verify_stale, 3);
 
-        // Stale-at-birth claim add -> still exits 0.
-        let stale_birth = run_claim(ClaimCommand::Add {
+        let stale_birth = run_claim(ClaimCommand::Add(ClaimAddArgs {
             locator,
             branch: None,
-            session: "agy-s1".to_string(),
+            session: Some("agy-s1".to_string()),
             actor: Some("agent:antigravity".to_string()),
             kind: ClaimKind::CodeReview,
             summary: "late bind".to_string(),
             paths: Vec::new(),
             json: false,
-        })
+        }))
         .unwrap();
         assert_eq!(stale_birth, 0);
 

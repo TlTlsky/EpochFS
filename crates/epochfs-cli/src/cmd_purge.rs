@@ -3,9 +3,7 @@ use epochfs_core::model::RelPath;
 use epochfs_core::security_gc::purge::{PurgeOptions, PurgeReport, run_purge as run_purge_core};
 
 use crate::cmd_gc::ensure_no_live_daemon;
-#[cfg(target_os = "linux")]
-use crate::cmd_workspace::try_flush_all_reachable_daemons;
-use crate::cmd_workspace::{WorkspaceLocator, meta_lower_dir, resolve_workspace};
+use crate::cmd_workspace::{WorkspaceLocator, resolve_workspace, try_flush_all_reachable_daemons};
 
 pub fn run_purge(
     locator: WorkspaceLocator,
@@ -14,14 +12,12 @@ pub fn run_purge(
     json_out: bool,
 ) -> Result<()> {
     let rel_path = RelPath::new(&path)?;
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let lower_dir = meta_lower_dir(&meta)?;
+    let ws = resolve_workspace(&locator)?;
 
     if dry_run {
-        #[cfg(target_os = "linux")]
-        try_flush_all_reachable_daemons(&state_dir)?;
+        try_flush_all_reachable_daemons(&ws.state_dir)?;
     } else {
-        ensure_no_live_daemon(&state_dir)?;
+        ensure_no_live_daemon(&ws.state_dir)?;
     }
 
     let opts = PurgeOptions {
@@ -31,7 +27,7 @@ pub fn run_purge(
         session_id: None,
         tool: None,
     };
-    let report = run_purge_core(&state_dir, &lower_dir, &opts)?;
+    let report = run_purge_core(&ws.state_dir, &ws.meta.lower_dir, &opts)?;
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);

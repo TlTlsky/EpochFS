@@ -5,21 +5,17 @@ use epochfs_core::version::{
     branch_work_dir as resolve_core_branch_work_dir, collect_workspace_stats,
 };
 
-use crate::cmd_workspace::{
-    WorkspaceLocator, meta_lower_dir, resolve_target_branch, resolve_workspace,
-    try_flush_branch_daemon,
-};
+use crate::cmd_workspace::{WorkspaceLocator, resolve_workspace, try_flush_branch_daemon};
 use crate::output::print_stats;
 
 pub fn run_stats(locator: WorkspaceLocator, branch: Option<String>, json_out: bool) -> Result<()> {
-    let (state_dir, meta) = resolve_workspace(&locator)?;
-    let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
-    try_flush_branch_daemon(&state_dir, &target_branch)?;
+    let ws = resolve_workspace(&locator)?;
+    let target_branch = ws.target_branch(branch)?;
+    try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
-    let lower_dir = meta_lower_dir(&meta)?;
     let branch_id = BranchId::new(target_branch);
-    let stats = collect_workspace_stats(&state_dir, &branch_id)?;
-    let work_dir = resolve_core_branch_work_dir(&state_dir, &lower_dir, &branch_id);
+    let stats = collect_workspace_stats(&ws.state_dir, &branch_id)?;
+    let work_dir = resolve_core_branch_work_dir(&ws.state_dir, &ws.meta.lower_dir, &branch_id);
     let router = PathRouter::load(&work_dir)?;
     let rules = router.rules();
 

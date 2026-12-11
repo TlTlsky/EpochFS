@@ -1,5 +1,6 @@
 //! `epochfs` CLI entrypoint.
 
+mod cmd_agent;
 mod cmd_checkpoint;
 mod cmd_claim;
 mod cmd_conflicts;
@@ -22,10 +23,8 @@ mod output;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{ArgGroup, Parser, Subcommand};
-use epochfs_core::model::{ConflictMode, OpKind};
+use clap::{Parser, Subcommand};
 
-use crate::cmd_history::parse_op_kind;
 use crate::cmd_workspace::WorkspaceLocator;
 
 #[derive(Debug, Parser)]
@@ -51,39 +50,7 @@ enum Command {
         name: Option<String>,
     },
     /// Mount a controlled workspace view via /dev/fuse
-    #[command(group(
-        ArgGroup::new("mount_source")
-            .required(true)
-            .multiple(false)
-            .args(["lower", "workspace"])
-    ))]
-    Mount {
-        #[arg(long)]
-        lower: Option<PathBuf>,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        mountpoint: PathBuf,
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long)]
-        ready_file: Option<PathBuf>,
-        #[arg(long, default_value_t = 200)]
-        coalesce_ms: u64,
-        #[arg(long, default_value = "main")]
-        branch: String,
-        #[arg(long, requires = "session")]
-        actor: Option<String>,
-        #[arg(long, requires = "actor")]
-        session: Option<String>,
-        #[arg(long, default_value_t = ConflictMode::Sidecar, value_name = "MODE")]
-        conflict_mode: ConflictMode,
-        #[arg(long)]
-        no_bypass: bool,
-        /// Pure FUSE pass-through control mode (no WAL/CAS/SQLite state; `--coalesce-ms` and `--conflict-mode` are ignored)
-        #[arg(long, conflicts_with_all = ["no_bypass", "actor", "session"])]
-        passthrough: bool,
-    },
+    Mount(cmd_mount::MountArgs),
     /// Unmount a controlled workspace view
     Unmount {
         #[arg(long)]
@@ -96,10 +63,12 @@ enum Command {
     },
     /// Launch a controlled session with cgroup/subreaper attribution
     Run {
+        /// Principal actor ID (auto-inferred from command when omitted, e.g. agent:claude-code)
         #[arg(long)]
-        actor: String,
+        actor: Option<String>,
+        /// Session ID (auto-generated as <cmd>-<8hex> when omitted)
         #[arg(long)]
-        session: String,
+        session: Option<String>,
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[arg(long)]
@@ -122,28 +91,7 @@ enum Command {
         json: bool,
     },
     /// Query workspace event history
-    History {
-        #[command(flatten)]
-        locator: WorkspaceLocator,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        path: Option<String>,
-        #[arg(long)]
-        actor: Option<String>,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long, value_parser = parse_op_kind)]
-        op: Option<OpKind>,
-        #[arg(long)]
-        since_seq: Option<u64>,
-        #[arg(long)]
-        until_seq: Option<u64>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
+    History(cmd_history::HistoryArgs),
     /// Show workspace attribution and storage statistics
     Stats {
         #[command(flatten)]
@@ -174,55 +122,11 @@ enum Command {
         action: cmd_checkpoint::CheckpointCommand,
     },
     /// Restore workspace state with an append-only audit event
-    Restore {
-        #[command(flatten)]
-        locator: WorkspaceLocator,
-        rev: String,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        paths: Vec<String>,
-        #[arg(long)]
-        force: bool,
-        #[arg(long, requires = "session")]
-        actor: Option<String>,
-        #[arg(long, requires = "actor")]
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Restore(cmd_restore::RestoreArgs),
     /// Roll back workspace state to an earlier checkpoint or sequence
-    Rollback {
-        #[command(flatten)]
-        locator: WorkspaceLocator,
-        rev: String,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        force: bool,
-        #[arg(long, requires = "session")]
-        actor: Option<String>,
-        #[arg(long, requires = "actor")]
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Rollback(cmd_restore::RollbackArgs),
     /// Fork an isolated workspace branch from a historical revision
-    Fork {
-        #[command(flatten)]
-        locator: WorkspaceLocator,
-        rev: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long, requires = "session")]
-        actor: Option<String>,
-        #[arg(long, requires = "actor")]
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Fork(cmd_fork::ForkArgs),
     /// List workspace branches
     Branches {
         #[command(flatten)]
@@ -269,6 +173,11 @@ enum Command {
         #[command(flatten)]
         locator: WorkspaceLocator,
     },
+    /// Generate MCP configurations and AGENTS.md instructions for coding agent tools
+    Agent {
+        #[command(subcommand)]
+        action: cmd_agent::AgentCommand,
+    },
     /// Garbage-collect unreferenced CAS objects
     Gc {
         #[command(flatten)]
@@ -297,29 +206,6 @@ enum Command {
     },
 }
 
-impl Command {
-    #[cfg(test)]
-    const fn planned_day(&self) -> u8 {
-        match self {
-            Self::Init { .. } | Self::Mount { .. } | Self::Unmount { .. } | Self::Status { .. } => {
-                2
-            }
-            Self::History { .. } | Self::Stats { .. } => 3,
-            Self::View { .. } | Self::Run { .. } => 4,
-            Self::Diff { .. }
-            | Self::Checkpoint { .. }
-            | Self::Restore { .. }
-            | Self::Rollback { .. }
-            | Self::Fork { .. }
-            | Self::Branches { .. } => 5,
-            Self::Conflicts { .. } => 6,
-            Self::Fsck { .. } => 7,
-            Self::Claim { .. } | Self::Readset { .. } | Self::Handoff { .. } => 8,
-            Self::Mcp { .. } | Self::Gc { .. } | Self::Purge { .. } => 9,
-        }
-    }
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -328,33 +214,7 @@ fn main() -> ExitCode {
             state_dir,
             name,
         } => cmd_workspace::run_init(lower, state_dir, name),
-        Command::Mount {
-            lower,
-            workspace,
-            mountpoint,
-            state_dir,
-            ready_file,
-            coalesce_ms,
-            branch,
-            actor,
-            session,
-            conflict_mode,
-            no_bypass,
-            passthrough,
-        } => cmd_mount::run_mount(
-            lower,
-            workspace,
-            mountpoint,
-            state_dir,
-            ready_file,
-            coalesce_ms,
-            branch,
-            actor,
-            session,
-            conflict_mode,
-            no_bypass,
-            passthrough,
-        ),
+        Command::Mount(args) => cmd_mount::run_mount(args),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
         Command::View { action } => cmd_view::run_view(action),
         Command::Run {
@@ -372,20 +232,7 @@ fn main() -> ExitCode {
             security,
             json,
         } => cmd_workspace::run_status(locator, security, json),
-        Command::History {
-            locator,
-            branch,
-            path,
-            actor,
-            session,
-            op,
-            since_seq,
-            until_seq,
-            limit,
-            json,
-        } => cmd_history::run_history(
-            locator, branch, path, actor, session, op, since_seq, until_seq, limit, json,
-        ),
+        Command::History(args) => cmd_history::run_history(args),
         Command::Stats {
             locator,
             branch,
@@ -401,46 +248,9 @@ fn main() -> ExitCode {
             json,
         } => cmd_diff::run_diff(locator, rev1, rev2, branch, paths, context, json),
         Command::Checkpoint { action } => cmd_checkpoint::run_checkpoint(action),
-        Command::Restore {
-            locator,
-            rev,
-            branch,
-            paths,
-            force,
-            actor,
-            session,
-            json,
-        } => cmd_restore::run_restore(
-            locator, rev, branch, paths, force, false, actor, session, json,
-        ),
-        Command::Rollback {
-            locator,
-            rev,
-            branch,
-            force,
-            actor,
-            session,
-            json,
-        } => cmd_restore::run_restore(
-            locator,
-            rev,
-            branch,
-            Vec::new(),
-            force,
-            true,
-            actor,
-            session,
-            json,
-        ),
-        Command::Fork {
-            locator,
-            rev,
-            name,
-            branch,
-            actor,
-            session,
-            json,
-        } => cmd_fork::run_fork(locator, rev, name, branch, actor, session, json),
+        Command::Restore(args) => cmd_restore::run_restore(args, false),
+        Command::Rollback(args) => cmd_restore::run_restore(args.into(), true),
+        Command::Fork(args) => cmd_fork::run_fork(args),
         Command::Branches { locator, json } => cmd_fork::run_branches(locator, json),
         Command::Conflicts { action } => cmd_conflicts::run_conflicts(action),
         Command::Claim { action } => match cmd_claim::run_claim(action) {
@@ -476,6 +286,7 @@ fn main() -> ExitCode {
                     epochfs_mcp::serve_stdio(epochfs_bin, locator_args).map_err(anyhow::Error::from)
                 })
         }
+        Command::Agent { action } => cmd_agent::run_agent(action),
         Command::Gc {
             locator,
             branch,
@@ -500,12 +311,14 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use epochfs_core::model::{ConflictMode, OpKind};
+
     use super::*;
 
     #[test]
-    fn workspace_locator_enforces_four_way_mutual_exclusion() {
-        for sub in ["status", "history", "stats", "branches", "mcp"] {
-            assert!(Cli::try_parse_from(["epochfs", sub]).is_err());
+    fn workspace_locator_allows_omission_and_enforces_four_way_mutual_exclusion() {
+        for sub in ["status", "history", "stats", "branches", "mcp", "fsck"] {
+            assert!(Cli::try_parse_from(["epochfs", sub]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l"]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s"]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--workspace", "demo"]).is_ok());
@@ -522,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_requires_actor_and_session_pair_and_lower_or_workspace() {
+    fn mount_requires_actor_and_session_pair_and_forbids_both_lower_and_workspace() {
         assert!(
             Cli::try_parse_from([
                 "epochfs",
@@ -560,7 +373,8 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(Cli::try_parse_from(["epochfs", "mount", "--mountpoint", "/tmp/m"]).is_err());
+        // Zero-config mount discovers workspace from CWD/env when only --mountpoint is provided.
+        assert!(Cli::try_parse_from(["epochfs", "mount", "--mountpoint", "/tmp/m"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "epochfs",
@@ -613,13 +427,9 @@ mod tests {
         ])
         .unwrap();
         match parsed_no_bypass.command {
-            Command::Mount {
-                no_bypass,
-                passthrough,
-                ..
-            } => {
-                assert!(no_bypass);
-                assert!(!passthrough);
+            Command::Mount(args) => {
+                assert!(args.no_bypass);
+                assert!(!args.passthrough);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -634,13 +444,9 @@ mod tests {
         ])
         .unwrap();
         match parsed_passthrough.command {
-            Command::Mount {
-                no_bypass,
-                passthrough,
-                ..
-            } => {
-                assert!(!no_bypass);
-                assert!(passthrough);
+            Command::Mount(args) => {
+                assert!(!args.no_bypass);
+                assert!(args.passthrough);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -746,7 +552,6 @@ mod tests {
             ])
             .is_ok()
         );
-        // Must reject missing or both remove targets.
         assert!(Cli::try_parse_from(["epochfs", "view", "remove", "--workspace", "demo"]).is_err());
         assert!(
             Cli::try_parse_from([
@@ -765,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn run_subcommand_parses_trailing_hyphenated_args() {
+    fn run_subcommand_parses_explicit_and_omitted_actor_session() {
         let parsed = Cli::try_parse_from([
             "epochfs",
             "run",
@@ -788,10 +593,25 @@ mod tests {
                 command,
                 ..
             } => {
-                assert_eq!(actor, "agent:codex");
-                assert_eq!(session, "smoke-cg");
+                assert_eq!(actor.as_deref(), Some("agent:codex"));
+                assert_eq!(session.as_deref(), Some("smoke-cg"));
                 assert!(no_cgroup);
                 assert_eq!(command, vec!["python3", "-c", "print(1)"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let inferred = Cli::try_parse_from(["epochfs", "run", "--", "claude", "-p", "hi"]).unwrap();
+        match inferred.command {
+            Command::Run {
+                actor,
+                session,
+                command,
+                ..
+            } => {
+                assert!(actor.is_none());
+                assert!(session.is_none());
+                assert_eq!(command, vec!["claude", "-p", "hi"]);
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
@@ -799,7 +619,6 @@ mod tests {
 
     #[test]
     fn cli_history_diff_checkpoint_restore_rollback_fork_parse_cleanly() {
-        // history --op --since-seq --until-seq
         let hist = Cli::try_parse_from([
             "epochfs",
             "history",
@@ -815,20 +634,14 @@ mod tests {
         ])
         .unwrap();
         match hist.command {
-            Command::History {
-                op,
-                since_seq,
-                until_seq,
-                ..
-            } => {
-                assert_eq!(op, Some(OpKind::Restore));
-                assert_eq!(since_seq, Some(3));
-                assert_eq!(until_seq, Some(10));
+            Command::History(args) => {
+                assert_eq!(args.op, Some(OpKind::Restore));
+                assert_eq!(args.since_seq, Some(3));
+                assert_eq!(args.until_seq, Some(10));
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // diff with 1 or 2 revisions, --path, --context
         let d1 = Cli::try_parse_from([
             "epochfs",
             "diff",
@@ -872,7 +685,6 @@ mod tests {
             .is_ok()
         );
 
-        // checkpoint create/list/inspect & actor/session pairing
         assert!(
             Cli::try_parse_from([
                 "epochfs",
@@ -940,7 +752,6 @@ mod tests {
             .is_ok()
         );
 
-        // restore --paths comma-separated & repeatable
         let rest = Cli::try_parse_from([
             "epochfs",
             "restore",
@@ -956,17 +767,11 @@ mod tests {
         ])
         .unwrap();
         match rest.command {
-            Command::Restore {
-                rev,
-                paths,
-                force,
-                json,
-                ..
-            } => {
-                assert_eq!(rev, "cp-init");
-                assert_eq!(paths, vec!["a.txt", "b.txt", "c.txt"]);
-                assert!(force);
-                assert!(json);
+            Command::Restore(args) => {
+                assert_eq!(args.base.rev, "cp-init");
+                assert_eq!(args.paths, vec!["a.txt", "b.txt", "c.txt"]);
+                assert!(args.base.force);
+                assert!(args.base.json);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -984,10 +789,9 @@ mod tests {
             .is_err()
         );
         assert!(
-            Cli::try_parse_from(["epochfs", "rollback", "--mount", "/tmp/ws", "cp-init",]).is_ok()
+            Cli::try_parse_from(["epochfs", "rollback", "--mount", "/tmp/ws", "cp-init"]).is_ok()
         );
 
-        // fork requires --name
         assert!(Cli::try_parse_from(["epochfs", "fork", "--mount", "/tmp/ws", "cp-init"]).is_err());
         assert!(
             Cli::try_parse_from([
@@ -1011,8 +815,8 @@ mod tests {
         ])
         .unwrap();
         match default_mount.command {
-            Command::Mount { conflict_mode, .. } => {
-                assert_eq!(conflict_mode, ConflictMode::Sidecar);
+            Command::Mount(args) => {
+                assert_eq!(args.conflict_mode, ConflictMode::Sidecar);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1029,8 +833,8 @@ mod tests {
         ])
         .unwrap();
         match reject_mount.command {
-            Command::Mount { conflict_mode, .. } => {
-                assert_eq!(conflict_mode, ConflictMode::Reject);
+            Command::Mount(args) => {
+                assert_eq!(args.conflict_mode, ConflictMode::Reject);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1165,29 +969,19 @@ mod tests {
             .unwrap();
             match parsed.command {
                 Command::Conflicts {
-                    action:
-                        cmd_conflicts::ConflictsCommand::Resolve {
-                            target,
-                            keep,
-                            force,
-                            actor,
-                            session,
-                            json,
-                            ..
-                        },
+                    action: cmd_conflicts::ConflictsCommand::Resolve(args),
                 } => {
-                    assert_eq!(target, "cfl-1");
-                    assert_eq!(keep, expected);
-                    assert!(force);
-                    assert_eq!(actor.as_deref(), Some("user:local"));
-                    assert_eq!(session.as_deref(), Some("human"));
-                    assert!(json);
+                    assert_eq!(args.target, "cfl-1");
+                    assert_eq!(args.keep, expected);
+                    assert!(args.force);
+                    assert_eq!(args.actor.as_deref(), Some("user:local"));
+                    assert_eq!(args.session.as_deref(), Some("human"));
+                    assert!(args.json);
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
         }
 
-        // Missing --keep or unpaired --actor/--session must fail.
         assert!(
             Cli::try_parse_from([
                 "epochfs",
@@ -1232,12 +1026,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_fsck_and_history_recoverysync_parse_cleanly() {
-        assert!(Cli::try_parse_from(["epochfs", "fsck"]).is_err());
-        assert!(Cli::try_parse_from(["epochfs", "fsck", "--lower", "/tmp/l"]).is_ok());
-        assert!(Cli::try_parse_from(["epochfs", "fsck", "--state-dir", "/tmp/s"]).is_ok());
-        assert!(Cli::try_parse_from(["epochfs", "fsck", "--workspace", "demo"]).is_ok());
-        assert!(Cli::try_parse_from(["epochfs", "fsck", "--mount", "/tmp/m"]).is_ok());
+    fn cli_fsck_agent_and_history_recoverysync_parse_cleanly() {
+        assert!(Cli::try_parse_from(["epochfs", "fsck"]).is_ok());
         assert!(
             Cli::try_parse_from(["epochfs", "fsck", "--lower", "/tmp/l", "--mount", "/tmp/m"])
                 .is_err()
@@ -1281,11 +1071,42 @@ mod tests {
         ])
         .unwrap();
         match hist.command {
-            Command::History { op, .. } => {
-                assert_eq!(op, Some(OpKind::RecoverySync));
+            Command::History(args) => {
+                assert_eq!(args.op, Some(OpKind::RecoverySync));
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        assert!(Cli::try_parse_from(["epochfs", "agent", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["epochfs", "agent", "config", "claude-code"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "agent",
+                "config",
+                "codex",
+                "--workspace",
+                "demo",
+                "--bin",
+                "/usr/local/bin/epochfs",
+                "--out",
+                "/tmp/config.toml",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "agent",
+                "config",
+                "cursor",
+                "--workspace",
+                "demo",
+                "--mount",
+                "/tmp/ws",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1325,7 +1146,6 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // claim add with comma-separated and repeated --paths, plus kebab-case --kind
         let ca = Cli::try_parse_from([
             "epochfs",
             "claim",
@@ -1349,26 +1169,34 @@ mod tests {
         .unwrap();
         match ca.command {
             Command::Claim {
-                action:
-                    cmd_claim::ClaimCommand::Add {
-                        session,
-                        actor,
-                        kind,
-                        summary,
-                        paths,
-                        json,
-                        ..
-                    },
+                action: cmd_claim::ClaimCommand::Add(args),
             } => {
-                assert_eq!(session, "agy-s1");
-                assert_eq!(actor.as_deref(), Some("agent:antigravity"));
-                assert_eq!(kind, ClaimKind::TestResult);
-                assert_eq!(summary, "unit tests pass");
-                assert_eq!(paths, vec!["src/lib.rs", "src/util.rs", "README.md"]);
-                assert!(json);
+                assert_eq!(args.session.as_deref(), Some("agy-s1"));
+                assert_eq!(args.actor.as_deref(), Some("agent:antigravity"));
+                assert_eq!(args.kind, ClaimKind::TestResult);
+                assert_eq!(args.summary, "unit tests pass");
+                assert_eq!(args.paths, vec!["src/lib.rs", "src/util.rs", "README.md"]);
+                assert!(args.json);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // claim add & handoff export allow omitting --session and workspace locator for env/CWD fallback.
+        assert!(
+            Cli::try_parse_from([
+                "epochfs",
+                "claim",
+                "add",
+                "--kind",
+                "Summary",
+                "--summary",
+                "ok"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["epochfs", "handoff", "export", "--out", "/tmp/h.json"]).is_ok()
+        );
 
         let cl = Cli::try_parse_from([
             "epochfs",
@@ -1447,7 +1275,7 @@ mod tests {
                         ..
                     },
             } => {
-                assert_eq!(session, "agy-s1");
+                assert_eq!(session.as_deref(), Some("agy-s1"));
                 assert_eq!(checkpoint.as_deref(), Some("cp-init"));
                 assert_eq!(out, Some(PathBuf::from("/tmp/handoff.json")));
                 assert!(json);
@@ -1515,7 +1343,6 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert_eq!(gc_cmd.command.planned_day(), 9);
         match gc_cmd.command {
             Command::Gc {
                 branch,
@@ -1545,7 +1372,6 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert_eq!(purge_cmd.command.planned_day(), 9);
         match purge_cmd.command {
             Command::Purge {
                 path,

@@ -1,12 +1,11 @@
 use anyhow::Result;
 use clap::Subcommand;
-use epochfs_core::model::{BranchId, SessionId};
+use epochfs_core::model::BranchId;
 use epochfs_core::readset::readset_status;
 use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, resolve_target_branch, resolve_workspace, try_flush_branch_daemon,
-    validate_identity_flag,
+    WorkspaceLocator, resolve_optional_session, resolve_workspace, try_flush_branch_daemon,
 };
 use crate::output::print_readset_status;
 
@@ -18,6 +17,7 @@ pub enum ReadsetCommand {
         locator: WorkspaceLocator,
         #[arg(long)]
         branch: Option<String>,
+        /// Filter by session ID (falls back to EPOCHFS_SESSION when set)
         #[arg(long)]
         session: Option<String>,
         #[arg(long)]
@@ -46,20 +46,13 @@ fn run_readset_show(
     all_versions: bool,
     json_out: bool,
 ) -> Result<()> {
-    let session_id = match session {
-        Some(s) => {
-            validate_identity_flag("--session", &s)?;
-            Some(SessionId::new(s))
-        }
-        None => None,
-    };
-
-    let (state_dir, _meta) = resolve_workspace(&locator)?;
-    let target_branch = resolve_target_branch(&state_dir, &locator, branch)?;
-    try_flush_branch_daemon(&state_dir, &target_branch)?;
+    let session_id = resolve_optional_session(session)?;
+    let ws = resolve_workspace(&locator)?;
+    let target_branch = ws.target_branch(branch)?;
+    try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
     let branch_id = BranchId::new(&target_branch);
-    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     let entries = readset_status(&db, session_id.as_ref(), &branch_id, all_versions)?;
 
     if json_out {
@@ -76,7 +69,7 @@ mod tests {
 
     use epochfs_core::cas::{CasConfig, CasStore};
     use epochfs_core::coalesce::PathRouter;
-    use epochfs_core::model::{ContentHash, RelPath};
+    use epochfs_core::model::{ContentHash, RelPath, SessionId};
     use epochfs_core::wal_meta::Journal;
     use epochfs_core::workspace::write_workspace_json;
 
