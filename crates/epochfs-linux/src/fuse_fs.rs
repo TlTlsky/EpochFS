@@ -657,22 +657,15 @@ mod tests {
             .unwrap();
         {
             let h = fs_view.core_mut().handles.get_mut(&fh).unwrap();
-            if let HandleKind::TrackedWritable {
-                lower_file,
-                staged,
-                dirty,
-                write_ops,
-                ..
-            } = &mut h.kind
-            {
+            if let HandleKind::TrackedWritable(tw) = &mut h.kind {
                 let mut st = shared
                     .staging()
-                    .materialize_from_file(fh, lower_file.as_ref().unwrap(), false)
+                    .materialize_from_file(fh, tw.lower_file.as_ref().unwrap(), false)
                     .unwrap();
                 st.write_at(0, b"mmap-updated\n").unwrap();
-                *staged = Some(st);
-                *dirty = true;
-                *write_ops = 1;
+                tw.staged = Some(st);
+                tw.dirty = true;
+                tw.write_ops = 1;
             }
         }
         fs_view

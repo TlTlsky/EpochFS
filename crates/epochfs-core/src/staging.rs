@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cas::{CasStore, PutOutcome};
-use crate::ensure_private_dir;
 use crate::model::{BranchId, ContentHash, EpochError, Result};
 use crate::runtime::validate_ws_id;
+use crate::{ensure_private_dir, fsutil};
 
 pub(crate) const STAGE_COPY_BUF: usize = 64 * 1024;
 pub(crate) const PROMOTE_PREFIX: &str = ".epochfs-promote.";
@@ -189,7 +189,7 @@ impl StagingManager {
     /// Creates an empty `<fh>.stage` file (`0600`, `O_NOFOLLOW | O_CLOEXEC` on Unix).
     pub fn create_empty(&self, fh: u64, append_mode: bool, mode: u32) -> io::Result<StagedFile> {
         let path = self.stage_path(fh);
-        let _ = remove_if_exists(&path);
+        let _ = fsutil::remove_if_exists(&path);
         let file = open_new_nofollow(&path, true, true, 0o600)?;
         Ok(StagedFile {
             path,
@@ -210,7 +210,7 @@ impl StagingManager {
         let meta = lower_file.metadata()?;
         let mode = metadata_mode(&meta);
         let path = self.stage_path(fh);
-        let _ = remove_if_exists(&path);
+        let _ = fsutil::remove_if_exists(&path);
         let mut stage_file = open_new_nofollow(&path, true, true, 0o600)?;
 
         let mut buf = [0u8; STAGE_COPY_BUF];
@@ -371,7 +371,7 @@ impl StagingManager {
         tmp_guard.path = None;
 
         if fsync {
-            fsync_parent_dir_io(parent)?;
+            fsutil::fsync_dir(parent).map_err(epoch_error_to_io)?;
         }
         Ok(outcome)
     }
@@ -552,7 +552,7 @@ impl StagedFile {
         tmp_guard.path = None;
 
         if fsync {
-            fsync_parent_dir_io(lower_parent)?;
+            fsutil::fsync_dir(lower_parent).map_err(epoch_error_to_io)?;
         }
         Ok(())
     }
@@ -563,7 +563,7 @@ impl StagedFile {
         if path.as_os_str().is_empty() {
             return Ok(());
         }
-        remove_if_exists(&path)
+        fsutil::remove_if_exists(&path).map_err(epoch_error_to_io)
     }
 }
 
@@ -595,7 +595,9 @@ pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
     }
     #[cfg(not(unix))]
     {
-        if meta.permissions().readonly() {
+        if meta.file_type().is_dir() {
+            0o755
+        } else if meta.permissions().readonly() {
             0o444
         } else {
             0o644
@@ -604,16 +606,7 @@ pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
 }
 
 pub(crate) fn set_file_permissions_io(file: &File, mode: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, mode);
-        Ok(())
-    }
+    fsutil::set_file_mode(file, mode & 0o7777).map_err(epoch_error_to_io)
 }
 
 pub(crate) fn open_new_nofollow(
@@ -627,35 +620,19 @@ pub(crate) fn open_new_nofollow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode & 0o7777)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.mode(mode & 0o7777);
     }
     #[cfg(not(unix))]
     let _ = mode;
+    fsutil::open_nofollow(&mut opts);
     opts.open(path)
 }
 
 pub(crate) fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
+    fsutil::open_nofollow(&mut opts);
     opts.open(path)
-}
-
-pub(crate) fn fsync_parent_dir_io(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        open_readonly_nofollow(dir)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
 }
 
 pub(crate) fn file_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -731,14 +708,6 @@ fn eloop_error() -> io::Error {
     }
 }
 
-fn remove_if_exists(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 fn clean_leftover_stage_files(staging_dir: &Path) -> Result<()> {
     for entry in fs::read_dir(staging_dir)? {
         let entry = entry?;
@@ -746,7 +715,7 @@ fn clean_leftover_stage_files(staging_dir: &Path) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) == Some("stage")
             && entry.file_type()?.is_file()
         {
-            remove_if_exists(&path).map_err(EpochError::Io)?;
+            fsutil::remove_if_exists(&path)?;
         }
     }
     Ok(())

@@ -11,6 +11,7 @@ use crate::model::{
     FileState, InodeId, OpKind, RelPath, Result, SessionId, ToolContext, TrustLevel,
     WorkspaceEvent,
 };
+use crate::platform::AttributedIdentity;
 use crate::security_gc::policy::{
     IgnoreLine, default_sensitive_rules, glob_match_segment, match_segments, normalize_rule,
     parse_ignore_line, sensitive_rule_matches,
@@ -367,6 +368,60 @@ pub struct DraftEvent {
 }
 
 impl DraftEvent {
+    /// Builds a single-op draft (`coalesced_count = 1`, `dst_path = None`) stamped at [`fsutil::now_unix_ns`]
+    /// from an [`AttributedIdentity`].
+    #[must_use]
+    pub fn from_identity(
+        ident: &AttributedIdentity,
+        op: OpKind,
+        branch_id: BranchId,
+        rel_path: RelPath,
+        inode_id: InodeId,
+        before_state: FileState,
+        after_state: FileState,
+    ) -> Self {
+        Self {
+            timestamp_ns: fsutil::now_unix_ns(),
+            actor_id: ident.actor_id.clone(),
+            session_id: ident.session_id.clone(),
+            tool: ident.tool.clone(),
+            trust_level: ident.trust_level,
+            evidence: ident.evidence,
+            op,
+            branch_id,
+            rel_path,
+            dst_path: None,
+            inode_id,
+            before_state,
+            after_state,
+            meta: EventMeta {
+                coalesced_count: 1,
+                ..EventMeta::default()
+            },
+        }
+    }
+
+    /// Overrides `timestamp_ns` on this draft.
+    #[must_use]
+    pub const fn with_timestamp_ns(mut self, timestamp_ns: i64) -> Self {
+        self.timestamp_ns = timestamp_ns;
+        self
+    }
+
+    /// Sets `dst_path` on this draft (e.g. for [`OpKind::Rename`]).
+    #[must_use]
+    pub fn with_dst_path(mut self, dst_path: RelPath) -> Self {
+        self.dst_path = Some(dst_path);
+        self
+    }
+
+    /// Replaces `meta` on this draft.
+    #[must_use]
+    pub fn with_meta(mut self, meta: EventMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
     /// Converts this draft into a [`WorkspaceEvent`] with `seq = 0` and `tx_id = 0` for [`crate::wal_meta::Journal::commit`].
     #[must_use]
     pub fn into_workspace_event(self) -> WorkspaceEvent {

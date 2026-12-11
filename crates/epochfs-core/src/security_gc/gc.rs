@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -150,7 +149,7 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
     pruned_event_refs.retain(|hash, _| !live_hashes.contains(hash));
 
     let now = SystemTime::now();
-    let now_ns = current_timestamp_ns();
+    let now_ns = fsutil::now_unix_ns();
 
     let mut objects_scanned = 0usize;
     let mut live_objects = 0usize;
@@ -160,7 +159,7 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
     let mut tombstoned = 0usize;
 
     let cas_dir = cas.cas_dir();
-    if is_real_dir(cas_dir)? {
+    if fsutil::is_real_dir(cas_dir)? {
         for shard_entry in fs::read_dir(cas_dir)? {
             let shard_entry = shard_entry?;
             let shard_name = shard_entry.file_name();
@@ -177,7 +176,7 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
                     && is_older_than_grace(shard_meta.modified()?, now, opts.grace_secs)
                     && !opts.dry_run
                 {
-                    remove_file_if_exists(&shard_path)?;
+                    fsutil::remove_if_exists(&shard_path)?;
                 }
                 continue;
             }
@@ -208,7 +207,7 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
                     if is_older_than_grace(obj_meta.modified()?, now, opts.grace_secs)
                         && !opts.dry_run
                     {
-                        remove_file_if_exists(&obj_path)?;
+                        fsutil::remove_if_exists(&obj_path)?;
                         shard_modified = true;
                     }
                     continue;
@@ -241,7 +240,7 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
                     tombstoned += 1;
                 }
                 if !opts.dry_run {
-                    remove_file_if_exists(&obj_path)?;
+                    fsutil::remove_if_exists(&obj_path)?;
                     shard_modified = true;
                 }
             }
@@ -284,7 +283,7 @@ fn clean_stale_tmp_dir(
             continue;
         }
         if is_older_than_grace(meta.modified()?, now, grace_secs) && !dry_run {
-            remove_file_if_exists(&path)?;
+            fsutil::remove_if_exists(&path)?;
             removed_any = true;
         }
     }
@@ -302,27 +301,4 @@ fn is_older_than_grace(mtime: SystemTime, now: SystemTime, grace_secs: u64) -> b
         Ok(age) => age >= Duration::from_secs(grace_secs),
         Err(_) => false,
     }
-}
-
-fn is_real_dir(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(m) => Ok(!m.file_type().is_symlink() && m.is_dir()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(EpochError::Io(e)),
-    }
-}
-
-fn remove_file_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(EpochError::Io(e)),
-    }
-}
-
-fn current_timestamp_ns() -> i64 {
-    let d = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }

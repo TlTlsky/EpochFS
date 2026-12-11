@@ -21,8 +21,7 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +35,7 @@ use crate::model::{
     ToolContext, TrustLevel, TxId, WorkspaceEvent,
 };
 use crate::runtime::validate_ws_id;
-use crate::staging::is_internal_promote_name;
+use crate::staging::{is_internal_promote_name, metadata_mode};
 use crate::version::{TreeEntry, materialize_tree_for_recovery};
 use crate::wal_meta::frame::{FrameKind, TailState, decode_event, scan};
 use crate::wal_meta::journal::{Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock};
@@ -50,8 +49,6 @@ const FORK_TMP_PREFIX: &str = ".fork-tmp-";
 const WORKSPACE_TMP_PREFIX: &str = ".workspace.json.tmp.";
 const SESSION_TMP_MARKER: &str = ".json.tmp.";
 const HISTORY_PAGE_SIZE: usize = 1000;
-
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Execution mode for [`recover_branch`] and [`verify_online`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -269,10 +266,10 @@ pub fn recover_branch(
 
     if repair && lower_sync_ok {
         if needs_sync_exists {
-            remove_file_if_exists(&needs_sync_path)?;
+            fsutil::remove_if_exists(&needs_sync_path)?;
         }
         if mounted_exists {
-            remove_file_if_exists(&mounted_path)?;
+            fsutil::remove_if_exists(&mounted_path)?;
         }
     }
 
@@ -393,14 +390,14 @@ pub fn mark_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     fsutil::ensure_private_dir(&rec_dir, DIR_MODE)?;
     let path = mounted_marker_path(state_dir, branch_id);
     let body = format!("{}\n", std::process::id());
-    atomic_write_private_file(&path, &rec_dir, body.as_bytes())
+    fsutil::write_private_file_atomic(&path, body.as_bytes(), FILE_MODE)
 }
 
 /// Removes `state_dir/recovery/<branch>.mounted` on clean daemon shutdown after final WAL commit.
 pub fn clear_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
     let path = mounted_marker_path(state_dir, branch_id);
-    remove_file_if_exists(&path)
+    fsutil::remove_if_exists(&path)
 }
 
 struct WalPhaseResult {
@@ -676,7 +673,7 @@ fn clean_temp_files(
 
     // 1. cas/tmp/*.part
     let cas_tmp_dir = state_dir.join("cas").join("tmp");
-    if is_real_dir(&cas_tmp_dir)? {
+    if fsutil::is_real_dir(&cas_tmp_dir)? {
         for entry in fs::read_dir(&cas_tmp_dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -699,7 +696,7 @@ fn clean_temp_files(
                 continue;
             }
             if repair {
-                remove_file_if_exists(&path)?;
+                fsutil::remove_if_exists(&path)?;
                 report.cas_tmp_removed += 1;
             } else {
                 report.residue_remaining += 1;
@@ -728,7 +725,7 @@ fn clean_temp_files(
     }
 
     // 3. Work dir `.epochfs-promote.*` temps -> quarantine into lost+found/promote/
-    if is_real_dir(work_dir)? {
+    if fsutil::is_real_dir(work_dir)? {
         scan_promote_temps_recursive(
             work_dir,
             "",
@@ -741,7 +738,7 @@ fn clean_temp_files(
 
     // 4. Pure state-dir temps: forks/.fork-tmp-*, .workspace.json.tmp.*, sessions/.*.json.tmp.*
     let forks_dir = state_dir.join("forks");
-    if is_real_dir(&forks_dir)? {
+    if fsutil::is_real_dir(&forks_dir)? {
         for entry in fs::read_dir(&forks_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -767,7 +764,7 @@ fn clean_temp_files(
                 if meta.is_dir() {
                     remove_dir_tree_best_effort(&path)?;
                 } else {
-                    remove_file_if_exists(&path)?;
+                    fsutil::remove_if_exists(&path)?;
                 }
                 report.state_tmp_removed += 1;
             } else {
@@ -776,7 +773,7 @@ fn clean_temp_files(
         }
     }
 
-    if is_real_dir(state_dir)? {
+    if fsutil::is_real_dir(state_dir)? {
         for entry in fs::read_dir(state_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -799,7 +796,7 @@ fn clean_temp_files(
                 continue;
             }
             if repair {
-                remove_file_if_exists(&path)?;
+                fsutil::remove_if_exists(&path)?;
                 report.state_tmp_removed += 1;
             } else {
                 report.residue_remaining += 1;
@@ -808,7 +805,7 @@ fn clean_temp_files(
     }
 
     let sessions_dir = state_dir.join("sessions");
-    if is_real_dir(&sessions_dir)? {
+    if fsutil::is_real_dir(&sessions_dir)? {
         for entry in fs::read_dir(&sessions_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -831,7 +828,7 @@ fn clean_temp_files(
                 continue;
             }
             if repair {
-                remove_file_if_exists(&path)?;
+                fsutil::remove_if_exists(&path)?;
                 report.state_tmp_removed += 1;
             } else {
                 report.residue_remaining += 1;
@@ -856,7 +853,7 @@ fn clean_staging_dir_entries(
     lost_found: &mut LostFoundRecorder,
     report: &mut TempCleanReport,
 ) -> Result<()> {
-    if !is_real_dir(staging_dir)? {
+    if !fsutil::is_real_dir(staging_dir)? {
         return Ok(());
     }
     let mut entries: Vec<_> =
@@ -946,7 +943,7 @@ fn scan_promote_temps_recursive(
                         &rel_str,
                         quarantine_reason,
                     )?;
-                    remove_file_if_exists(&path)?;
+                    fsutil::remove_if_exists(&path)?;
                 } else if ft.is_file() {
                     lost_found.quarantine_move_file(
                         &path,
@@ -1016,21 +1013,14 @@ pub fn collect_cas_references(
     {
         let mut stmt = db
             .conn()
-            .prepare("SELECT branch_id, rel_path, kind, size, blake3 FROM tree_entries")
-            .map_err(|e| EpochError::Storage(e.to_string()))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| EpochError::Storage(e.to_string()))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| EpochError::Storage(e.to_string()))?
-        {
-            let branch: String = row.get(0).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let rel_path: String = row.get(1).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let kind_str: String = row.get(2).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let size_i64: i64 = row.get(3).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let blake3_hex: Option<String> =
-                row.get(4).map_err(|e| EpochError::Storage(e.to_string()))?;
+            .prepare("SELECT branch_id, rel_path, kind, size, blake3 FROM tree_entries")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let branch: String = row.get(0)?;
+            let rel_path: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let size_i64: i64 = row.get(3)?;
+            let blake3_hex: Option<String> = row.get(4)?;
 
             let kind: FileKind = serde_json::from_value(serde_json::Value::String(kind_str))?;
             let size = u64::try_from(size_i64).map_err(|_| {
@@ -1357,7 +1347,7 @@ fn compute_tree_root_from_entries(entries: &[TreeEntry]) -> ContentHash {
 }
 
 fn count_cas_objects_on_disk(cas_dir: &Path) -> Result<usize> {
-    if !is_real_dir(cas_dir)? {
+    if !fsutil::is_real_dir(cas_dir)? {
         return Ok(0);
     }
     let mut count = 0usize;
@@ -1374,7 +1364,7 @@ fn count_cas_objects_on_disk(cas_dir: &Path) -> Result<usize> {
             continue;
         }
         let shard_path = shard_entry.path();
-        if !is_real_dir(&shard_path)? {
+        if !fsutil::is_real_dir(&shard_path)? {
             continue;
         }
         for obj_entry in fs::read_dir(&shard_path)? {
@@ -1576,7 +1566,7 @@ fn plan_lower_sync(
     }
 
     let mut disk_map: BTreeMap<RelPath, DiskEntry> = BTreeMap::new();
-    if is_real_dir(work_dir)? {
+    if fsutil::is_real_dir(work_dir)? {
         scan_work_dir_tracked(work_dir, work_dir, "", router, &mut disk_map)?;
     }
 
@@ -1758,7 +1748,7 @@ fn scan_work_dir_tracked(
         let abs = entry.path();
         let meta = fs::symlink_metadata(&abs)?;
         let ft = meta.file_type();
-        let mode = file_mode(&meta);
+        let mode = metadata_mode(&meta);
         if ft.is_dir() {
             out.insert(
                 rel_path,
@@ -1783,7 +1773,7 @@ fn scan_work_dir_tracked(
                 },
             );
         } else if ft.is_file() {
-            let (hash, size) = hash_regular_file(&abs)?;
+            let (hash, size) = fsutil::hash_path_blake3(&abs)?;
             out.insert(
                 rel_path,
                 DiskEntry {
@@ -1851,13 +1841,13 @@ fn commit_recovery_sync_event(
     let ev = WorkspaceEvent {
         seq: 0,
         tx_id: 0,
-        timestamp_ns: current_timestamp_ns(),
+        timestamp_ns: fsutil::now_unix_ns(),
         actor_id: ActorId::new("system:epochfs"),
         session_id: SessionId::new("recovery"),
         tool: ToolContext {
             tool_name: "epochfs-recovery".to_string(),
             pid: std::process::id(),
-            ppid: parent_pid(),
+            ppid: fsutil::parent_pid(),
             exe_basename: "epochfs".to_string(),
         },
         trust_level: TrustLevel::L3,
@@ -1972,7 +1962,7 @@ impl LostFoundRecorder {
         reason: &str,
     ) -> Result<()> {
         let dst = self.ensure_dest_parent(subdir, rel_path)?;
-        let (hash, size) = hash_regular_file(src)?;
+        let (hash, size) = fsutil::hash_path_blake3(src)?;
         match fs::rename(src, &dst) {
             Ok(()) => {
                 fsutil::set_path_mode(&dst, FILE_MODE)?;
@@ -1982,7 +1972,7 @@ impl LostFoundRecorder {
             }
             Err(_) => {
                 copy_private_file(src, &dst)?;
-                remove_file_if_exists(src)?;
+                fsutil::remove_if_exists(src)?;
             }
         }
         self.items.push(LostFoundItem {
@@ -2007,8 +1997,7 @@ impl LostFoundRecorder {
         reason: &str,
     ) -> Result<()> {
         let dst = self.ensure_dest_parent(subdir, rel_path)?;
-        let parent = dst.parent().unwrap_or(&self.base_dir);
-        atomic_write_private_file(&dst, parent, bytes)?;
+        fsutil::write_private_file_atomic(&dst, bytes, FILE_MODE)?;
         self.items.push(LostFoundItem {
             kind: kind.to_string(),
             original_path: original_path.to_string(),
@@ -2029,12 +2018,12 @@ impl LostFoundRecorder {
         let manifest = LostFoundManifest {
             recovery_id: self.recovery_id.clone(),
             branch: self.branch.clone(),
-            created_ns: current_timestamp_ns(),
+            created_ns: fsutil::now_unix_ns(),
             items: self.items.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
         let manifest_path = self.base_dir.join("manifest.json");
-        atomic_write_private_file(&manifest_path, &self.base_dir, &bytes)
+        fsutil::write_private_file_atomic(&manifest_path, &bytes, FILE_MODE)
     }
 }
 
@@ -2055,7 +2044,7 @@ fn touch_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     let dir = recovery_dir(state_dir);
     fsutil::ensure_private_dir(&dir, DIR_MODE)?;
     let path = needs_sync_marker_path(state_dir, branch_id);
-    atomic_write_private_file(&path, &dir, b"1\n")
+    fsutil::write_private_file_atomic(&path, b"1\n", FILE_MODE)
 }
 
 fn regular_marker_exists(path: &Path) -> Result<bool> {
@@ -2071,10 +2060,7 @@ fn regular_marker_exists(path: &Path) -> Result<bool> {
 }
 
 fn allocate_recovery_id(state_dir: &Path, branch_id: &BranchId) -> String {
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let ns = fsutil::now_unix_ns();
     let base = format!("{ns}-{}", branch_id.as_str());
     let lf_root = state_dir.join("lost+found");
     if !lf_root.join(&base).exists() {
@@ -2141,119 +2127,11 @@ fn copy_private_file(src: &Path, dst: &Path) -> Result<(u64, ContentHash)> {
     ))
 }
 
-fn hash_regular_file(path: &Path) -> Result<(ContentHash, u64)> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    fsutil::open_nofollow(&mut opts);
-    let mut file = opts.open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; STREAM_BUF_SIZE];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((
-        ContentHash::from_bytes(*hasher.finalize().as_bytes()),
-        total,
-    ))
-}
-
-fn atomic_write_private_file(dst: &Path, parent_dir: &Path, content: &[u8]) -> Result<()> {
-    match fs::symlink_metadata(dst) {
-        Ok(m) if m.file_type().is_symlink() || m.is_dir() => {
-            return Err(EpochError::Storage(format!(
-                "refusing symlink or directory at private file path: {}",
-                dst.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(EpochError::Io(e)),
-    }
-
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = parent_dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(FILE_MODE);
-    }
-    fsutil::open_nofollow(&mut opts);
-    let mut f = opts.open(&tmp)?;
-    let write_res = (|| -> Result<()> {
-        f.write_all(content)?;
-        fsutil::set_file_mode(&f, FILE_MODE)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, dst)?;
-        fsutil::fsync_dir(parent_dir)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
-}
-
-fn remove_file_if_exists(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() || m.is_dir() => {
-            return Err(EpochError::Storage(format!(
-                "refusing to remove non-regular file: {}",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(EpochError::Io(e)),
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(EpochError::Io(e)),
-    }
-}
-
 fn remove_dir_tree_best_effort(dir: &Path) -> Result<()> {
-    let _ = make_dir_writable_recursive(dir);
+    let _ = fsutil::make_dir_writable_recursive(dir);
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(EpochError::Io(e)),
-    }
-}
-
-fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    let cur = file_mode(&meta);
-    if (cur & 0o700) != 0o700 {
-        let _ = fsutil::set_path_mode(dir, cur | 0o700);
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
-            let _ = make_dir_writable_recursive(&p);
-        }
-    }
-    Ok(())
-}
-
-fn is_real_dir(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(m) => Ok(!m.file_type().is_symlink() && m.is_dir()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(EpochError::Io(e)),
     }
 }
@@ -2286,22 +2164,6 @@ fn is_pid_live(pid: u32) -> bool {
     }
 }
 
-fn file_mode(meta: &fs::Metadata) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o7777
-    }
-    #[cfg(not(unix))]
-    {
-        if meta.permissions().readonly() {
-            0o444
-        } else {
-            0o644
-        }
-    }
-}
-
 fn os_str_bytes(s: &std::ffi::OsStr) -> &[u8] {
     #[cfg(unix)]
     {
@@ -2312,21 +2174,4 @@ fn os_str_bytes(s: &std::ffi::OsStr) -> &[u8] {
     {
         s.to_str().unwrap_or("").as_bytes()
     }
-}
-
-fn parent_pid() -> u32 {
-    #[cfg(unix)]
-    {
-        unsafe { libc::getppid() as u32 }
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
-}
-
-fn current_timestamp_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }

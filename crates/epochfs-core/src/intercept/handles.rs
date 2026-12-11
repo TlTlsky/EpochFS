@@ -23,6 +23,156 @@ use super::backing::{
 };
 use super::{SharedInterceptRuntime, ViewInterceptContext};
 
+/// Per-handle mutable state for an open `TrackedWritable` VFS file descriptor.
+#[derive(Debug)]
+pub struct TrackedWritableState {
+    pub lower_file: Option<File>,
+    pub staged: Option<StagedFile>,
+    pub append_mode: bool,
+    pub had_trunc: bool,
+    pub is_new_file: bool,
+    pub create_count_pending: bool,
+    pub dirty: bool,
+    pub dirty_flag: Arc<AtomicBool>,
+    pub detached: Arc<AtomicBool>,
+    pub unlinked_flag: Arc<AtomicBool>,
+    pub write_ops: u32,
+    pub before_state: FileState,
+    pub opened_rel_path: RelPath,
+    pub base_hash: Option<ContentHash>,
+    pub base_exists: bool,
+    pub base_mode: Option<u32>,
+    pub base_size: Option<u64>,
+    pub conflict_rejected: bool,
+    pub pending_mode: u32,
+    pub pending_atime: PendingFileTime,
+    pub pending_mtime: PendingFileTime,
+    pub unlinked: bool,
+    pub wrote_after_unlink: bool,
+    pub owner_pid: u32,
+    pub writer_pids: Vec<u32>,
+    pub open_identity: AttributedIdentity,
+}
+
+impl TrackedWritableState {
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_unlinked(&self) -> bool {
+        self.unlinked || self.unlinked_flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_unlinked(&mut self) {
+        self.unlinked = true;
+        self.unlinked_flag.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_flag.store(true, Ordering::Release);
+        self.conflict_rejected = false;
+    }
+
+    pub(crate) fn clear_dirty_flags(&mut self) {
+        self.dirty = false;
+        self.dirty_flag.store(false, Ordering::Release);
+        self.is_new_file = false;
+        self.create_count_pending = false;
+        self.had_trunc = false;
+        self.write_ops = 0;
+    }
+
+    pub(crate) fn reset_seal_state(&mut self) {
+        self.clear_dirty_flags();
+        self.wrote_after_unlink = false;
+        self.pending_atime = PendingFileTime::Omit;
+        self.pending_mtime = PendingFileTime::Omit;
+    }
+
+    pub(crate) fn update_committed_baseline(&mut self, state: &FileState) {
+        self.before_state = state.clone();
+        self.base_hash = state.content_hash;
+        self.base_exists = state.exists;
+        self.base_mode = state.exists.then_some(state.mode);
+        self.base_size = state.exists.then_some(state.size);
+    }
+
+    pub(crate) fn active_entry(&self, fh: u64, ino: u64) -> ActiveHandleEntry {
+        ActiveHandleEntry {
+            fh,
+            ino,
+            opened_rel_path: self.opened_rel_path.clone(),
+            owner_pid: self.owner_pid,
+            open_identity: self.open_identity.clone(),
+            dirty: Arc::clone(&self.dirty_flag),
+            detached: Arc::clone(&self.detached),
+            unlinked: Arc::clone(&self.unlinked_flag),
+        }
+    }
+
+    pub(crate) fn ensure_staged(
+        &mut self,
+        staging: &StagingManager,
+        fh: u64,
+        force_empty: bool,
+    ) -> io::Result<&mut StagedFile> {
+        if self.staged.is_none() {
+            let mut st = if force_empty {
+                staging.create_empty(fh, self.append_mode, self.pending_mode)?
+            } else if let Some(ref lf) = self.lower_file {
+                staging.materialize_from_file(fh, lf, self.append_mode)?
+            } else {
+                staging.create_empty(fh, self.append_mode, self.pending_mode)?
+            };
+            apply_file_times(st.file(), self.pending_atime, self.pending_mtime)?;
+            st.set_mode(self.pending_mode);
+            self.staged = Some(st);
+        }
+        Ok(self.staged.as_mut().expect("staged initialized above"))
+    }
+
+    pub(crate) fn promote_staged_and_refresh_lower(
+        &mut self,
+        staging: &StagingManager,
+        abs: &Path,
+        fsync_requested: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let st = self.staged.as_mut().ok_or(errno::EIO)?;
+        st.promote_to_lower(
+            staging,
+            abs,
+            Some(st.mode()),
+            fsync_requested,
+            self.pending_atime,
+            self.pending_mtime,
+        )
+        .map_err(|e| io_errno(&e))?;
+        self.pending_atime = PendingFileTime::Omit;
+        self.pending_mtime = PendingFileTime::Omit;
+        self.lower_file =
+            open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW).ok();
+        Ok(())
+    }
+
+    pub(crate) fn promote_non_tracked_staged(
+        &mut self,
+        staging: &StagingManager,
+        fh: u64,
+        abs: &Path,
+        fsync_requested: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        let mode = self.pending_mode;
+        let st = self
+            .ensure_staged(staging, fh, false)
+            .map_err(|e| io_errno(&e))?;
+        st.set_mode(mode);
+        self.promote_staged_and_refresh_lower(staging, abs, fsync_requested)?;
+        self.clear_dirty_flags();
+        Ok(())
+    }
+}
+
 /// Classification and state of an open VFS file descriptor inside a [`ViewSessionCore`].
 #[derive(Debug)]
 pub enum HandleKind {
@@ -46,34 +196,7 @@ pub enum HandleKind {
         active_cross_writers: Vec<InFlightHandleInfo>,
         recorded_read: AtomicBool,
     },
-    TrackedWritable {
-        lower_file: Option<File>,
-        staged: Option<StagedFile>,
-        append_mode: bool,
-        had_trunc: bool,
-        is_new_file: bool,
-        create_count_pending: bool,
-        dirty: bool,
-        dirty_flag: Arc<AtomicBool>,
-        detached: Arc<AtomicBool>,
-        unlinked_flag: Arc<AtomicBool>,
-        write_ops: u32,
-        before_state: FileState,
-        opened_rel_path: RelPath,
-        base_hash: Option<ContentHash>,
-        base_exists: bool,
-        base_mode: Option<u32>,
-        base_size: Option<u64>,
-        conflict_rejected: bool,
-        pending_mode: u32,
-        pending_atime: PendingFileTime,
-        pending_mtime: PendingFileTime,
-        unlinked: bool,
-        wrote_after_unlink: bool,
-        owner_pid: u32,
-        writer_pids: Vec<u32>,
-        open_identity: AttributedIdentity,
-    },
+    TrackedWritable(Box<TrackedWritableState>),
 }
 
 impl HandleKind {
@@ -81,12 +204,8 @@ impl HandleKind {
     #[must_use]
     pub fn should_flush(&self, pid: u32) -> bool {
         match self {
-            HandleKind::TrackedWritable {
-                owner_pid,
-                writer_pids,
-                ..
-            }
-            | HandleKind::Bypassed {
+            HandleKind::TrackedWritable(tw) => pid == tw.owner_pid || tw.writer_pids.contains(&pid),
+            HandleKind::Bypassed {
                 owner_pid,
                 writer_pids,
                 ..
@@ -111,7 +230,7 @@ impl OpenHandle {
             HandleKind::Passthrough { file }
             | HandleKind::Bypassed { file, .. }
             | HandleKind::TrackedReadOnly { file, .. } => Some(file),
-            HandleKind::TrackedWritable { lower_file, .. } => lower_file.as_ref(),
+            HandleKind::TrackedWritable(tw) => tw.lower_file.as_ref(),
         }
     }
 }
@@ -270,74 +389,6 @@ pub(crate) fn record_writer_pid(writer_pids: &mut Vec<u32>, pid: u32) {
     if !writer_pids.contains(&pid) {
         writer_pids.push(pid);
     }
-}
-
-pub(crate) fn clear_writable_dirty_flags(
-    dirty: &mut bool,
-    dirty_flag: &AtomicBool,
-    is_new_file: &mut bool,
-    create_count_pending: &mut bool,
-    had_trunc: &mut bool,
-    write_ops: &mut u32,
-) {
-    *dirty = false;
-    dirty_flag.store(false, Ordering::Release);
-    *is_new_file = false;
-    *create_count_pending = false;
-    *had_trunc = false;
-    *write_ops = 0;
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ensure_writable_staged<'a>(
-    staging: &StagingManager,
-    fh: u64,
-    lower_file: Option<&File>,
-    staged: &'a mut Option<StagedFile>,
-    append_mode: bool,
-    pending_mode: u32,
-    pending_atime: PendingFileTime,
-    pending_mtime: PendingFileTime,
-    force_empty: bool,
-) -> io::Result<&'a mut StagedFile> {
-    if staged.is_none() {
-        let mut st = if force_empty {
-            staging.create_empty(fh, append_mode, pending_mode)?
-        } else if let Some(lf) = lower_file {
-            staging.materialize_from_file(fh, lf, append_mode)?
-        } else {
-            staging.create_empty(fh, append_mode, pending_mode)?
-        };
-        apply_file_times(st.file(), pending_atime, pending_mtime)?;
-        st.set_mode(pending_mode);
-        *staged = Some(st);
-    }
-    Ok(staged.as_mut().expect("staged initialized above"))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn promote_staged_and_refresh_lower(
-    st: &mut StagedFile,
-    staging: &StagingManager,
-    abs: &Path,
-    fsync_requested: bool,
-    pending_atime: &mut PendingFileTime,
-    pending_mtime: &mut PendingFileTime,
-    lower_file: &mut Option<File>,
-) -> std::result::Result<(), VfsErrno> {
-    st.promote_to_lower(
-        staging,
-        abs,
-        Some(st.mode()),
-        fsync_requested,
-        *pending_atime,
-        *pending_mtime,
-    )
-    .map_err(|e| io_errno(&e))?;
-    *pending_atime = PendingFileTime::Omit;
-    *pending_mtime = PendingFileTime::Omit;
-    *lower_file = open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW).ok();
-    Ok(())
 }
 
 pub(crate) fn path_to_relpath(rel: &Path) -> std::result::Result<RelPath, VfsErrno> {
@@ -517,28 +568,11 @@ impl ViewSessionCore {
     pub fn insert_handle(&mut self, fh: u64, handle: OpenHandle) {
         self.inodes.pin(handle.ino);
         let reg_entry = match &handle.kind {
-            HandleKind::TrackedWritable {
-                opened_rel_path,
-                owner_pid,
-                open_identity,
-                dirty_flag,
-                detached,
-                unlinked_flag,
-                ..
-            } => Some(ActiveHandleEntry {
-                fh,
-                ino: handle.ino,
-                opened_rel_path: opened_rel_path.clone(),
-                owner_pid: *owner_pid,
-                open_identity: open_identity.clone(),
-                dirty: Arc::clone(dirty_flag),
-                detached: Arc::clone(detached),
-                unlinked: Arc::clone(unlinked_flag),
-            }),
+            HandleKind::TrackedWritable(tw) => Some(tw.active_entry(fh, handle.ino)),
             _ => None,
         };
         if let Some(prev) = self.handles.insert(fh, handle) {
-            if matches!(prev.kind, HandleKind::TrackedWritable { .. })
+            if matches!(prev.kind, HandleKind::TrackedWritable(_))
                 && let Some(ctx) = &self.intercept
             {
                 ctx.shared.active_handles.unregister(fh);
@@ -557,7 +591,7 @@ impl ViewSessionCore {
     pub fn remove_handle(&mut self, fh: u64) -> Option<OpenHandle> {
         let removed = self.handles.remove(&fh);
         if let Some(ref h) = removed {
-            if matches!(h.kind, HandleKind::TrackedWritable { .. })
+            if matches!(h.kind, HandleKind::TrackedWritable(_))
                 && let Some(ctx) = &self.intercept
             {
                 ctx.shared.active_handles.unregister(fh);
@@ -570,7 +604,7 @@ impl ViewSessionCore {
     /// Releases all open handles, `nlookup` pins, and cached directory handles held by this view.
     pub fn release_all_view_pins(&mut self) {
         for (fh, h) in self.handles.drain() {
-            if matches!(h.kind, HandleKind::TrackedWritable { .. })
+            if matches!(h.kind, HandleKind::TrackedWritable(_))
                 && let Some(ctx) = &self.intercept
             {
                 ctx.shared.active_handles.unregister(fh);
@@ -591,7 +625,7 @@ impl ViewSessionCore {
         let mut fallback = None;
         for h in self.handles.values() {
             if h.ino == ino {
-                if matches!(h.kind, HandleKind::TrackedWritable { .. }) {
+                if matches!(h.kind, HandleKind::TrackedWritable(_)) {
                     return Some(h);
                 }
                 if fallback.is_none() {
@@ -608,7 +642,7 @@ impl ViewSessionCore {
         let mut fallback = None;
         for (&id, h) in &self.handles {
             if h.ino == ino {
-                if matches!(h.kind, HandleKind::TrackedWritable { .. }) {
+                if matches!(h.kind, HandleKind::TrackedWritable(_)) {
                     return Some(id);
                 }
                 if fallback.is_none() {
@@ -628,16 +662,11 @@ impl ViewSessionCore {
             h.ino == ino
                 && matches!(
                     &h.kind,
-                    HandleKind::TrackedWritable {
-                        staged: Some(_),
-                        dirty: true,
-                        detached,
-                        unlinked,
-                        unlinked_flag,
-                        ..
-                    } if !detached.load(Ordering::Acquire)
-                        && !*unlinked
-                        && !unlinked_flag.load(Ordering::Acquire)
+                    HandleKind::TrackedWritable(tw)
+                        if tw.staged.is_some()
+                            && tw.dirty
+                            && !tw.is_detached()
+                            && !tw.is_unlinked()
                 )
                 && h.kind.should_flush(pid)
         })
@@ -647,14 +676,9 @@ impl ViewSessionCore {
     pub fn mark_unlinked_handles(&mut self, ino: u64) {
         for handle in self.handles.values_mut() {
             if handle.ino == ino
-                && let HandleKind::TrackedWritable {
-                    unlinked,
-                    unlinked_flag,
-                    ..
-                } = &mut handle.kind
+                && let HandleKind::TrackedWritable(tw) = &mut handle.kind
             {
-                *unlinked = true;
-                unlinked_flag.store(true, Ordering::Release);
+                tw.mark_unlinked();
             }
         }
     }
@@ -714,14 +738,8 @@ impl ViewSessionCore {
                 let meta = file.metadata().map_err(|e| io_errno(&e))?;
                 Ok(metadata_to_vfs_attr(ino, &meta))
             }
-            HandleKind::TrackedWritable {
-                lower_file,
-                staged,
-                dirty,
-                pending_mode,
-                ..
-            } => {
-                let base_meta = match (lower_file, staged) {
+            HandleKind::TrackedWritable(tw) => {
+                let base_meta = match (&tw.lower_file, &tw.staged) {
                     (Some(lf), _) => lf.metadata().map_err(|e| io_errno(&e))?,
                     (None, Some(st)) => self
                         .resolve_abs(ino)
@@ -731,7 +749,9 @@ impl ViewSessionCore {
                     (None, None) => return Err(errno::EBADF),
                 };
                 let mut attr = metadata_to_vfs_attr(ino, &base_meta);
-                if *dirty && let Some(st) = staged {
+                if tw.dirty
+                    && let Some(ref st) = tw.staged
+                {
                     attr.size = st.len();
                     attr.blocks = st.len().div_ceil(512);
                     attr.perm = st.mode() as u16;
@@ -755,7 +775,7 @@ impl ViewSessionCore {
                         }
                     }
                 } else {
-                    attr.perm = (*pending_mode & 0o7777) as u16;
+                    attr.perm = (tw.pending_mode & 0o7777) as u16;
                 }
                 Ok(attr)
             }

@@ -38,6 +38,12 @@ pub enum EpochError {
     InvalidArgument(String),
 }
 
+impl From<rusqlite::Error> for EpochError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Storage(e.to_string())
+    }
+}
+
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
 
 /// 32-byte BLAKE3 content digest serialized as a 64-character lowercase hex string.

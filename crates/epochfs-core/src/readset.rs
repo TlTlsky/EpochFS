@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::fsutil;
 
 use crate::model::{
     ActorId, BranchId, ContentHash, EpochError, FileKind, OpKind, ReadSetEntry, RelPath, Result,
@@ -420,7 +421,7 @@ pub fn register_claim(db: &mut MetaDb, mut req: RegisterClaim) -> Result<ClaimRe
         .map(|paths| dedup_claim_paths(paths))
         .transpose()?;
 
-    db.register_claim_tx(&req, normalized_paths.as_deref(), now_timestamp_ns())
+    db.register_claim_tx(&req, normalized_paths.as_deref(), fsutil::now_unix_ns())
 }
 
 /// Live-verifies a single claim by `claim_id`, persisting any `Fresh -> Stale` transition.
@@ -531,7 +532,7 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
         branch_id: req.branch_id,
         session_id: req.session_id,
         exported_seq,
-        exported_ns: now_timestamp_ns(),
+        exported_ns: fsutil::now_unix_ns(),
         tree_root,
         checkpoint,
         readset: fresh_readset,
@@ -853,11 +854,4 @@ fn is_newer_read(candidate: &ReadSetEntry, existing: &ReadSetEntry) -> bool {
         existing.first_seq,
         existing.content_hash,
     )
-}
-
-fn now_timestamp_ns() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX)
 }

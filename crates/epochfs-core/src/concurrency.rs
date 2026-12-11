@@ -7,7 +7,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cas::CasStore;
 use crate::fsutil;
@@ -17,7 +16,7 @@ use crate::model::{
     InodeId, OpKind, RelPath, RestoreEventMeta, Result, Seq, SessionId, ToolContext,
     TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
-use crate::staging::PROMOTE_PREFIX;
+use crate::staging::metadata_mode;
 use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
 
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
@@ -801,7 +800,7 @@ pub fn commit_prepared_conflict_resolve(
         Ok(WorkspaceEvent {
             seq: audit_seq,
             tx_id: 0,
-            timestamp_ns: current_timestamp_ns(),
+            timestamp_ns: fsutil::now_unix_ns(),
             actor_id: prepared.actor_id,
             session_id: prepared.session_id,
             tool: ToolContext {
@@ -1048,25 +1047,12 @@ fn ensure_dir_writable_temporarily(
             dir.display()
         )));
     }
-    let cur = dir_mode(&meta);
+    let cur = metadata_mode(&meta);
     if (cur & 0o700) != 0o700 {
         dirs_to_restore.entry(dir.to_path_buf()).or_insert(cur);
         fsutil::set_path_mode(dir, cur | 0o700)?;
     }
     Ok(())
-}
-
-fn dir_mode(meta: &fs::Metadata) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o7777
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        0o755
-    }
 }
 
 #[derive(Default)]
@@ -1142,18 +1128,6 @@ fn remove_regular_nonsymlink_if_exists(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(EpochError::Io(e)),
     }
-}
-
-fn current_timestamp_ns() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX)
-}
-
-#[allow(dead_code)]
-const fn _keep_promote_prefix_linked() -> &'static str {
-    PROMOTE_PREFIX
 }
 
 #[cfg(test)]
