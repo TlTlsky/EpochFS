@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "mode": "offline_deterministic_replay",
+  "description": "Deterministic offline replay trace for dual-session Antigravity bugfix & ReadSet staleness demonstration.",
+  "fixture": "fixtures/agent_bugfix_repo",
+  "sessions": {
+    "agy-s1": {
+      "actor": "agent:antigravity",
+      "view": "ws_agy_a",
+      "responsibility": "Fix TC-FAIL-1 in py_audit/shared_core.py, verify pytest 4/4, register ReadSet-bound TestResult claim, export handoff bundle."
+    },
+    "agy-s2": {
+      "actor": "agent:antigravity",
+      "view": "ws_agy_b",
+      "responsibility": "Fix TC-FAIL-2 in src/quota.rs, verify cargo test 4/4, run static_patcher on shared_notes.md, edit py_audit/shared_core.py to trigger ReadSet Stale & handoff Reject."
+    }
+  },
+  "steps": [
+    {
+      "id": "s1-read-context",
+      "session": "agy-s1",
+      "view": "ws_agy_a",
+      "action": "read",
+      "paths": [
+        "config.toml",
+        "py_audit/shared_core.py",
+        "py_audit/module_a.py"
+      ]
+    },
+    {
+      "id": "s1-pytest-preflight",
+      "session": "agy-s1",
+      "view": "ws_agy_a",
+      "action": "bash",
+      "cmd": [
+        "pytest",
+        "-q"
+      ],
+      "expect_exit": 1,
+      "expect_output_contains": "test_tc_fail_1_quorum_exact_threshold"
+    },
+    {
+      "id": "s1-mcp-status",
+      "session": "agy-s1",
+      "action": "mcp_call",
+      "tool": "workspace_status",
+      "arguments": {},
+      "expect": {
+        "isError": false
+      }
+    },
+    {
+      "id": "s1-mcp-readset",
+      "session": "agy-s1",
+      "action": "mcp_call",
+      "tool": "workspace_readset",
+      "arguments": {
+        "session": "agy-s1"
+      },
+      "expect": {
+        "isError": false,
+        "paths_include": [
+          "config.toml",
+          "py_audit/shared_core.py",
+          "py_audit/module_a.py"
+        ]
+      }
+    },
+    {
+      "id": "s1-fix-tc-fail-1",
+      "session": "agy-s1",
+      "view": "ws_agy_a",
+      "action": "replace",
+      "path": "py_audit/shared_core.py",
+      "old": "return ack_count > required",
+      "new": "return ack_count >= required"
+    },
+    {
+      "id": "s1-pytest-verify",
+      "session": "agy-s1",
+      "view": "ws_agy_a",
+      "action": "bash",
+      "cmd": [
+        "pytest",
+        "-q"
+      ],
+      "expect_exit": 0,
+      "expect_output_contains": "4 passed"
+    },
+    {
+      "id": "s1-mcp-checkpoint",
+      "session": "agy-s1",
+      "action": "mcp_call",
+      "tool": "workspace_checkpoint",
+      "arguments": {
+        "name": "cp-s1-fixed",
+        "note": "TC-FAIL-1 fixed by agy-s1"
+      },
+      "expect": {
+        "isError": false
+      }
+    },
+    {
+      "id": "s1-mcp-claim-register",
+      "session": "agy-s1",
+      "action": "mcp_call",
+      "tool": "claim_register",
+      "arguments": {
+        "session": "agy-s1",
+        "kind": "TestResult",
+        "summary": "TC-FAIL-1 fixed; pytest 4/4 passed",
+        "paths": [
+          "py_audit/shared_core.py",
+          "py_audit/module_a.py",
+          "config.toml"
+        ]
+      },
+      "expect": {
+        "isError": false,
+        "status": "Fresh"
+      },
+      "save_claim_id_as": "s1_claim_id"
+    },
+    {
+      "id": "s1-handoff-export",
+      "session": "agy-s1",
+      "view": "ws_agy_a",
+      "action": "handoff_export",
+      "expect_exit": 0
+    },
+    {
+      "id": "s1-mcp-handoff-verify-accept",
+      "session": "agy-s1",
+      "action": "mcp_call",
+      "tool": "handoff_verify",
+      "arguments": {
+        "bundle_path": "$HANDOFF_BUNDLE"
+      },
+      "expect": {
+        "isError": false,
+        "verdict": "Accept"
+      }
+    },
+    {
+      "id": "s2-read-context",
+      "session": "agy-s2",
+      "view": "ws_agy_b",
+      "action": "read",
+      "paths": [
+        "src/quota.rs",
+        "shared_notes.md",
+        "py_audit/shared_core.py"
+      ]
+    },
+    {
+      "id": "s2-cargo-preflight",
+      "session": "agy-s2",
+      "view": "ws_agy_b",
+      "action": "bash",
+      "cmd": [
+        "cargo",
+        "test",
+        "--offline"
+      ],
+      "use_view_target_dir": true,
+      "expect_exit": 101,
+      "expect_output_contains": "tc_fail_2_inclusive_coalesce_window"
+    },
+    {
+      "id": "s2-fix-tc-fail-2",
+      "session": "agy-s2",
+      "view": "ws_agy_b",
+      "action": "replace",
+      "path": "src/quota.rs",
+      "old": "delta_ms < window_ms",
+      "new": "delta_ms <= window_ms"
+    },
+    {
+      "id": "s2-cargo-verify",
+      "session": "agy-s2",
+      "view": "ws_agy_b",
+      "action": "bash",
+      "cmd": [
+        "cargo",
+        "test",
+        "--offline"
+      ],
+      "use_view_target_dir": true,
+      "expect_exit": 0,
+      "expect_output_contains": "4 passed"
+    },
+    {
+      "id": "s2-static-patch-notes",
+      "session": "agy-s2",
+      "view": "ws_agy_b",
+      "action": "static_patcher",
+      "path": "shared_notes.md",
+      "payload": "\n- [agy-s2] TC-FAIL-2 fixed in src/quota.rs (4/4 Rust tests pass)\n",
+      "append": true,
+      "chunks": 3,
+      "fsync": true,
+      "expect_exit": 0
+    },
+    {
+      "id": "s2-cross-session-edit-shared-core",
+      "session": "agy-s2",
+      "view": "ws_agy_b",
+      "action": "static_patcher",
+      "path": "py_audit/shared_core.py",
+      "payload": "\n# cross-session-audit: agy-s2 verified digest freshness\n",
+      "append": true,
+      "chunks": 2,
+      "fsync": true,
+      "expect_exit": 0
+    },
+    {
+      "id": "s2-mcp-history",
+      "session": "agy-s2",
+      "action": "mcp_call",
+      "tool": "workspace_history",
+      "arguments": {
+        "path": "py_audit/shared_core.py",
+        "limit": 10
+      },
+      "expect": {
+        "isError": false
+      }
+    },
+    {
+      "id": "s2-mcp-diff",
+      "session": "agy-s2",
+      "action": "mcp_call",
+      "tool": "workspace_diff",
+      "arguments": {
+        "from": "@cp:cp-s1-fixed",
+        "to": "@work",
+        "path": "py_audit/shared_core.py"
+      },
+      "expect": {
+        "isError": false
+      }
+    },
+    {
+      "id": "s2-mcp-claim-check-stale",
+      "session": "agy-s2",
+      "action": "mcp_call",
+      "tool": "claim_check",
+      "arguments": {
+        "claim_id": "$s1_claim_id",
+        "session": "agy-s1"
+      },
+      "expect": {
+        "isError": false,
+        "status": "Stale",
+        "exit_code": 3,
+        "stale_path": "py_audit/shared_core.py",
+        "changed_by_session": "agy-s2"
+      }
+    },
+    {
+      "id": "s2-mcp-handoff-verify-reject",
+      "session": "agy-s2",
+      "action": "mcp_call",
+      "tool": "handoff_verify",
+      "arguments": {
+        "bundle_path": "$HANDOFF_BUNDLE"
+      },
+      "expect": {
+        "isError": false,
+        "verdict": "Reject",
+        "exit_code": 3
+      }
+    }
+  ],
+  "expected_outcomes": {
+    "pytest_passed": 4,
+    "pytest_failed": 0,
+    "cargo_test_passed": 4,
+    "cargo_test_failed": 0,
+    "s1_claim_final_status": "Stale",
+    "s1_handoff_final_verdict": "Reject",
+    "stale_trigger_path": "py_audit/shared_core.py",
+    "stale_trigger_session": "agy-s2",
+    "bypass_events_min": 1,
+    "target_in_tree_entries": 0,
+    "fsck_ok": true,
+    "fsck_dangling_refs": 0
+  }
+}
