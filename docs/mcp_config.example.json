@@ -1,12 +1,93 @@
 {
   "mcpServers": {
     "epochfs": {
-      "command": "/path/to/epochfs",
+      "command": "epochfs",
       "args": [
-        "mcp",
-        "--workspace",
-        "demo"
+        "mcp"
       ]
+    }
+  },
+  "examples": {
+    "generate_via_cli": "epochfs agent config <claude-code|cursor|windsurf|antigravity|gemini-cli|codex|opencode|vscode|zed|continue|cline|roo|agents-md> [--out <path>]",
+    "claude_code_cursor_windsurf_antigravity_gemini_cli": {
+      "_paths": [
+        ".mcp.json (Claude Code)",
+        ".cursor/mcp.json (Cursor)",
+        "~/.codeium/windsurf/mcp_config.json (Windsurf)",
+        "~/.gemini/antigravity/mcp_config.json (Antigravity)",
+        ".gemini/settings.json (Gemini CLI)",
+        ".roo/mcp.json (Roo / Cline)"
+      ],
+      "zero_config_global": {
+        "mcpServers": {
+          "epochfs": {
+            "command": "epochfs",
+            "args": [
+              "mcp"
+            ]
+          }
+        }
+      },
+      "workspace_pinned": {
+        "mcpServers": {
+          "epochfs": {
+            "command": "/path/to/epochfs",
+            "args": [
+              "mcp",
+              "--workspace",
+              "demo"
+            ]
+          }
+        }
+      }
+    },
+    "codex_toml": {
+      "_path": ".codex/config.toml",
+      "_sandbox_note": "When running Codex with workspace-write sandbox, pass --add-dir ${XDG_STATE_HOME:-$HOME/.local/state}/epochfs so status/claim/handoff tools can access state_dir.",
+      "toml": "[mcp_servers.epochfs]\ncommand = \"epochfs\"\nargs = [\"mcp\"]\n"
+    },
+    "opencode": {
+      "_path": "opencode.json",
+      "config": {
+        "mcp": {
+          "epochfs": {
+            "type": "local",
+            "command": [
+              "epochfs",
+              "mcp"
+            ]
+          }
+        }
+      }
+    },
+    "vscode": {
+      "_path": ".vscode/mcp.json",
+      "config": {
+        "servers": {
+          "epochfs": {
+            "type": "stdio",
+            "command": "epochfs",
+            "args": [
+              "mcp"
+            ]
+          }
+        }
+      }
+    },
+    "zed": {
+      "_path": ".zed/settings.json",
+      "config": {
+        "context_servers": {
+          "epochfs": {
+            "command": {
+              "path": "epochfs",
+              "args": [
+                "mcp"
+              ]
+            }
+          }
+        }
+      }
     }
   }
 }
