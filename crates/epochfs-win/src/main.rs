@@ -299,6 +299,38 @@ fn prepare_demo_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_nt<T>(res: std::result::Result<T, i32>, op: &str) -> Result<T> {
+    res.map_err(|s| anyhow::anyhow!("{op} failed: NTSTATUS {s:#x}"))
+}
+
+fn write_and_close(
+    disp: &mut WinFsDispatcher,
+    caller: WinCallerContext,
+    path: &str,
+    disposition: CreateDisposition,
+    data: &[u8],
+    label: &str,
+) -> Result<()> {
+    let f = check_nt(
+        disp.create(
+            caller,
+            path,
+            disposition,
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+            create_options::FILE_ATTRIBUTE_NORMAL,
+            share_mode::FILE_SHARE_ALL,
+        ),
+        &format!("create {label}"),
+    )?;
+    check_nt(
+        disp.write(caller, f.fh, 0, data, false, false),
+        &format!("write {label}"),
+    )?;
+    check_nt(disp.cleanup(caller, f.fh, 0), &format!("cleanup {label}"))?;
+    check_nt(disp.close(caller, f.fh), &format!("close {label}"))
+}
+
 fn run_demo_inner<I: ProcessInspector + 'static>(
     root: &Path,
     inspector: Arc<I>,
@@ -380,8 +412,8 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
     let caller_self = WinCallerContext::new(std::process::id());
 
     // 1. view-a creates \src\hello.txt
-    let d_src = disp_a
-        .create(
+    let d_src = check_nt(
+        disp_a.create(
             caller_self,
             r"\src",
             CreateDisposition::Create,
@@ -389,59 +421,42 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
             access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
             create_options::FILE_ATTRIBUTE_DIRECTORY,
             share_mode::FILE_SHARE_ALL,
-        )
-        .map_err(|s| anyhow::anyhow!("mkdir src failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .close(caller_self, d_src.fh)
-        .map_err(|s| anyhow::anyhow!("close dir failed: NTSTATUS {s:#x}"))?;
-
-    let f_a = disp_a
-        .create(
-            caller_self,
-            r"\src\hello.txt",
-            CreateDisposition::Create,
-            create_options::FILE_NON_DIRECTORY_FILE,
-            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
-            create_options::FILE_ATTRIBUTE_NORMAL,
-            share_mode::FILE_SHARE_ALL,
-        )
-        .map_err(|s| anyhow::anyhow!("create hello.txt failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .write(caller_self, f_a.fh, 0, b"v1 from view-a\n", false, false)
-        .map_err(|s| anyhow::anyhow!("write view-a failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .cleanup(caller_self, f_a.fh, 0)
-        .map_err(|s| anyhow::anyhow!("cleanup view-a failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .close(caller_self, f_a.fh)
-        .map_err(|s| anyhow::anyhow!("close view-a failed: NTSTATUS {s:#x}"))?;
+        ),
+        "mkdir src",
+    )?;
+    check_nt(disp_a.close(caller_self, d_src.fh), "close dir")?;
+    write_and_close(
+        &mut disp_a,
+        caller_self,
+        r"\src\hello.txt",
+        CreateDisposition::Create,
+        b"v1 from view-a\n",
+        "view-a",
+    )?;
 
     // 2. view-b opens via uppercase path \SRC\HELLO.TXT (case-insensitive) and updates it
-    let f_b = disp_b
-        .open(
+    let f_b = check_nt(
+        disp_b.open(
             caller_self,
             r"\SRC\HELLO.TXT",
             create_options::FILE_NON_DIRECTORY_FILE,
             access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
             share_mode::FILE_SHARE_ALL,
-        )
-        .map_err(|s| anyhow::anyhow!("open view-b failed: NTSTATUS {s:#x}"))?;
-    let read_from_b = disp_b
-        .read(f_b.fh, 0, 128)
-        .map_err(|s| anyhow::anyhow!("read view-b failed: NTSTATUS {s:#x}"))?;
+        ),
+        "open view-b",
+    )?;
+    let read_from_b = check_nt(disp_b.read(f_b.fh, 0, 128), "read view-b")?;
     let case_insensitive_view_b_read_ok = read_from_b == b"v1 from view-a\n";
-    disp_b
-        .set_file_size(caller_self, f_b.fh, 0, false)
-        .map_err(|s| anyhow::anyhow!("truncate view-b failed: NTSTATUS {s:#x}"))?;
-    disp_b
-        .write(caller_self, f_b.fh, 0, b"v2 from view-b\n", false, false)
-        .map_err(|s| anyhow::anyhow!("write view-b failed: NTSTATUS {s:#x}"))?;
-    disp_b
-        .cleanup(caller_self, f_b.fh, 0)
-        .map_err(|s| anyhow::anyhow!("cleanup view-b failed: NTSTATUS {s:#x}"))?;
-    disp_b
-        .close(caller_self, f_b.fh)
-        .map_err(|s| anyhow::anyhow!("close view-b failed: NTSTATUS {s:#x}"))?;
+    check_nt(
+        disp_b.set_file_size(caller_self, f_b.fh, 0, false),
+        "truncate view-b",
+    )?;
+    check_nt(
+        disp_b.write(caller_self, f_b.fh, 0, b"v2 from view-b\n", false, false),
+        "write view-b",
+    )?;
+    check_nt(disp_b.cleanup(caller_self, f_b.fh, 0), "cleanup view-b")?;
+    check_nt(disp_b.close(caller_self, f_b.fh), "close view-b")?;
 
     // 3. Live Job-launched cmd.exe attribution + in-process dispatcher I/O with child PID
     let job_attribution = {
@@ -463,34 +478,14 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
             let child_pid = child.pid();
             let resolved = probe.resolve("primary", child_pid, 0)?;
 
-            let caller_job = WinCallerContext::new(child_pid);
-            let jf = disp_primary
-                .create(
-                    caller_job,
-                    r"\job_child.txt",
-                    CreateDisposition::Create,
-                    create_options::FILE_NON_DIRECTORY_FILE,
-                    access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
-                    create_options::FILE_ATTRIBUTE_NORMAL,
-                    share_mode::FILE_SHARE_ALL,
-                )
-                .map_err(|s| anyhow::anyhow!("job child create failed: NTSTATUS {s:#x}"))?;
-            disp_primary
-                .write(
-                    caller_job,
-                    jf.fh,
-                    0,
-                    b"dispatched in-process with live Job child PID\n",
-                    false,
-                    false,
-                )
-                .map_err(|s| anyhow::anyhow!("job child write failed: NTSTATUS {s:#x}"))?;
-            disp_primary
-                .cleanup(caller_job, jf.fh, 0)
-                .map_err(|s| anyhow::anyhow!("job child cleanup failed: NTSTATUS {s:#x}"))?;
-            disp_primary
-                .close(caller_job, jf.fh)
-                .map_err(|s| anyhow::anyhow!("job child close failed: NTSTATUS {s:#x}"))?;
+            write_and_close(
+                &mut disp_primary,
+                WinCallerContext::new(child_pid),
+                r"\job_child.txt",
+                CreateDisposition::Create,
+                b"dispatched in-process with live Job child PID\n",
+                "job child",
+            )?;
 
             let exit_code = child.wait()?;
             JobAttributionReport {
@@ -529,34 +524,14 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
                 );
             }
             let resolved = probe.resolve("primary", synthetic_pid, 0)?;
-            let caller_job = WinCallerContext::new(synthetic_pid);
-            let jf = disp_primary
-                .create(
-                    caller_job,
-                    r"\job_child.txt",
-                    CreateDisposition::Create,
-                    create_options::FILE_NON_DIRECTORY_FILE,
-                    access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
-                    create_options::FILE_ATTRIBUTE_NORMAL,
-                    share_mode::FILE_SHARE_ALL,
-                )
-                .map_err(|s| anyhow::anyhow!("job create failed: NTSTATUS {s:#x}"))?;
-            disp_primary
-                .write(
-                    caller_job,
-                    jf.fh,
-                    0,
-                    b"dispatched in-process with synthetic Job child PID\n",
-                    false,
-                    false,
-                )
-                .map_err(|s| anyhow::anyhow!("job write failed: NTSTATUS {s:#x}"))?;
-            disp_primary
-                .cleanup(caller_job, jf.fh, 0)
-                .map_err(|s| anyhow::anyhow!("job cleanup failed: NTSTATUS {s:#x}"))?;
-            disp_primary
-                .close(caller_job, jf.fh)
-                .map_err(|s| anyhow::anyhow!("job close failed: NTSTATUS {s:#x}"))?;
+            write_and_close(
+                &mut disp_primary,
+                WinCallerContext::new(synthetic_pid),
+                r"\job_child.txt",
+                CreateDisposition::Create,
+                b"dispatched in-process with synthetic Job child PID\n",
+                "job",
+            )?;
             jobs.unregister(synthetic_job);
 
             JobAttributionReport {
@@ -581,33 +556,14 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
         Some("win-ntfs-demo".into()),
         Some((ActorId::new("agent:a"), SessionId::new("s-a"))),
     )?;
-    let f_mut = disp_a
-        .create(
-            caller_self,
-            r"\src\hello.txt",
-            CreateDisposition::Overwrite,
-            create_options::FILE_NON_DIRECTORY_FILE,
-            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
-            create_options::FILE_ATTRIBUTE_NORMAL,
-            share_mode::FILE_SHARE_ALL,
-        )
-        .map_err(|s| anyhow::anyhow!("overwrite failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .write(
-            caller_self,
-            f_mut.fh,
-            0,
-            b"mutated after cp1\n",
-            false,
-            false,
-        )
-        .map_err(|s| anyhow::anyhow!("mutate write failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .cleanup(caller_self, f_mut.fh, 0)
-        .map_err(|s| anyhow::anyhow!("mutate cleanup failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .close(caller_self, f_mut.fh)
-        .map_err(|s| anyhow::anyhow!("mutate close failed: NTSTATUS {s:#x}"))?;
+    write_and_close(
+        &mut disp_a,
+        caller_self,
+        r"\src\hello.txt",
+        CreateDisposition::Overwrite,
+        b"mutated after cp1\n",
+        "mutate",
+    )?;
 
     let content_before_restore = fs::read_to_string(lower_dir.join("src").join("hello.txt"))?;
     let restore_report = shared.restore_live(RestoreOptions {
@@ -633,8 +589,8 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
     };
 
     // 5. Sharing-violation + delete-pending probe
-    let h_share = disp_a
-        .create(
+    let h_share = check_nt(
+        disp_a.create(
             caller_self,
             r"\probe_lock.txt",
             CreateDisposition::Create,
@@ -642,8 +598,9 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
             access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
             create_options::FILE_ATTRIBUTE_NORMAL,
             share_mode::FILE_SHARE_READ,
-        )
-        .map_err(|s| anyhow::anyhow!("create probe_lock failed: NTSTATUS {s:#x}"))?;
+        ),
+        "create probe_lock",
+    )?;
     let sharing_violation_status = disp_b
         .open(
             caller_self,
@@ -653,22 +610,19 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
             share_mode::FILE_SHARE_ALL,
         )
         .unwrap_err();
-    disp_a
-        .close(caller_self, h_share.fh)
-        .map_err(|s| anyhow::anyhow!("close h_share failed: NTSTATUS {s:#x}"))?;
+    check_nt(disp_a.close(caller_self, h_share.fh), "close h_share")?;
 
-    let h_del = disp_a
-        .open(
+    let h_del = check_nt(
+        disp_a.open(
             caller_self,
             r"\probe_lock.txt",
             create_options::FILE_NON_DIRECTORY_FILE,
             access_mask::GENERIC_READ | access_mask::DELETE,
             share_mode::FILE_SHARE_ALL,
-        )
-        .map_err(|s| anyhow::anyhow!("reopen probe_lock failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .set_delete(h_del.fh, true)
-        .map_err(|s| anyhow::anyhow!("set_delete failed: NTSTATUS {s:#x}"))?;
+        ),
+        "reopen probe_lock",
+    )?;
+    check_nt(disp_a.set_delete(h_del.fh, true), "set_delete")?;
     let delete_pending_status = disp_b
         .open(
             caller_self,
@@ -678,12 +632,11 @@ fn run_demo_inner<I: ProcessInspector + 'static>(
             share_mode::FILE_SHARE_ALL,
         )
         .unwrap_err();
-    disp_a
-        .cleanup(caller_self, h_del.fh, create_options::FSP_CLEANUP_DELETE)
-        .map_err(|s| anyhow::anyhow!("cleanup delete failed: NTSTATUS {s:#x}"))?;
-    disp_a
-        .close(caller_self, h_del.fh)
-        .map_err(|s| anyhow::anyhow!("close delete failed: NTSTATUS {s:#x}"))?;
+    check_nt(
+        disp_a.cleanup(caller_self, h_del.fh, create_options::FSP_CLEANUP_DELETE),
+        "cleanup delete",
+    )?;
+    check_nt(disp_a.close(caller_self, h_del.fh), "close delete")?;
     let deleted_after_last_close = !lower_dir.join("probe_lock.txt").exists();
 
     drop(disp_a);

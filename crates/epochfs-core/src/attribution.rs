@@ -287,18 +287,17 @@ impl SessionRegistry {
         let sessions_dir = self.ensure_sessions_dir()?;
         let dst_path = sessions_dir.join(format!("{}.json", rec.token));
 
-        match fs::symlink_metadata(&dst_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.is_dir() {
-                    return Err(EpochError::Storage(format!(
-                        "refusing non-regular file or symlink at '{}'",
-                        dst_path.display()
-                    )));
-                }
+        let reject_non_regular = |p: &Path| -> Result<()> {
+            match fs::symlink_metadata(p) {
+                Ok(m) if m.file_type().is_symlink() || m.is_dir() => Err(EpochError::Storage(
+                    format!("refusing non-regular file or symlink at '{}'", p.display()),
+                )),
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(EpochError::Io(e)),
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(EpochError::Io(e)),
-        }
+        };
+        reject_non_regular(&dst_path)?;
 
         let pid = std::process::id();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -321,15 +320,7 @@ impl SessionRegistry {
             file.sync_all()?;
             drop(file);
 
-            if let Ok(meta) = fs::symlink_metadata(&dst_path)
-                && (meta.file_type().is_symlink() || meta.is_dir())
-            {
-                return Err(EpochError::Storage(format!(
-                    "refusing symlink or directory target '{}'",
-                    dst_path.display()
-                )));
-            }
-
+            reject_non_regular(&dst_path)?;
             fs::rename(&tmp_path, &dst_path)?;
             fsutil::fsync_dir(&sessions_dir)?;
             Ok(())
@@ -352,6 +343,24 @@ impl SessionRegistry {
         self.register(&rec)
     }
 
+    fn verified_sessions_dir(&self) -> Option<(PathBuf, fs::Metadata)> {
+        let verify = |p: &Path| {
+            fs::symlink_metadata(p).ok().filter(|m| {
+                !m.file_type().is_symlink() && m.is_dir() && has_secure_owner_and_mode(m)
+            })
+        };
+        if verify(&self.runtime_dir).is_none() {
+            self.clear_scan_cache_quiet();
+            return None;
+        }
+        let sessions_dir = self.sessions_dir();
+        let Some(dir_meta) = verify(&sessions_dir) else {
+            self.clear_scan_cache_quiet();
+            return None;
+        };
+        Some((sessions_dir, dir_meta))
+    }
+
     /// Loads a persisted `ControlledSessionRecord` by `token`, refusing invalid tokens, symlinks,
     /// foreign-UID paths, and group/world-accessible directories or files.
     ///
@@ -362,23 +371,7 @@ impl SessionRegistry {
         if !is_valid_session_token(token) {
             return None;
         }
-        let rt_meta = fs::symlink_metadata(&self.runtime_dir).ok()?;
-        if rt_meta.file_type().is_symlink()
-            || !rt_meta.is_dir()
-            || !has_secure_owner_and_mode(&rt_meta)
-        {
-            self.clear_scan_cache_quiet();
-            return None;
-        }
-        let sessions_dir = self.sessions_dir();
-        let dir_meta = fs::symlink_metadata(&sessions_dir).ok()?;
-        if dir_meta.file_type().is_symlink()
-            || !dir_meta.is_dir()
-            || !has_secure_owner_and_mode(&dir_meta)
-        {
-            self.clear_scan_cache_quiet();
-            return None;
-        }
+        let _ = self.verified_sessions_dir()?;
         let path = self.record_path(token);
         let Some(rec) = read_session_file_nofollow(&path) else {
             let mut cache_guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -457,29 +450,9 @@ impl SessionRegistry {
     /// rescanning `<runtime_dir>/sessions` while opportunistically garbage-collecting expired records.
     #[must_use]
     pub fn active_or_recent_sessions(&self) -> Vec<ControlledSessionRecord> {
-        let Ok(rt_meta) = fs::symlink_metadata(&self.runtime_dir) else {
-            self.clear_scan_cache_quiet();
+        let Some((sessions_dir, dir_meta)) = self.verified_sessions_dir() else {
             return Vec::new();
         };
-        if rt_meta.file_type().is_symlink()
-            || !rt_meta.is_dir()
-            || !has_secure_owner_and_mode(&rt_meta)
-        {
-            self.clear_scan_cache_quiet();
-            return Vec::new();
-        }
-        let sessions_dir = self.sessions_dir();
-        let Ok(dir_meta) = fs::symlink_metadata(&sessions_dir) else {
-            self.clear_scan_cache_quiet();
-            return Vec::new();
-        };
-        if dir_meta.file_type().is_symlink()
-            || !dir_meta.is_dir()
-            || !has_secure_owner_and_mode(&dir_meta)
-        {
-            self.clear_scan_cache_quiet();
-            return Vec::new();
-        }
 
         let cur_mtime = dir_meta.modified().ok();
         let mtime_non_racy = cur_mtime.is_some_and(|m| {
@@ -643,62 +616,286 @@ pub fn exe_basename_from_path(exe_path: &Path) -> Option<String> {
     }
 }
 
-/// Returns `true` if `exe_full_path`, `exe_basename`, or `comm` identifies the Antigravity built-in language server.
+/// Declarative process/cmdline/environment signature for mainstream coding agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentSignature {
+    pub actor: &'static str,
+    pub shared_session: &'static str,
+    pub tool: &'static str,
+    pub default_cmd: &'static str,
+    pub path_markers: &'static [&'static str],
+    pub exe_names: &'static [&'static str],
+    pub exe_prefixes: &'static [&'static str],
+    pub js_packages: &'static [&'static str],
+    pub py_modules: &'static [&'static str],
+    pub script_leaves: &'static [&'static str],
+    pub gh_subcommands: &'static [&'static str],
+    pub env_markers: &'static [&'static str],
+}
+
+const EMPTY_SIG: AgentSignature = AgentSignature {
+    actor: "",
+    shared_session: "",
+    tool: "",
+    default_cmd: "",
+    path_markers: &[],
+    exe_names: &[],
+    exe_prefixes: &[],
+    js_packages: &[],
+    py_modules: &[],
+    script_leaves: &[],
+    gh_subcommands: &[],
+    env_markers: &[],
+};
+
+/// Ordered mainstream coding-agent signature table.
+///
+/// Precedence invariants:
+/// - Windsurf precedes Antigravity so `.codeium/windsurf/.../language_server*` never false-matches Antigravity.
+/// - CLI coding agents precede outer IDE hosts (Cursor, VS Code, Zed) so running a CLI agent inside an
+///   IDE integrated terminal or via an IDE-bundled runtime attributes to the inner CLI agent.
+pub const AGENT_SIGNATURES: &[AgentSignature] = &[
+    AgentSignature {
+        actor: "agent:windsurf",
+        shared_session: "windsurf-shared",
+        tool: "windsurf-builtin",
+        default_cmd: "windsurf",
+        path_markers: &[".codeium/windsurf", ".windsurf-server"],
+        exe_names: &["windsurf"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:antigravity",
+        shared_session: "antigravity-shared",
+        tool: "antigravity-builtin",
+        default_cmd: "antigravity",
+        path_markers: &[".antigravity-server"],
+        exe_prefixes: &["language_server"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:claude-code",
+        shared_session: "claude-code-shared",
+        tool: "claude-code",
+        default_cmd: "claude",
+        exe_names: &["claude", "claude-code"],
+        js_packages: &["@anthropic-ai/claude-code", "claude-code"],
+        script_leaves: &["claude", "claude-code"],
+        env_markers: &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:codex",
+        shared_session: "codex-shared",
+        tool: "codex",
+        default_cmd: "codex",
+        exe_names: &["codex"],
+        js_packages: &["@openai/codex"],
+        script_leaves: &["codex"],
+        env_markers: &["CODEX_THREAD_ID", "CODEX_SANDBOX"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:gemini-cli",
+        shared_session: "gemini-cli-shared",
+        tool: "gemini-cli",
+        default_cmd: "gemini",
+        exe_names: &["gemini", "gemini-cli"],
+        js_packages: &["@google/gemini-cli", "gemini-cli"],
+        script_leaves: &["gemini", "gemini-cli"],
+        env_markers: &["GEMINI_CLI"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:opencode",
+        shared_session: "opencode-shared",
+        tool: "opencode",
+        default_cmd: "opencode",
+        exe_names: &["opencode"],
+        js_packages: &["opencode-ai", "opencode"],
+        script_leaves: &["opencode"],
+        env_markers: &["OPENCODE"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:aider",
+        shared_session: "aider-shared",
+        tool: "aider",
+        default_cmd: "aider",
+        exe_names: &["aider"],
+        py_modules: &["aider"],
+        script_leaves: &["aider"],
+        env_markers: &["AIDER_MODEL"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:copilot-cli",
+        shared_session: "copilot-cli-shared",
+        tool: "copilot-cli",
+        default_cmd: "copilot",
+        exe_names: &["copilot"],
+        js_packages: &["@github/copilot"],
+        script_leaves: &["copilot"],
+        gh_subcommands: &["copilot"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:cursor",
+        shared_session: "cursor-shared",
+        tool: "cursor",
+        default_cmd: "cursor",
+        path_markers: &[".cursor-server"],
+        exe_names: &["cursor", "cursor-agent"],
+        env_markers: &["CURSOR_AGENT", "CURSOR_TRACE_ID"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:vscode",
+        shared_session: "vscode-shared",
+        tool: "vscode",
+        default_cmd: "code",
+        path_markers: &[".vscode-server"],
+        exe_names: &["code", "code-insiders"],
+        ..EMPTY_SIG
+    },
+    AgentSignature {
+        actor: "agent:zed",
+        shared_session: "zed-shared",
+        tool: "zed",
+        default_cmd: "zed",
+        path_markers: &[".zed_server"],
+        exe_names: &["zed", "zed-editor", "zed-remote-server"],
+        env_markers: &["ZED_TERM"],
+        ..EMPTY_SIG
+    },
+];
+
+const FOREIGN_IDE_SERVER_MARKERS: &[&str] = &[
+    ".codeium/windsurf",
+    ".windsurf-server",
+    ".cursor-server",
+    ".vscode-server",
+];
+
+fn path_leaf(raw: &str) -> &str {
+    raw.rsplit(['/', '\\']).next().unwrap_or(raw)
+}
+
+fn strip_ext_case_insensitive<'a>(name: &'a str, exts: &[&str]) -> &'a str {
+    for ext in exts {
+        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+fn strip_win_exe_ext(name: &str) -> &str {
+    strip_ext_case_insensitive(name, &[".exe", ".cmd", ".bat", ".com"])
+}
+
+fn strip_script_ext(name: &str) -> &str {
+    strip_ext_case_insensitive(
+        name,
+        &[
+            ".mjs", ".cjs", ".js", ".ts", ".py", ".exe", ".cmd", ".bat", ".com",
+        ],
+    )
+}
+
+fn path_contains_norm(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|win| {
+        win.iter().zip(nb).all(|(&h, &n)| {
+            if n == b'/' {
+                h == b'/' || h == b'\\'
+            } else {
+                h.eq_ignore_ascii_case(&n)
+            }
+        })
+    })
+}
+
+fn is_foreign_ide_server_path(raw_path: &str) -> bool {
+    FOREIGN_IDE_SERVER_MARKERS
+        .iter()
+        .any(|m| path_contains_norm(raw_path, m))
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn is_python_runtime_stem(stem: &str) -> bool {
+    stem.eq_ignore_ascii_case("py")
+        || starts_with_ignore_ascii_case(stem, "python")
+        || starts_with_ignore_ascii_case(stem, "pypy")
+}
+
+fn is_js_runtime_stem(stem: &str) -> bool {
+    ["node", "nodejs", "bun", "deno"]
+        .iter()
+        .any(|s| stem.eq_ignore_ascii_case(s))
+}
+
+fn is_gh_stem(stem: &str) -> bool {
+    stem.eq_ignore_ascii_case("gh")
+}
+
+fn needs_cmdline_probe(exe_basename: &str) -> bool {
+    let stem = strip_win_exe_ext(exe_basename);
+    is_python_runtime_stem(stem) || is_js_runtime_stem(stem) || is_gh_stem(stem)
+}
+
+/// Returns `true` if `exe_full_path`, `exe_basename`, or `comm` identifies the Antigravity built-in
+/// language server while excluding Windsurf, Cursor, and VS Code server directories.
 #[must_use]
 pub fn is_antigravity_language_server(
     exe_full_path: Option<&Path>,
     exe_basename: &str,
     comm: Option<&str>,
 ) -> bool {
-    exe_basename.starts_with("language_server")
-        || exe_full_path.is_some_and(|p| p.to_string_lossy().contains(".antigravity-server"))
+    if let Some(p) = exe_full_path {
+        let raw = p.to_string_lossy();
+        if is_foreign_ide_server_path(&raw) {
+            return false;
+        }
+        if path_contains_norm(&raw, ".antigravity-server") {
+            return true;
+        }
+    }
+    strip_win_exe_ext(exe_basename).starts_with("language_server")
         || comm.is_some_and(|c| c.starts_with("language_server"))
 }
 
-fn is_pytest_entrypoint_name(name: &str) -> bool {
-    matches!(name, "pytest" | "pytest-3" | "py.test")
-        || name
-            .strip_prefix("pytest-3.")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+#[derive(Clone, Copy)]
+enum PythonTarget<'a> {
+    Module(&'a str),
+    Script(&'a str),
 }
 
-fn path_basename_is_pytest(arg: &str) -> bool {
-    let leaf = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
-    is_pytest_entrypoint_name(leaf)
-}
-
-fn is_python3_versioned(name: &str) -> bool {
-    name == "python3"
-        || name
-            .strip_prefix("python3.")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Returns `true` iff `args` directly invokes `pytest` (`pytest`, `pytest-3`, `py.test`) or
-/// passes `-m pytest` to a Python interpreter, stopping at the first positional script argument
-/// so script business arguments (e.g. `python3 bench.py --suite pytest`) are never misclassified.
-#[must_use]
-pub fn cmdline_invokes_pytest(args: &[String]) -> bool {
-    let Some(arg0) = args.first() else {
-        return false;
-    };
-    if path_basename_is_pytest(arg0) {
-        return true;
+fn extract_python_target(args: &[String]) -> Option<PythonTarget<'_>> {
+    let arg0 = args.first()?.as_str();
+    let arg0_stem = strip_win_exe_ext(path_leaf(arg0));
+    if !is_python_runtime_stem(arg0_stem) {
+        return Some(PythonTarget::Script(arg0));
     }
 
     let mut idx = 1usize;
     while idx < args.len() {
         let arg = args[idx].as_str();
         if arg == "-m" {
-            return args.get(idx + 1).is_some_and(|m| m == "pytest");
+            return args.get(idx + 1).map(|m| PythonTarget::Module(m.as_str()));
         }
         if arg == "-c" || arg == "-" {
-            return false;
+            return None;
         }
         if arg == "--" {
-            return args
-                .get(idx + 1)
-                .is_some_and(|s| path_basename_is_pytest(s));
+            return args.get(idx + 1).map(|s| PythonTarget::Script(s.as_str()));
         }
         if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
             idx += 2;
@@ -715,12 +912,12 @@ pub fn cmdline_invokes_pytest(args: &[String]) -> bool {
                 match ch {
                     'm' => {
                         return if tail.is_empty() {
-                            args.get(idx + 1).is_some_and(|m| m == "pytest")
+                            args.get(idx + 1).map(|m| PythonTarget::Module(m.as_str()))
                         } else {
-                            tail == "pytest"
+                            Some(PythonTarget::Module(tail))
                         };
                     }
-                    'c' => return false,
+                    'c' => return None,
                     'W' | 'X' => {
                         if tail.is_empty() {
                             step = 2;
@@ -733,14 +930,262 @@ pub fn cmdline_invokes_pytest(args: &[String]) -> bool {
             idx += step;
             continue;
         }
-        // First non-`-` positional script path argument: inspect ONLY its basename and stop!
-        return path_basename_is_pytest(arg);
+        // First non-`-` positional script path argument: inspect ONLY this entrypoint and stop.
+        return Some(PythonTarget::Script(arg));
     }
-    false
+    None
+}
+
+fn extract_js_target<'a>(runtime_stem: &str, args: &'a [String]) -> Option<&'a str> {
+    let arg0 = args.first()?.as_str();
+    let arg0_stem = strip_win_exe_ext(path_leaf(arg0));
+    let arg0_is_npx =
+        arg0_stem.eq_ignore_ascii_case("npx") || arg0_stem.eq_ignore_ascii_case("bunx");
+    if !is_js_runtime_stem(arg0_stem) && !arg0_is_npx {
+        return Some(arg0);
+    }
+    let is_bun = runtime_stem.eq_ignore_ascii_case("bun") || arg0_stem.eq_ignore_ascii_case("bun");
+    let is_deno =
+        runtime_stem.eq_ignore_ascii_case("deno") || arg0_stem.eq_ignore_ascii_case("deno");
+    let mut saw_subcmd = false;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            return args.get(idx + 1).map(String::as_str);
+        }
+        if !arg0_is_npx && matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+            return None;
+        }
+        if !arg0_is_npx
+            && matches!(
+                arg,
+                "-r" | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--experimental-loader"
+                    | "-C"
+                    | "--conditions"
+                    | "--input-type"
+                    | "--env-file"
+                    | "--env-file-if-exists"
+                    | "-c"
+                    | "--config"
+            )
+        {
+            idx += 2;
+            continue;
+        }
+        if arg0_is_npx && matches!(arg, "-p" | "--package" | "-c" | "--call") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if !saw_subcmd && ((is_bun && matches!(arg, "run" | "x")) || (is_deno && arg == "run")) {
+            saw_subcmd = true;
+            idx += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn extract_gh_subcommand(args: &[String]) -> Option<&str> {
+    let arg0 = args.first()?.as_str();
+    if !is_gh_stem(strip_win_exe_ext(path_leaf(arg0))) {
+        return None;
+    }
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if matches!(arg, "-R" | "--repo" | "--hostname") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn clean_pkg_segment(seg: &str) -> &str {
+    if seg.starts_with('@') {
+        seg
+    } else {
+        seg.split('@').next().unwrap_or(seg)
+    }
+}
+
+fn js_entry_matches(entry: &str, sig: &AgentSignature) -> bool {
+    if sig.js_packages.is_empty() {
+        return false;
+    }
+    let trimmed = entry.strip_prefix("npm:").unwrap_or(entry);
+    let leaf_stem = strip_script_ext(clean_pkg_segment(path_leaf(trimmed)));
+    if sig
+        .script_leaves
+        .iter()
+        .any(|sl| leaf_stem.eq_ignore_ascii_case(sl))
+    {
+        return true;
+    }
+    let segs: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    sig.js_packages.iter().any(|pkg| {
+        if let Some((scope, name)) = pkg.split_once('/') {
+            segs.windows(2).any(|w| {
+                w[0].eq_ignore_ascii_case(scope)
+                    && clean_pkg_segment(w[1]).eq_ignore_ascii_case(name)
+            })
+        } else {
+            segs.iter()
+                .any(|s| clean_pkg_segment(s).eq_ignore_ascii_case(pkg))
+        }
+    })
+}
+
+fn py_target_matches(target: PythonTarget<'_>, sig: &AgentSignature) -> bool {
+    if sig.py_modules.is_empty() {
+        return false;
+    }
+    match target {
+        PythonTarget::Module(m) => sig
+            .py_modules
+            .iter()
+            .any(|pm| m == *pm || m.strip_prefix(pm).is_some_and(|rest| rest.starts_with('.'))),
+        PythonTarget::Script(s) => {
+            let leaf_stem = strip_script_ext(path_leaf(s));
+            sig.script_leaves
+                .iter()
+                .any(|sl| leaf_stem.eq_ignore_ascii_case(sl))
+        }
+    }
+}
+
+/// Classifies a live process against [`AGENT_SIGNATURES`] using executable path, basename,
+/// optional `comm`, and optional `cmdline_args` (inspecting ONLY entrypoint module/script tokens).
+#[must_use]
+pub fn classify_agent_process(
+    exe_full_path: Option<&Path>,
+    exe_basename: &str,
+    comm: Option<&str>,
+    cmdline_args: &[String],
+) -> Option<&'static AgentSignature> {
+    let stem = strip_win_exe_ext(exe_basename);
+    let path_cow = exe_full_path.map(Path::to_string_lossy);
+    let path_str = path_cow.as_deref();
+    let foreign_ide = path_str.is_some_and(is_foreign_ide_server_path);
+
+    let arg0_stem = cmdline_args
+        .first()
+        .map(|a| strip_win_exe_ext(path_leaf(a)));
+    let is_js_or_npx = |s: &str| {
+        is_js_runtime_stem(s) || s.eq_ignore_ascii_case("npx") || s.eq_ignore_ascii_case("bunx")
+    };
+    let js_entry = (is_js_or_npx(stem) || arg0_stem.is_some_and(is_js_or_npx))
+        .then(|| extract_js_target(stem, cmdline_args))
+        .flatten();
+    let py_target = (is_python_runtime_stem(stem) || arg0_stem.is_some_and(is_python_runtime_stem))
+        .then(|| extract_python_target(cmdline_args))
+        .flatten();
+    let gh_subcmd = (is_gh_stem(stem) || arg0_stem.is_some_and(is_gh_stem))
+        .then(|| extract_gh_subcommand(cmdline_args))
+        .flatten();
+
+    AGENT_SIGNATURES.iter().find(|sig| {
+        (path_str.is_some_and(|p| sig.path_markers.iter().any(|m| path_contains_norm(p, m))))
+            || sig.exe_names.iter().any(|n| stem.eq_ignore_ascii_case(n))
+            || (!foreign_ide
+                && sig.exe_prefixes.iter().any(|pref| {
+                    stem.starts_with(pref) || comm.is_some_and(|c| c.starts_with(pref))
+                }))
+            || js_entry.is_some_and(|e| js_entry_matches(e, sig))
+            || py_target.is_some_and(|t| py_target_matches(t, sig))
+            || gh_subcmd.is_some_and(|sub| {
+                sig.gh_subcommands
+                    .iter()
+                    .any(|gs| sub.eq_ignore_ascii_case(gs))
+            })
+    })
+}
+
+/// Infers `(actor_id, command_slug)` from a command string or executable path
+/// (e.g. `"claude"` -> `Some(("agent:claude-code", "claude"))`, `"codex"` -> `Some(("agent:codex", "codex"))`).
+#[must_use]
+pub fn infer_agent_actor_from_command(cmd: &str) -> Option<(&'static str, &'static str)> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let match_single = |raw_exe: &str, args: &[String]| -> Option<(&'static str, &'static str)> {
+        let leaf = path_leaf(raw_exe);
+        let stem = strip_win_exe_ext(leaf);
+        let sig = classify_agent_process(Some(Path::new(raw_exe)), leaf, None, args)?;
+        let cmd_slug = sig
+            .exe_names
+            .iter()
+            .copied()
+            .find(|n| stem.eq_ignore_ascii_case(n))
+            .unwrap_or(sig.default_cmd);
+        Some((sig.actor, cmd_slug))
+    };
+
+    if !path_leaf(trimmed).contains(char::is_whitespace)
+        && let Some(hit) = match_single(trimmed, &[])
+    {
+        return Some(hit);
+    }
+
+    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    let first = tokens.first()?;
+    match_single(first, &tokens)
+}
+
+fn is_pytest_entrypoint_name(name: &str) -> bool {
+    matches!(name, "pytest" | "pytest-3" | "py.test")
+        || name
+            .strip_prefix("pytest-3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn path_basename_is_pytest(arg: &str) -> bool {
+    is_pytest_entrypoint_name(strip_win_exe_ext(path_leaf(arg)))
+}
+
+fn is_python3_versioned(name: &str) -> bool {
+    name == "python3"
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Returns `true` iff `args` directly invokes `pytest` (`pytest`, `pytest-3`, `py.test`) or
+/// passes `-m pytest` to a Python interpreter, stopping at the first positional script argument
+/// so script business arguments (e.g. `python3 bench.py --suite pytest`) are never misclassified.
+#[must_use]
+pub fn cmdline_invokes_pytest(args: &[String]) -> bool {
+    match extract_python_target(args) {
+        Some(PythonTarget::Module(m)) => m == "pytest",
+        Some(PythonTarget::Script(s)) => path_basename_is_pytest(s),
+        None => false,
+    }
 }
 
 /// Normalizes a raw `exe_basename` (and optional full path / `cmdline_args`) into a canonical `tool_name`:
-/// - Antigravity `language_server` / `.antigravity-server` -> `"antigravity-builtin"`
+/// - Mainstream coding agents ([`AGENT_SIGNATURES`]) -> canonical agent tool name
 /// - `pytest`, `pytest-3`, `py.test`, or `python* -m pytest` -> `"pytest"`
 /// - Versioned CPython 3 binaries `python3.<digits>` (e.g. `"python3.10"`) -> `"python3"`
 /// - All other tools preserve `exe_basename`.
@@ -750,17 +1195,18 @@ pub fn normalize_tool_name(
     exe_full_path: Option<&Path>,
     cmdline_args: &[String],
 ) -> String {
-    if is_antigravity_language_server(exe_full_path, exe_basename, None) {
-        return "antigravity-builtin".to_string();
+    if let Some(sig) = classify_agent_process(exe_full_path, exe_basename, None, cmdline_args) {
+        return sig.tool.to_string();
     }
-    if is_pytest_entrypoint_name(exe_basename) {
+    let stem = strip_win_exe_ext(exe_basename);
+    if is_pytest_entrypoint_name(stem) {
         return "pytest".to_string();
     }
-    if exe_basename.starts_with("python") || exe_basename.starts_with("pypy") {
+    if is_python_runtime_stem(stem) {
         if cmdline_invokes_pytest(cmdline_args) {
             return "pytest".to_string();
         }
-        if is_python3_versioned(exe_basename) {
+        if is_python3_versioned(stem) {
             return "python3".to_string();
         }
     }
@@ -890,6 +1336,123 @@ pub fn scan_whitelisted_session_token<R: Read>(reader: R) -> Option<String> {
     matched_token
 }
 
+fn match_whitelisted_env_key(key: &[u8]) -> Option<usize> {
+    AGENT_SIGNATURES.iter().position(|sig| {
+        sig.env_markers
+            .iter()
+            .any(|marker| marker.as_bytes() == key)
+    })
+}
+
+fn agent_signature_from_env_hint(hint: &str) -> Option<&'static AgentSignature> {
+    AGENT_SIGNATURES
+        .iter()
+        .find(|sig| sig.actor == hint || sig.env_markers.contains(&hint))
+}
+
+/// Streams a NUL-separated environment byte stream (bounded to 2 MiB) and checks ONLY
+/// whitelisted non-secret coding-agent presence markers defined in [`AGENT_SIGNATURES`],
+/// returning the highest-precedence matched static `actor` identifier.
+///
+/// Privacy invariant: environment values are never copied to the heap or logged; only a 6-byte
+/// stack sample is inspected to reject empty/`"0"`/`"false"` values, and all stack buffers are
+/// zero-scrubbed via [`std::hint::black_box`] before returning on every path.
+pub fn scan_whitelisted_agent_env<R: Read>(reader: R) -> Option<&'static str> {
+    #[derive(Clone, Copy)]
+    enum EnvState {
+        ReadKey(usize),
+        CheckValue { sig_idx: usize, len: usize },
+        SkipEntry,
+    }
+
+    let mut bounded = reader.take(MAX_ENVIRON_SCAN_BYTES as u64);
+    let mut chunk = [0u8; 4096];
+    let mut key_buf = [0u8; 32];
+    let mut val_sample = [0u8; 6];
+
+    let best_idx = (|| -> Option<usize> {
+        let mut state = EnvState::ReadKey(0);
+        let mut best: Option<usize> = None;
+        let mut total_read = 0usize;
+
+        let commit_val =
+            |sig_idx: usize, len: usize, sample: &mut [u8; 6], best: &mut Option<usize>| {
+                let active = len > 0
+                    && !(len == 1 && sample[0] == b'0')
+                    && !(len == 5 && sample[..5].eq_ignore_ascii_case(b"false"));
+                scrub_bytes(sample);
+                if active {
+                    *best = Some(best.map_or(sig_idx, |cur| cur.min(sig_idx)));
+                }
+            };
+
+        loop {
+            let n = match bounded.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            total_read = total_read.saturating_add(n);
+
+            for &b in &chunk[..n] {
+                if b == 0 {
+                    if let EnvState::CheckValue { sig_idx, len } = state {
+                        commit_val(sig_idx, len, &mut val_sample, &mut best);
+                    }
+                    scrub_bytes(&mut key_buf);
+                    state = EnvState::ReadKey(0);
+                    continue;
+                }
+
+                state = match state {
+                    EnvState::ReadKey(klen) => {
+                        if b == b'=' {
+                            let hit = match_whitelisted_env_key(&key_buf[..klen]);
+                            scrub_bytes(&mut key_buf);
+                            match hit {
+                                Some(sig_idx) => EnvState::CheckValue { sig_idx, len: 0 },
+                                None => EnvState::SkipEntry,
+                            }
+                        } else if klen < key_buf.len()
+                            && (b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                        {
+                            key_buf[klen] = b;
+                            EnvState::ReadKey(klen + 1)
+                        } else {
+                            scrub_bytes(&mut key_buf);
+                            EnvState::SkipEntry
+                        }
+                    }
+                    EnvState::CheckValue { sig_idx, len } => {
+                        if len < val_sample.len() {
+                            val_sample[len] = b;
+                        }
+                        EnvState::CheckValue {
+                            sig_idx,
+                            len: len.saturating_add(1),
+                        }
+                    }
+                    EnvState::SkipEntry => EnvState::SkipEntry,
+                };
+            }
+        }
+
+        if total_read < MAX_ENVIRON_SCAN_BYTES
+            && let EnvState::CheckValue { sig_idx, len } = state
+        {
+            commit_val(sig_idx, len, &mut val_sample, &mut best);
+        }
+
+        best
+    })();
+
+    scrub_bytes(&mut chunk);
+    scrub_bytes(&mut key_buf);
+    scrub_bytes(&mut val_sample);
+    best_idx.map(|idx| AGENT_SIGNATURES[idx].actor)
+}
+
 /// Fallback [`ToolContext`] used when `pid == 0` or the process exited without a cached entry.
 #[must_use]
 pub fn unknown_tool(pid: u32) -> ToolContext {
@@ -945,35 +1508,25 @@ pub fn resolve_with_probe_and_handle(
     open_identity: Option<&AttributedIdentity>,
 ) -> AttributedIdentity {
     if pid == 0 {
-        match probe.resolve(view_id, 0, uid) {
-            Ok(mut ident) if ident.evidence == EvidenceSource::MountView => {
+        if let Ok(mut ident) = probe.resolve(view_id, 0, uid) {
+            if ident.evidence == EvidenceSource::MountView {
                 ident.trust_level = TrustLevel::L3;
-                if let Some(open_id) = open_identity
-                    && open_id.tool.tool_name != "unknown"
-                {
+                if let Some(open_id) = open_identity.filter(|o| o.tool.tool_name != "unknown") {
                     ident.tool = open_id.tool.clone();
                 }
                 return ident;
             }
-            Ok(ident) => {
-                if let Some(open_id) = open_identity {
-                    return AttributedIdentity {
-                        evidence: EvidenceSource::OpenHandle,
-                        ..open_id.clone()
-                    };
-                }
+            if open_identity.is_none() {
                 return ident;
             }
-            Err(_) => {
-                if let Some(open_id) = open_identity {
-                    return AttributedIdentity {
-                        evidence: EvidenceSource::OpenHandle,
-                        ..open_id.clone()
-                    };
-                }
-                return fallback_identity(0);
-            }
         }
+        return open_identity.map_or_else(
+            || fallback_identity(0),
+            |open_id| AttributedIdentity {
+                evidence: EvidenceSource::OpenHandle,
+                ..open_id.clone()
+            },
+        );
     }
 
     let mut ident = resolve_with_probe(probe, view_id, pid, uid);
@@ -1024,7 +1577,7 @@ pub trait ProcessInspector: Send + Sync {
     /// or the process has exited (`ENOENT`).
     fn inspect_process(&self, pid: u32) -> Option<ProcessBasicInfo>;
 
-    /// Reads argv tokens for `pid` on demand (only invoked for Python interpreter invocations).
+    /// Reads argv tokens for `pid` on demand (only invoked for script runtimes & `gh`).
     fn read_cmdline(&self, pid: u32) -> Vec<String>;
 
     /// Reads the active cgroup v2 `.scope` unit name for `pid`, if any.
@@ -1032,6 +1585,12 @@ pub trait ProcessInspector: Send + Sync {
 
     /// Reads ONLY the whitelisted `EPOCHFS_SESSION_TOKEN` environment value for `pid`.
     fn read_session_token(&self, pid: u32) -> Option<String>;
+
+    /// Checks ONLY whitelisted non-secret coding-agent environment markers for `pid`.
+    fn read_agent_env_hint(&self, pid: u32) -> Option<&'static str> {
+        let _ = pid;
+        None
+    }
 
     /// Returns `true` if `pid` is alive and matches `expected_starttime` (when both are non-zero).
     fn is_pid_alive_with_starttime(&self, pid: u32, expected_starttime: u64) -> bool {
@@ -1173,21 +1732,21 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
         pid: u32,
         basic: &ProcessBasicInfo,
         exe_basename: String,
-    ) -> (ToolContext, bool) {
-        let is_agy_ls = is_antigravity_language_server(
+    ) -> (ToolContext, Option<&'static AgentSignature>) {
+        let args = if needs_cmdline_probe(&exe_basename) {
+            self.inspector.read_cmdline(pid)
+        } else {
+            Vec::new()
+        };
+        let live_agent = classify_agent_process(
             basic.exe_path.as_deref(),
             &exe_basename,
             basic.comm.as_deref(),
+            &args,
         );
-        let tool_name = if is_agy_ls {
-            "antigravity-builtin".to_string()
-        } else if is_pytest_entrypoint_name(&exe_basename) {
-            "pytest".to_string()
-        } else if exe_basename.starts_with("python") || exe_basename.starts_with("pypy") {
-            let args = self.inspector.read_cmdline(pid);
-            normalize_tool_name(&exe_basename, basic.exe_path.as_deref(), &args)
-        } else {
-            normalize_tool_name(&exe_basename, basic.exe_path.as_deref(), &[])
+        let tool_name = match live_agent {
+            Some(sig) => sig.tool.to_string(),
+            None => normalize_tool_name(&exe_basename, basic.exe_path.as_deref(), &args),
         };
         (
             ToolContext {
@@ -1196,7 +1755,7 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
                 ppid: basic.ppid,
                 exe_basename,
             },
-            is_agy_ls,
+            live_agent,
         )
     }
 
@@ -1322,7 +1881,7 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
         &self,
         pid: u32,
         live_basic: &ProcessBasicInfo,
-        live_is_agy_ls: bool,
+        live_agent: Option<&'static AgentSignature>,
         sessions_cache: &mut Option<Vec<ControlledSessionRecord>>,
     ) -> Option<(ActorId, SessionId)> {
         let sessions =
@@ -1330,7 +1889,7 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
 
         let mut visited = HashSet::with_capacity(MAX_LINEAGE_DEPTH);
         let mut cur = pid;
-        let mut saw_antigravity_ls = live_is_agy_ls;
+        let mut matched_agent = live_agent;
 
         for depth in 0..MAX_LINEAGE_DEPTH {
             if cur <= 1 || !visited.insert(cur) {
@@ -1340,7 +1899,9 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
             let (cur_ppid, cur_starttime, anc_opt) = if depth == 0 {
                 (live_basic.ppid, live_basic.starttime, None)
             } else {
-                let anc = self.inspector.inspect_process(cur)?;
+                let Some(anc) = self.inspector.inspect_process(cur) else {
+                    break;
+                };
                 if anc.ppid == 0 && anc.starttime == 0 && anc.comm.is_none() {
                     break;
                 }
@@ -1357,34 +1918,37 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
             }
 
             if let Some(ref anc) = anc_opt
-                && !saw_antigravity_ls
+                && matched_agent.is_none()
             {
                 let exe_base = Self::resolve_exe_basename(anc);
-                if is_antigravity_language_server(
+                let args = if needs_cmdline_probe(&exe_base) {
+                    self.inspector.read_cmdline(cur)
+                } else {
+                    Vec::new()
+                };
+                matched_agent = classify_agent_process(
                     anc.exe_path.as_deref(),
                     &exe_base,
                     anc.comm.as_deref(),
-                ) {
-                    saw_antigravity_ls = true;
-                }
+                    &args,
+                );
             }
 
             cur = cur_ppid;
         }
 
-        if saw_antigravity_ls {
-            Some((
-                ActorId::new("agent:antigravity"),
-                SessionId::new("antigravity-shared"),
-            ))
-        } else {
-            None
-        }
+        matched_agent.map(|sig| (ActorId::new(sig.actor), SessionId::new(sig.shared_session)))
     }
 
-    fn resolve_session_token_env(&self, pid: u32, now_ns: i64) -> Option<ControlledSessionRecord> {
-        let token = self.inspector.read_session_token(pid)?;
-        self.registry.load_valid_by_token(&token, now_ns)
+    fn resolve_env_attribution(&self, pid: u32, now_ns: i64) -> Option<(ActorId, SessionId)> {
+        if let Some(token) = self.inspector.read_session_token(pid)
+            && let Some(rec) = self.registry.load_valid_by_token(&token, now_ns)
+        {
+            return Some((rec.actor_id, rec.session_id));
+        }
+        let hint = self.inspector.read_agent_env_hint(pid)?;
+        let sig = agent_signature_from_env_hint(hint)?;
+        Some((ActorId::new(sig.actor), SessionId::new(sig.shared_session)))
     }
 }
 
@@ -1462,83 +2026,41 @@ impl<I: ProcessInspector> AttributionProbe for CoreAttributionResolver<I> {
                 });
             }
 
-            let (tool, is_agy_ls) = self.build_live_tool(pid, &basic, exe_basename);
+            let (tool, live_agent) = self.build_live_tool(pid, &basic, exe_basename);
             let now_ns = now_unix_ns();
             let mut sessions_cache: Option<Vec<ControlledSessionRecord>> = None;
 
-            // 2a) L3 `CgroupScope`
-            if let Some(rec) = self.resolve_cgroup_scope(pid, now_ns, &mut sessions_cache) {
-                let pair = (rec.actor_id.clone(), rec.session_id.clone());
-                self.update_cache_shared(
-                    pid,
-                    basic.starttime,
-                    tool.clone(),
-                    Some(pair),
-                    (TrustLevel::L3, EvidenceSource::CgroupScope),
-                );
-                return Ok(AttributedIdentity {
-                    actor_id: rec.actor_id,
-                    session_id: rec.session_id,
-                    tool,
-                    trust_level: TrustLevel::L3,
-                    evidence: EvidenceSource::CgroupScope,
-                });
-            }
+            let (actor_session, trust_level, evidence) =
+                if let Some(rec) = self.resolve_cgroup_scope(pid, now_ns, &mut sessions_cache) {
+                    (
+                        Some((rec.actor_id, rec.session_id)),
+                        TrustLevel::L3,
+                        EvidenceSource::CgroupScope,
+                    )
+                } else if let Some(pair) =
+                    self.resolve_proc_lineage(pid, &basic, live_agent, &mut sessions_cache)
+                {
+                    (Some(pair), TrustLevel::L2, EvidenceSource::ProcLineage)
+                } else if let Some(pair) = self.resolve_env_attribution(pid, now_ns) {
+                    (Some(pair), TrustLevel::L1, EvidenceSource::SessionToken)
+                } else {
+                    (None, TrustLevel::L1, EvidenceSource::UntrackedUid)
+                };
 
-            // 2b) L2 `ProcLineage`
-            if let Some((actor_id, session_id)) =
-                self.resolve_proc_lineage(pid, &basic, is_agy_ls, &mut sessions_cache)
-            {
-                let pair = (actor_id.clone(), session_id.clone());
-                self.update_cache_shared(
-                    pid,
-                    basic.starttime,
-                    tool.clone(),
-                    Some(pair),
-                    (TrustLevel::L2, EvidenceSource::ProcLineage),
-                );
-                return Ok(AttributedIdentity {
-                    actor_id,
-                    session_id,
-                    tool,
-                    trust_level: TrustLevel::L2,
-                    evidence: EvidenceSource::ProcLineage,
-                });
-            }
-
-            // 2c) L1 `SessionToken`
-            if let Some(rec) = self.resolve_session_token_env(pid, now_ns) {
-                let pair = (rec.actor_id.clone(), rec.session_id.clone());
-                self.update_cache_shared(
-                    pid,
-                    basic.starttime,
-                    tool.clone(),
-                    Some(pair),
-                    (TrustLevel::L1, EvidenceSource::SessionToken),
-                );
-                return Ok(AttributedIdentity {
-                    actor_id: rec.actor_id,
-                    session_id: rec.session_id,
-                    tool,
-                    trust_level: TrustLevel::L1,
-                    evidence: EvidenceSource::SessionToken,
-                });
-            }
-
-            // 2d) L1 `UntrackedUid` (caches `actor_session: None` + `resolved_trust: Some((L1, UntrackedUid))`)
             self.update_cache_shared(
                 pid,
                 basic.starttime,
                 tool.clone(),
-                None,
-                (TrustLevel::L1, EvidenceSource::UntrackedUid),
+                actor_session.clone(),
+                (trust_level, evidence),
             );
+            let (actor_id, session_id) = actor_session.unwrap_or((default_actor, default_session));
             return Ok(AttributedIdentity {
-                actor_id: default_actor,
-                session_id: default_session,
+                actor_id,
+                session_id,
                 tool,
-                trust_level: TrustLevel::L1,
-                evidence: EvidenceSource::UntrackedUid,
+                trust_level,
+                evidence,
             });
         }
 
@@ -2485,5 +3007,468 @@ mod tests {
 
         assert_eq!(reg.load_by_token(&tok2), Some(rec2));
         assert_eq!(reg.active_or_recent_sessions().len(), 2);
+    }
+
+    #[test]
+    fn mainstream_agent_signatures_windsurf_disambiguation_and_no_script_false_positives() {
+        let to_args =
+            |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_string()).collect() };
+
+        // 1) Windsurf vs Antigravity vs Cursor vs VS Code `language_server*` disambiguation.
+        let ws_ls = Path::new("/home/dev/.codeium/windsurf/bin/language_server_linux_x64");
+        assert!(!is_antigravity_language_server(
+            Some(ws_ls),
+            "language_server_linux_x64",
+            Some("language_server")
+        ));
+        let ws_sig = classify_agent_process(
+            Some(ws_ls),
+            "language_server_linux_x64",
+            Some("language_server"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ws_sig.actor, "agent:windsurf");
+        assert_eq!(ws_sig.shared_session, "windsurf-shared");
+        assert_eq!(ws_sig.tool, "windsurf-builtin");
+        assert_eq!(
+            normalize_tool_name("language_server_linux_x64", Some(ws_ls), &[]),
+            "windsurf-builtin"
+        );
+
+        let ws_srv = Path::new("/home/dev/.windsurf-server/bin/abc/language_server_linux_x64");
+        assert!(!is_antigravity_language_server(
+            Some(ws_srv),
+            "language_server_linux_x64",
+            Some("language_server")
+        ));
+        assert_eq!(
+            normalize_tool_name("language_server_linux_x64", Some(ws_srv), &[]),
+            "windsurf-builtin"
+        );
+
+        let cur_ls = Path::new("/home/dev/.cursor-server/extensions/ext/language_server_x64");
+        assert!(!is_antigravity_language_server(
+            Some(cur_ls),
+            "language_server_x64",
+            Some("language_server")
+        ));
+        assert_eq!(
+            classify_agent_process(Some(cur_ls), "language_server_x64", None, &[])
+                .unwrap()
+                .actor,
+            "agent:cursor"
+        );
+
+        let vsc_ls = Path::new("/home/dev/.vscode-server/extensions/ext/language_server_x64");
+        assert!(!is_antigravity_language_server(
+            Some(vsc_ls),
+            "language_server_x64",
+            Some("language_server")
+        ));
+        assert_eq!(
+            classify_agent_process(Some(vsc_ls), "language_server_x64", None, &[])
+                .unwrap()
+                .actor,
+            "agent:vscode"
+        );
+
+        // Vendor-neutral & `.antigravity-server` `language_server*` remain Antigravity.
+        assert!(is_antigravity_language_server(
+            None,
+            "language_server_linux_x64",
+            None
+        ));
+        assert!(is_antigravity_language_server(
+            Some(Path::new("/home/dev/.antigravity-server/bin/node")),
+            "node",
+            Some("node")
+        ));
+
+        // 2) All 11 mainstream coding agents via direct binaries & JS/Python/gh entrypoints.
+        type PositiveCase<'a> = (
+            &'a str,
+            Option<&'a str>,
+            &'a [&'a str],
+            &'a str,
+            &'a str,
+            &'a str,
+        );
+        let positive_cases: &[PositiveCase<'_>] = &[
+            (
+                "windsurf",
+                None,
+                &[],
+                "agent:windsurf",
+                "windsurf-shared",
+                "windsurf-builtin",
+            ),
+            (
+                "language_server",
+                Some("/opt/.antigravity-server/language_server"),
+                &[],
+                "agent:antigravity",
+                "antigravity-shared",
+                "antigravity-builtin",
+            ),
+            (
+                "claude",
+                None,
+                &[],
+                "agent:claude-code",
+                "claude-code-shared",
+                "claude-code",
+            ),
+            (
+                "node",
+                Some("/usr/bin/node"),
+                &[
+                    "node",
+                    "--no-warnings",
+                    "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                    "-p",
+                    "hi",
+                ],
+                "agent:claude-code",
+                "claude-code-shared",
+                "claude-code",
+            ),
+            (
+                "node.exe",
+                Some(r"C:\Program Files\nodejs\node.exe"),
+                &[
+                    "node.exe",
+                    r"C:\Users\dev\AppData\Roaming\npm\node_modules\claude-code\cli.js",
+                ],
+                "agent:claude-code",
+                "claude-code-shared",
+                "claude-code",
+            ),
+            ("codex", None, &[], "agent:codex", "codex-shared", "codex"),
+            (
+                "bun",
+                Some("/usr/local/bin/bun"),
+                &["bun", "x", "@openai/codex@latest", "exec"],
+                "agent:codex",
+                "codex-shared",
+                "codex",
+            ),
+            (
+                "gemini",
+                None,
+                &[],
+                "agent:gemini-cli",
+                "gemini-cli-shared",
+                "gemini-cli",
+            ),
+            (
+                "deno",
+                Some("/usr/local/bin/deno"),
+                &["deno", "run", "-A", "npm:@google/gemini-cli"],
+                "agent:gemini-cli",
+                "gemini-cli-shared",
+                "gemini-cli",
+            ),
+            (
+                "opencode",
+                None,
+                &[],
+                "agent:opencode",
+                "opencode-shared",
+                "opencode",
+            ),
+            (
+                "node",
+                None,
+                &["node", "/usr/lib/node_modules/opencode/dist/index.js"],
+                "agent:opencode",
+                "opencode-shared",
+                "opencode",
+            ),
+            ("aider", None, &[], "agent:aider", "aider-shared", "aider"),
+            (
+                "python3.11",
+                Some("/usr/bin/python3.11"),
+                &["python3.11", "-m", "aider", "--yes"],
+                "agent:aider",
+                "aider-shared",
+                "aider",
+            ),
+            (
+                "python3",
+                Some("/usr/bin/python3"),
+                &["python3", "/home/dev/.local/bin/aider"],
+                "agent:aider",
+                "aider-shared",
+                "aider",
+            ),
+            (
+                "copilot",
+                None,
+                &[],
+                "agent:copilot-cli",
+                "copilot-cli-shared",
+                "copilot-cli",
+            ),
+            (
+                "gh",
+                Some("/usr/bin/gh"),
+                &["gh", "-R", "org/repo", "copilot", "suggest"],
+                "agent:copilot-cli",
+                "copilot-cli-shared",
+                "copilot-cli",
+            ),
+            (
+                "node",
+                None,
+                &["node", "/usr/lib/node_modules/@github/copilot/index.js"],
+                "agent:copilot-cli",
+                "copilot-cli-shared",
+                "copilot-cli",
+            ),
+            (
+                "Cursor",
+                None,
+                &[],
+                "agent:cursor",
+                "cursor-shared",
+                "cursor",
+            ),
+            (
+                "code-insiders",
+                None,
+                &[],
+                "agent:vscode",
+                "vscode-shared",
+                "vscode",
+            ),
+            ("zed-editor", None, &[], "agent:zed", "zed-shared", "zed"),
+        ];
+
+        for &(exe, full_path, cmdline, exp_actor, exp_sess, exp_tool) in positive_cases {
+            let args = to_args(cmdline);
+            let p = full_path.map(Path::new);
+            let sig = classify_agent_process(p, exe, None, &args)
+                .unwrap_or_else(|| panic!("expected agent match for exe={exe} args={cmdline:?}"));
+            assert_eq!(sig.actor, exp_actor);
+            assert_eq!(sig.shared_session, exp_sess);
+            assert_eq!(sig.tool, exp_tool);
+            assert_eq!(normalize_tool_name(exe, p, &args), exp_tool);
+        }
+
+        // 3) Zero false positives on user scripts passing agent names as flags/arguments.
+        let negative_cases: &[(&str, &[&str], &str)] = &[
+            ("node", &["node", "script.js"], "node"),
+            (
+                "node",
+                &["node", "test.js", "--claude", "@anthropic-ai/claude-code"],
+                "node",
+            ),
+            (
+                "node",
+                &["node", "-e", "console.log('@openai/codex')"],
+                "node",
+            ),
+            ("node", &["node", "my_opencode_helper.js"], "node"),
+            ("bun", &["bun", "run", "test.js", "--opencode"], "bun"),
+            (
+                "deno",
+                &["deno", "run", "-A", "server.ts", "claude"],
+                "deno",
+            ),
+            (
+                "python3.11",
+                &["python3.11", "app.py", "--model", "aider"],
+                "python3",
+            ),
+            ("gh", &["gh", "pr", "list"], "gh"),
+            ("gh", &["gh", "repo", "view", "github/copilot"], "gh"),
+        ];
+        for &(exe, cmdline, exp_tool) in negative_cases {
+            let args = to_args(cmdline);
+            assert!(
+                classify_agent_process(None, exe, None, &args).is_none(),
+                "unexpected false positive for exe={exe} args={cmdline:?}"
+            );
+            assert_eq!(normalize_tool_name(exe, None, &args), exp_tool);
+        }
+    }
+
+    #[test]
+    fn infer_agent_actor_from_command_maps_paths_binaries_and_wrappers() {
+        assert_eq!(
+            infer_agent_actor_from_command("claude"),
+            Some(("agent:claude-code", "claude"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("/usr/local/bin/claude"),
+            Some(("agent:claude-code", "claude"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command(r"C:\Users\dev\.local\bin\codex.exe"),
+            Some(("agent:codex", "codex"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("gemini"),
+            Some(("agent:gemini-cli", "gemini"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("opencode"),
+            Some(("agent:opencode", "opencode"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("python3 -m aider"),
+            Some(("agent:aider", "aider"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("gh copilot suggest"),
+            Some(("agent:copilot-cli", "copilot"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command(r"C:\Program Files\Cursor\Cursor.exe"),
+            Some(("agent:cursor", "cursor"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("windsurf"),
+            Some(("agent:windsurf", "windsurf"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("code-insiders"),
+            Some(("agent:vscode", "code-insiders"))
+        );
+        assert_eq!(
+            infer_agent_actor_from_command("zed"),
+            Some(("agent:zed", "zed"))
+        );
+        assert_eq!(infer_agent_actor_from_command("cargo test"), None);
+        assert_eq!(infer_agent_actor_from_command("   "), None);
+    }
+
+    #[test]
+    fn scan_whitelisted_agent_env_precedence_falsy_rejection_and_zero_leak_scrubbing() {
+        for (kv, expected_actor) in [
+            ("CLAUDECODE=1\0", "agent:claude-code"),
+            ("CLAUDE_CODE_ENTRYPOINT=cli\0", "agent:claude-code"),
+            ("CODEX_THREAD_ID=thread-123\0", "agent:codex"),
+            ("CODEX_SANDBOX=seatbelt\0", "agent:codex"),
+            ("GEMINI_CLI=1\0", "agent:gemini-cli"),
+            ("OPENCODE=1\0", "agent:opencode"),
+            ("AIDER_MODEL=claude-3-7-sonnet\0", "agent:aider"),
+            ("CURSOR_AGENT=1\0", "agent:cursor"),
+            ("CURSOR_TRACE_ID=trace-abc\0", "agent:cursor"),
+            ("ZED_TERM=true\0", "agent:zed"),
+        ] {
+            assert_eq!(
+                scan_whitelisted_agent_env(kv.as_bytes()),
+                Some(expected_actor),
+                "failed for {kv:?}"
+            );
+        }
+
+        // Inner CLI agent (`CLAUDECODE=1`) beats outer terminal host (`ZED_TERM=true` / `CURSOR_TRACE_ID=...`)
+        // regardless of variable order in `/proc/<pid>/environ`.
+        let nested_env =
+            b"ZED_TERM=true\0CURSOR_TRACE_ID=outer\0OPENAI_API_KEY=sk-secret\0CLAUDECODE=1\0";
+        assert_eq!(
+            scan_whitelisted_agent_env(&nested_env[..]),
+            Some("agent:claude-code")
+        );
+
+        // Reject empty, `0`, `false`/`FALSE`, and non-exact prefix/suffix names.
+        let falsy_env = concat!(
+            "CLAUDECODE=\0",
+            "CLAUDECODE=0\0",
+            "ZED_TERM=false\0",
+            "GEMINI_CLI=FALSE\0",
+            "MY_CLAUDECODE=1\0",
+            "CLAUDECODE_EXTRA=1\0",
+            "GOOGLE_API_KEY=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe\0"
+        );
+        assert_eq!(scan_whitelisted_agent_env(falsy_env.as_bytes()), None);
+
+        // Error path returns `None` cleanly after scrubbing buffers.
+        struct EnvErrorReader;
+        impl Read for EnvErrorReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let s = b"CLAUDECODE=1";
+                let n = s.len().min(buf.len());
+                buf[..n].copy_from_slice(&s[..n]);
+                Err(io::Error::other("simulated environ read error"))
+            }
+        }
+        assert_eq!(scan_whitelisted_agent_env(EnvErrorReader), None);
+    }
+
+    #[test]
+    fn core_resolver_nested_cli_agent_inside_vscode_terminal_and_lazy_js_cmdline_probe() {
+        let dir = TempDir::new().unwrap();
+        let resolver =
+            CoreAttributionResolver::new(dir.path().join("rt"), MockInspector::default());
+
+        // Outer VS Code remote server (PID 100) -> bash (PID 200) -> node claude-code (PID 300) -> git (PID 400).
+        resolver.inspector().insert(
+            100,
+            MockProc {
+                comm: Some("node".to_string()),
+                ppid: 1,
+                starttime: 10,
+                exe_path: Some(PathBuf::from("/home/dev/.vscode-server/bin/commit/node")),
+                cmdline: vec!["node".to_string(), "server-main.js".to_string()],
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        resolver.inspector().insert(
+            200,
+            MockProc {
+                comm: Some("bash".to_string()),
+                ppid: 100,
+                starttime: 20,
+                exe_path: Some(PathBuf::from("/usr/bin/bash")),
+                cmdline: vec!["bash".to_string()],
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        resolver.inspector().insert(
+            300,
+            MockProc {
+                comm: Some("node".to_string()),
+                ppid: 200,
+                starttime: 30,
+                exe_path: Some(PathBuf::from("/usr/bin/node")),
+                cmdline: vec![
+                    "node".to_string(),
+                    "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js".to_string(),
+                ],
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+        resolver.inspector().insert(
+            400,
+            MockProc {
+                comm: Some("git".to_string()),
+                ppid: 300,
+                starttime: 40,
+                exe_path: Some(PathBuf::from("/usr/bin/git")),
+                cmdline: vec!["git".to_string(), "status".to_string()],
+                cgroup_scope: None,
+                session_token: None,
+            },
+        );
+
+        // Resolving `git` (PID 400) attributes to nearest inner agent `agent:claude-code` (NOT outer `agent:vscode`)
+        // while preserving `tool_name == "git"` and reading cmdline ONLY for `node` PID 300 (never for `git` or `bash`).
+        let ident = resolver.resolve("primary", 400, 1000).unwrap();
+        assert_eq!(ident.actor_id.as_str(), "agent:claude-code");
+        assert_eq!(ident.session_id.as_str(), "claude-code-shared");
+        assert_eq!(ident.tool.tool_name, "git");
+        assert_eq!(ident.trust_level, TrustLevel::L2);
+        assert_eq!(ident.evidence, EvidenceSource::ProcLineage);
+        assert_eq!(
+            resolver.inspector().cmdline_calls.load(Ordering::Relaxed),
+            1
+        );
     }
 }

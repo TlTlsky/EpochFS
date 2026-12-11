@@ -3,7 +3,7 @@
 //! Hand-written linear scanners without `regex` crate dependencies.
 
 /// Ordered names of all built-in secret redaction rules.
-pub const RULE_NAMES: &[&str] = &["openai", "github", "aws", "bearer", "private_key"];
+pub const RULE_NAMES: &[&str] = &["openai", "github", "aws", "google", "bearer", "private_key"];
 
 /// Result of scanning and redacting text for known secret patterns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +67,10 @@ fn match_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
         b'B' | b'b' => match_bearer(bytes, i).map(|end| ("bearer", end)),
         b'g' => match_github(bytes, i).map(|end| ("github", end)),
         b's' => match_openai(bytes, i).map(|end| ("openai", end)),
-        b'A' => match_aws(bytes, i).map(|end| ("aws", end)),
+        b'A' => match_aws(bytes, i)
+            .map(|end| ("aws", end))
+            .or_else(|| match_google_api_key(bytes, i).map(|end| ("google", end))),
+        b'y' => match_google_oauth(bytes, i).map(|end| ("google", end)),
         _ => None,
     }
 }
@@ -199,10 +202,82 @@ fn match_aws(bytes: &[u8], i: usize) -> Option<usize> {
     Some(i + 20)
 }
 
+fn match_google_api_key(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_ident_boundary_before(bytes, i) || !bytes[i..].starts_with(b"AIza") {
+        return None;
+    }
+    let mut j = i + 4;
+    while j < bytes.len() && is_openai_body_byte(bytes[j]) {
+        j += 1;
+    }
+    (j - (i + 4) == 35).then_some(j)
+}
+
+fn match_google_oauth(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_ident_boundary_before(bytes, i) || !bytes[i..].starts_with(b"ya29.") {
+        return None;
+    }
+    let mut j = i + 5;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-'))
+    {
+        j += 1;
+    }
+    (j - (i + 5) >= 20).then_some(j)
+}
+
 const fn is_openai_body_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
 const fn is_bearer_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_api_keys_and_oauth_tokens_are_redacted_accurately() {
+        assert!(RULE_NAMES.contains(&"google"));
+
+        let api_key = "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe";
+        assert_eq!(api_key.len(), 39);
+        assert_eq!(
+            redact(&format!("GOOGLE_API_KEY={api_key}")),
+            Redacted {
+                text: "GOOGLE_API_KEY=[REDACTED:google]".to_string(),
+                hits: vec!["google"],
+            }
+        );
+
+        // Negative bounds: 34 body chars (too short), 36 body chars (too long), or identifier prefix.
+        assert_eq!(
+            redact_str("AIza1234567890123456789012345678901234"),
+            "AIza1234567890123456789012345678901234"
+        );
+        assert_eq!(
+            redact_str("AIza123456789012345678901234567890123456"),
+            "AIza123456789012345678901234567890123456"
+        );
+        assert_eq!(
+            redact_str(&format!("prefix_{api_key}")),
+            format!("prefix_{api_key}")
+        );
+
+        // Google OAuth (`ya29.` + >= 20 `[A-Za-z0-9._-]`)
+        let oauth = "ya29.a0AfH6SMB_example-token.0123456789";
+        assert_eq!(
+            redact(&format!("token={oauth} ok")),
+            Redacted {
+                text: "token=[REDACTED:google] ok".to_string(),
+                hits: vec!["google"],
+            }
+        );
+        assert_eq!(
+            redact_str("ya29.short_1234567890123"),
+            "ya29.short_1234567890123"
+        );
+    }
 }

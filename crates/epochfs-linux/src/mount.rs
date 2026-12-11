@@ -664,18 +664,18 @@ impl DaemonControlState {
     }
 
     fn handle_request(&self, req: DaemonRequest) -> DaemonResponse {
-        match req {
-            DaemonRequest::Ping => DaemonResponse::Pong {
+        let res = match req {
+            DaemonRequest::Ping => Ok(DaemonResponse::Pong {
                 pid: std::process::id(),
                 ws_id: self.ws_id.clone(),
                 lower_dir: self.canon_lower.clone(),
                 branch: self.branch.clone(),
-            },
+            }),
             DaemonRequest::ListViews => {
                 self.prune_externally_unmounted_views();
                 let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
                 let views = guard.iter().map(|v| v.info.clone()).collect();
-                DaemonResponse::Views { views }
+                Ok(DaemonResponse::Views { views })
             }
             DaemonRequest::CreateView {
                 view_id,
@@ -684,12 +684,11 @@ impl DaemonControlState {
                 session_id,
             } => self.handle_create_view(view_id, mountpoint, actor_id, session_id),
             DaemonRequest::RemoveView { target } => self.handle_remove_view(&target),
-            DaemonRequest::Flush => match self.shared.flush_coalescer() {
-                Ok(()) => DaemonResponse::Flushed,
-                Err(err) => DaemonResponse::Error {
-                    message: err.to_string(),
-                },
-            },
+            DaemonRequest::Flush => self
+                .shared
+                .flush_coalescer()
+                .map(|()| DaemonResponse::Flushed)
+                .map_err(|e| e.to_string()),
             DaemonRequest::CheckpointCreate {
                 name,
                 note,
@@ -711,20 +710,59 @@ impl DaemonControlState {
                 actor_id,
                 session_id,
             } => self.handle_resolve_conflict(conflict, strategy, force, actor_id, session_id),
-        }
+        };
+        res.unwrap_or_else(|message| DaemonResponse::Error { message })
     }
 
     fn validate_optional_actor_session(
         actor_id: Option<ActorId>,
         session_id: Option<SessionId>,
-    ) -> Result<(Option<ActorId>, Option<SessionId>)> {
+    ) -> std::result::Result<(Option<ActorId>, Option<SessionId>), String> {
         if let Some(ref actor) = actor_id {
-            reject_control_chars("actor_id", actor.as_str())?;
+            reject_control_chars("actor_id", actor.as_str()).map_err(|e| e.to_string())?;
         }
         if let Some(ref session) = session_id {
-            reject_control_chars("session_id", session.as_str())?;
+            reject_control_chars("session_id", session.as_str()).map_err(|e| e.to_string())?;
         }
         Ok((actor_id, session_id))
+    }
+
+    fn resolve_optional_actor(
+        actor_id: Option<ActorId>,
+        session_id: Option<SessionId>,
+        default_session: &str,
+    ) -> std::result::Result<Option<(ActorId, SessionId)>, String> {
+        let (actor_id, session_id) = Self::validate_optional_actor_session(actor_id, session_id)?;
+        Ok(match (actor_id, session_id) {
+            (Some(a), Some(s)) => Some((a, s)),
+            (Some(a), None) => Some((a, SessionId::new(default_session))),
+            (None, Some(s)) => Some((ActorId::new("system:epochfs"), s)),
+            (None, None) => None,
+        })
+    }
+
+    fn check_view_conflicts(
+        &self,
+        resolved_view_id: &str,
+        candidate_mnt: Option<&Path>,
+    ) -> std::result::Result<(), String> {
+        let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.iter().any(|v| v.info.view_id == resolved_view_id) {
+            return Err(format!("view_id '{resolved_view_id}' already exists"));
+        }
+        if let Some(mnt) = candidate_mnt
+            && let Some(existing) = guard
+                .iter()
+                .find(|v| paths_overlap(mnt, &v.info.mountpoint))
+        {
+            return Err(format!(
+                "view mountpoint '{}' overlaps with active view '{}' at '{}'",
+                mnt.display(),
+                existing.info.view_id,
+                existing.info.mountpoint.display()
+            ));
+        }
+        Ok(())
     }
 
     fn handle_checkpoint_create(
@@ -733,28 +771,13 @@ impl DaemonControlState {
         note: Option<String>,
         actor_id: Option<ActorId>,
         session_id: Option<SessionId>,
-    ) -> DaemonResponse {
-        let (actor_id, session_id) =
-            match Self::validate_optional_actor_session(actor_id, session_id) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return DaemonResponse::Error {
-                        message: err.to_string(),
-                    };
-                }
-            };
-        let actor = match (actor_id, session_id) {
-            (Some(a), Some(s)) => Some((a, s)),
-            (Some(a), None) => Some((a, SessionId::new("checkpoint"))),
-            (None, Some(s)) => Some((ActorId::new("system:epochfs"), s)),
-            (None, None) => None,
-        };
-        match self.shared.create_checkpoint_live(&name, note, actor) {
-            Ok(checkpoint) => DaemonResponse::CheckpointCreated { checkpoint },
-            Err(err) => DaemonResponse::Error {
-                message: err.to_string(),
-            },
-        }
+    ) -> std::result::Result<DaemonResponse, String> {
+        let actor = Self::resolve_optional_actor(actor_id, session_id, "checkpoint")?;
+        let checkpoint = self
+            .shared
+            .create_checkpoint_live(&name, note, actor)
+            .map_err(|e| e.to_string())?;
+        Ok(DaemonResponse::CheckpointCreated { checkpoint })
     }
 
     fn handle_restore(
@@ -765,31 +788,21 @@ impl DaemonControlState {
         is_rollback: bool,
         actor_id: Option<ActorId>,
         session_id: Option<SessionId>,
-    ) -> DaemonResponse {
-        let (actor_id, session_id) =
-            match Self::validate_optional_actor_session(actor_id, session_id) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return DaemonResponse::Error {
-                        message: err.to_string(),
-                    };
-                }
-            };
-        let opts = RestoreOptions {
-            rev,
-            paths,
-            force,
-            is_rollback,
-            actor_id,
-            session_id,
-            ..Default::default()
-        };
-        match self.shared.restore_live(opts) {
-            Ok(report) => DaemonResponse::Restored { report },
-            Err(err) => DaemonResponse::Error {
-                message: err.to_string(),
-            },
-        }
+    ) -> std::result::Result<DaemonResponse, String> {
+        let (actor_id, session_id) = Self::validate_optional_actor_session(actor_id, session_id)?;
+        let report = self
+            .shared
+            .restore_live(RestoreOptions {
+                rev,
+                paths,
+                force,
+                is_rollback,
+                actor_id,
+                session_id,
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(DaemonResponse::Restored { report })
     }
 
     fn handle_resolve_conflict(
@@ -799,31 +812,13 @@ impl DaemonControlState {
         force: bool,
         actor_id: Option<ActorId>,
         session_id: Option<SessionId>,
-    ) -> DaemonResponse {
-        let (actor_id, session_id) =
-            match Self::validate_optional_actor_session(actor_id, session_id) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return DaemonResponse::Error {
-                        message: err.to_string(),
-                    };
-                }
-            };
-        let actor = match (actor_id, session_id) {
-            (Some(a), Some(s)) => Some((a, s)),
-            (Some(a), None) => Some((a, SessionId::new("conflict-resolve"))),
-            (None, Some(s)) => Some((ActorId::new("system:epochfs"), s)),
-            (None, None) => None,
-        };
-        match self
+    ) -> std::result::Result<DaemonResponse, String> {
+        let actor = Self::resolve_optional_actor(actor_id, session_id, "conflict-resolve")?;
+        let report = self
             .shared
             .resolve_conflict_live(&conflict, strategy, force, actor)
-        {
-            Ok(report) => DaemonResponse::ConflictResolved { report },
-            Err(err) => DaemonResponse::Error {
-                message: err.to_string(),
-            },
-        }
+            .map_err(|e| e.to_string())?;
+        Ok(DaemonResponse::ConflictResolved { report })
     }
 
     fn handle_create_view(
@@ -832,237 +827,133 @@ impl DaemonControlState {
         mountpoint: PathBuf,
         actor_id: ActorId,
         session_id: SessionId,
-    ) -> DaemonResponse {
-        if let Err(err) = reject_control_chars("actor_id", actor_id.as_str()) {
-            return DaemonResponse::Error {
-                message: err.to_string(),
-            };
-        }
-        if let Err(err) = reject_control_chars("session_id", session_id.as_str()) {
-            return DaemonResponse::Error {
-                message: err.to_string(),
-            };
-        }
-        if let Some(ref raw_view_id) = view_id
-            && let Err(err) = reject_control_chars("view_id", raw_view_id)
-        {
-            return DaemonResponse::Error {
-                message: err.to_string(),
-            };
-        }
-
+    ) -> std::result::Result<DaemonResponse, String> {
+        reject_control_chars("actor_id", actor_id.as_str()).map_err(|e| e.to_string())?;
+        reject_control_chars("session_id", session_id.as_str()).map_err(|e| e.to_string())?;
         let resolved_view_id = view_id.unwrap_or_else(|| session_id.as_str().to_string());
-        if let Err(err) = reject_control_chars("view_id", &resolved_view_id) {
-            return DaemonResponse::Error {
-                message: err.to_string(),
-            };
-        }
+        reject_control_chars("view_id", &resolved_view_id).map_err(|e| e.to_string())?;
         if resolved_view_id == "primary" {
-            return DaemonResponse::Error {
-                message: "view_id 'primary' is reserved for the primary mount".to_string(),
-            };
+            return Err("view_id 'primary' is reserved for the primary mount".to_string());
         }
 
         self.prune_externally_unmounted_views();
-
-        {
-            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.iter().any(|v| v.info.view_id == resolved_view_id) {
-                return DaemonResponse::Error {
-                    message: format!("view_id '{resolved_view_id}' already exists"),
-                };
-            }
-        }
+        self.check_view_conflicts(&resolved_view_id, None)?;
 
         let mut created_dir = false;
-        if fs::symlink_metadata(&mountpoint).is_err() {
-            let parent = mountpoint.parent().filter(|p| !p.as_os_str().is_empty());
-            let leaf = mountpoint.file_name();
-            if let (Some(parent_dir), Some(leaf_name)) = (parent, leaf)
-                && parent_dir.is_dir()
-            {
-                let canon_parent = match fs::canonicalize(parent_dir) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return DaemonResponse::Error {
-                            message: format!(
-                                "invalid parent directory '{}': {e}",
-                                parent_dir.display()
-                            ),
-                        };
-                    }
-                };
-                let candidate = canon_parent.join(leaf_name);
-                if paths_overlap(&candidate, &self.canon_lower) {
-                    return DaemonResponse::Error {
-                        message: format!(
-                            "lower '{}' and mountpoint '{}' must not be nested",
-                            self.canon_lower.display(),
-                            candidate.display()
-                        ),
-                    };
-                }
-                if paths_overlap(&candidate, &self.state_dir) {
-                    return DaemonResponse::Error {
-                        message: format!(
-                            "state dir '{}' must not overlap with mountpoint '{}'",
-                            self.state_dir.display(),
-                            candidate.display()
-                        ),
-                    };
-                }
-                {
-                    let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(existing) = guard
-                        .iter()
-                        .find(|v| paths_overlap(&candidate, &v.info.mountpoint))
-                    {
-                        return DaemonResponse::Error {
-                            message: format!(
-                                "view mountpoint '{}' overlaps with active view '{}' at '{}'",
-                                candidate.display(),
-                                existing.info.view_id,
-                                existing.info.mountpoint.display()
-                            ),
-                        };
-                    }
-                }
-                if let Err(e) = DirBuilder::new().mode(0o755).create(&mountpoint) {
-                    return DaemonResponse::Error {
-                        message: format!(
-                            "failed to create view mountpoint '{}': {e}",
-                            mountpoint.display()
-                        ),
-                    };
-                }
-                let _ = fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o755));
-                created_dir = true;
+        if fs::symlink_metadata(&mountpoint).is_err()
+            && let (Some(parent_dir), Some(leaf_name)) = (
+                mountpoint.parent().filter(|p| !p.as_os_str().is_empty()),
+                mountpoint.file_name(),
+            )
+            && parent_dir.is_dir()
+        {
+            let canon_parent = fs::canonicalize(parent_dir)
+                .map_err(|e| format!("invalid parent directory '{}': {e}", parent_dir.display()))?;
+            let candidate = canon_parent.join(leaf_name);
+            if paths_overlap(&candidate, &self.canon_lower) {
+                return Err(format!(
+                    "lower '{}' and mountpoint '{}' must not be nested",
+                    self.canon_lower.display(),
+                    candidate.display()
+                ));
             }
+            if paths_overlap(&candidate, &self.state_dir) {
+                return Err(format!(
+                    "state dir '{}' must not overlap with mountpoint '{}'",
+                    self.state_dir.display(),
+                    candidate.display()
+                ));
+            }
+            self.check_view_conflicts(&resolved_view_id, Some(&candidate))?;
+            DirBuilder::new()
+                .mode(0o755)
+                .create(&mountpoint)
+                .map_err(|e| {
+                    format!(
+                        "failed to create view mountpoint '{}': {e}",
+                        mountpoint.display()
+                    )
+                })?;
+            let _ = fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o755));
+            created_dir = true;
         }
 
-        let cleanup_created = |created: bool, p: &Path| {
-            if created {
-                let _ = fs::remove_dir(p);
-            }
-        };
+        let mut cleanup_target = mountpoint.clone();
+        let mount_res = (|| -> std::result::Result<ActiveViewInfo, String> {
+            let (_, canon_view_mnt) =
+                validate_mount_paths(&self.canon_lower, &mountpoint).map_err(|e| e.to_string())?;
+            cleanup_target.clone_from(&canon_view_mnt);
+            validate_state_dir_placement_for_branch(
+                &self.state_dir,
+                &self.canon_lower,
+                Some(&canon_view_mnt),
+                &self.branch,
+            )
+            .map_err(|e| e.to_string())?;
+            self.check_view_conflicts(&resolved_view_id, Some(&canon_view_mnt))?;
 
-        let (_, canon_view_mnt) = match validate_mount_paths(&self.canon_lower, &mountpoint) {
-            Ok(pair) => pair,
-            Err(e) => {
-                cleanup_created(created_dir, &mountpoint);
-                return DaemonResponse::Error {
-                    message: e.to_string(),
-                };
-            }
-        };
-
-        if let Err(e) = validate_state_dir_placement_for_branch(
-            &self.state_dir,
-            &self.canon_lower,
-            Some(&canon_view_mnt),
-            &self.branch,
-        ) {
-            cleanup_created(created_dir, &canon_view_mnt);
-            return DaemonResponse::Error {
-                message: e.to_string(),
+            let view_info = ActiveViewInfo {
+                view_id: resolved_view_id.clone(),
+                mountpoint: canon_view_mnt.clone(),
+                is_primary: false,
+                actor_id,
+                session_id,
+                trust_level: TrustLevel::L3,
             };
-        }
 
-        {
-            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.iter().any(|v| v.info.view_id == resolved_view_id) {
-                cleanup_created(created_dir, &canon_view_mnt);
-                return DaemonResponse::Error {
-                    message: format!("view_id '{resolved_view_id}' already exists"),
-                };
-            }
-            if let Some(existing) = guard
-                .iter()
-                .find(|v| paths_overlap(&canon_view_mnt, &v.info.mountpoint))
-            {
-                cleanup_created(created_dir, &canon_view_mnt);
-                return DaemonResponse::Error {
-                    message: format!(
-                        "view mountpoint '{}' overlaps with active view '{}' at '{}'",
-                        canon_view_mnt.display(),
-                        existing.info.view_id,
-                        existing.info.mountpoint.display()
-                    ),
-                };
-            }
-        }
+            // Register view attribution BEFORE spawning FUSE background session so early VFS requests resolve L3.
+            (self.callbacks.on_register_view)(&view_info);
 
-        let view_info = ActiveViewInfo {
-            view_id: resolved_view_id.clone(),
-            mountpoint: canon_view_mnt.clone(),
-            is_primary: false,
-            actor_id,
-            session_id,
-            trust_level: TrustLevel::L3,
-        };
-
-        // Register view attribution BEFORE spawning FUSE background session so early VFS requests resolve L3.
-        (self.callbacks.on_register_view)(&view_info);
-
-        let fs_view = EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id);
-        let mut session = match Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
-        {
-            Ok(s) => s,
-            Err(e) => {
+            let fs_view =
+                EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id);
+            let mut session = Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
+                .map_err(|e| {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
-                cleanup_created(created_dir, &canon_view_mnt);
-                return DaemonResponse::Error {
-                    message: format!(
-                        "failed to mount view '{}' at '{}': {e}",
-                        resolved_view_id,
-                        canon_view_mnt.display()
-                    ),
-                };
-            }
-        };
-        let mut unmounter = session.unmount_callable();
-        #[cfg(test)]
-        let exited_mnt = canon_view_mnt.clone();
-        let join_handle = match std::thread::Builder::new()
-            .name(format!("epochfs-view-{resolved_view_id}"))
-            .spawn(move || {
-                let res = session.run();
-                drop(session);
-                #[cfg(test)]
-                record_test_secondary_exit(&exited_mnt);
-                res
-            }) {
-            Ok(jh) => jh,
-            Err(e) => {
-                let _ = unmounter.unmount();
-                (self.callbacks.on_unregister_view)(&resolved_view_id);
-                cleanup_created(created_dir, &canon_view_mnt);
-                return DaemonResponse::Error {
-                    message: format!(
-                        "failed to spawn view thread for '{}': {e}",
-                        resolved_view_id
-                    ),
-                };
-            }
-        };
+                format!(
+                    "failed to mount view '{}' at '{}': {e}",
+                    resolved_view_id,
+                    canon_view_mnt.display()
+                )
+            })?;
+            let mut unmounter = session.unmount_callable();
+            #[cfg(test)]
+            let exited_mnt = canon_view_mnt;
+            let join_handle = std::thread::Builder::new()
+                .name(format!("epochfs-view-{resolved_view_id}"))
+                .spawn(move || {
+                    let res = session.run();
+                    drop(session);
+                    #[cfg(test)]
+                    record_test_secondary_exit(&exited_mnt);
+                    res
+                })
+                .map_err(|e| {
+                    let _ = unmounter.unmount();
+                    (self.callbacks.on_unregister_view)(&resolved_view_id);
+                    format!("failed to spawn view thread for '{resolved_view_id}': {e}")
+                })?;
 
-        let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(ManagedView {
-            info: view_info.clone(),
-            session: Some(SecondaryViewSession {
-                unmounter,
-                join_handle,
-            }),
-        });
-        DaemonResponse::ViewCreated { view: view_info }
+            let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(ManagedView {
+                info: view_info.clone(),
+                session: Some(SecondaryViewSession {
+                    unmounter,
+                    join_handle,
+                }),
+            });
+            Ok(view_info)
+        })();
+
+        if mount_res.is_err() && created_dir {
+            let _ = fs::remove_dir(&cleanup_target);
+        }
+        mount_res.map(|view| DaemonResponse::ViewCreated { view })
     }
 
-    fn handle_remove_view(&self, target: &str) -> DaemonResponse {
+    fn handle_remove_view(&self, target: &str) -> std::result::Result<DaemonResponse, String> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return DaemonResponse::Error {
-                message: "target view_id or mountpoint must not be empty".to_string(),
-            };
+            return Err("target view_id or mountpoint must not be empty".to_string());
         }
         let target_path = Path::new(trimmed);
         let norm_target = normalize_mountpoint_lookup_path(target_path);
@@ -1077,13 +968,11 @@ impl DaemonControlState {
             match pos {
                 None => None,
                 Some(idx) if guard[idx].info.is_primary => {
-                    return DaemonResponse::Error {
-                        message: format!(
-                            "cannot remove primary view '{}'; use `epochfs unmount --mountpoint {}` instead",
-                            guard[idx].info.view_id,
-                            guard[idx].info.mountpoint.display()
-                        ),
-                    };
+                    return Err(format!(
+                        "cannot remove primary view '{}'; use `epochfs unmount --mountpoint {}` instead",
+                        guard[idx].info.view_id,
+                        guard[idx].info.mountpoint.display()
+                    ));
                 }
                 Some(idx) => {
                     let v = &guard[idx];
@@ -1102,20 +991,16 @@ impl DaemonControlState {
 
         let Some((view_id, mountpoint, mut is_finished)) = candidate else {
             self.prune_externally_unmounted_views();
-            return DaemonResponse::Error {
-                message: format!("view '{trimmed}' not found"),
-            };
+            return Err(format!("view '{trimmed}' not found"));
         };
 
         if !is_finished && self.is_mountpoint_currently_mounted(&mountpoint) {
             if let Err(err) = run_fusermount("-u", &mountpoint) {
-                return DaemonResponse::Error {
-                    message: format!(
-                        "cannot remove busy view '{}' at '{}': {err}",
-                        view_id,
-                        mountpoint.display()
-                    ),
-                };
+                return Err(format!(
+                    "cannot remove busy view '{}' at '{}': {err}",
+                    view_id,
+                    mountpoint.display()
+                ));
             }
         } else if !is_finished {
             self.wait_briefly_for_unmounted_exit(Some(&view_id));
@@ -1128,13 +1013,11 @@ impl DaemonControlState {
                     .is_none_or(|s| s.join_handle.is_finished())
             };
             if !is_finished {
-                return DaemonResponse::Error {
-                    message: format!(
-                        "cannot remove view '{}' at '{}': mount was detached externally while open file handles remain active",
-                        view_id,
-                        mountpoint.display()
-                    ),
-                };
+                return Err(format!(
+                    "cannot remove view '{}' at '{}': mount was detached externally while open file handles remain active",
+                    view_id,
+                    mountpoint.display()
+                ));
             }
         }
 
@@ -1154,10 +1037,10 @@ impl DaemonControlState {
         }
         self.prune_externally_unmounted_views();
 
-        DaemonResponse::ViewRemoved {
+        Ok(DaemonResponse::ViewRemoved {
             view_id,
             mountpoint,
-        }
+        })
     }
 
     fn teardown_all_secondary_views(&self) {

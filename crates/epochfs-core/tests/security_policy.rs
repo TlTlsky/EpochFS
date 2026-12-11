@@ -152,7 +152,7 @@ fn test_router_sensitive_paths_and_epochfsignore_secret_directives() {
 fn test_redaction_scanners_positive_negative_and_multi_hit() {
     assert_eq!(
         RULE_NAMES,
-        &["openai", "github", "aws", "bearer", "private_key"]
+        &["openai", "github", "aws", "google", "bearer", "private_key"]
     );
 
     // OpenAI positive & negative
@@ -203,6 +203,21 @@ fn test_redaction_scanners_positive_negative_and_multi_hit() {
         redact_str("AKIA1234567890ABCDEFG"),
         "AKIA1234567890ABCDEFG" // 17 chars
     );
+
+    // Google API key (`AIza` + 35 `[A-Za-z0-9_-]`) & OAuth (`ya29.` + >=20 `[A-Za-z0-9._-]`)
+    assert_eq!(
+        redact_str("key=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"),
+        "key=[REDACTED:google]"
+    );
+    assert_eq!(
+        redact_str("oauth=ya29.a0AfH6SMB_example-token.012345"),
+        "oauth=[REDACTED:google]"
+    );
+    assert_eq!(
+        redact_str("AIza1234567890123456789012345678901234"),
+        "AIza1234567890123456789012345678901234"
+    );
+    assert_eq!(redact_str("ya29.too_short_12345"), "ya29.too_short_12345");
 
     // Bearer positive (case-insensitive) & negative
     assert_eq!(
