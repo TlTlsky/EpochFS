@@ -8,6 +8,12 @@ use crate::cmd_workspace::{
 
 const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
 
+#[must_use]
+pub fn merge_diff_paths(mut paths: Vec<String>, literal_paths: Vec<String>) -> Vec<String> {
+    paths.extend(literal_paths);
+    paths
+}
+
 pub fn run_diff(
     locator: WorkspaceLocator,
     rev1: String,
@@ -153,5 +159,74 @@ mod tests {
             "{}",
             d5.unified_text
         );
+    }
+
+    #[test]
+    fn diff_preserves_comma_containing_paths_via_merge_diff_paths() {
+        let dir = TestDir::new("comma");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("state");
+        let comma_dir = lower.join("dir,1");
+        fs::create_dir_all(&comma_dir).unwrap();
+        fs::write(comma_dir.join("file,2.rs"), "fn old() {}\n").unwrap();
+        fs::write(lower.join("other.txt"), "before\n").unwrap();
+        write_workspace_json(&state, "diff-comma", &lower).unwrap();
+
+        let main = BranchId::new("main");
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+            let router = PathRouter::load(&lower).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower, &cas, &router, &main)
+                .unwrap();
+        }
+        create_checkpoint(
+            &state,
+            &main,
+            &CheckpointOptions {
+                name: "base".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        fs::write(comma_dir.join("file,2.rs"), "fn updated() {}\n").unwrap();
+        fs::write(lower.join("other.txt"), "after\n").unwrap();
+
+        let merged = merge_diff_paths(Vec::new(), vec!["dir,1/file,2.rs".to_string()]);
+        let parsed = parse_rel_paths(&merged).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].as_str(), "dir,1/file,2.rs");
+
+        let res =
+            diff_revisions_with_context(&state, &lower, &main, "@cp:base", "@work", &parsed, 3)
+                .unwrap();
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].rel_path.as_str(), "dir,1/file,2.rs");
+        assert!(
+            res.unified_text.contains("+fn updated() {}"),
+            "{}",
+            res.unified_text
+        );
+        assert!(
+            !res.unified_text.contains("other.txt"),
+            "{}",
+            res.unified_text
+        );
+
+        run_diff(
+            WorkspaceLocator {
+                state_dir: Some(state),
+                ..Default::default()
+            },
+            "@cp:base".to_string(),
+            Some("@work".to_string()),
+            None,
+            merged,
+            Some(1),
+            true,
+        )
+        .unwrap();
     }
 }

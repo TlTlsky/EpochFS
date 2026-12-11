@@ -55,19 +55,110 @@ const fn row(
 }
 
 pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
-    row(AgentTarget::ClaudeCode, "claude-code", &["claude"], "json", ".mcp.json", "Anthropic Claude Code project MCP config (`mcpServers`)"),
-    row(AgentTarget::Cursor, "cursor", &[], "json", ".cursor/mcp.json", "Cursor IDE project MCP config (`mcpServers`)"),
-    row(AgentTarget::Windsurf, "windsurf", &[], "json", "~/.codeium/windsurf/mcp_config.json", "Windsurf IDE MCP config (`mcpServers`)"),
-    row(AgentTarget::Antigravity, "antigravity", &["agy"], "json", "~/.gemini/antigravity/mcp_config.json", "Google Antigravity MCP config (`mcpServers`)"),
-    row(AgentTarget::GeminiCli, "gemini-cli", &["gemini"], "json", ".gemini/settings.json", "Gemini CLI project settings (`mcpServers`)"),
-    row(AgentTarget::Cline, "cline", &[], "json", "cline_mcp_settings.json", "Cline VS Code extension MCP settings (`mcpServers`)"),
-    row(AgentTarget::Roo, "roo", &["roo-code"], "json", ".roo/mcp.json", "Roo Code project MCP config (`mcpServers`)"),
-    row(AgentTarget::Codex, "codex", &["codex-cli"], "toml", ".codex/config.toml", "OpenAI Codex CLI TOML config (`[mcp_servers.epochfs]`)"),
-    row(AgentTarget::OpenCode, "opencode", &[], "json", "opencode.json", "OpenCode local MCP config (`mcp.epochfs`)"),
-    row(AgentTarget::VsCode, "vscode", &["copilot", "github-copilot"], "json", ".vscode/mcp.json", "VS Code / GitHub Copilot MCP config (`servers.epochfs`)"),
-    row(AgentTarget::Zed, "zed", &[], "json", ".zed/settings.json", "Zed editor context server settings (`context_servers.epochfs`)"),
-    row(AgentTarget::Continue, "continue", &["continue-dev"], "yaml", ".continue/mcpServers/epochfs.yaml", "Continue.dev YAML MCP server block"),
-    row(AgentTarget::AgentsMd, "agents-md", &["aider", "agents.md"], "markdown", "AGENTS.md", "Universal AGENTS.md workflow guide (Aider, Codex, Claude Code, Cursor, OpenCode, Gemini CLI, Antigravity, Zed)"),
+    row(
+        AgentTarget::ClaudeCode,
+        "claude-code",
+        &["claude"],
+        "json",
+        ".mcp.json",
+        "Anthropic Claude Code project MCP config (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::Cursor,
+        "cursor",
+        &[],
+        "json",
+        ".cursor/mcp.json",
+        "Cursor IDE project MCP config (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::Windsurf,
+        "windsurf",
+        &[],
+        "json",
+        "~/.codeium/windsurf/mcp_config.json",
+        "Windsurf IDE MCP config (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::Antigravity,
+        "antigravity",
+        &["agy"],
+        "json",
+        "~/.gemini/antigravity/mcp_config.json",
+        "Google Antigravity MCP config (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::GeminiCli,
+        "gemini-cli",
+        &["gemini"],
+        "json",
+        ".gemini/settings.json",
+        "Gemini CLI project settings (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::Cline,
+        "cline",
+        &[],
+        "json",
+        "cline_mcp_settings.json",
+        "Cline VS Code extension MCP settings (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::Roo,
+        "roo",
+        &["roo-code"],
+        "json",
+        ".roo/mcp.json",
+        "Roo Code project MCP config (`mcpServers`)",
+    ),
+    row(
+        AgentTarget::Codex,
+        "codex",
+        &["codex-cli"],
+        "toml",
+        ".codex/config.toml",
+        "OpenAI Codex CLI TOML config (`[mcp_servers.epochfs]`)",
+    ),
+    row(
+        AgentTarget::OpenCode,
+        "opencode",
+        &[],
+        "json",
+        "opencode.json",
+        "OpenCode local MCP config (`mcp.epochfs`)",
+    ),
+    row(
+        AgentTarget::VsCode,
+        "vscode",
+        &["copilot", "github-copilot"],
+        "json",
+        ".vscode/mcp.json",
+        "VS Code / GitHub Copilot MCP config (`servers.epochfs`)",
+    ),
+    row(
+        AgentTarget::Zed,
+        "zed",
+        &[],
+        "json",
+        ".zed/settings.json",
+        "Zed editor context server settings (`context_servers.epochfs`)",
+    ),
+    row(
+        AgentTarget::Continue,
+        "continue",
+        &["continue-dev"],
+        "yaml",
+        ".continue/mcpServers/epochfs.yaml",
+        "Continue.dev YAML MCP server block",
+    ),
+    row(
+        AgentTarget::AgentsMd,
+        "agents-md",
+        &["aider", "agents.md"],
+        "markdown",
+        "AGENTS.md",
+        "Universal AGENTS.md workflow guide (Aider, Codex, Claude Code, Cursor, OpenCode, Gemini CLI, Antigravity, Zed)",
+    ),
 ];
 
 impl AgentTarget {
@@ -161,7 +252,10 @@ fn run_agent_list(json_out: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
         for i in AGENT_TARGETS {
-            println!("{:<14} {:<8} {:<40} {}", i.id, i.format, i.default_path, i.description);
+            println!(
+                "{:<14} {:<8} {:<40} {}",
+                i.id, i.format, i.default_path, i.description
+            );
         }
     }
     Ok(())
@@ -179,11 +273,25 @@ fn locator_strings(locator: &WorkspaceLocator) -> Vec<String> {
     .collect()
 }
 
+fn shell_quote(s: &str) -> String {
+    let is_safe = !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'-')
+        });
+    if is_safe {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 fn render_agents_md(bin: &str, loc_args: &[String]) -> String {
+    let bin = shell_quote(bin);
     let loc_suffix = if loc_args.is_empty() {
         String::new()
     } else {
-        format!(" {}", loc_args.join(" "))
+        let quoted: Vec<String> = loc_args.iter().map(|a| shell_quote(a)).collect();
+        format!(" {}", quoted.join(" "))
     };
     format!(
         "# EpochFS Workspace Guide for Coding Agents\n\n\
@@ -360,10 +468,9 @@ mod tests {
         assert_eq!(vscode["servers"]["epochfs"]["type"], "stdio");
         assert_eq!(vscode["servers"]["epochfs"]["args"], json!(["mcp"]));
 
-        let zed: Value = serde_json::from_str(
-            &render_agent_config(AgentTarget::Zed, &zero_loc, None).unwrap(),
-        )
-        .unwrap();
+        let zed: Value =
+            serde_json::from_str(&render_agent_config(AgentTarget::Zed, &zero_loc, None).unwrap())
+                .unwrap();
         assert_eq!(
             zed["context_servers"]["epochfs"]["command"]["path"],
             "epochfs"
@@ -408,5 +515,83 @@ mod tests {
         assert_eq!(parsed["mcpServers"]["epochfs"]["args"], json!(["mcp"]));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_md_shell_quotes_paths_with_spaces_and_metacharacters() {
+        assert_eq!(shell_quote("epochfs"), "epochfs");
+        assert_eq!(shell_quote("/opt/bin/epochfs"), "/opt/bin/epochfs");
+        assert_eq!(shell_quote("--mount"), "--mount");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(
+            shell_quote("/tmp/my ws/dir with spaces"),
+            "'/tmp/my ws/dir with spaces'"
+        );
+        assert_eq!(shell_quote("/tmp/it's a ws"), "'/tmp/it'\\''s a ws'");
+
+        let spaced_loc = WorkspaceLocator {
+            mount: Some(PathBuf::from("/tmp/my ws/dir with spaces")),
+            ..Default::default()
+        };
+        let md = render_agent_config(
+            AgentTarget::AgentsMd,
+            &spaced_loc,
+            Some(Path::new("/opt/my apps/epochfs")),
+        )
+        .unwrap();
+        assert!(
+            md.contains(
+                "'/opt/my apps/epochfs' status --mount '/tmp/my ws/dir with spaces' --json"
+            ),
+            "{md}"
+        );
+        assert!(
+            md.contains("'/opt/my apps/epochfs' claim add --mount '/tmp/my ws/dir with spaces' --kind TestResult --summary \"cargo test passes\""),
+            "{md}"
+        );
+        assert!(md.contains("'/opt/my apps/epochfs' run -- aider"), "{md}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir =
+                std::env::temp_dir().join(format!("epochfs_agent_md_quote_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let bin_dir = dir.join("opt/my apps");
+            let mnt_dir = dir.join("my ws/dir with spaces");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&mnt_dir).unwrap();
+            let fake_bin = bin_dir.join("epochfs");
+            fs::write(
+                &fake_bin,
+                "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let loc = WorkspaceLocator {
+                mount: Some(mnt_dir.clone()),
+                ..Default::default()
+            };
+            let rendered =
+                render_agent_config(AgentTarget::AgentsMd, &loc, Some(&fake_bin)).unwrap();
+            let cmd_line = format!(
+                "{} status --mount {} --json",
+                shell_quote(&fake_bin.to_string_lossy()),
+                shell_quote(&mnt_dir.to_string_lossy())
+            );
+            assert!(rendered.contains(&cmd_line), "{rendered}");
+
+            let out = std::process::Command::new("sh")
+                .args(["-c", &cmd_line])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("[status][--mount][{}][--json]", mnt_dir.display())
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

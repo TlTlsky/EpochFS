@@ -32,6 +32,8 @@ pub struct ClaimAddArgs {
     pub summary: String,
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub paths: Vec<String>,
+    #[arg(long = "path-literal", hide = true)]
+    pub literal_paths: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -92,9 +94,10 @@ pub fn run_claim(cmd: ClaimCommand) -> Result<u8> {
     }
 }
 
-fn run_claim_add(args: ClaimAddArgs) -> Result<u8> {
+fn run_claim_add(mut args: ClaimAddArgs) -> Result<u8> {
     let session_id = resolve_required_session(args.session)?;
     let actor_id = resolve_optional_actor(args.actor)?;
+    args.paths.extend(args.literal_paths);
     let parsed_paths = if args.paths.is_empty() {
         None
     } else {
@@ -286,22 +289,10 @@ mod tests {
 
     #[test]
     fn claim_status_from_str_accepts_case_insensitive_variants() {
-        assert_eq!(
-            ClaimStatus::from_str("Fresh").unwrap(),
-            ClaimStatus::Fresh
-        );
-        assert_eq!(
-            ClaimStatus::from_str("fresh").unwrap(),
-            ClaimStatus::Fresh
-        );
-        assert_eq!(
-            ClaimStatus::from_str("Stale").unwrap(),
-            ClaimStatus::Stale
-        );
-        assert_eq!(
-            ClaimStatus::from_str("stale").unwrap(),
-            ClaimStatus::Stale
-        );
+        assert_eq!(ClaimStatus::from_str("Fresh").unwrap(), ClaimStatus::Fresh);
+        assert_eq!(ClaimStatus::from_str("fresh").unwrap(), ClaimStatus::Fresh);
+        assert_eq!(ClaimStatus::from_str("Stale").unwrap(), ClaimStatus::Stale);
+        assert_eq!(ClaimStatus::from_str("stale").unwrap(), ClaimStatus::Stale);
         assert!(ClaimStatus::from_str("pending").is_err());
     }
 
@@ -353,8 +344,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let lower = dir.join("lower");
         let state = dir.join("state");
-        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(lower.join("dir,1")).unwrap();
         fs::write(lower.join("a.txt"), b"v1").unwrap();
+        fs::write(lower.join("dir,1/file,2.rs"), b"comma-v1").unwrap();
 
         let (mut journal, _) = Journal::open(&state).unwrap();
         let cas = CasStore::open(&state, CasConfig::default()).unwrap();
@@ -368,6 +360,19 @@ mod tests {
         journal
             .db()
             .upsert_readset_entry(&SessionId::new("agy-s1"), &branch, &rel_a, &h_v1, 1, 100)
+            .unwrap();
+        let h_comma = ContentHash::of(b"comma-v1");
+        let rel_comma = RelPath::new("dir,1/file,2.rs").unwrap();
+        journal
+            .db()
+            .upsert_readset_entry(
+                &SessionId::new("agy-s1"),
+                &branch,
+                &rel_comma,
+                &h_comma,
+                1,
+                101,
+            )
             .unwrap();
         write_workspace_json(&state, "demo-clm", &lower).unwrap();
 
@@ -395,10 +400,45 @@ mod tests {
             kind: ClaimKind::TestResult,
             summary: "pass".to_string(),
             paths: vec!["./a.txt".to_string()],
+            literal_paths: Vec::new(),
             json: true,
         }))
         .unwrap();
         assert_eq!(add_code, 0);
+
+        let comma_add_code = run_claim(ClaimCommand::Add(ClaimAddArgs {
+            locator: locator.clone(),
+            branch: None,
+            session: Some("agy-s1".to_string()),
+            actor: Some("agent:antigravity".to_string()),
+            kind: ClaimKind::Summary,
+            summary: "comma file intact".to_string(),
+            paths: Vec::new(),
+            literal_paths: vec!["dir,1/file,2.rs".to_string()],
+            json: true,
+        }))
+        .unwrap();
+        assert_eq!(comma_add_code, 0);
+        {
+            let db_ro = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+            let comma_claims = list_claims(
+                &db_ro,
+                &ClaimFilter {
+                    branch_id: Some(branch.clone()),
+                    session_id: Some(SessionId::new("agy-s1")),
+                    ids: vec![2],
+                    status: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(comma_claims.len(), 1);
+            assert_eq!(comma_claims[0].status, ClaimStatus::Fresh);
+            assert_eq!(comma_claims[0].dependencies.len(), 1);
+            assert_eq!(
+                comma_claims[0].dependencies[0].rel_path.as_str(),
+                "dir,1/file,2.rs"
+            );
+        }
 
         let verify_fresh = run_claim(ClaimCommand::Verify {
             locator: locator.clone(),
@@ -419,6 +459,7 @@ mod tests {
                 kind: ClaimKind::Summary,
                 summary: "unread".to_string(),
                 paths: vec!["unread.txt".to_string()],
+                literal_paths: Vec::new(),
                 json: false,
             }))
             .is_err()
@@ -494,6 +535,7 @@ mod tests {
             kind: ClaimKind::CodeReview,
             summary: "late bind".to_string(),
             paths: Vec::new(),
+            literal_paths: Vec::new(),
             json: false,
         }))
         .unwrap();
