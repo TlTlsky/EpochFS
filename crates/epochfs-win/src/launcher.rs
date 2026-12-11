@@ -19,6 +19,7 @@ use crate::attribution::{JobHandleGuard, WinJobRegistration};
 #[derive(Debug, Clone)]
 pub struct WinJobLauncher {
     jobs: Arc<WinJobRegistry>,
+    inherit_stdio: bool,
 }
 
 impl Default for WinJobLauncher {
@@ -28,10 +29,26 @@ impl Default for WinJobLauncher {
 }
 
 impl WinJobLauncher {
-    /// Creates a [`WinJobLauncher`] publishing active Job Object handles into `jobs`.
+    /// Creates a [`WinJobLauncher`] publishing active Job Object handles into `jobs` (background `Stdio::null()` by default).
     #[must_use]
     pub fn new(jobs: Arc<WinJobRegistry>) -> Self {
-        Self { jobs }
+        Self {
+            jobs,
+            inherit_stdio: false,
+        }
+    }
+
+    /// Configures whether spawned children inherit the parent's `stdin`/`stdout`/`stderr` (`Stdio::inherit()`).
+    #[must_use]
+    pub const fn with_inherit_stdio(mut self, inherit_stdio: bool) -> Self {
+        self.inherit_stdio = inherit_stdio;
+        self
+    }
+
+    /// Returns `true` when spawned sessions inherit interactive `stdin`/`stdout`/`stderr`.
+    #[must_use]
+    pub const fn inherits_stdio(&self) -> bool {
+        self.inherit_stdio
     }
 
     /// Returns the shared [`WinJobRegistry`].
@@ -45,7 +62,13 @@ impl WinJobLauncher {
     /// inspect live attribution or wait for exit.
     #[cfg(windows)]
     pub fn spawn_monitored(&self, spec: &LaunchSpec) -> Result<LaunchedJobChild> {
-        win_impl::spawn_monitored_impl(spec, &self.jobs)
+        win_impl::spawn_monitored_impl(spec, &self.jobs, self.inherit_stdio)
+    }
+
+    /// Spawns `spec` inside a Job Object with interactive `Stdio::inherit()` handles.
+    #[cfg(windows)]
+    pub fn spawn_interactive(&self, spec: &LaunchSpec) -> Result<LaunchedJobChild> {
+        win_impl::spawn_monitored_impl(spec, &self.jobs, true)
     }
 }
 
@@ -199,6 +222,7 @@ mod win_impl {
     pub(super) fn spawn_monitored_impl(
         spec: &LaunchSpec,
         jobs: &Arc<WinJobRegistry>,
+        inherit_stdio: bool,
     ) -> Result<LaunchedJobChild> {
         if spec.command.is_empty() {
             return Err(EpochError::InvalidArgument(
@@ -231,12 +255,19 @@ mod win_impl {
         if spec.command.len() > 1 {
             cmd.args(&spec.command[1..]);
         }
+        let make_stdio = || {
+            if inherit_stdio {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            }
+        };
         cmd.current_dir(&spec.workdir)
             .env("EPOCHFS_ACTOR", spec.actor_id.as_str())
             .env("EPOCHFS_SESSION", spec.session_id.as_str())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(make_stdio())
+            .stdout(make_stdio())
+            .stderr(make_stdio())
             .creation_flags(CREATE_SUSPENDED);
 
         let mut child = cmd.spawn()?;
@@ -287,6 +318,9 @@ mod tests {
     #[test]
     fn empty_command_is_rejected() {
         let launcher = WinJobLauncher::default();
+        assert!(!launcher.inherits_stdio());
+        let interactive = launcher.clone().with_inherit_stdio(true);
+        assert!(interactive.inherits_stdio());
         let err = launcher
             .spawn_session(&LaunchSpec {
                 actor_id: ActorId::new("agent:test"),
