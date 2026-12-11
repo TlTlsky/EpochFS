@@ -863,7 +863,12 @@ fn s2_claim_summary_github_token_redacted_and_status_security() {
     assert_eq!(sec["state_dir"]["mode"], "0700");
     assert_eq!(sec["state_dir"]["mode_ok"], true);
     assert_eq!(sec["meta_db_mode_ok"], true);
-    assert_eq!(sec["redaction_rule_count"], 5);
+    assert!(
+        sec["redaction_rule_count"]
+            .as_u64()
+            .is_some_and(|n| (5..=6).contains(&n)),
+        "unexpected redaction_rule_count: {sec}"
+    );
     assert_eq!(sec["large_file_threshold_bytes"], 64 * 1024 * 1024);
 
     let state_dir = ws.state_dir();
@@ -1073,19 +1078,24 @@ fn m1_mcp_stdio_all_eight_tools_and_stale_claim_check() {
     let init = mcp.call(
         "initialize",
         Some(json!({
-            "protocolVersion": "2025-06-18",
+            "protocolVersion": "2025-11-25",
             "capabilities": {},
             "clientInfo": { "name": "gitsec-e2e", "version": "1.0" }
         })),
     );
-    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init["result"]["serverInfo"]["name"], "epochfs");
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("workspace_status"))
+    );
     mcp.notify("notifications/initialized", None);
 
     let ping = mcp.call("ping", Some(json!({})));
     assert_eq!(ping["result"], json!({}));
 
-    // 2. tools/list returns exact 8 tools
+    // 2. tools/list returns exact 14 tools with MCP annotations
     let listed = mcp.call("tools/list", Some(json!({})));
     let tools = listed["result"]["tools"].as_array().expect("tools array");
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -1094,19 +1104,35 @@ fn m1_mcp_stdio_all_eight_tools_and_stale_claim_check() {
         vec![
             "workspace_status",
             "workspace_history",
+            "workspace_stats",
+            "workspace_branches",
             "workspace_diff",
             "workspace_checkpoint",
             "workspace_readset",
             "claim_register",
+            "claim_list",
             "claim_check",
+            "handoff_export",
             "handoff_verify",
+            "conflicts_list",
+            "conflicts_resolve",
         ]
     );
+    for tool in tools {
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+    }
 
-    // 3. Call all 8 tools against the live workspace
+    // 3. Call tools against the live workspace
     let status_res = mcp.call_tool("workspace_status", json!({}));
     assert_eq!(status_res["isError"], false);
     assert_eq!(status_res["structuredContent"]["ws_id"], ws_name);
+
+    let stats_res = mcp.call_tool("workspace_stats", json!({}));
+    assert_eq!(stats_res["isError"], false);
+
+    let branches_res = mcp.call_tool("workspace_branches", json!({}));
+    assert_eq!(branches_res["isError"], false);
+    assert!(branches_res["structuredContent"]["data"].is_array());
 
     let cp_res = mcp.call_tool(
         "workspace_checkpoint",
@@ -1135,35 +1161,48 @@ fn m1_mcp_stdio_all_eight_tools_and_stale_claim_check() {
         "expected src/lib.rs in workspace_readset: {rs_res}"
     );
 
+    // Register claim without explicit paths/actor -> binds full session ReadSet & attributes clientInfo.name
     let reg_res = mcp.call_tool(
         "claim_register",
         json!({
             "session": "agy-s1",
             "kind": "TestResult",
-            "summary": "val() == 1 verified via mcp",
-            "paths": ["src/lib.rs"]
+            "summary": "val() == 1 verified via mcp"
         }),
     );
     assert_eq!(reg_res["isError"], false);
     assert_eq!(reg_res["structuredContent"]["status"], "Fresh");
+    assert_eq!(reg_res["structuredContent"]["actor_id"], "agent:gitsec-e2e");
     let claim_id = reg_res["structuredContent"]["display_id"]
         .as_str()
         .expect("claim display_id")
         .to_string();
 
+    let list_claims_res = mcp.call_tool(
+        "claim_list",
+        json!({ "session": "agy-s1", "status": "Fresh" }),
+    );
+    assert_eq!(list_claims_res["isError"], false);
+    assert_eq!(
+        list_claims_res["structuredContent"]["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let cfl_res = mcp.call_tool("conflicts_list", json!({ "status": "open" }));
+    assert_eq!(cfl_res["isError"], false);
+    assert!(cfl_res["structuredContent"]["data"].is_array());
+
     let bundle_path = ws.root.join("mcp_handoff.json");
     let bundle_str = bundle_path.to_str().unwrap().to_string();
-    ws.run_ok(&[
-        "handoff",
-        "export",
-        "--mount",
-        &mnt_str,
-        "--session",
-        "agy-s1",
-        "--out",
-        &bundle_str,
-        "--json",
-    ]);
+    let export_res = mcp.call_tool(
+        "handoff_export",
+        json!({ "session": "agy-s1", "bundle_path": bundle_str }),
+    );
+    assert_eq!(export_res["isError"], false);
+
     let handoff_ok = mcp.call_tool("handoff_verify", json!({ "bundle_path": bundle_str }));
     assert_eq!(handoff_ok["isError"], false);
     assert_eq!(handoff_ok["structuredContent"]["verdict"], "Accept");

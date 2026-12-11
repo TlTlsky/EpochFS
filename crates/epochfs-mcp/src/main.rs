@@ -14,7 +14,7 @@ use epochfs_mcp::{build_locator_args, resolve_epochfs_bin, serve_stdio};
 )]
 #[command(group(
     ArgGroup::new("workspace_locator")
-        .required(true)
+        .required(false)
         .multiple(false)
         .args(["lower", "state_dir", "workspace", "mount"])
 ))]
