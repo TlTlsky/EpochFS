@@ -4,7 +4,8 @@ use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::{BranchId, EpochError};
 use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::{
-    FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions, recover_branch, verify_online,
+    FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions, check_offline_read_only,
+    recover_branch, verify_online,
 };
 
 use crate::cmd_workspace::{
@@ -81,6 +82,33 @@ fn execute_fsck(
         return Ok((report, true));
     }
 
+    if check_only {
+        if branch_id.as_str() != "main" {
+            let db_path = state_dir.join("meta.db");
+            if !db_path.exists() {
+                bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
+            }
+            let db = MetaDb::open_read_only(&db_path)?;
+            if db.get_branch(branch_id)?.is_none() {
+                bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
+            }
+        }
+        if Journal::is_branch_locked(state_dir, branch_id)? {
+            let report = verify_online(
+                state_dir,
+                work_dir,
+                branch_id,
+                &RecoveryOptions {
+                    mode: FsckMode::OnlineVerify,
+                    verify_content,
+                },
+            )?;
+            return Ok((report, true));
+        }
+        let report = check_offline_read_only(state_dir, work_dir, branch_id, verify_content)?;
+        return Ok((report, false));
+    }
+
     match Journal::open_for_branch(state_dir, branch_id) {
         Ok((mut journal, open_report)) => {
             if branch_id.as_str() != "main" && journal.db().get_branch(branch_id)?.is_none() {
@@ -88,11 +116,6 @@ fn execute_fsck(
             }
             let cas = CasStore::open(state_dir, CasConfig::default())?;
             let router = PathRouter::load(work_dir)?;
-            let mode = if check_only {
-                FsckMode::OfflineCheck
-            } else {
-                FsckMode::OfflineRepair
-            };
             let report = recover_branch(
                 &mut journal,
                 &open_report,
@@ -102,7 +125,7 @@ fn execute_fsck(
                 &cas,
                 &router,
                 &RecoveryOptions {
-                    mode,
+                    mode: FsckMode::OfflineRepair,
                     verify_content,
                 },
             )?;
@@ -195,5 +218,39 @@ mod tests {
         let (rep_online, online) = execute_fsck(&state, &lower, &branch_id, false, false).unwrap();
         assert!(online);
         assert_eq!(rep_online.mode, FsckMode::OnlineVerify);
+    }
+
+    #[test]
+    fn offline_fsck_check_only_does_not_truncate_three_byte_torn_wal() {
+        let dir = TestDir::new("torn_check_only");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("a.txt"), b"hello\n").unwrap();
+
+        let branch_id = BranchId::new("main");
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+            let router = PathRouter::load(&lower).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+                .unwrap();
+            write_workspace_json(&state, "demo-torn-fsck", &lower).unwrap();
+        }
+
+        let wal_path = state.join("wal").join("wal.log");
+        let db_path = state.join("meta.db");
+        fs::write(&wal_path, b"EPO").unwrap();
+        let db_before = fs::read(&db_path).unwrap();
+
+        let (rep_check, online) = execute_fsck(&state, &lower, &branch_id, true, true).unwrap();
+        assert!(!online);
+        assert_eq!(rep_check.mode, FsckMode::OfflineCheck);
+        assert!(rep_check.ok);
+        assert!(!rep_check.wal.torn_tail_repaired);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 3);
+        assert_eq!(fs::read(&wal_path).unwrap(), b"EPO");
+        assert_eq!(fs::read(&db_path).unwrap(), db_before);
     }
 }

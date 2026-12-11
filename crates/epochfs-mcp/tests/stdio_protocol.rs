@@ -384,10 +384,10 @@ fn all_eight_tools_map_exact_argv_and_handle_stale_and_array_results() {
         vec![
             "ARGV: [status] [--workspace] [demo] [--json]",
             "ARGV: [history] [--workspace] [demo] [--path] [src/lib.rs] [--session] [agy-s1] [--op] [Write] [--limit] [25] [--json]",
-            "ARGV: [diff] [--workspace] [demo] [--path] [src/lib.rs] [--json] [@cp:init] [@work]",
+            "ARGV: [diff] [--workspace] [demo] [--path-literal] [src/lib.rs] [--json] [@cp:init] [@work]",
             "ARGV: [checkpoint] [create] [--workspace] [demo] [--note] [before refactor] [--json] [cp-1]",
             "ARGV: [readset] [show] [--workspace] [demo] [--session] [agy-s1] [--json]",
-            "ARGV: [claim] [add] [--workspace] [demo] [--session] [agy-s1] [--kind] [TestResult] [--summary] [tests pass] [--json] [--paths] [src/lib.rs] [src/util.rs]",
+            "ARGV: [claim] [add] [--workspace] [demo] [--session] [agy-s1] [--kind] [TestResult] [--summary] [tests pass] [--json] [--path-literal] [src/lib.rs] [--path-literal] [src/util.rs]",
             "ARGV: [claim] [verify] [--workspace] [demo] [--session] [agy-s1] [--json] [clm-1]",
             "ARGV: [handoff] [verify] [--workspace] [demo] [--json] [/tmp/handoff.json]",
         ]
@@ -725,4 +725,38 @@ fn resolve_epochfs_bin_precedence_order_and_example_config_valid_json() {
     let parsed: Value =
         serde_json::from_str(&raw).expect("docs/mcp_config.example.json must be valid JSON");
     assert!(parsed["mcpServers"]["epochfs"].is_object());
+}
+
+#[test]
+fn comma_containing_paths_pass_intact_without_delimiter_splitting() {
+    let dir = TempDir::new("commas");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"@cp:init","to":"@work","path":"dir,1/file,2.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"agy-s1","kind":"Summary","summary":"comma paths","paths":["dir,1/file,2.rs","a,b,c.txt"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_history","arguments":{"path":"dir,1/file,2.rs","limit":5}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"conflicts_list","arguments":{"path":"dir,1/file,2.rs"}}}"#,
+    ];
+
+    let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
+    assert_eq!(responses.len(), 4);
+    for resp in &responses {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
+    }
+
+    let log_contents = fs::read_to_string(&argv_log).expect("read argv log");
+    let lines: Vec<&str> = log_contents.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ARGV: [diff] [--workspace] [demo] [--path-literal] [dir,1/file,2.rs] [--json] [@cp:init] [@work]",
+            "ARGV: [claim] [add] [--workspace] [demo] [--session] [agy-s1] [--kind] [Summary] [--summary] [comma paths] [--json] [--path-literal] [dir,1/file,2.rs] [--path-literal] [a,b,c.txt]",
+            "ARGV: [history] [--workspace] [demo] [--path] [dir,1/file,2.rs] [--limit] [5] [--json]",
+            "ARGV: [conflicts] [list] [--workspace] [demo] [--path] [dir,1/file,2.rs] [--json]",
+        ]
+    );
 }

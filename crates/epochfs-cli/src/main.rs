@@ -111,6 +111,8 @@ enum Command {
         branch: Option<String>,
         #[arg(long = "path", value_delimiter = ',')]
         paths: Vec<String>,
+        #[arg(long = "path-literal", hide = true)]
+        literal_paths: Vec<String>,
         #[arg(long)]
         context: Option<usize>,
         #[arg(long)]
@@ -244,9 +246,18 @@ fn main() -> ExitCode {
             rev2,
             branch,
             paths,
+            literal_paths,
             context,
             json,
-        } => cmd_diff::run_diff(locator, rev1, rev2, branch, paths, context, json),
+        } => cmd_diff::run_diff(
+            locator,
+            rev1,
+            rev2,
+            branch,
+            cmd_diff::merge_diff_paths(paths, literal_paths),
+            context,
+            json,
+        ),
         Command::Checkpoint { action } => cmd_checkpoint::run_checkpoint(action),
         Command::Restore(args) => cmd_restore::run_restore(args, false),
         Command::Rollback(args) => cmd_restore::run_restore(args.into(), true),
@@ -1384,6 +1395,273 @@ mod tests {
                 assert!(json);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_path_literal_preserves_commas_while_cli_path_keeps_comma_delimiter() {
+        let diff_parsed = Cli::try_parse_from([
+            "epochfs",
+            "diff",
+            "--workspace",
+            "demo",
+            "--path",
+            "src/lib.rs,README.md",
+            "--path-literal",
+            "dir,1/file,2.rs",
+            "--json",
+            "@cp:init",
+            "@work",
+        ])
+        .unwrap();
+        match diff_parsed.command {
+            Command::Diff {
+                rev1,
+                rev2,
+                paths,
+                literal_paths,
+                json,
+                ..
+            } => {
+                assert_eq!(rev1, "@cp:init");
+                assert_eq!(rev2.as_deref(), Some("@work"));
+                assert_eq!(paths, vec!["src/lib.rs", "README.md"]);
+                assert_eq!(literal_paths, vec!["dir,1/file,2.rs"]);
+                assert_eq!(
+                    cmd_diff::merge_diff_paths(paths, literal_paths),
+                    vec!["src/lib.rs", "README.md", "dir,1/file,2.rs"]
+                );
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let claim_parsed = Cli::try_parse_from([
+            "epochfs",
+            "claim",
+            "add",
+            "--workspace",
+            "demo",
+            "--session",
+            "agy-s1",
+            "--kind",
+            "TestResult",
+            "--summary",
+            "comma files pass",
+            "--json",
+            "--path-literal",
+            "dir,1/file,2.rs",
+            "--path-literal",
+            "root,comma.txt",
+        ])
+        .unwrap();
+        match claim_parsed.command {
+            Command::Claim {
+                action: cmd_claim::ClaimCommand::Add(args),
+            } => {
+                assert!(args.paths.is_empty());
+                assert_eq!(
+                    args.literal_paths,
+                    vec!["dir,1/file,2.rs", "root,comma.txt"]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let hist_parsed = Cli::try_parse_from([
+            "epochfs",
+            "history",
+            "--workspace",
+            "demo",
+            "--path",
+            "dir,1/file,2.rs",
+            "--json",
+        ])
+        .unwrap();
+        match hist_parsed.command {
+            Command::History(args) => {
+                assert_eq!(args.path.as_deref(), Some("dir,1/file,2.rs"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // End-to-end MCP -> CLI argv bridge verification on comma-containing filenames.
+        #[cfg(unix)]
+        {
+            use std::fs;
+            use std::io::{BufReader, Cursor};
+            use std::os::unix::fs::PermissionsExt;
+            use std::time::Duration;
+
+            use epochfs_core::cas::{CasConfig, CasStore};
+            use epochfs_core::coalesce::PathRouter;
+            use epochfs_core::model::{BranchId, ContentHash, RelPath, SessionId};
+            use epochfs_core::readset::{ClaimFilter, ClaimStatus, list_claims};
+            use epochfs_core::version::{CheckpointOptions, create_checkpoint};
+            use epochfs_core::wal_meta::{Journal, MetaDb};
+            use epochfs_core::workspace::write_workspace_json;
+
+            let dir = std::env::temp_dir()
+                .join(format!("epochfs_mcp_cli_comma_e2e_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let lower = dir.join("lower");
+            let state = dir.join("state");
+            fs::create_dir_all(lower.join("dir,1")).unwrap();
+            fs::write(lower.join("dir,1/file,2.rs"), b"v1\n").unwrap();
+            fs::write(lower.join("root,comma.txt"), b"r1\n").unwrap();
+
+            let branch = BranchId::new("main");
+            {
+                let (mut journal, _) = Journal::open(&state).unwrap();
+                let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+                let router = PathRouter::load(&lower).unwrap();
+                journal
+                    .ensure_baseline_seeded(&lower, &cas, &router, &branch)
+                    .unwrap();
+                journal
+                    .db()
+                    .upsert_readset_entry(
+                        &SessionId::new("mcp-s1"),
+                        &branch,
+                        &RelPath::new("dir,1/file,2.rs").unwrap(),
+                        &ContentHash::of(b"v1\n"),
+                        1,
+                        100,
+                    )
+                    .unwrap();
+                journal
+                    .db()
+                    .upsert_readset_entry(
+                        &SessionId::new("mcp-s1"),
+                        &branch,
+                        &RelPath::new("root,comma.txt").unwrap(),
+                        &ContentHash::of(b"r1\n"),
+                        1,
+                        101,
+                    )
+                    .unwrap();
+            }
+            write_workspace_json(&state, "mcp-comma-ws", &lower).unwrap();
+            create_checkpoint(
+                &state,
+                &branch,
+                &CheckpointOptions {
+                    name: "init".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            fs::write(lower.join("dir,1/file,2.rs"), b"v2\n").unwrap();
+
+            let capture_dir = dir.join("calls");
+            fs::create_dir_all(&capture_dir).unwrap();
+            let recorder = dir.join("record-argv.sh");
+            fs::write(
+                &recorder,
+                format!(
+                    "#!/bin/sh\nn=0\nwhile [ -e '{}/call_'\"$n\" ]; do n=$((n+1)); done\nprintf '%s\\0' \"$@\" > '{}/call_'\"$n\"\nprintf '{{\"ok\":true}}\\n'\n",
+                    capture_dir.display(),
+                    capture_dir.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let rpc_in = format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "workspace_diff",
+                        "arguments": {
+                            "from": "@cp:init",
+                            "to": "@work",
+                            "path": "dir,1/file,2.rs"
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "claim_register",
+                        "arguments": {
+                            "session": "mcp-s1",
+                            "kind": "Summary",
+                            "summary": "comma paths via mcp",
+                            "paths": ["dir,1/file,2.rs", "root,comma.txt"]
+                        }
+                    }
+                }),
+            );
+            let mut rpc_out = Vec::new();
+            let loc_args = epochfs_mcp::build_locator_args(None, Some(&state), None, None);
+            epochfs_mcp::serve_stdio_with_io(
+                BufReader::new(Cursor::new(rpc_in.into_bytes())),
+                &mut rpc_out,
+                recorder,
+                loc_args,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+
+            for call_idx in [0, 1] {
+                let raw = fs::read(capture_dir.join(format!("call_{call_idx}"))).unwrap();
+                let mut argv = vec!["epochfs".to_string()];
+                for part in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                    argv.push(String::from_utf8(part.to_vec()).unwrap());
+                }
+                let cli = Cli::try_parse_from(&argv).unwrap();
+                match cli.command {
+                    Command::Diff {
+                        locator,
+                        rev1,
+                        rev2,
+                        branch,
+                        paths,
+                        literal_paths,
+                        context,
+                        json,
+                    } => {
+                        let merged = cmd_diff::merge_diff_paths(paths, literal_paths);
+                        assert_eq!(merged, vec!["dir,1/file,2.rs"]);
+                        cmd_diff::run_diff(locator, rev1, rev2, branch, merged, context, json)
+                            .unwrap();
+                    }
+                    Command::Claim { action } => {
+                        assert_eq!(cmd_claim::run_claim(action).unwrap(), 0);
+                    }
+                    other => panic!("unexpected MCP-dispatched command: {other:?}"),
+                }
+            }
+
+            let db_ro = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+            let claims = list_claims(
+                &db_ro,
+                &ClaimFilter {
+                    branch_id: Some(branch),
+                    session_id: Some(SessionId::new("mcp-s1")),
+                    ids: Vec::new(),
+                    status: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(claims.len(), 1);
+            // `dir,1/file,2.rs` changed on disk (`v1` -> `v2`) only in lower (@work), not in MetaDb branch head,
+            // so both ReadSet entries against branch head are Fresh and bound as exact 2 comma-containing paths!
+            assert_eq!(claims[0].status, ClaimStatus::Fresh);
+            let mut dep_paths: Vec<&str> = claims[0]
+                .dependencies
+                .iter()
+                .map(|d| d.rel_path.as_str())
+                .collect();
+            dep_paths.sort_unstable();
+            assert_eq!(dep_paths, vec!["dir,1/file,2.rs", "root,comma.txt"]);
+
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

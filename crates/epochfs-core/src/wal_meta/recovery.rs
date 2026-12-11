@@ -294,6 +294,213 @@ pub fn recover_branch(
     })
 }
 
+/// Performs a strictly read-only offline `fsck` inspection (`OfflineCheck`) without opening
+/// `WalWriter`, creating lock files, truncating torn WAL tails, or mutating `meta.db`, `staging`, or `work_dir`.
+pub fn check_offline_read_only(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    verify_content: bool,
+) -> Result<FsckReport> {
+    validate_ws_id(branch_id.as_str())?;
+    let start = Instant::now();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    let db_path = state_dir.join("meta.db");
+    let db_opt = match MetaDb::open_read_only(&db_path) {
+        Ok(db) => Some(db),
+        Err(EpochError::NotFound(_)) => {
+            warnings.push(format!("meta.db not found at {}", db_path.display()));
+            None
+        }
+        Err(err) => return Err(err),
+    };
+
+    let wal_path = state_dir.join("wal").join("wal.log");
+    let scan_report = match fs::symlink_metadata(&wal_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "WAL path must be a regular non-symlink file: {}",
+                wal_path.display()
+            )));
+        }
+        Ok(_) => Some(scan(&wal_path)?),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+
+    let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) =
+        match scan_report.as_ref() {
+            Some(r) => (
+                r.frames.len(),
+                r.valid_len,
+                r.committed_txs.len(),
+                r.incomplete_txs.clone(),
+                r.invalid_txs.clone(),
+                r.tail,
+            ),
+            None => (0, 0, 0, Vec::new(), Vec::new(), TailState::Clean),
+        };
+
+    match tail {
+        TailState::Clean => {}
+        TailState::Torn { offset, reason } => {
+            warnings.push(format!(
+                "WAL torn tail at offset {offset}: {reason:?} (check-only; not truncated)"
+            ));
+        }
+        TailState::Corrupt { offset, reason } => {
+            errors.push(format!("WAL corrupt at offset {offset}: {reason:?}"));
+        }
+    }
+    if !invalid_txs.is_empty() {
+        errors.push(format!(
+            "WAL contains {} invalid transaction(s): {:?}",
+            invalid_txs.len(),
+            invalid_txs
+        ));
+    }
+
+    let unreplayed_committed = match (scan_report.as_ref(), db_opt.as_ref()) {
+        (Some(r), Some(db)) => {
+            let mut pending = 0usize;
+            for &tx_id in &r.committed_txs {
+                if !db.tx_exists(tx_id)? {
+                    pending += 1;
+                }
+            }
+            pending
+        }
+        (Some(r), None) => r.committed_txs.len(),
+        (None, _) => 0,
+    };
+    if unreplayed_committed > 0 {
+        warnings.push(format!(
+            "WAL has {unreplayed_committed} committed transaction(s) pending replay into meta.db (check-only; not replayed)"
+        ));
+    }
+
+    let mut current_implicated = false;
+    let mut current_restore_interrupted = false;
+    let mut current_tx_id = None;
+    if !incomplete_txs.is_empty() {
+        let frames_slice = scan_report
+            .as_ref()
+            .map_or(&[][..], |r| r.frames.as_slice());
+        for &tx_id in &incomplete_txs {
+            let info = inspect_incomplete_tx(frames_slice, tx_id);
+            if info.unknown_branch {
+                current_implicated = true;
+                if current_tx_id.is_none() {
+                    current_tx_id = Some(tx_id);
+                }
+            } else {
+                for b in info.branches {
+                    if &b == branch_id {
+                        current_implicated = true;
+                        if info.is_restore {
+                            current_restore_interrupted = true;
+                        }
+                        if current_tx_id.is_none() {
+                            current_tx_id = Some(tx_id);
+                        }
+                    }
+                }
+            }
+        }
+        warnings.push(format!(
+            "WAL has {} incomplete transaction(s) (check-only; not aborted)",
+            incomplete_txs.len()
+        ));
+    }
+
+    let wal = WalCheckReport {
+        frames,
+        valid_len,
+        torn_tail_repaired: false,
+        committed_txs,
+        replayed_txs: 0,
+        incomplete_txs: incomplete_txs.len(),
+        aborted_txs: 0,
+        invalid_txs: invalid_txs.len(),
+    };
+
+    let mounted_exists = regular_marker_exists(&mounted_marker_path(state_dir, branch_id))?;
+    let needs_sync_exists = regular_marker_exists(&needs_sync_marker_path(state_dir, branch_id))?;
+    let sync_reason = determine_sync_reason(
+        mounted_exists,
+        current_implicated,
+        current_restore_interrupted,
+        needs_sync_exists,
+    );
+    let item_reason = sync_reason
+        .clone()
+        .unwrap_or_else(|| "unclean_shutdown".to_string());
+
+    let mut dummy_lf =
+        LostFoundRecorder::new(state_dir, "offline-check-noop", branch_id, current_tx_id);
+    let temp = clean_temp_files(
+        state_dir,
+        work_dir,
+        branch_id,
+        false,
+        &item_reason,
+        &mut dummy_lf,
+        &mut warnings,
+    )?;
+
+    let cas = CasStore::open_read_only(state_dir, CasConfig::default());
+    let cas_phase = match db_opt.as_ref() {
+        Some(db) => verify_cas_references(db, &cas, verify_content)?,
+        None => CasPhaseResult::empty(),
+    };
+    errors.extend(cas_phase.errors);
+
+    let mut lower_sync = LowerSyncReport::default();
+    if let (Some(reason), Some(db)) = (sync_reason, db_opt.as_ref()) {
+        let target_entries = db.list_tree_entries(branch_id)?;
+        let event_count = db.event_count()?;
+        if !target_entries.is_empty() || event_count > 0 {
+            let router = PathRouter::load(work_dir)?;
+            lower_sync.triggered = true;
+            lower_sync.reason = Some(reason);
+            let plan = plan_lower_sync(work_dir, &cas, &router, &target_entries)?;
+            lower_sync.checked_paths = plan.checked_paths;
+            lower_sync.drifted_paths = plan.drifted_paths;
+            for err in plan.dangling_errors {
+                errors.push(err);
+            }
+            if plan.drifted_paths > 0 {
+                warnings.push(format!(
+                    "lower work tree differs from committed metadata on {} path(s) (check-only; not reverted)",
+                    plan.drifted_paths
+                ));
+            }
+        }
+    }
+
+    let ok = errors.is_empty();
+    Ok(FsckReport {
+        ws_id: None,
+        state_dir: state_dir.display().to_string(),
+        branch: branch_id.as_str().to_string(),
+        mode: FsckMode::OfflineCheck,
+        wal,
+        temp,
+        cas: cas_phase.report,
+        dangling_refs: cas_phase.dangling.len(),
+        tombstoned_refs: cas_phase.tombstoned_refs,
+        dangling: cas_phase.dangling,
+        damaged_checkpoints: cas_phase.damaged_checkpoints,
+        lower_sync,
+        errors,
+        warnings,
+        ok,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
 /// Performs read-only `fsck` verification against a mounted workspace (`OnlineVerify`).
 pub fn verify_online(
     state_dir: &Path,

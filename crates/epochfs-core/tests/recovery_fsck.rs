@@ -843,3 +843,46 @@ fn unknown_branch_tx_marks_needs_sync_for_other_branches_and_verify_online_is_re
         assert!(cas.tmp_dir().join("999999999-1-1.part").exists());
     }
 }
+
+#[test]
+fn check_offline_read_only_leaves_three_byte_torn_wal_and_meta_db_untouched() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), b"v1").unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+    }
+
+    let wal_path = state_dir.join("wal").join("wal.log");
+    let db_path = state_dir.join("meta.db");
+    let _ = fs::remove_file(state_dir.join("lock"));
+    let _ = fs::remove_file(state_dir.join("wal").join("commit.lock"));
+    fs::write(&wal_path, b"EPO").unwrap();
+    let db_before = fs::read(&db_path).unwrap();
+
+    let report = check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+    assert!(report.ok, "errors: {:?}", report.errors);
+    assert_eq!(report.mode, FsckMode::OfflineCheck);
+    assert!(!report.wal.torn_tail_repaired);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("torn tail")),
+        "expected torn tail warning, got {:?}",
+        report.warnings
+    );
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 3);
+    assert_eq!(fs::read(&wal_path).unwrap(), b"EPO");
+    assert_eq!(fs::read(&db_path).unwrap(), db_before);
+    assert!(!state_dir.join("lock").exists());
+    assert!(!state_dir.join("wal").join("commit.lock").exists());
+}

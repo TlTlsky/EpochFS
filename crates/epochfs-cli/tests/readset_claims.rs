@@ -1330,3 +1330,96 @@ fn t9_zero_config_cwd_env_discovery_session_fallback_and_optional_run() {
 
     ws.unmount_clean(idx_main);
 }
+
+#[test]
+fn t8_readset_a_b_a_revert_binds_fresh_claim_across_five_rounds() {
+    if !fuse_available() {
+        eprintln!("skipping t8_readset_a_b_a_revert: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let mut ws = ClaimsWorkspace::new("t8-aba");
+    fs::write(ws.lower.join("aba.txt"), b"seed\n").unwrap();
+    ws.init_workspace("t8-ws");
+    let idx = ws.spawn_mount(40);
+    ws.setup_standard_views();
+
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+    let reader_path = ws.view_a.join("aba.txt");
+    let writer_path = ws.view_b.join("aba.txt");
+
+    let write_sync = |p: &Path, data: &[u8]| {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(p)
+            .unwrap();
+        f.write_all(data).unwrap();
+        f.sync_all().unwrap();
+    };
+
+    for round in 0..5usize {
+        let content_a = format!("content-A-round-{round}\n").into_bytes();
+        let content_b = format!("content-B-round-{round}\n").into_bytes();
+        let hash_a_hex = ContentHash::of(&content_a).to_hex();
+
+        write_sync(&writer_path, &content_a);
+        assert_eq!(fs::read(&reader_path).unwrap(), content_a);
+
+        write_sync(&writer_path, &content_b);
+        assert_eq!(fs::read(&reader_path).unwrap(), content_b);
+
+        write_sync(&writer_path, &content_a);
+        assert_eq!(fs::read(&reader_path).unwrap(), content_a);
+
+        let rs = ws.run_json(&[
+            "readset",
+            "show",
+            "--mount",
+            &mnt_str,
+            "--session",
+            "agy-s1",
+            "--json",
+        ]);
+        let entries = rs.as_array().expect("readset array");
+        let aba_entry = entries
+            .iter()
+            .find(|e| e["rel_path"].as_str() == Some("aba.txt"))
+            .unwrap_or_else(|| panic!("aba.txt missing in readset round {round}: {rs}"));
+        assert_eq!(
+            aba_entry["content_hash"].as_str(),
+            Some(hash_a_hex.as_str())
+        );
+        assert_eq!(aba_entry["status"].as_str(), Some("Fresh"));
+
+        let summary = format!("Round {round} A->B->A verified");
+        let clm = ws.run_json(&[
+            "claim",
+            "add",
+            "--mount",
+            &mnt_str,
+            "--session",
+            "agy-s1",
+            "--kind",
+            "summary",
+            "--summary",
+            &summary,
+            "--paths",
+            "aba.txt",
+            "--json",
+        ]);
+        assert_eq!(
+            clm["status"].as_str(),
+            Some("Fresh"),
+            "claim add after A->B->A in round {round} must be Fresh: {clm}"
+        );
+        assert_eq!(
+            clm["dependencies"][0]["bound_hash"].as_str(),
+            Some(hash_a_hex.as_str())
+        );
+    }
+
+    ws.unmount_clean(idx);
+}

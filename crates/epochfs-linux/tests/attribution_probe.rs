@@ -1165,27 +1165,34 @@ fn linux_session_launcher_cgroup_mode_subreaper_mode_and_single_run_nonzero_exit
         0
     );
 
-    // 5) Signal termination returns `128 + signal` (SIGTERM = 15 -> 143) via `LauncherRuntime` trait.
-    let sig_rt = tmp.path().join("rt_sig");
-    let sig_opts = LaunchOptions {
-        spec: LaunchSpec {
-            actor_id: ActorId::new("agent:test"),
-            session_id: SessionId::new("sigterm-test"),
-            workdir,
-            command: vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                "kill -TERM $$".to_string(),
-            ],
-        },
-        allow_cgroup: false,
-        runtime_dir: Some(sig_rt.clone()),
-    };
+    // 5) Signal termination returns `128 + signal` (SIGTERM = 15 -> 143) via `LauncherRuntime` trait,
+    // and `allow_cgroup = true` preserves literal `$$` and `$HOME` arguments without `systemd-run` expansion.
+    for (idx, allow_cgroup) in [(1, false), (2, true)] {
+        let sig_rt = tmp.path().join(format!("rt_sig_{idx}"));
+        let sig_opts = LaunchOptions {
+            spec: LaunchSpec {
+                actor_id: ActorId::new("agent:test"),
+                session_id: SessionId::new(format!("sigterm-test-{idx}")),
+                workdir: workdir.clone(),
+                command: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "test \"$1\" = '$$' && test \"$2\" = '$HOME' && kill -TERM $$".to_string(),
+                    "sh".to_string(),
+                    "$$".to_string(),
+                    "$HOME".to_string(),
+                ],
+            },
+            allow_cgroup,
+            runtime_dir: Some(sig_rt),
+        };
+        assert_eq!(
+            LinuxSessionLauncher.run_with_options(&sig_opts).unwrap(),
+            143,
+            "expected literal $$ / $HOME preservation and SIGTERM exit 143 (allow_cgroup={allow_cgroup})"
+        );
+    }
     let launcher_trait_ref: &dyn LauncherRuntime = &LinuxSessionLauncher;
-    assert_eq!(
-        LinuxSessionLauncher.run_with_options(&sig_opts).unwrap(),
-        143
-    );
 
     // 6) Verify `EPOCHFS_RUNTIME_DIR` resolution with `with_default_runtime()` and `LauncherRuntime::spawn_session`.
     let env_rt = tmp.path().join("rt_from_env");

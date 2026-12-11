@@ -68,7 +68,11 @@ pub fn run_history(args: HistoryArgs) -> Result<()> {
     let effective_branch = ws
         .resolve_branch_filter_and_flush(args.branch, false, true)?
         .map(|b| b.0);
-    let parsed_path = args.path.as_deref().map(parse_rel_path_or_root).transpose()?;
+    let parsed_path = args
+        .path
+        .as_deref()
+        .map(parse_rel_path_or_root)
+        .transpose()?;
 
     let filter = HistoryFilterExt {
         branch: effective_branch,

@@ -143,27 +143,27 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
     let primary_isolated = validate_identity_pair(args.actor, args.session)?;
     let bypass_enabled = !args.no_bypass;
 
-    let (canon_main_lower, state_dir, explicit_state_dir, ws_id) = match (args.lower, args.workspace)
-    {
-        (Some(l), None) => {
-            let canon_lower = validate_lower_dir(&l)?;
-            let explicit = args.state_dir.is_some();
-            let sd = match args.state_dir {
-                Some(dir) => dir,
-                None => discover_state_dir(&canon_lower)?,
-            };
-            let meta = load_workspace_meta(&sd)?;
-            let ws_id = verify_workspace_lower(&meta, &canon_lower)?;
-            (canon_lower, sd, explicit, ws_id)
-        }
-        (None, Some(ws)) => {
-            let (canon_lower, sd, ws_id) =
-                resolve_mount_by_ws_name(&ws, args.state_dir.as_deref())?;
-            (canon_lower, sd, false, ws_id)
-        }
-        (None, None) => resolve_mount_auto(args.state_dir)?,
-        _ => bail!("specify at most one of --lower or --workspace"),
-    };
+    let (canon_main_lower, state_dir, explicit_state_dir, ws_id) =
+        match (args.lower, args.workspace) {
+            (Some(l), None) => {
+                let canon_lower = validate_lower_dir(&l)?;
+                let explicit = args.state_dir.is_some();
+                let sd = match args.state_dir {
+                    Some(dir) => dir,
+                    None => discover_state_dir(&canon_lower)?,
+                };
+                let meta = load_workspace_meta(&sd)?;
+                let ws_id = verify_workspace_lower(&meta, &canon_lower)?;
+                (canon_lower, sd, explicit, ws_id)
+            }
+            (None, Some(ws)) => {
+                let (canon_lower, sd, ws_id) =
+                    resolve_mount_by_ws_name(&ws, args.state_dir.as_deref())?;
+                (canon_lower, sd, false, ws_id)
+            }
+            (None, None) => resolve_mount_auto(args.state_dir)?,
+            _ => bail!("specify at most one of --lower or --workspace"),
+        };
 
     let branch_id = BranchId::new(&args.branch);
     let branch_lower = if args.branch == "main" {

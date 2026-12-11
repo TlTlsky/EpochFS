@@ -244,6 +244,81 @@ impl StagingManager {
         })
     }
 
+    /// Materializes a fresh append-mode [`StagedFile`] seeded from `base_file` (when `Some`)
+    /// followed by `old_staged[delta_offset..old_staged.len()]`, returning `(new_staged, base_len)`.
+    pub fn rebase_append_stage(
+        &self,
+        base_file: Option<&File>,
+        old_staged: &StagedFile,
+        delta_offset: u64,
+        mode: u32,
+    ) -> io::Result<(StagedFile, u64)> {
+        let stage_id = self.alloc_fh();
+        let path = self.stage_path(stage_id);
+        let _ = fsutil::remove_if_exists(&path);
+        let mut stage_file = open_new_nofollow(&path, true, true, 0o600)?;
+
+        let mut buf = [0u8; STAGE_COPY_BUF];
+        let mut base_len = 0u64;
+        if let Some(bf) = base_file {
+            loop {
+                match file_read_at(bf, &mut buf, base_len) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(err) = stage_file.write_all(&buf[..n]) {
+                            drop(stage_file);
+                            let _ = fs::remove_file(&path);
+                            return Err(err);
+                        }
+                        base_len += n as u64;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        drop(stage_file);
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let old_len = old_staged.len();
+        let mut delta_pos = delta_offset.min(old_len);
+        let mut total_len = base_len;
+        while delta_pos < old_len {
+            let want = ((old_len - delta_pos) as usize).min(STAGE_COPY_BUF);
+            match file_read_at(&old_staged.file, &mut buf[..want], delta_pos) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(err) = stage_file.write_all(&buf[..n]) {
+                        drop(stage_file);
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    delta_pos += n as u64;
+                    total_len += n as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    drop(stage_file);
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok((
+            StagedFile {
+                path,
+                file: stage_file,
+                staged_len: total_len,
+                append_mode: true,
+                mode: mode & 0o7777,
+            },
+            base_len,
+        ))
+    }
+
     /// Atomically truncates or extends `target_path` to `new_len` via `.epochfs-promote.<pid>.<seq>`.
     pub fn atomic_truncate_file(
         &self,

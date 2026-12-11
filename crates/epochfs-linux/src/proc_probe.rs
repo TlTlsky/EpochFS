@@ -33,6 +33,16 @@ static FOREGROUND_CHILD_PIDS: LazyLock<Mutex<HashSet<i32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static ACTIVE_LAUNCHER_RUNS: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_FORWARDER_INIT: Once = Once::new();
+static SYSTEMD_RUN_HAS_EXPAND_ENV: LazyLock<bool> = LazyLock::new(|| {
+    let _launcher_guard = ActiveLauncherGuard::enter();
+    Command::new("systemd-run")
+        .arg("--help")
+        .env("LC_ALL", "C")
+        .env("SYSTEMD_PAGER", "")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| systemd_run_help_supports_expand_env(&out.stdout, &out.stderr))
+});
 
 /// Parsed fields from `/proc/<pid>/stat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,6 +438,28 @@ pub fn systemd_user_usable() -> bool {
         .is_ok_and(|st| st.success())
 }
 
+fn systemd_run_help_supports_expand_env(stdout: &[u8], stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout).contains("--expand-environment")
+        || String::from_utf8_lossy(stderr).contains("--expand-environment")
+}
+
+fn build_systemd_run_args(unit: &str, command: &[String], has_expand_env: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(7 + command.len());
+    args.extend([
+        "--user".to_string(),
+        "--scope".to_string(),
+        format!("--unit={unit}"),
+        "--collect".to_string(),
+        "--quiet".to_string(),
+    ]);
+    if has_expand_env {
+        args.push("--expand-environment=no".to_string());
+    }
+    args.push("--".to_string());
+    args.extend(command.iter().cloned());
+    args
+}
+
 extern "C" fn forward_signal_to_child(sig: libc::c_int) {
     // SAFETY: `__errno_location` returns a valid pointer to thread-local `errno`.
     // Saving and restoring `errno` prevents async signal delivery from clobbering
@@ -604,15 +636,11 @@ impl LinuxSessionLauncher {
 
         let mut cmd = if use_cgroup {
             let mut c = Command::new("systemd-run");
-            c.args([
-                "--user",
-                "--scope",
-                &format!("--unit={unit}"),
-                "--collect",
-                "--quiet",
-                "--",
-            ]);
-            c.args(&spec.command);
+            c.args(build_systemd_run_args(
+                &unit,
+                &spec.command,
+                *SYSTEMD_RUN_HAS_EXPAND_ENV,
+            ));
             c
         } else {
             let mut c = Command::new(&spec.command[0]);
@@ -802,5 +830,69 @@ mod tests {
 
         drop(g_run1);
         assert!(FOREGROUND_CHILD_PIDS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn build_systemd_run_args_toggles_expand_environment_and_preserves_dollar_literals() {
+        let cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "kill -TERM $$".to_string(),
+            "sh".to_string(),
+            "$HOME".to_string(),
+            "$$".to_string(),
+        ];
+
+        let modern = build_systemd_run_args("epochfs-run-abc.scope", &cmd, true);
+        assert_eq!(
+            modern,
+            vec![
+                "--user",
+                "--scope",
+                "--unit=epochfs-run-abc.scope",
+                "--collect",
+                "--quiet",
+                "--expand-environment=no",
+                "--",
+                "sh",
+                "-c",
+                "kill -TERM $$",
+                "sh",
+                "$HOME",
+                "$$",
+            ]
+        );
+
+        let legacy = build_systemd_run_args("epochfs-run-abc.scope", &cmd, false);
+        assert_eq!(
+            legacy,
+            vec![
+                "--user",
+                "--scope",
+                "--unit=epochfs-run-abc.scope",
+                "--collect",
+                "--quiet",
+                "--",
+                "sh",
+                "-c",
+                "kill -TERM $$",
+                "sh",
+                "$HOME",
+                "$$",
+            ]
+        );
+
+        assert!(systemd_run_help_supports_expand_env(
+            b"  --expand-environment=BOOL  Control expansion of $ variables\n",
+            b""
+        ));
+        assert!(systemd_run_help_supports_expand_env(
+            b"",
+            b"  --expand-environment=BOOL\n"
+        ));
+        assert!(!systemd_run_help_supports_expand_env(
+            b"systemd-run [OPTIONS...] COMMAND [ARGS...]\n  --scope\n  --collect\n",
+            b""
+        ));
     }
 }

@@ -1552,3 +1552,186 @@ fn test_rdwr_read_handle_captures_readset_only_when_clean() {
     assert_eq!(entries[0].rel_path, rel_clean);
     assert_eq!(entries[0].content_hash, ContentHash::of(clean_bytes));
 }
+
+#[test]
+fn test_readset_a_b_a_content_revert_rebinds_latest_a_and_starts_fresh() {
+    use epochfs_core::wal_meta::Journal;
+
+    // 1. SQLite-level test under identical coarse nanosecond clock ticks (`last_read_ns == 100`).
+    let tmp_db = tempdir().unwrap();
+    let (mut db, _) = open_test_db(tmp_db.path());
+    let h_a = seed_file(&mut db, 1, 1, "main", "cycle.txt", b"version-A");
+    record_read(&db, "agy-s1", "main", "cycle.txt", b"version-A", 1, 100);
+
+    let ev_b = make_event(
+        2,
+        2,
+        "agent:antigravity",
+        "agy-s2",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "cycle.txt",
+        None,
+        file_state(b"version-A"),
+        file_state(b"version-B"),
+    );
+    db.insert_tx(2, &[ev_b]).unwrap();
+    record_read(&db, "agy-s1", "main", "cycle.txt", b"version-B", 2, 100);
+
+    let ev_a_again = make_event(
+        3,
+        3,
+        "agent:antigravity",
+        "agy-s2",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "cycle.txt",
+        None,
+        file_state(b"version-B"),
+        file_state(b"version-A"),
+    );
+    db.insert_tx(3, &[ev_a_again]).unwrap();
+    record_read(&db, "agy-s1", "main", "cycle.txt", b"version-A", 3, 100);
+
+    let latest = latest_readset(&db, &SessionId::new("agy-s1"), &BranchId::new("main")).unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].content_hash, h_a);
+
+    let clm = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: BranchId::new("main"),
+            session_id: SessionId::new("agy-s1"),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "Claim after A -> B -> A under identical clock tick".to_string(),
+            paths: Some(vec![RelPath::new("cycle.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(clm.status, ClaimStatus::Fresh);
+    assert_eq!(clm.dependencies[0].bound_hash, h_a);
+
+    // 2. VFS-level test across 5 rounds of `A -> B -> A` through `ViewSessionCore`.
+    struct CycleProbe;
+    impl AttributionProbe for CycleProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let sess = if pid == 101 {
+                "agy-reader"
+            } else {
+                "agy-writer"
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:antigravity"),
+                session_id: SessionId::new(sess),
+                tool: test_tool("vfs-test"),
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let tmp_vfs = tempdir().unwrap();
+    let state_dir = tmp_vfs.path().join("state");
+    let lower_dir = tmp_vfs.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    fs::write(lower_dir.join("aba.txt"), b"A-payload").unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    let shared = SharedInterceptRuntime::new(
+        lower_dir,
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_millis(20),
+        },
+        Arc::new(CycleProbe),
+    )
+    .unwrap();
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let attr = view
+        .lookup_op(ROOT_INODE_ID, OsStr::new("aba.txt"))
+        .unwrap();
+
+    let vfs_write = |v: &mut ViewSessionCore, bytes: &[u8]| {
+        let (wfh, _) = v
+            .open_existing(
+                202,
+                1000,
+                attr.ino,
+                open_flags::O_WRONLY | open_flags::O_TRUNC,
+            )
+            .unwrap();
+        v.write_handle(202, wfh, 0, bytes).unwrap();
+        v.flush_handle(202, 1000, wfh).unwrap();
+        v.release_handle(202, 1000, wfh).unwrap();
+        shared.flush_coalescer().unwrap();
+    };
+    let vfs_read = |v: &mut ViewSessionCore| -> Vec<u8> {
+        let (rfh, _) = v
+            .open_existing(101, 1000, attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let data = v.read_handle(rfh, 0, 128).unwrap();
+        v.release_handle(101, 1000, rfh).unwrap();
+        data
+    };
+
+    for round in 0..5usize {
+        let bytes_a = format!("round-{round}-A").into_bytes();
+        let bytes_b = format!("round-{round}-B").into_bytes();
+        let hash_a = ContentHash::of(&bytes_a);
+
+        vfs_write(&mut view, &bytes_a);
+        assert_eq!(vfs_read(&mut view), bytes_a);
+
+        vfs_write(&mut view, &bytes_b);
+        assert_eq!(vfs_read(&mut view), bytes_b);
+
+        vfs_write(&mut view, &bytes_a);
+        assert_eq!(vfs_read(&mut view), bytes_a);
+
+        let (rs, claim) = {
+            let mut vfs_db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+            let rs = readset_status(&vfs_db, Some(&SessionId::new("agy-reader")), &branch, false)
+                .unwrap();
+            let claim = register_claim(
+                &mut vfs_db,
+                RegisterClaim {
+                    branch_id: branch.clone(),
+                    session_id: SessionId::new("agy-reader"),
+                    actor_id: Some(ActorId::new("agent:antigravity")),
+                    kind: ClaimKind::Summary,
+                    summary: format!("VFS A->B->A round {round}"),
+                    paths: Some(vec![RelPath::new("aba.txt").unwrap()]),
+                },
+            )
+            .unwrap();
+            (rs, claim)
+        };
+
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].content_hash, hash_a, "round {round} readset hash");
+        assert_eq!(
+            rs[0].status,
+            ClaimStatus::Fresh,
+            "round {round} readset status"
+        );
+        assert_eq!(
+            claim.status,
+            ClaimStatus::Fresh,
+            "round {round} claim status"
+        );
+        assert_eq!(claim.dependencies[0].bound_hash, hash_a);
+    }
+}
