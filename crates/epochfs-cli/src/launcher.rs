@@ -53,9 +53,14 @@ pub fn infer_run_identity(
         bail!("command must not be empty");
     }
     let raw_base = extract_command_basename(command)?;
-    let matched_sig = classify_agent_process(Some(Path::new(&command[0])), &raw_base, None, command);
+    let matched_sig =
+        classify_agent_process(Some(Path::new(&command[0])), &raw_base, None, command);
     let session_base = matched_sig.map_or(raw_base.as_str(), |sig| {
-        if sig.exe_names.iter().any(|n| raw_base.eq_ignore_ascii_case(n)) {
+        if sig
+            .exe_names
+            .iter()
+            .any(|n| raw_base.eq_ignore_ascii_case(n))
+        {
             raw_base.as_str()
         } else {
             sig.default_cmd
@@ -81,7 +86,10 @@ pub fn infer_run_identity(
         }
     };
 
-    Ok((ActorId::new(resolved_actor), SessionId::new(resolved_session)))
+    Ok((
+        ActorId::new(resolved_actor),
+        SessionId::new(resolved_session),
+    ))
 }
 
 pub fn run_session(
@@ -127,7 +135,11 @@ mod tests {
     #[test]
     fn infer_run_identity_maps_known_agents_and_generates_hex_session() {
         let cases = [
-            (vec!["/usr/local/bin/claude", "-p", "hi"], "agent:claude-code", "claude-"),
+            (
+                vec!["/usr/local/bin/claude", "-p", "hi"],
+                "agent:claude-code",
+                "claude-",
+            ),
             (vec!["codex", "--full-auto"], "agent:codex", "codex-"),
             (vec!["gemini.exe"], "agent:gemini-cli", "gemini-"),
             (vec!["opencode"], "agent:opencode", "opencode-"),
@@ -136,8 +148,16 @@ mod tests {
             (vec!["windsurf"], "agent:windsurf", "windsurf-"),
             (vec!["zed"], "agent:zed", "zed-"),
             (vec!["copilot"], "agent:copilot-cli", "copilot-"),
-            (vec!["gh", "copilot", "suggest"], "agent:copilot-cli", "copilot-"),
-            (vec!["python3", "-c", "print(1)"], "tool:python3", "python3-"),
+            (
+                vec!["gh", "copilot", "suggest"],
+                "agent:copilot-cli",
+                "copilot-",
+            ),
+            (
+                vec!["python3", "-c", "print(1)"],
+                "tool:python3",
+                "python3-",
+            ),
         ];
         for (cmd, expected_actor, expected_prefix) in cases {
             let cmd_vec: Vec<String> = cmd.into_iter().map(str::to_string).collect();
@@ -148,7 +168,11 @@ mod tests {
                 .strip_prefix(expected_prefix)
                 .unwrap_or_else(|| panic!("expected prefix '{expected_prefix}' in '{session}'"));
             assert_eq!(suffix.len(), 8);
-            assert!(suffix.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(
+                suffix
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            );
         }
 
         // Explicit --actor / --session override inferred defaults.

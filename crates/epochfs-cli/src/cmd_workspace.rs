@@ -384,9 +384,8 @@ where
                 )
             } else if let Some(lower) = non_empty_env(&mut env_lookup, "EPOCHFS_LOWER") {
                 let lower_path = PathBuf::from(lower);
-                let canon = fs::canonicalize(&lower_path).with_context(|| {
-                    format!("invalid EPOCHFS_LOWER '{}'", lower_path.display())
-                })?;
+                let canon = fs::canonicalize(&lower_path)
+                    .with_context(|| format!("invalid EPOCHFS_LOWER '{}'", lower_path.display()))?;
                 (discover_state_dir_in(&need_base()?, &canon)?, None)
             } else {
                 let base = need_base()?;
@@ -395,8 +394,7 @@ where
                     None => std::env::current_dir()
                         .context("failed to determine current working directory")?,
                 };
-                let canon_cwd =
-                    fs::canonicalize(&cur_dir).unwrap_or_else(|_| cur_dir.clone());
+                let canon_cwd = fs::canonicalize(&cur_dir).unwrap_or_else(|_| cur_dir.clone());
 
                 let mut discovered: Option<(PathBuf, Option<PathBuf>)> = None;
                 if let Ok(raw_mi) = read_mountinfo()
@@ -512,10 +510,7 @@ pub fn resolve_optional_actor_with(
     cli_actor: Option<String>,
     env_actor: Option<String>,
 ) -> Result<Option<ActorId>> {
-    Ok(
-        resolve_identity_with(cli_actor, env_actor, "--actor", "EPOCHFS_ACTOR")?
-            .map(ActorId::new),
-    )
+    Ok(resolve_identity_with(cli_actor, env_actor, "--actor", "EPOCHFS_ACTOR")?.map(ActorId::new))
 }
 
 pub fn resolve_optional_actor(cli_actor: Option<String>) -> Result<Option<ActorId>> {
@@ -527,7 +522,10 @@ pub fn parse_rel_path_or_root(raw: &str) -> Result<RelPath> {
 }
 
 pub fn parse_rel_paths(raw_paths: &[String]) -> Result<Vec<RelPath>> {
-    raw_paths.iter().map(|s| parse_rel_path_or_root(s)).collect()
+    raw_paths
+        .iter()
+        .map(|s| parse_rel_path_or_root(s))
+        .collect()
 }
 
 pub fn branch_work_dir(state_dir: &Path, meta: &WorkspaceMeta, branch: &str) -> Result<PathBuf> {
@@ -1563,17 +1561,14 @@ mod tests {
         .unwrap();
         assert_eq!(resolved_env_ws.meta.ws_id, "ws-env");
 
-        let resolved_env_lower = resolve_workspace_with(
-            &empty_loc,
-            Some(&base_dir),
-            Some(&outside),
-            Some(""),
-            |k| match k {
-                "EPOCHFS_LOWER" => Some(canon_env.clone().into_os_string()),
-                _ => None,
-            },
-        )
-        .unwrap();
+        let resolved_env_lower =
+            resolve_workspace_with(&empty_loc, Some(&base_dir), Some(&outside), Some(""), |k| {
+                match k {
+                    "EPOCHFS_LOWER" => Some(canon_env.clone().into_os_string()),
+                    _ => None,
+                }
+            })
+            .unwrap();
         assert_eq!(resolved_env_lower.meta.ws_id, "ws-env");
 
         // 2. Active mount ancestor of CWD beats registry lower_dir and populates `mount`.
