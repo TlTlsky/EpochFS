@@ -7,7 +7,6 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,14 +23,13 @@ use crate::model::{
 pub use crate::model::{BranchRecord, CheckpointRecord, RestoreReport};
 use crate::runtime::validate_ws_id;
 use crate::security_gc::redact::redact_str;
+use crate::staging::{PROMOTE_PREFIX, is_internal_promote_name, metadata_mode};
 use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
 
-const PROMOTE_TMP_PREFIX: &str = ".epochfs-promote.";
 const FORK_TMP_PREFIX: &str = ".fork-tmp-";
 const MAX_MYERS_D: usize = 2048;
 const DIFF_CONTEXT_LINES: usize = 3;
 const BINARY_SNIFF_BYTES: usize = 8192;
-const STREAM_BUF_SIZE: usize = 64 * 1024;
 static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Logical workspace tree entry materialized in `meta.db` (`tree_entries`).
@@ -138,7 +136,7 @@ fn walk_baseline_dir(
             path: os_name.to_string_lossy().into_owned(),
             reason: "non-UTF-8 path component",
         })?;
-        if name.starts_with(PROMOTE_TMP_PREFIX) {
+        if is_internal_promote_name(name) {
             continue;
         }
         let rel_str = if rel_prefix.is_empty() {
@@ -153,7 +151,7 @@ fn walk_baseline_dir(
         }
 
         let meta = fs::symlink_metadata(&abs_path)?;
-        let mode = file_mode(&meta);
+        let mode = metadata_mode(&meta);
         let ft = meta.file_type();
         if ft.is_symlink() {
             let target = fs::read_link(&abs_path)?;
@@ -195,22 +193,6 @@ fn walk_baseline_dir(
     Ok(())
 }
 
-fn file_mode(meta: &fs::Metadata) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o7777
-    }
-    #[cfg(not(unix))]
-    {
-        if meta.file_type().is_dir() {
-            0o755
-        } else {
-            0o644
-        }
-    }
-}
-
 /// Collects live read-only workspace statistics from `<state_dir>/meta.db` and `<state_dir>/cas/`.
 pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result<WorkspaceStats> {
     let db_path = state_dir.join("meta.db");
@@ -247,26 +229,17 @@ pub fn collect_workspace_stats(state_dir: &Path, branch_id: &BranchId) -> Result
     let mut seen_paths: HashSet<String> = HashSet::new();
 
     {
-        let mut stmt = db
-            .conn()
-            .prepare(
-                "SELECT op, rel_path, dst_path, before_state, after_state, meta FROM events WHERE branch_id = ?1 ORDER BY seq ASC",
-            )
-            .map_err(|e| EpochError::Storage(e.to_string()))?;
-        let mut rows = stmt
-            .query([branch_id.as_str()])
-            .map_err(|e| EpochError::Storage(e.to_string()))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| EpochError::Storage(e.to_string()))?
-        {
-            let op_str: String = row.get(0).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let rel_path: String = row.get(1).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let dst_path: Option<String> =
-                row.get(2).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let before_raw: String = row.get(3).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let after_raw: String = row.get(4).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let meta_raw: String = row.get(5).map_err(|e| EpochError::Storage(e.to_string()))?;
+        let mut stmt = db.conn().prepare(
+            "SELECT op, rel_path, dst_path, before_state, after_state, meta FROM events WHERE branch_id = ?1 ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query([branch_id.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let op_str: String = row.get(0)?;
+            let rel_path: String = row.get(1)?;
+            let dst_path: Option<String> = row.get(2)?;
+            let before_raw: String = row.get(3)?;
+            let after_raw: String = row.get(4)?;
+            let meta_raw: String = row.get(5)?;
 
             let op: OpKind = serde_json::from_value(serde_json::Value::String(op_str))?;
             let before_state: FileState = serde_json::from_str(&before_raw)?;
@@ -864,7 +837,7 @@ fn walk_work_dir_ro(
             path: os_name.to_string_lossy().into_owned(),
             reason: "non-UTF-8 path component",
         })?;
-        if name.starts_with(PROMOTE_TMP_PREFIX) {
+        if is_internal_promote_name(name) {
             continue;
         }
         let rel_str = if rel_prefix.is_empty() {
@@ -879,7 +852,7 @@ fn walk_work_dir_ro(
         }
 
         let meta = fs::symlink_metadata(&abs_path)?;
-        let mode = file_mode(&meta);
+        let mode = metadata_mode(&meta);
         let ft = meta.file_type();
         if ft.is_symlink() {
             let target = fs::read_link(&abs_path)?;
@@ -905,7 +878,7 @@ fn walk_work_dir_ro(
             });
             walk_work_dir_ro(&abs_path, &rel_str, router, branch_id, out)?;
         } else if ft.is_file() {
-            let (hash, size) = hash_regular_file_ro(&abs_path)?;
+            let (hash, size) = fsutil::hash_path_blake3(&abs_path)?;
             out.push(TreeEntry {
                 branch_id: branch_id.clone(),
                 rel_path,
@@ -918,28 +891,6 @@ fn walk_work_dir_ro(
         }
     }
     Ok(())
-}
-
-fn hash_regular_file_ro(path: &Path) -> Result<(ContentHash, u64)> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    fsutil::open_nofollow(&mut opts);
-    let mut file = opts.open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; STREAM_BUF_SIZE];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
-    }
-    Ok((
-        ContentHash::from_bytes(*hasher.finalize().as_bytes()),
-        total,
-    ))
 }
 
 fn read_regular_file_ro(path: &Path) -> Result<Vec<u8>> {
@@ -1505,7 +1456,7 @@ pub fn create_checkpoint_with_journal(
     let ev = WorkspaceEvent {
         seq: 0,
         tx_id: 0,
-        timestamp_ns: current_timestamp_ns(),
+        timestamp_ns: fsutil::now_unix_ns(),
         actor_id: opts
             .actor_id
             .clone()
@@ -1739,7 +1690,7 @@ pub fn restore_with_journal(
         Ok(WorkspaceEvent {
             seq: audit_seq,
             tx_id: 0,
-            timestamp_ns: current_timestamp_ns(),
+            timestamp_ns: fsutil::now_unix_ns(),
             actor_id: opts
                 .actor_id
                 .clone()
@@ -1829,7 +1780,7 @@ impl ForkTempDirGuard {
 impl Drop for ForkTempDirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.path.take() {
-            let _ = make_tree_writable_best_effort(&dir);
+            let _ = fsutil::make_dir_writable_recursive(&dir);
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -1898,7 +1849,7 @@ pub fn fork_branch(
     let fork_ev = WorkspaceEvent {
         seq: 0,
         tx_id: 0,
-        timestamp_ns: current_timestamp_ns(),
+        timestamp_ns: fsutil::now_unix_ns(),
         actor_id: opts
             .actor_id
             .clone()
@@ -2103,7 +2054,7 @@ fn materialize_tree_inner(
                     if let Some(hash) = entry.content_hash {
                         let matches = file_matches_target(&abs, entry, &hash).unwrap_or(false)
                             && fs::symlink_metadata(&abs)
-                                .map(|m| file_mode(&m) == (entry.mode & 0o7777))
+                                .map(|m| metadata_mode(&m) == (entry.mode & 0o7777))
                                 .unwrap_or(false);
                         if !matches {
                             count += 1;
@@ -2146,7 +2097,7 @@ fn materialize_tree_inner(
 
                 if file_matches_target(&abs, entry, &hash)? {
                     if let Ok(meta) = fs::symlink_metadata(&abs)
-                        && file_mode(&meta) != (entry.mode & 0o7777)
+                        && metadata_mode(&meta) != (entry.mode & 0o7777)
                     {
                         fsutil::set_path_mode(&abs, entry.mode)?;
                         mutated = true;
@@ -2224,7 +2175,7 @@ fn clean_work_dir_recursive(
             path: os_name.to_string_lossy().into_owned(),
             reason: "non-UTF-8 path component",
         })?;
-        if name.starts_with(PROMOTE_TMP_PREFIX) {
+        if is_internal_promote_name(name) {
             continue;
         }
         let rel_str = if rel_prefix.is_empty() {
@@ -2361,7 +2312,7 @@ fn ensure_target_dir(
                 fs::create_dir(abs)?;
                 fsutil::set_path_mode(abs, target_mode | 0o700)?;
             } else {
-                let cur = file_mode(&meta);
+                let cur = metadata_mode(&meta);
                 if (cur & 0o700) != 0o700 {
                     fsutil::set_path_mode(abs, cur | 0o700)?;
                 }
@@ -2414,7 +2365,7 @@ fn ensure_dir_writable_temporarily(
             dir.display()
         )));
     }
-    let cur = file_mode(&meta);
+    let cur = metadata_mode(&meta);
     if (cur & 0o700) != 0o700 {
         dirs_to_restore.entry(dir.to_path_buf()).or_insert(cur);
         fsutil::set_path_mode(dir, cur | 0o700)?;
@@ -2431,7 +2382,7 @@ fn file_matches_target(abs: &Path, entry: &TreeEntry, expected_hash: &ContentHas
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
         return Ok(false);
     }
-    let (actual_hash, _) = hash_regular_file_ro(abs)?;
+    let (actual_hash, _) = fsutil::hash_path_blake3(abs)?;
     Ok(actual_hash == *expected_hash)
 }
 
@@ -2457,10 +2408,7 @@ fn promote_cas_file_copy(
 ) -> Result<()> {
     let mut src = cas.open_object(hash)?;
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        "{PROMOTE_TMP_PREFIX}{}.{seq_id}",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
 
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
@@ -2488,10 +2436,7 @@ fn promote_cas_file_copy(
 
 fn promote_symlink(parent: &Path, dst: &Path, target_bytes: &[u8]) -> Result<()> {
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        "{PROMOTE_TMP_PREFIX}{}.{seq_id}",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
 
     #[cfg(unix)]
     {
@@ -2514,25 +2459,6 @@ fn promote_symlink(parent: &Path, dst: &Path, target_bytes: &[u8]) -> Result<()>
     }
 }
 
-fn make_tree_writable_best_effort(dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    let cur = file_mode(&meta);
-    if (cur & 0o700) != 0o700 {
-        let _ = fsutil::set_path_mode(dir, cur | 0o700);
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
-            let _ = make_tree_writable_best_effort(&p);
-        }
-    }
-    Ok(())
-}
-
 fn snapshot_of(entry: &TreeEntry) -> TreeItemSnapshot {
     TreeItemSnapshot {
         kind: entry.kind,
@@ -2549,11 +2475,4 @@ fn default_tool(name: &str) -> ToolContext {
         ppid: 0,
         exe_basename: "epochfs".into(),
     }
-}
-
-fn current_timestamp_ns() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX)
 }

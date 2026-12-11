@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -107,7 +106,7 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
     let purge_ev = WorkspaceEvent {
         seq: 0,
         tx_id: 0,
-        timestamp_ns: current_timestamp_ns(),
+        timestamp_ns: fsutil::now_unix_ns(),
         actor_id: opts
             .actor_id
             .clone()
@@ -135,7 +134,7 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
     let receipt = journal.commit(vec![purge_ev])?;
     let purge_seq = receipt.seqs[0];
 
-    let now_ns = current_timestamp_ns();
+    let now_ns = fsutil::now_unix_ns();
     for hash in &plan.to_tombstone {
         journal.db().insert_tombstone(
             hash,
@@ -185,19 +184,12 @@ fn build_purge_plan(
     {
         let mut stmt = db
             .conn()
-            .prepare("SELECT kind, size, blake3 FROM tree_entries")
-            .map_err(|e| EpochError::Storage(e.to_string()))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| EpochError::Storage(e.to_string()))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| EpochError::Storage(e.to_string()))?
-        {
-            let kind_str: String = row.get(0).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let size_i64: i64 = row.get(1).map_err(|e| EpochError::Storage(e.to_string()))?;
-            let blake3_hex: Option<String> =
-                row.get(2).map_err(|e| EpochError::Storage(e.to_string()))?;
+            .prepare("SELECT kind, size, blake3 FROM tree_entries")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind_str: String = row.get(0)?;
+            let size_i64: i64 = row.get(1)?;
+            let blake3_hex: Option<String> = row.get(2)?;
             let kind: FileKind = serde_json::from_value(serde_json::Value::String(kind_str))?;
             let size = u64::try_from(size_i64).map_err(|_| {
                 EpochError::Storage(format!("negative size in tree_entries: {size_i64}"))
@@ -344,8 +336,7 @@ fn ensure_path_absent_everywhere(
             params![target_path.as_str()],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(|e| EpochError::Storage(e.to_string()))?;
+        .optional()?;
     if let Some(branch) = existing_branch {
         return Err(EpochError::Conflict(format!(
             "cannot purge '{}': file still exists in branch '{}' live tree; delete the file first",
@@ -483,14 +474,11 @@ fn extract_state_hash(state: &FileState, threshold: u64) -> Option<ContentHash> 
 }
 
 fn count_events_for_path(db: &MetaDb, target_path: &RelPath) -> Result<usize> {
-    let count: i64 = db
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE rel_path = ?1 OR dst_path = ?1",
-            params![target_path.as_str()],
-            |r| r.get(0),
-        )
-        .map_err(|e| EpochError::Storage(e.to_string()))?;
+    let count: i64 = db.conn().query_row(
+        "SELECT COUNT(*) FROM events WHERE rel_path = ?1 OR dst_path = ?1",
+        params![target_path.as_str()],
+        |r| r.get(0),
+    )?;
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
@@ -501,7 +489,7 @@ fn process_lost_found_for_purge(
     dry_run: bool,
 ) -> Result<usize> {
     let lf_root = state_dir.join("lost+found");
-    if !is_real_dir(&lf_root)? {
+    if !fsutil::is_real_dir(&lf_root)? {
         return Ok(0);
     }
 
@@ -510,7 +498,7 @@ fn process_lost_found_for_purge(
     for entry in fs::read_dir(&lf_root)? {
         let entry = entry?;
         let path = entry.path();
-        if is_real_dir(&path)? {
+        if fsutil::is_real_dir(&path)? {
             rec_dirs.push(path);
         }
     }
@@ -520,7 +508,7 @@ fn process_lost_found_for_purge(
         let mut removed_paths: HashSet<PathBuf> = HashSet::new();
         for subdir in ["lower", "promote"] {
             let candidate = rec_dir.join(subdir).join(target_path.as_str());
-            if is_real_file(&candidate)? {
+            if fsutil::is_regular_file(&candidate)? {
                 if !dry_run {
                     secure_wipe_and_remove_file(&candidate)?;
                 }
@@ -530,7 +518,7 @@ fn process_lost_found_for_purge(
         }
 
         let manifest_path = rec_dir.join("manifest.json");
-        if is_real_file(&manifest_path)? {
+        if fsutil::is_regular_file(&manifest_path)? {
             let raw = fs::read(&manifest_path)?;
             if let Ok(mut manifest) = serde_json::from_slice::<LostFoundManifest>(&raw) {
                 let before_len = manifest.items.len();
@@ -544,7 +532,8 @@ fn process_lost_found_for_purge(
                     !matches
                 });
                 for stage_file in extra_stage_files {
-                    if !removed_paths.contains(&stage_file) && is_real_file(&stage_file)? {
+                    if !removed_paths.contains(&stage_file) && fsutil::is_regular_file(&stage_file)?
+                    {
                         if !dry_run {
                             secure_wipe_and_remove_file(&stage_file)?;
                         }
@@ -554,7 +543,7 @@ fn process_lost_found_for_purge(
                 }
                 if manifest.items.len() != before_len && !dry_run {
                     let bytes = serde_json::to_vec_pretty(&manifest)?;
-                    rewrite_private_file(&manifest_path, &rec_dir, &bytes)?;
+                    fsutil::write_private_file_atomic(&manifest_path, &bytes, WIPE_FILE_MODE)?;
                 }
             }
         }
@@ -569,7 +558,7 @@ fn clean_staging_for_purge(
     purged_set: &HashSet<ContentHash>,
 ) -> Result<()> {
     let staging_root = state_dir.join("staging");
-    if !is_real_dir(&staging_root)? {
+    if !fsutil::is_real_dir(&staging_root)? {
         return Ok(());
     }
 
@@ -577,14 +566,14 @@ fn clean_staging_for_purge(
     for entry in fs::read_dir(&staging_root)? {
         let entry = entry?;
         let p = entry.path();
-        if is_real_dir(&p)? {
+        if fsutil::is_real_dir(&p)? {
             dirs_to_scan.push(p);
         }
     }
 
     for dir in dirs_to_scan {
         let named_candidate = dir.join(target_path.as_str());
-        if is_real_file(&named_candidate)? {
+        if fsutil::is_regular_file(&named_candidate)? {
             secure_wipe_and_remove_file(&named_candidate)?;
         }
 
@@ -597,10 +586,10 @@ fn clean_staging_for_purge(
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !name.ends_with(".stage") || !is_real_file(&path)? {
+            if !name.ends_with(".stage") || !fsutil::is_regular_file(&path)? {
                 continue;
-            }
-            if let Ok(hash) = hash_file_blake3(&path)
+            };
+            if let Ok((hash, _)) = fsutil::hash_path_blake3(&path)
                 && purged_set.contains(&hash)
             {
                 secure_wipe_and_remove_file(&path)?;
@@ -642,69 +631,11 @@ fn secure_wipe_and_remove_file(path: &Path) -> Result<()> {
         }
         file.sync_all()?;
     }
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(EpochError::Io(e)),
-    }
+    fsutil::remove_if_exists(path)?;
     if let Some(parent) = path.parent() {
         fsutil::fsync_dir(parent)?;
     }
     Ok(())
-}
-
-fn rewrite_private_file(path: &Path, parent_dir: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = parent_dir.join(format!(".manifest.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        fsutil::open_nofollow(&mut opts);
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    fsutil::fsync_dir(parent_dir)?;
-    Ok(())
-}
-
-fn hash_file_blake3(path: &Path) -> Result<ContentHash> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    fsutil::open_nofollow(&mut opts);
-    let mut file = opts.open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; STREAM_BUF_SIZE];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
-}
-
-fn is_real_dir(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(m) => Ok(!m.file_type().is_symlink() && m.is_dir()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(EpochError::Io(e)),
-    }
-}
-
-fn is_real_file(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(m) => Ok(!m.file_type().is_symlink() && m.is_file()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(EpochError::Io(e)),
-    }
 }
 
 fn default_purge_tool() -> ToolContext {
@@ -715,24 +646,7 @@ fn default_purge_tool() -> ToolContext {
     ToolContext {
         tool_name: "epochfs-purge".to_string(),
         pid: std::process::id(),
-        ppid: parent_pid(),
+        ppid: fsutil::parent_pid(),
         exe_basename,
     }
-}
-
-#[cfg(unix)]
-fn parent_pid() -> u32 {
-    unsafe { libc::getppid() as u32 }
-}
-
-#[cfg(not(unix))]
-fn parent_pid() -> u32 {
-    0
-}
-
-fn current_timestamp_ns() -> i64 {
-    let d = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }

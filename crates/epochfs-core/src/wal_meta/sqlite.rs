@@ -131,16 +131,15 @@ impl MetaDb {
             Err(e) => return Err(EpochError::Io(e)),
         }
 
-        let conn = Connection::open(path).map_err(storage_err)?;
+        let conn = Connection::open(path)?;
         fsutil::set_path_mode(path, DB_FILE_MODE)?;
-        conn.execute_batch(PRAGMAS_SQL).map_err(storage_err)?;
-        conn.execute_batch(SCHEMA_SQL).map_err(storage_err)?;
+        conn.execute_batch(PRAGMAS_SQL)?;
+        conn.execute_batch(SCHEMA_SQL)?;
         migrate_claims_schema(&conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION],
-        )
-        .map_err(storage_err)?;
+        )?;
 
         let db = Self { conn };
         let ver = db.schema_version()?;
@@ -171,10 +170,8 @@ impl MetaDb {
             }
             Err(e) => return Err(EpochError::Io(e)),
         }
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(storage_err)?;
-        conn.busy_timeout(Duration::from_millis(5000))
-            .map_err(storage_err)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         Ok(Self { conn })
     }
 
@@ -194,8 +191,7 @@ impl MetaDb {
     pub fn event_count(&self) -> Result<u64> {
         let count: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
-            .map_err(storage_err)?;
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
         from_i64(count, "event_count")
     }
 
@@ -203,8 +199,7 @@ impl MetaDb {
     pub fn max_seq(&self) -> Result<Option<Seq>> {
         let val: Option<i64> = self
             .conn
-            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
-            .map_err(storage_err)?;
+            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
         val.map(|v| from_i64(v, "max_seq")).transpose()
     }
 
@@ -228,10 +223,9 @@ impl MetaDb {
     pub fn insert_tx(&mut self, tx_id: TxId, events: &[WorkspaceEvent]) -> Result<()> {
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_err)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut stmt = tx.prepare_cached(INSERT_EVENT_SQL).map_err(storage_err)?;
+            let mut stmt = tx.prepare_cached(INSERT_EVENT_SQL)?;
             for ev in events {
                 stmt.execute(params![
                     to_i64(ev.seq, "seq")?,
@@ -253,8 +247,7 @@ impl MetaDb {
                     serde_json::to_string(&ev.before_state)?,
                     serde_json::to_string(&ev.after_state)?,
                     serde_json::to_string(&ev.meta)?,
-                ])
-                .map_err(storage_err)?;
+                ])?;
             }
         }
         for ev in events {
@@ -274,8 +267,7 @@ impl MetaDb {
                 tx.execute(
                     "UPDATE branches SET head_tree_root = ?1 WHERE branch_id = ?2",
                     params![root.to_hex(), b],
-                )
-                .map_err(storage_err)?;
+                )?;
             }
         }
         let prev: Option<String> = tx
@@ -284,8 +276,7 @@ impl MetaDb {
                 [],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(storage_err)?;
+            .optional()?;
         let new_last = match prev {
             Some(raw) => {
                 let old = raw.parse::<TxId>().map_err(|e| {
@@ -298,9 +289,8 @@ impl MetaDb {
         tx.execute(
             "INSERT INTO meta_kv(key, value) VALUES ('last_applied_tx', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![new_last.to_string()],
-        )
-        .map_err(storage_err)?;
-        tx.commit().map_err(storage_err)
+        )?;
+        Ok(tx.commit()?)
     }
 
     /// Replays committed WAL transactions missing from `events` in commit order (idempotent).
@@ -346,14 +336,12 @@ impl MetaDb {
 
     /// Queries up to `limit` events with `seq > after_seq`, ordered by `seq ASC`.
     pub fn events_after(&self, after_seq: Seq, limit: usize) -> Result<Vec<WorkspaceEvent>> {
-        let mut stmt = self.conn.prepare(SELECT_EVENTS_SQL).map_err(storage_err)?;
+        let mut stmt = self.conn.prepare(SELECT_EVENTS_SQL)?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt
-            .query_map(params![to_i64(after_seq, "after_seq")?, limit_i64], |r| {
-                Ok(decode_row(r))
-            })
-            .map_err(storage_err)?;
-        rows.map(|r| r.map_err(storage_err)?).collect()
+        let rows = stmt.query_map(params![to_i64(after_seq, "after_seq")?, limit_i64], |r| {
+            Ok(decode_row(r))
+        })?;
+        rows.map(|r| r?).collect()
     }
 
     /// Replaces all `tree_entries` for `branch_id` with `entries` inside a single `BEGIN IMMEDIATE` tx.
@@ -364,19 +352,16 @@ impl MetaDb {
     ) -> Result<usize> {
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_err)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM tree_entries WHERE branch_id = ?1",
             params![branch_id.as_str()],
-        )
-        .map_err(storage_err)?;
+        )?;
         {
             let mut stmt = tx
                 .prepare_cached(
                     "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )
-                .map_err(storage_err)?;
+                )?;
             for entry in entries {
                 if &entry.branch_id != branch_id {
                     return Err(EpochError::InvalidArgument(format!(
@@ -393,11 +378,10 @@ impl MetaDb {
                     to_i64(entry.size, "size")?,
                     hash_hex.as_deref(),
                     to_i64(entry.updated_seq, "updated_seq")?,
-                ])
-                .map_err(storage_err)?;
+                ])?;
             }
         }
-        tx.commit().map_err(storage_err)?;
+        tx.commit()?;
         Ok(entries.len())
     }
 
@@ -416,14 +400,11 @@ impl MetaDb {
             .conn
             .prepare(
                 "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params![branch_id.as_str()], |r| {
-                Ok(decode_tree_entry_row(r))
-            })
-            .map_err(storage_err)?;
-        rows.map(|r| r.map_err(storage_err)?).collect()
+            )?;
+        let rows = stmt.query_map(params![branch_id.as_str()], |r| {
+            Ok(decode_tree_entry_row(r))
+        })?;
+        rows.map(|r| r?).collect()
     }
 
     /// Computes the canonical BLAKE3 logical tree root hash for `branch_id`.
@@ -502,23 +483,18 @@ impl MetaDb {
                 .conn
                 .prepare(
                     "SELECT cp_id, name, branch_id, seq, tree_root, in_flight_handles, note, created_ns FROM checkpoints WHERE branch_id = ?1 ORDER BY seq ASC, cp_id ASC",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map(params![branch.as_str()], |r| Ok(decode_checkpoint_row(r)))
-                .map_err(storage_err)?;
-            rows.map(|r| r.map_err(storage_err)?).collect()
+                )?;
+            let rows =
+                stmt.query_map(params![branch.as_str()], |r| Ok(decode_checkpoint_row(r)))?;
+            rows.map(|r| r?).collect()
         } else {
             let mut stmt = self
                 .conn
                 .prepare(
                     "SELECT cp_id, name, branch_id, seq, tree_root, in_flight_handles, note, created_ns FROM checkpoints ORDER BY seq ASC, cp_id ASC",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map([], |r| Ok(decode_checkpoint_row(r)))
-                .map_err(storage_err)?;
-            rows.map(|r| r.map_err(storage_err)?).collect()
+                )?;
+            let rows = stmt.query_map([], |r| Ok(decode_checkpoint_row(r)))?;
+            rows.map(|r| r?).collect()
         }
     }
 
@@ -540,13 +516,10 @@ impl MetaDb {
             .conn
             .prepare(
                 "SELECT branch_id, parent_branch, parent_seq, fork_event_seq, head_tree_root, created_ns FROM branches WHERE branch_id != 'main' ORDER BY fork_event_seq ASC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map([], |r| Ok(decode_branch_row(r)))
-            .map_err(storage_err)?;
+            )?;
+        let rows = stmt.query_map([], |r| Ok(decode_branch_row(r)))?;
         for row in rows {
-            out.push(row.map_err(storage_err)??);
+            out.push(row??);
         }
         Ok(out)
     }
@@ -603,11 +576,9 @@ impl MetaDb {
         args.push(Value::Integer(limit_i64));
         sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
 
-        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))
-            .map_err(storage_err)?;
-        rows.map(|r| r.map_err(storage_err)?).collect()
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))?;
+        rows.map(|r| r?).collect()
     }
 
     /// Lists recorded conflicts filtered by optional `branch_id`, `status`, and `path`, ordered by `event_seq ASC`.
@@ -645,13 +616,11 @@ impl MetaDb {
         }
         sql.push_str(" ORDER BY event_seq ASC, conflict_id ASC");
 
-        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params_from_iter(args.iter()), |r| {
-                Ok(decode_conflict_row(r))
-            })
-            .map_err(storage_err)?;
-        rows.map(|r| r.map_err(storage_err)?).collect()
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+            Ok(decode_conflict_row(r))
+        })?;
+        rows.map(|r| r?).collect()
     }
 
     /// Fetches a conflict record on `branch_id` by `conflict_id`, `@seq:<n>`, or bare `<n>` (`event_seq`).
@@ -683,8 +652,7 @@ impl MetaDb {
                     params![branch_id.as_str(), to_i64(seq, "event_seq")?],
                     |r| Ok(decode_conflict_row(r)),
                 )
-                .optional()
-                .map_err(storage_err)?
+                .optional()?
                 .transpose();
         }
         if !self.table_exists("conflicts")? {
@@ -700,8 +668,7 @@ impl MetaDb {
                     params![branch_id.as_str(), trimmed, to_i64(seq, "event_seq")?],
                     |r| Ok(decode_conflict_row(r)),
                 )
-                .optional()
-                .map_err(storage_err)?
+                .optional()?
                 .transpose();
         }
         self.conn
@@ -710,8 +677,7 @@ impl MetaDb {
                 params![branch_id.as_str(), trimmed],
                 |r| Ok(decode_conflict_row(r)),
             )
-            .optional()
-            .map_err(storage_err)?
+            .optional()?
             .transpose()
     }
 
@@ -743,8 +709,7 @@ impl MetaDb {
     ) -> Result<ClaimRecord> {
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_err)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let readset_entries = list_readset_conn(&tx, Some(&req.session_id), Some(&req.branch_id))?;
         let latest = collapse_latest_per_path(readset_entries);
@@ -831,8 +796,7 @@ impl MetaDb {
                 created_ns,
                 stale_seq.map(|s| to_i64(s, "stale_seq")).transpose()?,
             ],
-        )
-        .map_err(storage_err)?;
+        )?;
         let claim_id = u64::try_from(tx.last_insert_rowid())
             .map_err(|_| EpochError::Storage("negative claim_id".into()))?;
 
@@ -840,8 +804,7 @@ impl MetaDb {
             let mut stmt = tx
                 .prepare_cached(
                     "INSERT INTO claim_deps (claim_id, branch_id, rel_path, bound_hash, bound_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(storage_err)?;
+                )?;
             let cid_i64 = to_i64(claim_id, "claim_id")?;
             for dep in &dependencies {
                 stmt.execute(params![
@@ -850,12 +813,11 @@ impl MetaDb {
                     dep.rel_path.as_str(),
                     dep.bound_hash.to_hex(),
                     to_i64(dep.bound_seq, "bound_seq")?,
-                ])
-                .map_err(storage_err)?;
+                ])?;
             }
         }
 
-        tx.commit().map_err(storage_err)?;
+        tx.commit()?;
         Ok(ClaimRecord {
             claim_id,
             display_id: format!("clm-{claim_id}"),
@@ -879,8 +841,7 @@ impl MetaDb {
     ) -> Result<Vec<ClaimVerifyReport>> {
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_err)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let claims = list_claims_conn(&tx, filter)?;
         if !filter.ids.is_empty() {
@@ -927,8 +888,7 @@ impl MetaDb {
                             reasons_json,
                             to_i64(claim.claim_id, "claim_id")?,
                         ],
-                    )
-                    .map_err(storage_err)?;
+                    )?;
                     (ClaimStatus::Stale, reasons)
                 }
             };
@@ -948,7 +908,7 @@ impl MetaDb {
             });
         }
 
-        tx.commit().map_err(storage_err)?;
+        tx.commit()?;
         Ok(reports)
     }
 
@@ -980,8 +940,7 @@ impl MetaDb {
                     to_i64(first_seq, "first_seq")?,
                     last_read_ns,
                 ],
-            )
-            .map_err(storage_err)?;
+            )?;
         Ok(())
     }
 
@@ -1015,8 +974,7 @@ impl MetaDb {
                    seq = COALESCE(excluded.seq, cas_tombstones.seq), \
                    created_ns = excluded.created_ns",
                 params![hash.to_hex(), reason.as_str(), rel_str, seq_i64, created_ns],
-            )
-            .map_err(storage_err)?;
+            )?;
         Ok(())
     }
 
@@ -1032,8 +990,7 @@ impl MetaDb {
                 params![hash.to_hex()],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(storage_err)?;
+            .optional()?;
         Ok(found.is_some())
     }
 
@@ -1048,8 +1005,7 @@ impl MetaDb {
                 params![hash.to_hex()],
                 |r| Ok(decode_tombstone_row(r)),
             )
-            .optional()
-            .map_err(storage_err)?
+            .optional()?
             .transpose()
     }
 
@@ -1062,12 +1018,9 @@ impl MetaDb {
             .conn
             .prepare(
                 "SELECT hash, reason, rel_path, seq, created_ns FROM cas_tombstones ORDER BY created_ns ASC, hash ASC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map([], |r| Ok(decode_tombstone_row(r)))
-            .map_err(storage_err)?;
-        rows.map(|r| r.map_err(storage_err)?).collect()
+            )?;
+        let rows = stmt.query_map([], |r| Ok(decode_tombstone_row(r)))?;
+        rows.map(|r| r?).collect()
     }
 
     /// Returns the set of all tombstoned `ContentHash`es in `cas_tombstones`.
@@ -1075,16 +1028,11 @@ impl MetaDb {
         if !self.table_exists("cas_tombstones")? {
             return Ok(HashSet::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT hash FROM cas_tombstones")
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(storage_err)?;
+        let mut stmt = self.conn.prepare("SELECT hash FROM cas_tombstones")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut set = HashSet::new();
         for row in rows {
-            let hex = row.map_err(storage_err)?;
+            let hex = row?;
             set.insert(ContentHash::from_str(&hex)?);
         }
         Ok(set)
@@ -1097,18 +1045,15 @@ impl MetaDb {
         }
         let mut stmt = self
             .conn
-            .prepare("SELECT rel_path, bound_hash FROM claim_deps")
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                let rel: String = r.get(0)?;
-                let hex: String = r.get(1)?;
-                Ok((rel, hex))
-            })
-            .map_err(storage_err)?;
+            .prepare("SELECT rel_path, bound_hash FROM claim_deps")?;
+        let rows = stmt.query_map([], |r| {
+            let rel: String = r.get(0)?;
+            let hex: String = r.get(1)?;
+            Ok((rel, hex))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            let (rel, hex) = row.map_err(storage_err)?;
+            let (rel, hex) = row?;
             out.push((rel, ContentHash::from_str(&hex)?));
         }
         Ok(out)
@@ -1117,32 +1062,23 @@ impl MetaDb {
     /// Scrubs `meta.audit_reason` on `events` referencing `rel_path` (with `PRAGMA secure_delete = ON`)
     /// and removes `readsets` rows for `rel_path`, returning the number of event rows scrubbed.
     pub fn scrub_purged_path(&self, rel_path: &RelPath) -> Result<usize> {
-        self.conn
-            .execute_batch("PRAGMA secure_delete = ON;")
-            .map_err(storage_err)?;
-        let tx = self.conn.unchecked_transaction().map_err(storage_err)?;
+        self.conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        let tx = self.conn.unchecked_transaction()?;
         let path_str = rel_path.as_str();
         let rows: Vec<(i64, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT seq, meta FROM events WHERE rel_path = ?1 OR dst_path = ?1")
-                .map_err(storage_err)?;
-            let mapped = stmt
-                .query_map(params![path_str], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(storage_err)?;
-            mapped
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(storage_err)?
+            let mut stmt =
+                tx.prepare("SELECT seq, meta FROM events WHERE rel_path = ?1 OR dst_path = ?1")?;
+            let mapped = stmt.query_map(params![path_str], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
         };
         let mut scrubbed = 0usize;
         {
-            let mut upd = tx
-                .prepare_cached("UPDATE events SET meta = ?1 WHERE seq = ?2")
-                .map_err(storage_err)?;
+            let mut upd = tx.prepare_cached("UPDATE events SET meta = ?1 WHERE seq = ?2")?;
             for (seq, meta_raw) in rows {
                 let mut meta: EventMeta = serde_json::from_str(&meta_raw)?;
                 meta.audit_reason = Some("[PURGED]".to_string());
                 let new_meta = serde_json::to_string(&meta)?;
-                upd.execute(params![new_meta, seq]).map_err(storage_err)?;
+                upd.execute(params![new_meta, seq])?;
                 scrubbed += 1;
             }
         }
@@ -1150,10 +1086,9 @@ impl MetaDb {
             tx.execute(
                 "DELETE FROM readsets WHERE rel_path = ?1",
                 params![path_str],
-            )
-            .map_err(storage_err)?;
+            )?;
         }
-        tx.commit().map_err(storage_err)?;
+        tx.commit()?;
         Ok(scrubbed)
     }
 
@@ -1161,8 +1096,7 @@ impl MetaDb {
     /// `PRAGMA wal_checkpoint(TRUNCATE)` so deleted/scrubbed strings do not linger in `meta.db` or its WAL.
     pub fn secure_vacuum_and_checkpoint(&self) -> Result<()> {
         self.conn
-            .execute_batch("PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(storage_err)?;
+            .execute_batch("PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
@@ -1171,27 +1105,27 @@ impl MetaDb {
     }
 
     fn get_kv(&self, key: &str) -> Result<Option<String>> {
-        self.conn
+        Ok(self
+            .conn
             .query_row(
                 "SELECT value FROM meta_kv WHERE key = ?1",
                 params![key],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(storage_err)
+            .optional()?)
     }
 }
 
 fn decode_row(row: &Row<'_>) -> Result<WorkspaceEvent> {
-    let col = |i: usize| -> Result<String> { row.get(i).map_err(storage_err) };
-    let pid: Option<i64> = row.get(6).map_err(storage_err)?;
-    let ppid: Option<i64> = row.get(7).map_err(storage_err)?;
-    let exe: Option<String> = row.get(8).map_err(storage_err)?;
-    let dst: Option<String> = row.get(14).map_err(storage_err)?;
+    let col = |i: usize| -> Result<String> { Ok(row.get(i)?) };
+    let pid: Option<i64> = row.get(6)?;
+    let ppid: Option<i64> = row.get(7)?;
+    let exe: Option<String> = row.get(8)?;
+    let dst: Option<String> = row.get(14)?;
     Ok(WorkspaceEvent {
-        seq: from_i64(row.get(0).map_err(storage_err)?, "seq")?,
-        tx_id: from_i64(row.get(1).map_err(storage_err)?, "tx_id")?,
-        timestamp_ns: row.get(2).map_err(storage_err)?,
+        seq: from_i64(row.get(0)?, "seq")?,
+        tx_id: from_i64(row.get(1)?, "tx_id")?,
+        timestamp_ns: row.get(2)?,
         actor_id: ActorId::new(col(3)?),
         session_id: SessionId::new(col(4)?),
         tool: ToolContext {
@@ -1206,7 +1140,7 @@ fn decode_row(row: &Row<'_>) -> Result<WorkspaceEvent> {
         branch_id: BranchId::new(col(12)?),
         rel_path: RelPath::parse_or_root(&col(13)?)?,
         dst_path: dst.as_deref().map(RelPath::parse_or_root).transpose()?,
-        inode_id: InodeId(from_i64(row.get(15).map_err(storage_err)?, "inode_id")?),
+        inode_id: InodeId(from_i64(row.get(15)?, "inode_id")?),
         before_state: serde_json::from_str(&col(16)?)?,
         after_state: serde_json::from_str(&col(17)?)?,
         meta: serde_json::from_str(&col(18)?)?,
@@ -1276,13 +1210,8 @@ fn tx_exists_in_events(conn: &Connection, tx_id: TxId) -> Result<bool> {
             params![to_i64(tx_id, "tx_id")?],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(storage_err)?;
+        .optional()?;
     Ok(exists.is_some())
-}
-
-fn storage_err(err: rusqlite::Error) -> EpochError {
-    EpochError::Storage(err.to_string())
 }
 
 #[derive(Debug)]
@@ -1320,8 +1249,7 @@ fn upsert_tree_entry(
                size = excluded.size,
                blake3 = excluded.blake3,
                updated_seq = excluded.updated_seq",
-        )
-        .map_err(storage_err)?;
+        )?;
     stmt.execute(params![
         branch_id.as_str(),
         rel_path.as_str(),
@@ -1330,8 +1258,7 @@ fn upsert_tree_entry(
         to_i64(state.size, "size")?,
         blake3_hex.as_deref(),
         to_i64(seq, "seq")?,
-    ])
-    .map_err(storage_err)?;
+    ])?;
     Ok(())
 }
 
@@ -1345,10 +1272,8 @@ fn delete_path_and_descendants(
     let mut stmt = tx
         .prepare_cached(
             "DELETE FROM tree_entries WHERE branch_id = ?1 AND (rel_path = ?2 OR (rel_path > ?3 AND rel_path < ?4))",
-        )
-        .map_err(storage_err)?;
-    stmt.execute(params![branch_id.as_str(), p, slash, zero])
-        .map_err(storage_err)?;
+        )?;
+    stmt.execute(params![branch_id.as_str(), p, slash, zero])?;
     Ok(())
 }
 
@@ -1361,20 +1286,17 @@ fn load_descendants(
     let mut stmt = tx
         .prepare_cached(
             "SELECT rel_path, kind, mode, size, blake3 FROM tree_entries WHERE branch_id = ?1 AND rel_path > ?2 AND rel_path < ?3",
-        )
-        .map_err(storage_err)?;
-    let rows = stmt
-        .query_map(params![branch_id.as_str(), slash, zero], |r| {
-            Ok(TreeDescendantRow {
-                rel_path: r.get(0)?,
-                kind: r.get(1)?,
-                mode: r.get(2)?,
-                size: r.get(3)?,
-                blake3: r.get(4)?,
-            })
+        )?;
+    let rows = stmt.query_map(params![branch_id.as_str(), slash, zero], |r| {
+        Ok(TreeDescendantRow {
+            rel_path: r.get(0)?,
+            kind: r.get(1)?,
+            mode: r.get(2)?,
+            size: r.get(3)?,
+            blake3: r.get(4)?,
         })
-        .map_err(storage_err)?;
-    rows.map(|r| r.map_err(storage_err)).collect()
+    })?;
+    rows.map(|r| r.map_err(EpochError::from)).collect()
 }
 
 fn insert_rewritten_descendants(
@@ -1390,8 +1312,7 @@ fn insert_rewritten_descendants(
     let mut stmt = tx
         .prepare_cached(
             "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .map_err(storage_err)?;
+        )?;
     for row in rows {
         let suffix = row.rel_path.strip_prefix(&old_slash).ok_or_else(|| {
             EpochError::Storage(format!(
@@ -1408,8 +1329,7 @@ fn insert_rewritten_descendants(
             row.size,
             row.blake3.as_deref(),
             seq_i64,
-        ])
-        .map_err(storage_err)?;
+        ])?;
     }
     Ok(())
 }
@@ -1440,13 +1360,10 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
         }
         OpKind::Unlink => {
             if !ev.rel_path.is_root() {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "DELETE FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
-                    )
-                    .map_err(storage_err)?;
-                stmt.execute(params![ev.branch_id.as_str(), ev.rel_path.as_str()])
-                    .map_err(storage_err)?;
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+                )?;
+                stmt.execute(params![ev.branch_id.as_str(), ev.rel_path.as_str()])?;
             }
         }
         OpKind::Rmdir => {
@@ -1563,8 +1480,7 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                         cm.note.as_deref(),
                         ev.timestamp_ns,
                     ],
-                )
-                .map_err(storage_err)?;
+                )?;
             }
         }
         OpKind::Restore => {
@@ -1582,13 +1498,10 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                             ev.seq,
                         )?;
                     } else {
-                        let mut stmt = tx
-                            .prepare_cached(
-                                "DELETE FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
-                            )
-                            .map_err(storage_err)?;
-                        stmt.execute(params![ev.branch_id.as_str(), delta.rel_path.as_str()])
-                            .map_err(storage_err)?;
+                        let mut stmt = tx.prepare_cached(
+                            "DELETE FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+                        )?;
+                        stmt.execute(params![ev.branch_id.as_str(), delta.rel_path.as_str()])?;
                     }
                 }
             }
@@ -1601,8 +1514,7 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                         ev.timestamp_ns,
                         res.conflict_id.as_str(),
                     ],
-                )
-                .map_err(storage_err)?;
+                )?;
             }
         }
         OpKind::Fork => {
@@ -1616,14 +1528,12 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                 tx.execute(
                     "DELETE FROM tree_entries WHERE branch_id = ?1",
                     params![ev.branch_id.as_str()],
-                )
-                .map_err(storage_err)?;
+                )?;
                 {
                     let mut stmt = tx
                         .prepare_cached(
                             "INSERT INTO tree_entries (branch_id, rel_path, kind, mode, size, blake3, updated_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        )
-                        .map_err(storage_err)?;
+                        )?;
                     let seq_i64 = to_i64(ev.seq, "seq")?;
                     for entry in &entries {
                         let hash_hex = entry.content_hash.as_ref().map(ContentHash::to_hex);
@@ -1635,8 +1545,7 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                             to_i64(entry.size, "size")?,
                             hash_hex.as_deref(),
                             seq_i64,
-                        ])
-                        .map_err(storage_err)?;
+                        ])?;
                     }
                 }
                 let head_tree_root = compute_tree_root_conn(tx, &ev.branch_id)?;
@@ -1650,8 +1559,7 @@ fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<()> {
                         head_tree_root.to_hex(),
                         ev.timestamp_ns,
                     ],
-                )
-                .map_err(storage_err)?;
+                )?;
             }
         }
         OpKind::Read
@@ -1729,8 +1637,7 @@ fn insert_conflict_record(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Result<(
             sidecar_path,
             ev.timestamp_ns,
         ],
-    )
-    .map_err(storage_err)?;
+    )?;
     Ok(())
 }
 
@@ -1751,8 +1658,7 @@ fn upsert_tree_entry_snapshot(
                size = excluded.size,
                blake3 = excluded.blake3,
                updated_seq = excluded.updated_seq",
-        )
-        .map_err(storage_err)?;
+        )?;
     stmt.execute(params![
         branch_id.as_str(),
         rel_path.as_str(),
@@ -1761,8 +1667,7 @@ fn upsert_tree_entry_snapshot(
         to_i64(snap.size, "size")?,
         blake3_hex.as_deref(),
         to_i64(seq, "seq")?,
-    ])
-    .map_err(storage_err)?;
+    ])?;
     Ok(())
 }
 
@@ -1770,18 +1675,15 @@ fn compute_tree_root_conn(conn: &Connection, branch_id: &BranchId) -> Result<Con
     let mut stmt = conn
         .prepare(
             "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
-        )
-        .map_err(storage_err)?;
-    let mut rows = stmt
-        .query(params![branch_id.as_str()])
-        .map_err(storage_err)?;
+        )?;
+    let mut rows = stmt.query(params![branch_id.as_str()])?;
     let mut hasher = blake3::Hasher::new();
     let mut count = 0usize;
-    while let Some(row) = rows.next().map_err(storage_err)? {
-        let rel_path: String = row.get(0).map_err(storage_err)?;
-        let kind_str: String = row.get(1).map_err(storage_err)?;
-        let mode = to_u32(row.get(2).map_err(storage_err)?)?;
-        let blake3_hex: Option<String> = row.get(3).map_err(storage_err)?;
+    while let Some(row) = rows.next()? {
+        let rel_path: String = row.get(0)?;
+        let kind_str: String = row.get(1)?;
+        let mode = to_u32(row.get(2)?)?;
+        let blake3_hex: Option<String> = row.get(3)?;
         let blake3_or_empty = blake3_hex.as_deref().unwrap_or("");
         let record = format!("{rel_path}\0{kind_str}\0{mode:o}\0{blake3_or_empty}\n");
         hasher.update(record.as_bytes());
@@ -1803,20 +1705,19 @@ fn get_checkpoint_conn(
         params![branch_id.as_str(), name],
         |r| Ok(decode_checkpoint_row(r)),
     )
-    .optional()
-    .map_err(storage_err)?
+    .optional()?
     .transpose()
 }
 
 fn decode_checkpoint_row(row: &Row<'_>) -> Result<CheckpointRecord> {
-    let cp_id: i64 = row.get(0).map_err(storage_err)?;
-    let name: String = row.get(1).map_err(storage_err)?;
-    let branch_id: String = row.get(2).map_err(storage_err)?;
-    let seq = from_i64(row.get(3).map_err(storage_err)?, "seq")?;
-    let tree_root_hex: String = row.get(4).map_err(storage_err)?;
-    let handles_raw: String = row.get(5).map_err(storage_err)?;
-    let note: Option<String> = row.get(6).map_err(storage_err)?;
-    let created_ns: i64 = row.get(7).map_err(storage_err)?;
+    let cp_id: i64 = row.get(0)?;
+    let name: String = row.get(1)?;
+    let branch_id: String = row.get(2)?;
+    let seq = from_i64(row.get(3)?, "seq")?;
+    let tree_root_hex: String = row.get(4)?;
+    let handles_raw: String = row.get(5)?;
+    let note: Option<String> = row.get(6)?;
+    let created_ns: i64 = row.get(7)?;
 
     let in_flight_handles: Vec<InFlightHandleInfo> = serde_json::from_str(&handles_raw)?;
     Ok(CheckpointRecord {
@@ -1837,18 +1738,17 @@ fn get_branch_row_conn(conn: &Connection, branch_id: &BranchId) -> Result<Option
         params![branch_id.as_str()],
         |r| Ok(decode_branch_row(r)),
     )
-    .optional()
-    .map_err(storage_err)?
+    .optional()?
     .transpose()
 }
 
 fn decode_branch_row(row: &Row<'_>) -> Result<BranchRecord> {
-    let branch_id: String = row.get(0).map_err(storage_err)?;
-    let parent_branch: Option<String> = row.get(1).map_err(storage_err)?;
-    let parent_seq: Option<i64> = row.get(2).map_err(storage_err)?;
-    let fork_event_seq = from_i64(row.get(3).map_err(storage_err)?, "fork_event_seq")?;
-    let head_tree_root_hex: String = row.get(4).map_err(storage_err)?;
-    let created_ns: i64 = row.get(5).map_err(storage_err)?;
+    let branch_id: String = row.get(0)?;
+    let parent_branch: Option<String> = row.get(1)?;
+    let parent_seq: Option<i64> = row.get(2)?;
+    let fork_event_seq = from_i64(row.get(3)?, "fork_event_seq")?;
+    let head_tree_root_hex: String = row.get(4)?;
+    let created_ns: i64 = row.get(5)?;
 
     Ok(BranchRecord {
         branch_id: BranchId::new(branch_id),
@@ -1863,13 +1763,11 @@ fn decode_branch_row(row: &Row<'_>) -> Result<BranchRecord> {
 fn synthesize_main_branch(conn: &Connection) -> Result<BranchRecord> {
     let main_id = BranchId::new("main");
     let head_tree_root = compute_tree_root_conn(conn, &main_id)?;
-    let created_ns: Option<i64> = conn
-        .query_row(
-            "SELECT MIN(timestamp_ns) FROM events WHERE branch_id = 'main'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(storage_err)?;
+    let created_ns: Option<i64> = conn.query_row(
+        "SELECT MIN(timestamp_ns) FROM events WHERE branch_id = 'main'",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(BranchRecord {
         branch_id: main_id,
         parent_branch: None,
@@ -1891,11 +1789,9 @@ fn reconstruct_tree_at_seq_conn(
             "SELECT MAX(seq) FROM events WHERE seq <= ?1",
             params![to_i64(bound, "bound_seq")?],
             |r| r.get(0),
-        )
-        .map_err(storage_err)?
+        )?
     } else {
-        conn.query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
-            .map_err(storage_err)?
+        conn.query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?
     };
     let max_seq = max_seq.map(|v| from_i64(v, "max_seq")).transpose()?;
     if target_seq > 0 && max_seq.is_none_or(|m| target_seq > m) {
@@ -1932,15 +1828,12 @@ fn reconstruct_tree_at_seq_conn(
         let mut stmt = conn
             .prepare(
                 "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt
-            .query_map(params![branch_id.as_str()], |r| {
-                Ok(decode_tree_entry_row(r))
-            })
-            .map_err(storage_err)?;
+            )?;
+        let rows = stmt.query_map(params![branch_id.as_str()], |r| {
+            Ok(decode_tree_entry_row(r))
+        })?;
         for row in rows {
-            let entry = row.map_err(storage_err)??;
+            let entry = row??;
             map.insert(entry.rel_path.clone(), entry);
         }
     }
@@ -1952,28 +1845,20 @@ fn reconstruct_tree_at_seq_conn(
             let mut stmt = conn
                 .prepare(
                     "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events WHERE branch_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq DESC",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map(params![branch_id.as_str(), target_i64, bound_i64], |r| {
-                    Ok(decode_row(r))
-                })
-                .map_err(storage_err)?;
-            rows.map(|r| r.map_err(storage_err)?)
-                .collect::<Result<Vec<_>>>()?
+                )?;
+            let rows = stmt.query_map(params![branch_id.as_str(), target_i64, bound_i64], |r| {
+                Ok(decode_row(r))
+            })?;
+            rows.map(|r| r?).collect::<Result<Vec<_>>>()?
         } else {
             let mut stmt = conn
                 .prepare(
                     "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta FROM events WHERE branch_id = ?1 AND seq > ?2 ORDER BY seq DESC",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map(params![branch_id.as_str(), target_i64], |r| {
-                    Ok(decode_row(r))
-                })
-                .map_err(storage_err)?;
-            rows.map(|r| r.map_err(storage_err)?)
-                .collect::<Result<Vec<_>>>()?
+                )?;
+            let rows = stmt.query_map(params![branch_id.as_str(), target_i64], |r| {
+                Ok(decode_row(r))
+            })?;
+            rows.map(|r| r?).collect::<Result<Vec<_>>>()?
         }
     };
 
@@ -2223,13 +2108,13 @@ fn unwind_tree_event(
 }
 
 fn decode_tree_entry_row(row: &Row<'_>) -> Result<TreeEntry> {
-    let branch: String = row.get(0).map_err(storage_err)?;
-    let rel_raw: String = row.get(1).map_err(storage_err)?;
-    let kind_raw: String = row.get(2).map_err(storage_err)?;
-    let mode = to_u32(row.get(3).map_err(storage_err)?)?;
-    let size = from_i64(row.get(4).map_err(storage_err)?, "size")?;
-    let blake3_raw: Option<String> = row.get(5).map_err(storage_err)?;
-    let updated_seq = from_i64(row.get(6).map_err(storage_err)?, "updated_seq")?;
+    let branch: String = row.get(0)?;
+    let rel_raw: String = row.get(1)?;
+    let kind_raw: String = row.get(2)?;
+    let mode = to_u32(row.get(3)?)?;
+    let size = from_i64(row.get(4)?, "size")?;
+    let blake3_raw: Option<String> = row.get(5)?;
+    let updated_seq = from_i64(row.get(6)?, "updated_seq")?;
 
     Ok(TreeEntry {
         branch_id: BranchId::new(branch),
@@ -2247,32 +2132,32 @@ fn decode_tree_entry_row(row: &Row<'_>) -> Result<TreeEntry> {
 
 fn decode_conflict_row(row: &Row<'_>) -> Result<ConflictRecord> {
     let parse_opt_hash = |col: usize| -> Result<Option<ContentHash>> {
-        let raw: Option<String> = row.get(col).map_err(storage_err)?;
+        let raw: Option<String> = row.get(col)?;
         raw.as_deref().map(ContentHash::from_str).transpose()
     };
     let parse_opt_mode = |col: usize| -> Result<Option<u32>> {
-        let raw: Option<i64> = row.get(col).map_err(storage_err)?;
+        let raw: Option<i64> = row.get(col)?;
         raw.map(to_u32).transpose()
     };
     let parse_opt_size = |col: usize, label: &str| -> Result<Option<u64>> {
-        let raw: Option<i64> = row.get(col).map_err(storage_err)?;
+        let raw: Option<i64> = row.get(col)?;
         raw.map(|v| from_i64(v, label)).transpose()
     };
 
-    let conflict_id: String = row.get(0).map_err(storage_err)?;
-    let branch_id: String = row.get(1).map_err(storage_err)?;
-    let event_seq = from_i64(row.get(2).map_err(storage_err)?, "event_seq")?;
-    let rel_raw: String = row.get(3).map_err(storage_err)?;
-    let status: String = row.get(4).map_err(storage_err)?;
-    let prev_actor: Option<String> = row.get(14).map_err(storage_err)?;
-    let prev_session: Option<String> = row.get(15).map_err(storage_err)?;
-    let curr_actor: String = row.get(16).map_err(storage_err)?;
-    let curr_session: String = row.get(17).map_err(storage_err)?;
-    let sidecar_raw: Option<String> = row.get(18).map_err(storage_err)?;
-    let created_ns: i64 = row.get(19).map_err(storage_err)?;
-    let resolved_seq: Option<i64> = row.get(20).map_err(storage_err)?;
-    let resolved_strategy_raw: Option<String> = row.get(21).map_err(storage_err)?;
-    let resolved_ns: Option<i64> = row.get(22).map_err(storage_err)?;
+    let conflict_id: String = row.get(0)?;
+    let branch_id: String = row.get(1)?;
+    let event_seq = from_i64(row.get(2)?, "event_seq")?;
+    let rel_raw: String = row.get(3)?;
+    let status: String = row.get(4)?;
+    let prev_actor: Option<String> = row.get(14)?;
+    let prev_session: Option<String> = row.get(15)?;
+    let curr_actor: String = row.get(16)?;
+    let curr_session: String = row.get(17)?;
+    let sidecar_raw: Option<String> = row.get(18)?;
+    let created_ns: i64 = row.get(19)?;
+    let resolved_seq: Option<i64> = row.get(20)?;
+    let resolved_strategy_raw: Option<String> = row.get(21)?;
+    let resolved_ns: Option<i64> = row.get(22)?;
 
     Ok(ConflictRecord {
         conflict_id,
@@ -2307,12 +2192,12 @@ fn decode_conflict_row(row: &Row<'_>) -> Result<ConflictRecord> {
 }
 
 fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
-    let session_id: String = row.get(0).map_err(storage_err)?;
-    let branch_id: String = row.get(1).map_err(storage_err)?;
-    let rel_raw: String = row.get(2).map_err(storage_err)?;
-    let hash_hex: String = row.get(3).map_err(storage_err)?;
-    let first_seq = from_i64(row.get(4).map_err(storage_err)?, "first_seq")?;
-    let last_read_ns: i64 = row.get(5).map_err(storage_err)?;
+    let session_id: String = row.get(0)?;
+    let branch_id: String = row.get(1)?;
+    let rel_raw: String = row.get(2)?;
+    let hash_hex: String = row.get(3)?;
+    let first_seq = from_i64(row.get(4)?, "first_seq")?;
+    let last_read_ns: i64 = row.get(5)?;
 
     Ok(ReadSetEntry {
         session_id: SessionId::new(session_id),
@@ -2325,11 +2210,11 @@ fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
 }
 
 fn decode_tombstone_row(row: &Row<'_>) -> Result<CasTombstone> {
-    let hash_hex: String = row.get(0).map_err(storage_err)?;
-    let reason_raw: String = row.get(1).map_err(storage_err)?;
-    let rel_path: Option<String> = row.get(2).map_err(storage_err)?;
-    let seq_raw: Option<i64> = row.get(3).map_err(storage_err)?;
-    let created_ns: i64 = row.get(4).map_err(storage_err)?;
+    let hash_hex: String = row.get(0)?;
+    let reason_raw: String = row.get(1)?;
+    let rel_path: Option<String> = row.get(2)?;
+    let seq_raw: Option<i64> = row.get(3)?;
+    let created_ns: i64 = row.get(4)?;
     Ok(CasTombstone {
         hash: ContentHash::from_str(&hash_hex)?,
         reason: TombstoneReason::from_str(&reason_raw)?,
@@ -2340,13 +2225,11 @@ fn decode_tombstone_row(row: &Row<'_>) -> Result<CasTombstone> {
 }
 
 fn table_exists_conn(conn: &Connection, table: &str) -> Result<bool> {
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            params![table],
-            |r| r.get(0),
-        )
-        .map_err(storage_err)?;
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get(0),
+    )?;
     Ok(count > 0)
 }
 
@@ -2360,11 +2243,9 @@ fn table_columns_conn(conn: &Connection, table: &str) -> Result<HashSet<String>>
         )));
     }
     let sql = format!("PRAGMA table_info({table})");
-    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(storage_err)?;
-    rows.map(|r| r.map_err(storage_err)).collect()
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    rows.map(|r| r.map_err(EpochError::from)).collect()
 }
 
 fn migrate_claims_schema(conn: &Connection) -> Result<()> {
@@ -2373,69 +2254,57 @@ fn migrate_claims_schema(conn: &Connection) -> Result<()> {
         conn.execute(
             "ALTER TABLE claims ADD COLUMN branch_id TEXT NOT NULL DEFAULT 'main'",
             [],
-        )
-        .map_err(storage_err)?;
+        )?;
     }
     if !cols.contains("actor_id") {
         conn.execute(
             "ALTER TABLE claims ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''",
             [],
-        )
-        .map_err(storage_err)?;
+        )?;
     }
     if !cols.contains("created_ns") {
         conn.execute(
             "ALTER TABLE claims ADD COLUMN created_ns INTEGER NOT NULL DEFAULT 0",
             [],
-        )
-        .map_err(storage_err)?;
+        )?;
     }
     if !cols.contains("stale_seq") {
-        conn.execute("ALTER TABLE claims ADD COLUMN stale_seq INTEGER", [])
-            .map_err(storage_err)?;
+        conn.execute("ALTER TABLE claims ADD COLUMN stale_seq INTEGER", [])?;
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS claim_deps (claim_id INTEGER NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, bound_hash TEXT NOT NULL, bound_seq INTEGER NOT NULL, PRIMARY KEY(claim_id, rel_path));
          CREATE INDEX IF NOT EXISTS idx_claim_deps_branch_path ON claim_deps(branch_id, rel_path);
          CREATE INDEX IF NOT EXISTS idx_claims_branch_status ON claims(branch_id, status);",
-    )
-    .map_err(storage_err)?;
+    )?;
     backfill_claim_deps(conn)?;
     Ok(())
 }
 
 fn backfill_claim_deps(conn: &Connection) -> Result<()> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT c.claim_id, c.branch_id, c.deps FROM claims c \
+    let mut stmt = conn.prepare(
+        "SELECT c.claim_id, c.branch_id, c.deps FROM claims c \
              WHERE NOT EXISTS (SELECT 1 FROM claim_deps d WHERE d.claim_id = c.claim_id)",
-        )
-        .map_err(storage_err)?;
+    )?;
     let rows: Vec<(i64, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(storage_err)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(storage_err)?;
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     if rows.is_empty() {
         return Ok(());
     }
     let mut insert = conn
         .prepare_cached(
             "INSERT OR IGNORE INTO claim_deps (claim_id, branch_id, rel_path, bound_hash, bound_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .map_err(storage_err)?;
+        )?;
     for (claim_id, branch_id, deps_raw) in rows {
         if let Ok(deps) = serde_json::from_str::<Vec<ClaimDependency>>(&deps_raw) {
             for dep in deps {
-                insert
-                    .execute(params![
-                        claim_id,
-                        branch_id,
-                        dep.rel_path.as_str(),
-                        dep.bound_hash.to_hex(),
-                        to_i64(dep.bound_seq, "bound_seq")?,
-                    ])
-                    .map_err(storage_err)?;
+                insert.execute(params![
+                    claim_id,
+                    branch_id,
+                    dep.rel_path.as_str(),
+                    dep.bound_hash.to_hex(),
+                    to_i64(dep.bound_seq, "bound_seq")?,
+                ])?;
             }
         }
     }
@@ -2452,19 +2321,16 @@ fn get_tree_entry_conn(
         params![branch_id.as_str(), rel_path.as_str()],
         |r| Ok(decode_tree_entry_row(r)),
     )
-    .optional()
-    .map_err(storage_err)?
+    .optional()?
     .transpose()
 }
 
 fn max_seq_for_branch_conn(conn: &Connection, branch_id: &BranchId) -> Result<Option<Seq>> {
-    let val: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(seq) FROM events WHERE branch_id = ?1",
-            params![branch_id.as_str()],
-            |r| r.get(0),
-        )
-        .map_err(storage_err)?;
+    let val: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM events WHERE branch_id = ?1",
+        params![branch_id.as_str()],
+        |r| r.get(0),
+    )?;
     val.map(|v| from_i64(v, "max_seq")).transpose()
 }
 
@@ -2488,8 +2354,7 @@ fn last_writer_for_path_conn(
                     Ok((actor_raw, session_raw, seq_raw))
                 },
             )
-            .optional()
-            .map_err(storage_err)?;
+            .optional()?;
         return match row {
             Some((actor_raw, session_raw, seq_raw)) => Ok(Some((
                 ActorId::new(actor_raw),
@@ -2507,20 +2372,17 @@ fn last_writer_for_path_conn(
              WHERE branch_id = ?1 AND (rel_path = ?2 OR dst_path = ?2) \
              AND op IN ('Create', 'Write', 'Truncate', 'Rename', 'Chmod', 'Symlink', 'Restore', 'Unlink', 'Rmdir') \
              ORDER BY seq DESC",
-        )
-        .map_err(storage_err)?;
-    let mut rows = stmt
-        .query(params![branch_id.as_str(), rel_str])
-        .map_err(storage_err)?;
-    while let Some(row) = rows.next().map_err(storage_err)? {
-        let actor_raw: String = row.get(0).map_err(storage_err)?;
-        let session_raw: String = row.get(1).map_err(storage_err)?;
-        let seq = from_i64(row.get(2).map_err(storage_err)?, "seq")?;
-        let op_raw: String = row.get(3).map_err(storage_err)?;
-        let row_rel_path: String = row.get(4).map_err(storage_err)?;
-        let dst_path: Option<String> = row.get(5).map_err(storage_err)?;
-        let after_raw: String = row.get(6).map_err(storage_err)?;
-        let meta_raw: String = row.get(7).map_err(storage_err)?;
+        )?;
+    let mut rows = stmt.query(params![branch_id.as_str(), rel_str])?;
+    while let Some(row) = rows.next()? {
+        let actor_raw: String = row.get(0)?;
+        let session_raw: String = row.get(1)?;
+        let seq = from_i64(row.get(2)?, "seq")?;
+        let op_raw: String = row.get(3)?;
+        let row_rel_path: String = row.get(4)?;
+        let dst_path: Option<String> = row.get(5)?;
+        let after_raw: String = row.get(6)?;
+        let meta_raw: String = row.get(7)?;
 
         if matches!(op_raw.as_str(), "Unlink" | "Rmdir") && row_rel_path == rel_str {
             return Ok(None);
@@ -2574,11 +2436,9 @@ fn list_readset_conn(
     }
     sql.push_str(" ORDER BY first_seq ASC, rel_path ASC, session_id ASC");
 
-    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
-    let rows = stmt
-        .query_map(params_from_iter(args.iter()), |r| Ok(decode_readset_row(r)))
-        .map_err(storage_err)?;
-    rows.map(|r| r.map_err(storage_err)?).collect()
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| Ok(decode_readset_row(r)))?;
+    rows.map(|r| r?).collect()
 }
 
 fn is_dir_ancestor(ancestor: &RelPath, path: &RelPath) -> bool {
@@ -2671,8 +2531,7 @@ fn check_dep_conn(
             params![branch_id.as_str(), rel_path.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
-        .map_err(storage_err)?;
+        .optional()?;
     let (te_kind, te_blake3) = match row {
         Some((k, b)) => (Some(k), b),
         None => (None, None),
@@ -2713,8 +2572,7 @@ fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> 
                 params![branch_str],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(storage_err)?;
+            .optional()?;
         if has_fresh.is_none() {
             continue;
         }
@@ -2732,15 +2590,14 @@ fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> 
                      LEFT JOIN tree_entries te ON te.branch_id = d.branch_id AND te.rel_path = d.rel_path \
                      WHERE c.status = 'Fresh' AND c.branch_id = ?1 \
                      ORDER BY c.claim_id ASC, d.rel_path ASC",
-                )
-                .map_err(storage_err)?;
-            let mut rows = stmt.query(params![branch_str]).map_err(storage_err)?;
-            while let Some(row) = rows.next().map_err(storage_err)? {
-                let claim_id: i64 = row.get(0).map_err(storage_err)?;
-                let rel_path_raw: String = row.get(1).map_err(storage_err)?;
-                let bound_hash_raw: String = row.get(2).map_err(storage_err)?;
-                let te_kind: Option<String> = row.get(3).map_err(storage_err)?;
-                let te_blake3: Option<String> = row.get(4).map_err(storage_err)?;
+                )?;
+            let mut rows = stmt.query(params![branch_str])?;
+            while let Some(row) = rows.next()? {
+                let claim_id: i64 = row.get(0)?;
+                let rel_path_raw: String = row.get(1)?;
+                let bound_hash_raw: String = row.get(2)?;
+                let te_kind: Option<String> = row.get(3)?;
+                let te_blake3: Option<String> = row.get(4)?;
 
                 let bound_hash = ContentHash::from_str(&bound_hash_raw)?;
                 let Some((cause, current_hash)) =
@@ -2773,12 +2630,10 @@ fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> 
             let mut upd = tx
                 .prepare_cached(
                     "UPDATE claims SET status = 'Stale', stale_seq = ?1, stale_reason = ?2 WHERE claim_id = ?3 AND status = 'Fresh'",
-                )
-                .map_err(storage_err)?;
+                )?;
             for (claim_id, reasons) in stale_by_claim {
                 let reasons_json = serde_json::to_string(&reasons)?;
-                upd.execute(params![stale_seq_i64, reasons_json, claim_id])
-                    .map_err(storage_err)?;
+                upd.execute(params![stale_seq_i64, reasons_json, claim_id])?;
             }
         }
     }
@@ -2815,14 +2670,12 @@ fn find_culprit_for_dep_conn(
          ORDER BY seq ASC"
     );
 
-    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
-    let rows = stmt
-        .query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))
-        .map_err(storage_err)?;
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))?;
 
     let mut candidate: Option<WorkspaceEvent> = None;
     for row in rows {
-        let ev = row.map_err(storage_err)??;
+        let ev = row??;
         apply_event_to_culprit_state(&ev, path, bound_hash, &mut candidate);
     }
 
@@ -2837,8 +2690,7 @@ fn find_culprit_for_dep_conn(
                 params![to_i64(seq, "seq")?],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()
-            .map_err(storage_err)?;
+            .optional()?;
         if let Some((tool_name, op_raw)) = meta_row {
             let op: OpKind = str_to_enum(&op_raw)?;
             return Ok(Some(CulpritInfo::from_parts(
@@ -3066,7 +2918,7 @@ fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<Claim
         stale_seq: Option<i64>,
     }
 
-    let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
+    let mut stmt = conn.prepare(&sql)?;
     let raw_rows: Vec<RawClaimRow> = stmt
         .query_map(params_from_iter(args.iter()), |r| {
             Ok(RawClaimRow {
@@ -3083,10 +2935,8 @@ fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<Claim
                 created_ns: r.get(10)?,
                 stale_seq: r.get(11)?,
             })
-        })
-        .map_err(storage_err)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(storage_err)?;
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let mut out = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
@@ -3095,20 +2945,17 @@ fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<Claim
             let mut dep_stmt = conn
                 .prepare_cached(
                     "SELECT rel_path, bound_hash, bound_seq FROM claim_deps WHERE claim_id = ?1 ORDER BY rel_path ASC",
-                )
-                .map_err(storage_err)?;
-            let dep_rows = dep_stmt
-                .query_map(params![row.claim_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(storage_err)?;
+                )?;
+            let dep_rows = dep_stmt.query_map(params![row.claim_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
             let mut deps = Vec::new();
             for dr in dep_rows {
-                let (p, h, s) = dr.map_err(storage_err)?;
+                let (p, h, s) = dr?;
                 deps.push(ClaimDependency {
                     rel_path: RelPath::new(&p)?,
                     bound_hash: ContentHash::from_str(&h)?,

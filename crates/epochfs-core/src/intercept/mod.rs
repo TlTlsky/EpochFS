@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::attribution::{resolve_with_probe, resolve_with_probe_and_handle};
 use crate::cas::CasStore;
@@ -33,6 +33,7 @@ use crate::version::{
 };
 use crate::wal_meta::Journal;
 
+pub(crate) use crate::fsutil::{now_unix_ms, now_unix_ns};
 pub use backing::{
     LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, capture_state_from_path,
     capture_tracked_state, errno, io_errno, map_vfs_entry_kind, metadata_to_vfs_attr, open_flags,
@@ -40,22 +41,8 @@ pub use backing::{
 };
 pub use handles::{
     ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, OpenHandle, SetattrSpec,
-    TrackedOpenMode, ViewSessionCore,
+    TrackedOpenMode, TrackedWritableState, ViewSessionCore,
 };
-
-pub(crate) fn now_timestamp_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
-}
-
-pub(crate) fn now_timestamp_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-}
 
 /// Configuration for write-intercepted EpochFS VFS sessions.
 #[derive(Debug, Clone)]
@@ -612,12 +599,8 @@ impl SharedInterceptRuntime {
             return Ok(());
         };
         let after = transition.after.clone();
-        let ev = build_git_transition_event(
-            self.branch_id.clone(),
-            ident,
-            now_timestamp_ns(),
-            &transition,
-        );
+        let ev =
+            build_git_transition_event(self.branch_id.clone(), ident, now_unix_ns(), &transition);
         self.engine
             .record_git_transition_event(ev)
             .map_err(|_| errno::EIO)?;
@@ -697,7 +680,7 @@ impl ViewInterceptContext {
                 self.shared.branch_id.clone(),
                 group_prefix,
                 ident,
-                now_timestamp_ns(),
+                now_unix_ns(),
                 matched_rule,
             )
             .map_err(|_| errno::EIO)

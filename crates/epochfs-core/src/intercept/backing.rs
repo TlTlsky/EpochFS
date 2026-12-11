@@ -17,8 +17,8 @@ use crate::runtime::EngineState;
 use crate::staging::system_time_from_unix;
 use crate::staging::{
     PROMOTE_PREFIX, PendingFileTime, PromoteTmpGuard, STAGE_COPY_BUF, apply_file_times,
-    epoch_error_to_io, file_read_at, file_write_at, fsync_parent_dir_io, metadata_mode,
-    open_new_nofollow, open_readonly_nofollow, set_file_permissions_io,
+    epoch_error_to_io, file_read_at, file_write_at, metadata_mode, open_new_nofollow,
+    open_readonly_nofollow, set_file_permissions_io,
 };
 
 static BACKING_PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -954,11 +954,6 @@ fn capture_state_inner(
             content_hash: None,
         })
     }
-}
-
-#[allow(dead_code)]
-fn _keep_fsync_helper_linked() {
-    let _ = fsync_parent_dir_io;
 }
 
 #[cfg(test)]
