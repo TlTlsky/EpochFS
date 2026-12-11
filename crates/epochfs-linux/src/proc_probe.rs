@@ -14,7 +14,7 @@ use std::time::Duration;
 use epochfs_core::attribution::{
     CoreAttributionResolver, MAX_PROC_FILE_BYTES, ProcessBasicInfo, ProcessInspector,
     exe_basename_from_path, extract_cgroup_v2_scope_unit, parse_cmdline_bytes,
-    scan_whitelisted_session_token, strip_deleted_suffix,
+    scan_whitelisted_agent_env, scan_whitelisted_session_token, strip_deleted_suffix,
 };
 pub use epochfs_core::attribution::{
     SessionRegistry, default_runtime_dir, generate_session_token as generate_token, now_unix_ns,
@@ -210,6 +210,14 @@ impl ProcessInspector for LinuxProcInspector {
         }
         let file = File::open(self.proc_root.join(pid.to_string()).join("environ")).ok()?;
         scan_whitelisted_session_token(file)
+    }
+
+    fn read_agent_env_hint(&self, pid: u32) -> Option<&'static str> {
+        if pid == 0 {
+            return None;
+        }
+        let file = File::open(self.proc_root.join(pid.to_string()).join("environ")).ok()?;
+        scan_whitelisted_agent_env(file)
     }
 
     fn is_pid_alive_with_starttime(&self, pid: u32, expected_starttime: u64) -> bool {

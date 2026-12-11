@@ -8,7 +8,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use epochfs_mcp::{resolve_epochfs_bin_with, serve_stdio_with_io};
+use epochfs_mcp::{
+    DEFAULT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, resolve_epochfs_bin_with,
+    serve_stdio_with_io,
+};
 use serde_json::{Value, json};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -73,7 +76,7 @@ if [[ "$cmd" == "handoff" && "$sub" == "verify" ]]; then
   exit 3
 fi
 
-if [[ "$cmd" == "history" || ( "$cmd" == "readset" && "$sub" == "show" ) ]]; then
+if [[ "$cmd" == "history" || "$cmd" == "branches" || ( "$cmd" == "readset" && "$sub" == "show" ) || ( "$cmd" == "claim" && "$sub" == "list" ) || ( "$cmd" == "conflicts" && "$sub" == "list" ) ]]; then
   echo '[{"seq":1,"op":"Write"}]'
   exit 0
 fi
@@ -95,7 +98,8 @@ exit 0
     (script_path, log_path)
 }
 
-fn run_mcp_subprocess(
+fn run_mcp_subprocess_with_args(
+    cli_args: &[&str],
     stub_bin: &Path,
     argv_log: &Path,
     extra_env: &[(&str, &str)],
@@ -103,9 +107,16 @@ fn run_mcp_subprocess(
 ) -> (Vec<Value>, String) {
     let bin = env!("CARGO_BIN_EXE_epochfs-mcp");
     let mut cmd = Command::new(bin);
-    cmd.args(["--workspace", "demo", "--epochfs-bin"])
+    cmd.args(cli_args)
+        .arg("--epochfs-bin")
         .arg(stub_bin)
         .env("EPOCHFS_ARGV_LOG", argv_log)
+        .env_remove("EPOCHFS_ACTOR")
+        .env_remove("EPOCHFS_SESSION")
+        .env_remove("EPOCHFS_MOUNT")
+        .env_remove("EPOCHFS_STATE_DIR")
+        .env_remove("EPOCHFS_WORKSPACE")
+        .env_remove("EPOCHFS_LOWER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -143,6 +154,21 @@ fn run_mcp_subprocess(
     }
     let stderr_str = String::from_utf8_lossy(&output.stderr).into_owned();
     (responses, stderr_str)
+}
+
+fn run_mcp_subprocess(
+    stub_bin: &Path,
+    argv_log: &Path,
+    extra_env: &[(&str, &str)],
+    input_lines: &[&str],
+) -> (Vec<Value>, String) {
+    run_mcp_subprocess_with_args(
+        &["--workspace", "demo"],
+        stub_bin,
+        argv_log,
+        extra_env,
+        input_lines,
+    )
 }
 
 #[test]
@@ -184,7 +210,7 @@ fn initialize_ping_notifications_tools_list_and_errors() {
     // 17 input lines minus 2 notifications = exactly 15 responses
     assert_eq!(responses.len(), 15, "responses: {responses:#?}");
 
-    // id 1: echoed protocolVersion
+    // id 1: echoed protocolVersion + instructions
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(
@@ -192,16 +218,37 @@ fn initialize_ping_notifications_tools_list_and_errors() {
         false
     );
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "epochfs");
+    let instructions = responses[0]["result"]["instructions"]
+        .as_str()
+        .expect("InitializeResult instructions");
+    for expected_kw in [
+        "workspace_status",
+        "workspace_checkpoint",
+        "workspace_readset",
+        "claim_register",
+        "claim_check",
+        "handoff_export",
+        "handoff_verify",
+        "conflicts_list",
+    ] {
+        assert!(
+            instructions.contains(expected_kw),
+            "instructions missing {expected_kw}: {instructions}"
+        );
+    }
 
     // id 2: fallback protocolVersion
     assert_eq!(responses[1]["id"], 2);
-    assert_eq!(responses[1]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        responses[1]["result"]["protocolVersion"],
+        DEFAULT_PROTOCOL_VERSION
+    );
 
     // id 3: ping (no response emitted for notifications!)
     assert_eq!(responses[2]["id"], 3);
     assert_eq!(responses[2]["result"], json!({}));
 
-    // id 4: tools/list exact 8 tools
+    // id 4: tools/list exact 14 tools with inputSchema and MCP annotations
     assert_eq!(responses[3]["id"], 4);
     let tools = responses[3]["result"]["tools"]
         .as_array()
@@ -213,18 +260,41 @@ fn initialize_ping_notifications_tools_list_and_errors() {
     let expected_names: BTreeSet<&str> = [
         "workspace_status",
         "workspace_history",
+        "workspace_stats",
+        "workspace_branches",
         "workspace_diff",
         "workspace_checkpoint",
         "workspace_readset",
         "claim_register",
+        "claim_list",
         "claim_check",
+        "handoff_export",
         "handoff_verify",
+        "conflicts_list",
+        "conflicts_resolve",
     ]
     .into_iter()
     .collect();
     assert_eq!(tool_names, expected_names);
     for tool in tools {
         assert!(tool["inputSchema"].is_object());
+        let ann = tool["annotations"].as_object().expect("tool annotations");
+        assert!(ann["readOnlyHint"].is_boolean());
+        assert!(ann["destructiveHint"].is_boolean());
+        assert!(ann["idempotentHint"].is_boolean());
+        assert_eq!(ann["openWorldHint"], false);
+
+        let name = tool["name"].as_str().unwrap();
+        let is_mutating = matches!(
+            name,
+            "workspace_checkpoint" | "claim_register" | "handoff_export" | "conflicts_resolve"
+        );
+        assert_eq!(ann["readOnlyHint"], !is_mutating, "tool {name}");
+        assert_eq!(
+            ann["destructiveHint"],
+            name == "conflicts_resolve",
+            "tool {name}"
+        );
     }
 
     // Parse error -32700
@@ -325,6 +395,238 @@ fn all_eight_tools_map_exact_argv_and_handle_stale_and_array_results() {
 }
 
 #[test]
+fn protocol_versions_2024_to_2025_11_25_gate_structured_content() {
+    assert_eq!(
+        SUPPORTED_PROTOCOL_VERSIONS,
+        &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+    );
+    assert_eq!(DEFAULT_PROTOCOL_VERSION, "2025-06-18");
+
+    let dir = TempDir::new("versions");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    let requests = [
+        // 2024-11-05 MUST omit structuredContent on both success and tool error
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_status","arguments":{}}}"#,
+        // 2025-03-26 MUST omit structuredContent
+        r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_status","arguments":{}}}"#,
+        // 2025-06-18 MUST include structuredContent
+        r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_status","arguments":{}}}"#,
+        // 2025-11-25 MUST be negotiated directly and include structuredContent
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"workspace_status","arguments":{}}}"#,
+        // Optional helper endpoints
+        r#"{"jsonrpc":"2.0","id":9,"method":"prompts/list"}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"logging/setLevel","params":{"level":"info"}}"#,
+    ];
+
+    let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
+    assert_eq!(responses.len(), 10);
+
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert!(responses[1]["result"]["content"].is_array());
+    assert!(
+        responses[1]["result"].get("structuredContent").is_none(),
+        "2024-11-05 must omit structuredContent: {}",
+        responses[1]
+    );
+
+    assert_eq!(responses[2]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(responses[3]["result"]["isError"], false);
+    assert!(
+        responses[3]["result"].get("structuredContent").is_none(),
+        "2025-03-26 must omit structuredContent: {}",
+        responses[3]
+    );
+
+    assert_eq!(responses[4]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(responses[5]["result"]["structuredContent"]["ok"], true);
+
+    assert_eq!(responses[6]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(responses[7]["result"]["structuredContent"]["ok"], true);
+
+    assert_eq!(responses[8]["result"], json!({ "prompts": [] }));
+    assert_eq!(responses[9]["result"], json!({}));
+
+    // Verify error responses under 2024-11-05 also omit structuredContent
+    let (err_resps, _) = run_mcp_subprocess(
+        &stub_bin,
+        &argv_log,
+        &[("STUB_CLAIM_ERROR", "1")],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_check","arguments":{}}}"#,
+        ],
+    );
+    assert_eq!(err_resps[1]["result"]["isError"], true);
+    assert!(err_resps[1]["result"].get("structuredContent").is_none());
+}
+
+#[test]
+fn expanded_collaboration_tools_env_session_and_client_actor_attribution() {
+    let dir = TempDir::new("collab");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"Claude Code","version":"1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_stats","arguments":{"branch":"feat-a"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_branches","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_history","arguments":{"branch":"feat-a","actor":"agent:claude-code","since_seq":5,"until_seq":20,"limit":10}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"workspace_readset","arguments":{"branch":"feat-a"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"claim_register","arguments":{"branch":"feat-a","kind":"CodeReview","summary":"- full readset review"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"claim_list","arguments":{"branch":"feat-a","session":"sess-env","status":"Fresh"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"handoff_export","arguments":{"bundle_path":"/tmp/out.json","checkpoint":"cp-1","branch":"feat-a"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"conflicts_list","arguments":{"branch":"feat-a","status":"open","path":"src/lib.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"conflicts_resolve","arguments":{"target":"@seq:42","keep":"prev","branch":"feat-a","force":true}}}"#,
+    ];
+
+    let (responses, _) = run_mcp_subprocess(
+        &stub_bin,
+        &argv_log,
+        &[("EPOCHFS_SESSION", "sess-env")],
+        &requests,
+    );
+    assert_eq!(responses.len(), 10);
+    for resp in &responses[1..] {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
+    }
+
+    let log_contents = fs::read_to_string(&argv_log).expect("read argv log");
+    let lines: Vec<&str> = log_contents.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ARGV: [stats] [--workspace] [demo] [--branch] [feat-a] [--json]",
+            "ARGV: [branches] [--workspace] [demo] [--json]",
+            "ARGV: [history] [--workspace] [demo] [--branch] [feat-a] [--actor] [agent:claude-code] [--since-seq] [5] [--until-seq] [20] [--limit] [10] [--json]",
+            "ARGV: [readset] [show] [--workspace] [demo] [--branch] [feat-a] [--session] [sess-env] [--json]",
+            "ARGV: [claim] [add] [--workspace] [demo] [--branch] [feat-a] [--session] [sess-env] [--actor] [agent:claude-code] [--kind] [CodeReview] [--summary=- full readset review] [--json]",
+            "ARGV: [claim] [list] [--workspace] [demo] [--branch] [feat-a] [--session] [sess-env] [--status] [Fresh] [--json]",
+            "ARGV: [handoff] [export] [--workspace] [demo] [--branch] [feat-a] [--session] [sess-env] [--checkpoint] [cp-1] [--out] [/tmp/out.json] [--json]",
+            "ARGV: [conflicts] [list] [--workspace] [demo] [--branch] [feat-a] [--status] [open] [--path] [src/lib.rs] [--json]",
+            "ARGV: [conflicts] [resolve] [--workspace] [demo] [--branch] [feat-a] [@seq:42] [--keep] [prev] [--force] [--json]",
+        ]
+    );
+
+    // Without EPOCHFS_SESSION, workspace_readset omits --session so CLI lists all sessions
+    let argv_log_all = dir.path.join("argv_all.log");
+    let (rs_resps, _) = run_mcp_subprocess(
+        &stub_bin,
+        &argv_log_all,
+        &[],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_readset","arguments":{}}}"#,
+        ],
+    );
+    assert_eq!(rs_resps[0]["result"]["isError"], false);
+    assert_eq!(
+        fs::read_to_string(&argv_log_all).unwrap().trim(),
+        "ARGV: [readset] [show] [--workspace] [demo] [--json]"
+    );
+}
+
+#[test]
+fn zero_arg_startup_per_call_overrides_env_fallbacks_and_serde_validation() {
+    let dir = TempDir::new("zeroarg");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    // 1. Zero-arg startup with no env vars -> CWD discovery + per-call workspace/mount overrides
+    let (resps, _) = run_mcp_subprocess_with_args(
+        &[],
+        &stub_bin,
+        &argv_log,
+        &[],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_status","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_status","arguments":{"workspace":"ws-a"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_status","arguments":{"mount":"/tmp/mnt-a"}}}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 3);
+    for r in &resps {
+        assert_eq!(r["result"]["isError"], false);
+    }
+
+    // 2. Zero-arg startup with EPOCHFS_MOUNT env fallback + per-call override precedence
+    let (env_resps, _) = run_mcp_subprocess_with_args(
+        &[],
+        &stub_bin,
+        &argv_log,
+        &[("EPOCHFS_MOUNT", "/tmp/env-mnt")],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_branches","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_branches","arguments":{"workspace":"ws-override"}}}"#,
+        ],
+    );
+    assert_eq!(env_resps.len(), 2);
+
+    let log_raw = fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<&str> = log_raw.lines().map(str::trim).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ARGV: [status] [--json]",
+            "ARGV: [status] [--workspace] [ws-a] [--json]",
+            "ARGV: [status] [--mount] [/tmp/mnt-a] [--json]",
+            "ARGV: [branches] [--mount] [/tmp/env-mnt] [--json]",
+            "ARGV: [branches] [--workspace] [ws-override] [--json]",
+        ]
+    );
+
+    // 3. Strict -32602 serde & security rejections
+    let bad_log = dir.path.join("bad_argv.log");
+    let invalid_calls = [
+        // Both workspace and mount specified
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_status","arguments":{"workspace":"a","mount":"/b"}}}"#,
+        // Unknown field rejected by #[serde(deny_unknown_fields)] on both empty and non-empty tools
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_status","arguments":{"extra":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"@head","extra":1}}}"#,
+        // NUL byte rejected
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_checkpoint","arguments":{"name":"bad\u0000cp"}}}"#,
+        // Leading '-' on new fields
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"conflicts_resolve","arguments":{"target":"--help","keep":"prev"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"workspace_status","arguments":{"workspace":"-flag"}}}"#,
+        // Invalid enum values and zero limit
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"claim_list","arguments":{"status":"unknown"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"conflicts_list","arguments":{"status":"invalid"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"conflicts_resolve","arguments":{"target":"cfl-1","keep":"drop"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"workspace_history","arguments":{"limit":0}}}"#,
+        // Missing session when EPOCHFS_SESSION unset
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"claim_register","arguments":{"kind":"Summary","summary":"ok"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"handoff_export","arguments":{"bundle_path":"/tmp/h.json"}}}"#,
+    ];
+    let (bad_resps, _) =
+        run_mcp_subprocess_with_args(&[], &stub_bin, &bad_log, &[], &invalid_calls);
+    for (idx, resp) in bad_resps.iter().enumerate() {
+        assert_eq!(
+            resp["error"]["code"],
+            -32602,
+            "expected -32602 for bad request {}: {resp}",
+            idx + 1
+        );
+    }
+
+    // Pinned startup locator rejects per-call workspace override
+    let (pinned_resps, _) = run_mcp_subprocess(
+        &stub_bin,
+        &bad_log,
+        &[],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_status","arguments":{"workspace":"other"}}}"#,
+        ],
+    );
+    assert_eq!(pinned_resps[0]["error"]["code"], -32602);
+    assert!(!bad_log.exists());
+}
+
+#[test]
 fn unexpected_exit_non_json_and_timeout_set_is_error_true() {
     let dir = TempDir::new("errors");
     let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
@@ -381,7 +683,7 @@ fn unexpected_exit_non_json_and_timeout_set_is_error_true() {
 }
 
 #[test]
-fn resolve_epochfs_bin_precedence_order() {
+fn resolve_epochfs_bin_precedence_order_and_example_config_valid_json() {
     let dir = TempDir::new("resolve");
     let mcp_exe = dir.path.join("epochfs-mcp");
     let sibling_epochfs = dir.path.join("epochfs");
@@ -412,4 +714,15 @@ fn resolve_epochfs_bin_precedence_order() {
         resolve_epochfs_bin_with(None, None, Some(&no_sibling_exe)),
         PathBuf::from("epochfs")
     );
+
+    // 5. docs/mcp_config.example.json must remain valid strict JSON with mcpServers.epochfs
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("docs/mcp_config.example.json");
+    let raw = fs::read_to_string(&example_path).expect("read docs/mcp_config.example.json");
+    let parsed: Value =
+        serde_json::from_str(&raw).expect("docs/mcp_config.example.json must be valid JSON");
+    assert!(parsed["mcpServers"]["epochfs"].is_object());
 }

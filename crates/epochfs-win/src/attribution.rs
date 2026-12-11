@@ -15,7 +15,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use epochfs_core::attribution::{normalize_tool_name, unknown_tool};
+use epochfs_core::attribution::{
+    AGENT_SIGNATURES, AgentSignature, classify_agent_process, normalize_tool_name, unknown_tool,
+};
 use epochfs_core::model::{ActorId, EvidenceSource, Result, SessionId, ToolContext, TrustLevel};
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
 use epochfs_core::runtime::{ViewKind, ViewRegistration};
@@ -206,7 +208,10 @@ impl Win32ProcessInspector {
         }
     }
 
-    fn toolhelp_entry(pid: u32) -> Option<(u32, String)> {
+    fn walk_toolhelp_processes<F>(mut visit: F)
+    where
+        F: FnMut(u32, u32, String) -> bool,
+    {
         use std::mem::size_of;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -219,51 +224,8 @@ impl Win32ProcessInspector {
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return None;
+                return;
             }
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            let mut found = None;
-            if Process32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    if entry.th32ProcessID == pid {
-                        let end = entry
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szExeFile.len());
-                        let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                        found = Some((entry.th32ParentProcessID, exe));
-                        break;
-                    }
-                    if Process32NextW(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
-            found
-        }
-    }
-
-    /// Enumerates a point-in-time snapshot of live processes via Toolhelp32 (`TH32CS_SNAPPROCESS`).
-    #[must_use]
-    pub fn snapshot_processes(&self) -> Vec<WinProcessInfo> {
-        use std::mem::size_of;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        };
-
-        // SAFETY: `PROCESSENTRY32W.dwSize` is initialized before `Process32FirstW`/`Process32NextW`
-        // and the snapshot handle is closed before returning.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return Vec::new();
-            }
-            let mut out = Vec::new();
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             if Process32FirstW(snap, &mut entry) != 0 {
@@ -274,20 +236,45 @@ impl Win32ProcessInspector {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
                     let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                    out.push(WinProcessInfo {
-                        pid: entry.th32ProcessID,
-                        ppid: entry.th32ParentProcessID,
-                        image_path: None,
-                        exe_name: (!exe.is_empty()).then_some(exe),
-                    });
+                    if !visit(entry.th32ProcessID, entry.th32ParentProcessID, exe) {
+                        break;
+                    }
                     if Process32NextW(snap, &mut entry) == 0 {
                         break;
                     }
                 }
             }
             CloseHandle(snap);
-            out
         }
+    }
+
+    fn toolhelp_entry(pid: u32) -> Option<(u32, String)> {
+        let mut found = None;
+        Self::walk_toolhelp_processes(|cur_pid, ppid, exe| {
+            if cur_pid == pid {
+                found = Some((ppid, exe));
+                false
+            } else {
+                true
+            }
+        });
+        found
+    }
+
+    /// Enumerates a point-in-time snapshot of live processes via Toolhelp32 (`TH32CS_SNAPPROCESS`).
+    #[must_use]
+    pub fn snapshot_processes(&self) -> Vec<WinProcessInfo> {
+        let mut out = Vec::new();
+        Self::walk_toolhelp_processes(|pid, ppid, exe| {
+            out.push(WinProcessInfo {
+                pid,
+                ppid,
+                image_path: None,
+                exe_name: (!exe.is_empty()).then_some(exe),
+            });
+            true
+        });
+        out
     }
 }
 
@@ -464,6 +451,21 @@ impl<I: ProcessInspector> WinAttributionProbe<I> {
         (tool, Some(info))
     }
 
+    fn classify_win_info(info: &WinProcessInfo) -> Option<&'static AgentSignature> {
+        let _ = AGENT_SIGNATURES;
+        let exe_basename = info
+            .image_path
+            .as_deref()
+            .and_then(leaf_name)
+            .or_else(|| info.exe_name.clone().filter(|s| !s.is_empty()))?;
+        classify_agent_process(
+            info.image_path.as_deref(),
+            &exe_basename,
+            info.exe_name.as_deref(),
+            &[],
+        )
+    }
+
     fn resolve_lineage_session(
         &self,
         pid: u32,
@@ -473,7 +475,7 @@ impl<I: ProcessInspector> WinAttributionProbe<I> {
         const MAX_DEPTH: usize = 64;
         let mut visited = HashSet::with_capacity(MAX_DEPTH);
         let mut cur = pid;
-        let mut cur_ppid = first_info.ppid;
+        let mut matched_agent = Self::classify_win_info(first_info);
 
         for depth in 0..MAX_DEPTH {
             if cur == 0 || !visited.insert(cur) {
@@ -482,16 +484,23 @@ impl<I: ProcessInspector> WinAttributionProbe<I> {
             if let Some(job) = jobs.iter().find(|j| j.root_pid == cur) {
                 return Some((job.actor_id.clone(), job.session_id.clone()));
             }
-            if depth > 0 {
-                let info = self.inspector.inspect_process(cur)?;
+            let cur_ppid = if depth == 0 {
+                first_info.ppid
+            } else {
+                let Some(info) = self.inspector.inspect_process(cur) else {
+                    break;
+                };
                 if let Some(job) = jobs.iter().find(|j| j.root_pid == info.pid) {
                     return Some((job.actor_id.clone(), job.session_id.clone()));
                 }
-                cur_ppid = info.ppid;
-            }
+                if matched_agent.is_none() {
+                    matched_agent = Self::classify_win_info(&info);
+                }
+                info.ppid
+            };
             cur = cur_ppid;
         }
-        None
+        matched_agent.map(|sig| (ActorId::new(sig.actor), SessionId::new(sig.shared_session)))
     }
 }
 
@@ -673,5 +682,40 @@ mod tests {
         assert_eq!(id_untracked.actor_id.as_str(), "user:local");
         assert_eq!(id_untracked.trust_level, TrustLevel::L1);
         assert_eq!(id_untracked.evidence, EvidenceSource::UntrackedUid);
+
+        // Mainstream coding-agent lineage fallback on Windows (Windsurf disambiguation + Cursor/Claude).
+        inspector.insert(
+            5100,
+            FakeProcessEntry {
+                ppid: 1,
+                image_path: Some(PathBuf::from(
+                    r"C:\Users\dev\.codeium\windsurf\bin\language_server_windows_x64.exe",
+                )),
+                exe_name: Some("language_server_windows_x64.exe".into()),
+                job_handles: HashSet::new(),
+            },
+        );
+        inspector.insert(
+            5101,
+            FakeProcessEntry {
+                ppid: 5100,
+                image_path: Some(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")),
+                exe_name: Some("git.exe".into()),
+                job_handles: HashSet::new(),
+            },
+        );
+        let ws_self = probe.resolve("primary", 5100, 0).unwrap();
+        assert_eq!(ws_self.actor_id.as_str(), "agent:windsurf");
+        assert_eq!(ws_self.session_id.as_str(), "windsurf-shared");
+        assert_eq!(ws_self.tool.tool_name, "windsurf-builtin");
+        assert_eq!(ws_self.trust_level, TrustLevel::L2);
+        assert_eq!(ws_self.evidence, EvidenceSource::ProcLineage);
+
+        let ws_child = probe.resolve("primary", 5101, 0).unwrap();
+        assert_eq!(ws_child.actor_id.as_str(), "agent:windsurf");
+        assert_eq!(ws_child.session_id.as_str(), "windsurf-shared");
+        assert_eq!(ws_child.tool.tool_name, "git");
+        assert_eq!(ws_child.trust_level, TrustLevel::L2);
+        assert_eq!(ws_child.evidence, EvidenceSource::ProcLineage);
     }
 }

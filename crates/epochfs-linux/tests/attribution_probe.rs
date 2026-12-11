@@ -1230,3 +1230,121 @@ fn wait_for_pid_file(path: &Path) -> u32 {
     }
     panic!("timed out waiting for pid file {}", path.display());
 }
+
+#[test]
+fn mainstream_agents_windsurf_disambiguation_and_whitelisted_env_zero_leak_probe() {
+    let tmp = TempDir::new().unwrap();
+    let fake_proc = tmp.path().join("proc");
+    let runtime_dir = tmp.path().join("runtime");
+    fs::create_dir_all(&fake_proc).unwrap();
+
+    let probe = LinuxAttributionProbe::with_roots(fake_proc.clone(), runtime_dir);
+
+    // 1) Windsurf `language_server_linux_x64` + child `bash` -> `agent:windsurf` / `windsurf-shared`.
+    write_fake_proc(
+        &fake_proc,
+        &FakeProcEntry {
+            pid: 8100,
+            comm: "language_server",
+            ppid: 1,
+            starttime: 810,
+            exe: Some("/home/dev/.codeium/windsurf/bin/language_server_linux_x64"),
+            cmdline: Some(&["language_server_linux_x64"]),
+            cgroup: Some("0::/\n"),
+            environ: None,
+        },
+    );
+    write_fake_proc(
+        &fake_proc,
+        &FakeProcEntry {
+            pid: 8101,
+            comm: "bash",
+            ppid: 8100,
+            starttime: 811,
+            exe: Some("/usr/bin/bash"),
+            cmdline: Some(&["bash", "-c", "ls"]),
+            cgroup: Some("0::/\n"),
+            environ: None,
+        },
+    );
+    let ws_self = probe.resolve("primary", 8100, 1000).unwrap();
+    assert_eq!(ws_self.actor_id.as_str(), "agent:windsurf");
+    assert_eq!(ws_self.session_id.as_str(), "windsurf-shared");
+    assert_eq!(ws_self.tool.tool_name, "windsurf-builtin");
+    assert_eq!(ws_self.trust_level, TrustLevel::L2);
+    assert_eq!(ws_self.evidence, EvidenceSource::ProcLineage);
+
+    let ws_child = probe.resolve("primary", 8101, 1000).unwrap();
+    assert_eq!(ws_child.actor_id.as_str(), "agent:windsurf");
+    assert_eq!(ws_child.session_id.as_str(), "windsurf-shared");
+    assert_eq!(ws_child.tool.tool_name, "bash");
+    assert_eq!(ws_child.trust_level, TrustLevel::L2);
+
+    // 2) JS/Python/gh agent wrappers & user-script non-false-positive check.
+    write_fake_proc(
+        &fake_proc,
+        &FakeProcEntry {
+            pid: 8200,
+            comm: "node",
+            ppid: 1,
+            starttime: 820,
+            exe: Some("/usr/bin/node"),
+            cmdline: Some(&["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"]),
+            cgroup: Some("0::/\n"),
+            environ: None,
+        },
+    );
+    let codex = probe.resolve("primary", 8200, 1000).unwrap();
+    assert_eq!(codex.actor_id.as_str(), "agent:codex");
+    assert_eq!(codex.session_id.as_str(), "codex-shared");
+    assert_eq!(codex.tool.tool_name, "codex");
+
+    write_fake_proc(
+        &fake_proc,
+        &FakeProcEntry {
+            pid: 8201,
+            comm: "node",
+            ppid: 1,
+            starttime: 821,
+            exe: Some("/usr/bin/node"),
+            cmdline: Some(&["node", "test.js", "--claude", "@anthropic-ai/claude-code"]),
+            cgroup: Some("0::/\n"),
+            environ: None,
+        },
+    );
+    let plain_node = probe.resolve("primary", 8201, 1000).unwrap();
+    assert_eq!(plain_node.actor_id.as_str(), "user:local");
+    assert_eq!(plain_node.tool.tool_name, "node");
+    assert_eq!(plain_node.evidence, EvidenceSource::UntrackedUid);
+
+    // 3) Detached child (`ppid = 1`) carrying `CLAUDECODE=1` alongside raw Google/OpenAI secrets in `/proc/<pid>/environ`.
+    let google_secret = "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe";
+    let openai_secret = "sk-detachedEnvSecretDoNotLeak123456";
+    let google_kv = format!("GOOGLE_API_KEY={google_secret}");
+    let openai_kv = format!("OPENAI_API_KEY={openai_secret}");
+    write_fake_proc(
+        &fake_proc,
+        &FakeProcEntry {
+            pid: 8300,
+            comm: "git",
+            ppid: 1,
+            starttime: 830,
+            exe: Some("/usr/bin/git"),
+            cmdline: Some(&["git", "diff"]),
+            cgroup: Some("0::/\n"),
+            environ: Some(&[&google_kv, "ZED_TERM=true", "CLAUDECODE=1", &openai_kv]),
+        },
+    );
+    let env_hit = probe.resolve("primary", 8300, 1000).unwrap();
+    assert_eq!(env_hit.actor_id.as_str(), "agent:claude-code");
+    assert_eq!(env_hit.session_id.as_str(), "claude-code-shared");
+    assert_eq!(env_hit.tool.tool_name, "git");
+    assert_eq!(env_hit.trust_level, TrustLevel::L1);
+    assert_eq!(env_hit.evidence, EvidenceSource::SessionToken);
+
+    let dump = format!("{env_hit:?}\n{probe:?}");
+    assert!(!dump.contains(google_secret));
+    assert!(!dump.contains(openai_secret));
+    assert!(!dump.contains("GOOGLE_API_KEY"));
+    assert!(!dump.contains("OPENAI_API_KEY"));
+}
