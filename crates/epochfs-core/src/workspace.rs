@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[doc(hidden)]
+pub use serde;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -19,6 +21,21 @@ use crate::runtime::validate_ws_id;
 const MAX_METADATA_FILE_BYTES: u64 = 4 * 1024 * 1024;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+const fn default_workspace_format() -> u32 {
+    1
+}
+
+/// Typed contents of `<state_dir>/workspace.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMeta {
+    #[serde(default = "default_workspace_format")]
+    pub format: u32,
+    pub ws_id: String,
+    pub lower_dir: PathBuf,
+    #[serde(default)]
+    pub created_ns: i64,
+}
+
 /// Entry stored in `<state_base_dir>/registry.json` for reverse workspace discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryEntry {
@@ -27,6 +44,16 @@ pub struct RegistryEntry {
     pub state_dir: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRegistry {
+    Wrapped {
+        #[serde(default)]
+        workspaces: Vec<Value>,
+    },
+    Bare(Vec<Value>),
 }
 
 /// Computes the deterministic 16-character lowercase hex workspace ID (`BLAKE3(canon_lower)[..16]`).
@@ -42,8 +69,7 @@ pub fn default_ws_id(canon_lower: &Path) -> String {
     #[cfg(not(unix))]
     let bytes = lossy.as_bytes();
 
-    let hash = ContentHash::of(bytes);
-    hash.to_hex()[..16].to_string()
+    ContentHash::of(bytes).to_hex()[..16].to_string()
 }
 
 /// Resolves the EpochFS state base directory (`<XDG_STATE_HOME>/epochfs` or `$HOME/.local/state/epochfs`).
@@ -130,9 +156,15 @@ pub fn resolve_init_ws_id(
     let meta_path = state_dir.join("workspace.json");
     match fs::symlink_metadata(&meta_path) {
         Ok(_) => {
-            let meta = load_workspace_json(state_dir)?;
+            let meta = load_workspace_meta(state_dir)?;
             let existing_id = verify_workspace_lower(&meta, canon_lower)?;
-            verify_reinit_ws_name(&existing_id, requested_name)?;
+            if let Some(req_name) = requested_name
+                && req_name != existing_id
+            {
+                return Err(EpochError::Conflict(format!(
+                    "workspace already initialized with ws_id '{existing_id}'; cannot re-initialize with conflicting --name '{req_name}'"
+                )));
+            }
             Ok((existing_id, true))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -140,17 +172,17 @@ pub fn resolve_init_ws_id(
                 Some(n) => n.to_string(),
                 None => default_ws_id(canon_lower),
             };
-            validate_ws_id(&ws_id)?;
             Ok((ws_id, false))
         }
         Err(e) => Err(EpochError::Io(e)),
     }
 }
 
-/// Loads and parses `<state_dir>/workspace.json`, refusing symlinks and non-regular files.
-pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
+/// Loads and validates typed [`WorkspaceMeta`] from `<state_dir>/workspace.json`, refusing symlinks
+/// and non-regular files.
+pub fn load_workspace_meta(state_dir: &Path) -> Result<WorkspaceMeta> {
     let meta_path = state_dir.join("workspace.json");
-    let meta = match fs::symlink_metadata(&meta_path) {
+    let stat = match fs::symlink_metadata(&meta_path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(EpochError::NotFound(format!(
@@ -160,13 +192,13 @@ pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
         }
         Err(e) => return Err(EpochError::Io(e)),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if stat.file_type().is_symlink() || !stat.is_file() {
         return Err(EpochError::Storage(format!(
             "refusing non-regular file or symlink at '{}'",
             meta_path.display()
         )));
     }
-    if meta.len() > MAX_METADATA_FILE_BYTES {
+    if stat.len() > MAX_METADATA_FILE_BYTES {
         return Err(EpochError::Storage(format!(
             "workspace.json exceeds size limit at '{}'",
             meta_path.display()
@@ -179,41 +211,48 @@ pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
     let mut raw = String::new();
     file.take(MAX_METADATA_FILE_BYTES)
         .read_to_string(&mut raw)?;
-    serde_json::from_str(&raw).map_err(|e| {
+    let meta: WorkspaceMeta = serde_json::from_str(&raw).map_err(|e| {
         EpochError::Storage(format!(
             "invalid workspace.json at '{}': {e}",
             meta_path.display()
         ))
-    })
+    })?;
+    if meta.lower_dir.as_os_str().is_empty() {
+        return Err(EpochError::Storage(
+            "workspace.json missing lower_dir".to_string(),
+        ));
+    }
+    validate_ws_id(&meta.ws_id)?;
+    Ok(meta)
 }
 
-/// Verifies that `meta["lower_dir"]` matches `canon_lower` and returns the validated `ws_id`.
-pub fn verify_workspace_lower(meta: &Value, canon_lower: &Path) -> Result<String> {
-    let stored_lower = meta
-        .get("lower_dir")
-        .and_then(Value::as_str)
-        .ok_or_else(|| EpochError::Storage("workspace.json missing lower_dir".to_string()))?;
-    if Path::new(stored_lower) != canon_lower {
+/// Loads `<state_dir>/workspace.json` as a raw JSON [`Value`].
+pub fn load_workspace_json(state_dir: &Path) -> Result<Value> {
+    Ok(serde_json::to_value(load_workspace_meta(state_dir)?)?)
+}
+
+/// Verifies that `meta.lower_dir` matches `canon_lower` and returns the validated `ws_id`.
+pub fn verify_workspace_lower(meta: &WorkspaceMeta, canon_lower: &Path) -> Result<String> {
+    if meta.lower_dir != canon_lower {
         return Err(EpochError::Conflict(format!(
             "workspace lower_dir mismatch: expected '{}', found '{}' (re-run `epochfs init` with matching --state-dir)",
             canon_lower.display(),
-            stored_lower
+            meta.lower_dir.display()
         )));
     }
-    let ws_id = meta
-        .get("ws_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| EpochError::Storage("workspace.json missing ws_id".to_string()))?;
-    validate_ws_id(ws_id)?;
-    Ok(ws_id.to_string())
+    Ok(meta.ws_id.clone())
+}
+
+fn next_tmp_path(dir: &Path, dest_name: &str) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{dest_name}.tmp.{}.{seq}", std::process::id()))
 }
 
 /// Atomically writes `<state_dir>/workspace.json` (`0700` dir, `0600` file, symlink-safe `.tmp` + `fsync` + `rename`).
 pub fn write_workspace_json(state_dir: &Path, ws_id: &str, canon_lower: &Path) -> Result<()> {
     validate_ws_id(ws_id)?;
     fsutil::ensure_private_dir(state_dir, 0o700)?;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = state_dir.join(format!(".workspace.json.tmp.{}.{seq}", std::process::id()));
+    let tmp = next_tmp_path(state_dir, "workspace.json");
     write_workspace_json_to_tmp(state_dir, &tmp, ws_id, canon_lower)
 }
 
@@ -223,35 +262,38 @@ fn write_workspace_json_to_tmp(
     ws_id: &str,
     canon_lower: &Path,
 ) -> Result<()> {
-    validate_ws_id(ws_id)?;
     let created_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0);
-    let payload = json!({
-        "format": 1,
-        "ws_id": ws_id,
-        "lower_dir": canon_lower.to_string_lossy(),
-        "created_ns": created_ns,
-    });
+    let payload = WorkspaceMeta {
+        format: 1,
+        ws_id: ws_id.to_string(),
+        lower_dir: canon_lower.to_path_buf(),
+        created_ns,
+    };
     write_atomic_json_to_tmp(state_dir, "workspace.json", tmp_path, &payload)
 }
 
-fn write_atomic_json_to_tmp(
+fn write_atomic_json_to_tmp<T: Serialize>(
     parent_dir: &Path,
     dest_name: &str,
     tmp_path: &Path,
-    payload: &Value,
+    payload: &T,
 ) -> Result<()> {
     let dst_path = parent_dir.join(dest_name);
-    if let Ok(meta) = fs::symlink_metadata(&dst_path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
-    {
-        return Err(EpochError::Storage(format!(
-            "refusing to overwrite symlink or directory at '{}'",
-            dst_path.display()
-        )));
-    }
+    let ensure_replaceable = || -> Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(&dst_path)
+            && (meta.file_type().is_symlink() || meta.is_dir())
+        {
+            return Err(EpochError::Storage(format!(
+                "refusing to overwrite symlink or directory at '{}'",
+                dst_path.display()
+            )));
+        }
+        Ok(())
+    };
+    ensure_replaceable()?;
 
     let mut body = serde_json::to_vec_pretty(payload)?;
     body.push(b'\n');
@@ -271,15 +313,7 @@ fn write_atomic_json_to_tmp(
         file.sync_all()?;
         drop(file);
 
-        if let Ok(meta) = fs::symlink_metadata(&dst_path)
-            && (meta.file_type().is_symlink() || meta.is_dir())
-        {
-            return Err(EpochError::Storage(format!(
-                "refusing to overwrite symlink or directory at '{}'",
-                dst_path.display()
-            )));
-        }
-
+        ensure_replaceable()?;
         fs::rename(tmp_path, &dst_path)?;
         fsutil::fsync_dir(parent_dir)?;
         Ok(())
@@ -372,65 +406,70 @@ fn canonicalize_existing_or_self(path: &Path) -> PathBuf {
 }
 
 fn candidate_matches_lower(candidate: &Path, canon_lower: &Path) -> bool {
-    let Ok(meta) = load_workspace_json(candidate) else {
+    let Ok(meta) = load_workspace_meta(candidate) else {
         return false;
     };
-    let Some(stored) = meta.get("lower_dir").and_then(Value::as_str) else {
-        return false;
-    };
-    let stored_path = Path::new(stored);
-    stored_path == canon_lower || fs::canonicalize(stored_path).is_ok_and(|p| p == canon_lower)
+    meta.lower_dir == canon_lower
+        || fs::canonicalize(&meta.lower_dir).is_ok_and(|p| p == canon_lower)
 }
 
 fn read_workspace_ws_id(state_dir: &Path) -> Option<String> {
-    let meta = load_workspace_json(state_dir).ok()?;
-    let ws_id = meta.get("ws_id")?.as_str()?;
-    validate_ws_id(ws_id).ok()?;
-    Some(ws_id.to_string())
+    load_workspace_meta(state_dir).ok().map(|m| m.ws_id)
 }
 
-fn parse_registry_entries(val: &Value) -> Vec<RegistryEntry> {
-    let items = if let Some(arr) = val.as_array() {
-        arr
-    } else if let Some(arr) = val.get("workspaces").and_then(Value::as_array) {
-        arr
-    } else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(ws_id) = item.get("ws_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(lower_dir) = item.get("lower_dir").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(state_dir) = item.get("state_dir").and_then(Value::as_str) else {
-            continue;
-        };
-        if validate_ws_id(ws_id).is_err() || lower_dir.is_empty() || state_dir.is_empty() {
-            continue;
-        }
-        let aliases = item
-            .get("aliases")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| validate_ws_id(s).is_ok())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(RegistryEntry {
-            ws_id: ws_id.to_string(),
-            lower_dir: lower_dir.to_string(),
-            state_dir: state_dir.to_string(),
-            aliases,
-        });
+fn into_unique_state_dir(
+    candidates: BTreeMap<PathBuf, PathBuf>,
+    conflict_subject: &str,
+) -> Result<Option<PathBuf>> {
+    if candidates.is_empty() {
+        return Ok(None);
     }
-    out
+    let mut matches: Vec<PathBuf> = candidates.into_values().collect();
+    matches.sort();
+    if matches.len() == 1 {
+        return Ok(matches.into_iter().next());
+    }
+    let dirs: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
+    Err(EpochError::Conflict(format!(
+        "multiple state directories found for {conflict_subject}: {}; specify --state-dir",
+        dirs.join(", ")
+    )))
+}
+
+fn parse_registry_entries(raw: &str) -> Vec<RegistryEntry> {
+    let items = match serde_json::from_str::<RawRegistry>(raw) {
+        Ok(RawRegistry::Wrapped { workspaces }) | Ok(RawRegistry::Bare(workspaces)) => workspaces,
+        Err(_) => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let ws_id = obj.get("ws_id")?.as_str()?.to_string();
+            let lower_dir = obj.get("lower_dir")?.as_str()?.to_string();
+            let state_dir = obj.get("state_dir")?.as_str()?.to_string();
+            if validate_ws_id(&ws_id).is_err() || lower_dir.is_empty() || state_dir.is_empty() {
+                return None;
+            }
+            let aliases = obj
+                .get("aliases")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| validate_ws_id(s).is_ok())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(RegistryEntry {
+                ws_id,
+                lower_dir,
+                state_dir,
+                aliases,
+            })
+        })
+        .collect()
 }
 
 /// Loads validated [`RegistryEntry`] records from `<base_dir>/registry.json`, returning an empty
@@ -461,10 +500,7 @@ pub fn load_registry_entries_in(base_dir: &Path) -> Vec<RegistryEntry> {
     {
         return Vec::new();
     }
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    parse_registry_entries(&val)
+    parse_registry_entries(&raw)
 }
 
 fn acquire_registry_lock(base_dir: &Path) -> Result<fs::File> {
@@ -539,7 +575,7 @@ pub fn register_workspace_in(
         if entry_canon == canon_state {
             if entry.ws_id == ws_id {
                 for alias in entry.aliases {
-                    if validate_ws_id(&alias).is_ok() && !merged_aliases.contains(&alias) {
+                    if !merged_aliases.contains(&alias) {
                         merged_aliases.push(alias);
                     }
                 }
@@ -567,7 +603,7 @@ pub fn register_workspace_in(
     }
 
     for alias in aliases {
-        if validate_ws_id(alias).is_ok() && !merged_aliases.contains(alias) {
+        if !merged_aliases.contains(alias) {
             merged_aliases.push(alias.clone());
         }
     }
@@ -587,13 +623,7 @@ pub fn register_workspace_in(
         "format": 1,
         "workspaces": kept,
     });
-
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .saturating_add(u128::from(TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
-    let tmp = base_dir.join(format!(".registry.json.tmp.{}.{ns}", std::process::id()));
+    let tmp = next_tmp_path(base_dir, "registry.json");
     let res = write_atomic_json_to_tmp(base_dir, "registry.json", &tmp, &payload);
     drop(registry_lock);
     res
@@ -644,29 +674,76 @@ pub fn discover_state_dir_in(base_dir: &Path, canon_lower: &Path) -> Result<Path
         }
     }
 
-    let mut matches: Vec<PathBuf> = deduped.into_values().collect();
-    matches.sort();
-    match matches.len() {
-        1 => Ok(matches.into_iter().next().expect("one match")),
-        0 => Err(EpochError::NotFound(format!(
+    into_unique_state_dir(deduped, &format!("'{}'", canon_lower.display()))?.ok_or_else(|| {
+        EpochError::NotFound(format!(
             "no workspace found for '{}'; run `epochfs init --lower {}` or pass --state-dir",
             canon_lower.display(),
             canon_lower.display()
-        ))),
-        _ => {
-            let dirs: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
-            Err(EpochError::Conflict(format!(
-                "multiple workspaces found for '{}': {}; specify --state-dir",
-                canon_lower.display(),
-                dirs.join(", ")
-            )))
-        }
-    }
+        ))
+    })
 }
 
 /// Discovers the unique `state_dir` associated with `canon_lower` under [`state_base_dir`].
 pub fn discover_state_dir(canon_lower: &Path) -> Result<PathBuf> {
     discover_state_dir_in(&state_base_dir()?, canon_lower)
+}
+
+/// Discovers the unique `state_dir` whose registered `lower_dir` is the deepest ancestor of `cwd`
+/// under `base_dir` (`<base_dir>/registry.json` and `<base_dir>/workspaces/*`).
+pub fn discover_state_dir_for_ancestor_in(base_dir: &Path, cwd: &Path) -> Result<PathBuf> {
+    let canon_cwd = canonicalize_maybe_missing(cwd)?;
+    let mut best_depth = 0usize;
+    let mut best_lower: Option<PathBuf> = None;
+    let mut best_matches: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+
+    let mut consider = |candidate: PathBuf| {
+        let Ok(meta) = load_workspace_meta(&candidate) else {
+            return;
+        };
+        let canon_lower = canonicalize_existing_or_self(&meta.lower_dir);
+        if !canon_cwd.starts_with(&canon_lower) {
+            return;
+        }
+        let depth = canon_lower.components().count();
+        let canon_state = canonicalize_existing_or_self(&candidate);
+        if depth > best_depth {
+            best_depth = depth;
+            best_lower = Some(canon_lower);
+            best_matches.clear();
+            best_matches.insert(canon_state, candidate);
+        } else if depth == best_depth {
+            best_matches.entry(canon_state).or_insert(candidate);
+        }
+    };
+
+    for rec in load_registry_entries_in(base_dir) {
+        consider(PathBuf::from(rec.state_dir));
+    }
+
+    let workspaces_root = base_dir.join("workspaces");
+    if workspaces_root.is_dir() {
+        for entry in fs::read_dir(&workspaces_root)? {
+            consider(entry?.path());
+        }
+    }
+
+    let subject = best_lower
+        .as_deref()
+        .unwrap_or(canon_cwd.as_path())
+        .display()
+        .to_string();
+    into_unique_state_dir(best_matches, &format!("'{subject}'"))?.ok_or_else(|| {
+        EpochError::NotFound(format!(
+            "no registered workspace ancestor found for '{}'; run `epochfs init --lower <PATH>` or pass --workspace/--mount/--lower/--state-dir",
+            canon_cwd.display()
+        ))
+    })
+}
+
+/// Discovers the unique `state_dir` whose registered `lower_dir` is the deepest ancestor of `cwd`
+/// under [`state_base_dir`].
+pub fn discover_state_dir_for_ancestor(cwd: &Path) -> Result<PathBuf> {
+    discover_state_dir_for_ancestor_in(&state_base_dir()?, cwd)
 }
 
 /// Resolves a workspace `state_dir` by `ws_id` or alias under `base_dir`.
@@ -697,8 +774,7 @@ pub fn resolve_state_dir_by_ws_id_in(
 
     if workspaces_root.is_dir() {
         for entry in fs::read_dir(&workspaces_root)? {
-            let entry = entry?;
-            let candidate = entry.path();
+            let candidate = entry?.path();
             if candidate != direct {
                 consider_ws_id(candidate);
             }
@@ -712,19 +788,9 @@ pub fn resolve_state_dir_by_ws_id_in(
         }
     }
 
-    if !ws_id_matches.is_empty() {
-        let mut matches: Vec<PathBuf> = ws_id_matches.into_values().collect();
-        matches.sort();
-        return match matches.len() {
-            1 => Ok(matches.into_iter().next().expect("one match")),
-            _ => {
-                let dirs: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
-                Err(EpochError::Conflict(format!(
-                    "multiple state directories found for workspace '{query}': {}; specify --state-dir",
-                    dirs.join(", ")
-                )))
-            }
-        };
+    let subject = format!("workspace '{query}'");
+    if let Some(found) = into_unique_state_dir(ws_id_matches, &subject)? {
+        return Ok(found);
     }
 
     if !require_exact_ws_id {
@@ -732,28 +798,14 @@ pub fn resolve_state_dir_by_ws_id_in(
         for rec in &registry_entries {
             if rec.aliases.iter().any(|a| a == query) {
                 let candidate = PathBuf::from(&rec.state_dir);
-                if let Some(stored_ws_id) = read_workspace_ws_id(&candidate)
-                    && stored_ws_id == rec.ws_id
-                {
+                if read_workspace_ws_id(&candidate).as_deref() == Some(rec.ws_id.as_str()) {
                     let canon_key = canonicalize_existing_or_self(&candidate);
                     alias_matches.entry(canon_key).or_insert(candidate);
                 }
             }
         }
-        if !alias_matches.is_empty() {
-            let mut matches: Vec<PathBuf> = alias_matches.into_values().collect();
-            matches.sort();
-            return match matches.len() {
-                1 => Ok(matches.into_iter().next().expect("one match")),
-                _ => {
-                    let dirs: Vec<String> =
-                        matches.iter().map(|p| p.display().to_string()).collect();
-                    Err(EpochError::Conflict(format!(
-                        "multiple state directories found for workspace '{query}': {}; specify --state-dir",
-                        dirs.join(", ")
-                    )))
-                }
-            };
+        if let Some(found) = into_unique_state_dir(alias_matches, &subject)? {
+            return Ok(found);
         }
     }
 
@@ -794,6 +846,12 @@ mod tests {
         assert!(!existed);
         assert_eq!(ext_ws_id.len(), 16);
         write_workspace_json(&ext_state, &ext_ws_id, &canon_lower_ext).unwrap();
+
+        let typed_meta = load_workspace_meta(&ext_state).unwrap();
+        assert_eq!(typed_meta.format, 1);
+        assert_eq!(typed_meta.ws_id, ext_ws_id);
+        assert_eq!(typed_meta.lower_dir, canon_lower_ext);
+        assert!(typed_meta.created_ns > 0);
 
         let aliases = derive_state_dir_aliases(&ext_state, true, None);
         assert_eq!(aliases, vec!["my_demo".to_string()]);
@@ -854,6 +912,50 @@ mod tests {
                 .unwrap(),
             canon_def_state
         );
+    }
+
+    #[test]
+    fn discover_state_dir_for_ancestor_in_picks_deepest_registered_lower() {
+        let dir = TempDir::new().unwrap();
+        let base_dir = dir.path().join("state/epochfs");
+        let outer_lower = dir.path().join("repo");
+        let inner_lower = outer_lower.join("packages/sub");
+        let deep_cwd = inner_lower.join("src/module");
+        let outer_cwd = outer_lower.join("docs");
+        let outside_cwd = dir.path().join("repo_sibling");
+        fs::create_dir_all(&deep_cwd).unwrap();
+        fs::create_dir_all(&outer_cwd).unwrap();
+        fs::create_dir_all(&outside_cwd).unwrap();
+
+        let canon_outer = fs::canonicalize(&outer_lower).unwrap();
+        let canon_inner = fs::canonicalize(&inner_lower).unwrap();
+
+        let outer_state = dir.path().join("states/outer");
+        let inner_state = dir.path().join("states/inner");
+        write_workspace_json(&outer_state, "ws-outer", &canon_outer).unwrap();
+        write_workspace_json(&inner_state, "ws-inner", &canon_inner).unwrap();
+        let canon_outer_state = fs::canonicalize(&outer_state).unwrap();
+        let canon_inner_state = fs::canonicalize(&inner_state).unwrap();
+
+        register_workspace_in(&base_dir, "ws-outer", &canon_outer, &canon_outer_state, &[])
+            .unwrap();
+        register_workspace_in(&base_dir, "ws-inner", &canon_inner, &canon_inner_state, &[])
+            .unwrap();
+
+        assert_eq!(
+            fs::canonicalize(discover_state_dir_for_ancestor_in(&base_dir, &deep_cwd).unwrap())
+                .unwrap(),
+            canon_inner_state
+        );
+        assert_eq!(
+            fs::canonicalize(discover_state_dir_for_ancestor_in(&base_dir, &outer_cwd).unwrap())
+                .unwrap(),
+            canon_outer_state
+        );
+        assert!(matches!(
+            discover_state_dir_for_ancestor_in(&base_dir, &outside_cwd),
+            Err(EpochError::NotFound(_))
+        ));
     }
 
     #[test]
@@ -947,6 +1049,7 @@ mod tests {
 
         fs::remove_file(state_dir.join("workspace.json")).unwrap();
         symlink(&victim, state_dir.join("workspace.json")).unwrap();
+        assert!(load_workspace_meta(&state_dir).is_err());
         assert!(load_workspace_json(&state_dir).is_err());
         assert!(write_workspace_json(&state_dir, "ws-sec", &canon_lower).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"{\"keep\":true}");

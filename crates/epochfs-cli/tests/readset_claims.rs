@@ -1050,3 +1050,283 @@ fn t7_stale_at_birth_warns_and_exits_zero() {
         "claim: {claim}"
     );
 }
+
+#[test]
+fn t8_agent_list_and_config_cli_cover_json_toml_yaml_and_markdown() {
+    let ws = ClaimsWorkspace::new("t8-agent");
+
+    let list = ws.run_json(&["agent", "list", "--json"]);
+    let targets: Vec<&str> = list
+        .as_array()
+        .expect("agent list array")
+        .iter()
+        .filter_map(|v| v["target"].as_str())
+        .collect();
+    for expected in [
+        "claude-code",
+        "cursor",
+        "windsurf",
+        "antigravity",
+        "gemini-cli",
+        "cline",
+        "roo",
+        "codex",
+        "opencode",
+        "vscode",
+        "zed",
+        "continue",
+        "agents-md",
+    ] {
+        assert!(
+            targets.contains(&expected),
+            "missing target {expected} in {targets:?}"
+        );
+    }
+
+    // Zero-arg global JSON configs.
+    let claude_cfg = ws.run_json(&["agent", "config", "claude-code"]);
+    assert_eq!(
+        claude_cfg["mcpServers"]["epochfs"]["args"],
+        serde_json::json!(["mcp"])
+    );
+    let opencode_cfg = ws.run_json(&["agent", "config", "opencode"]);
+    assert_eq!(
+        opencode_cfg["mcp"]["epochfs"]["command"],
+        serde_json::json!(["epochfs", "mcp"])
+    );
+    let vscode_cfg = ws.run_json(&["agent", "config", "vscode"]);
+    assert_eq!(vscode_cfg["servers"]["epochfs"]["type"], "stdio");
+    let zed_cfg = ws.run_json(&["agent", "config", "zed"]);
+    assert_eq!(
+        zed_cfg["context_servers"]["epochfs"]["command"]["args"],
+        serde_json::json!(["mcp"])
+    );
+
+    // TOML, YAML, Markdown, and --out file creation.
+    let codex_toml = ws.run_ok(&["agent", "config", "codex", "--workspace", "demo"]);
+    assert!(codex_toml.contains("[mcp_servers.epochfs]"), "{codex_toml}");
+    assert!(codex_toml.contains("--add-dir"), "{codex_toml}");
+    assert!(
+        codex_toml.contains("args = [\"mcp\", \"--workspace\", \"demo\"]"),
+        "{codex_toml}"
+    );
+
+    let continue_yaml = ws.run_ok(&["agent", "config", "continue"]);
+    assert!(continue_yaml.contains("mcpServers:"), "{continue_yaml}");
+    assert!(continue_yaml.contains("- \"mcp\""), "{continue_yaml}");
+
+    let agents_md = ws.run_ok(&["agent", "config", "agents-md"]);
+    assert!(agents_md.contains("epochfs status --json"), "{agents_md}");
+
+    let out_file = ws.root.join("nested/.cursor/mcp.json");
+    let out_str = out_file.to_str().unwrap();
+    ws.run_ok(&["agent", "config", "cursor", "--out", out_str]);
+    let written: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        written["mcpServers"]["epochfs"]["args"],
+        serde_json::json!(["mcp"])
+    );
+}
+
+#[test]
+fn t9_zero_config_cwd_env_discovery_session_fallback_and_optional_run() {
+    let mut ws = ClaimsWorkspace::new("t9-zerocfg");
+    let nested_lower = ws.lower.join("src/deep");
+    let outside = ws.root.join("outside_untracked");
+    fs::create_dir_all(&nested_lower).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    write_file(&ws.lower.join("src/lib.rs"), b"pub fn zero_cfg() {}\n");
+
+    ws.init_workspace("claims-t9");
+
+    // 1. Registered lower_dir ancestor auto-discovery from nested CWD (zero locator flags).
+    let status_out = ws
+        .cmd(&["status", "--json"])
+        .current_dir(&nested_lower)
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["ws_id"], "claims-t9");
+
+    // 2. EPOCHFS_WORKSPACE env discovery from outside directory + error when neither matches.
+    let env_out = ws
+        .cmd(&["status", "--json"])
+        .current_dir(&outside)
+        .env("EPOCHFS_WORKSPACE", "claims-t9")
+        .output()
+        .unwrap();
+    assert!(env_out.status.success());
+    let env_json: Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    assert_eq!(env_json["ws_id"], "claims-t9");
+
+    let missing_out = ws
+        .cmd(&["status", "--json"])
+        .current_dir(&outside)
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("no EpochFS workspace found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+
+    // 3. Missing --session without EPOCHFS_SESSION fails clearly on `claim add` and `handoff export`.
+    let no_sess_claim = ws
+        .cmd(&["claim", "add", "--kind", "Summary", "--summary", "missing"])
+        .current_dir(&nested_lower)
+        .env_remove("EPOCHFS_SESSION")
+        .output()
+        .unwrap();
+    assert!(!no_sess_claim.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_sess_claim.stderr).contains("EPOCHFS_SESSION"),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_sess_claim.stderr)
+    );
+
+    if !fuse_available() {
+        eprintln!("skipping FUSE portion of t9_zero_config: FUSE unavailable");
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    // 4. Zero-config `epochfs mount` (discovering workspace from CWD without --lower/--workspace).
+    let _ = fs::remove_file(&ws.ready_file);
+    let mut mnt_cmd = ws.cmd(&[
+        "mount",
+        "--mountpoint",
+        ws.mnt.to_str().unwrap(),
+        "--ready-file",
+        ws.ready_file.to_str().unwrap(),
+        "--coalesce-ms",
+        "100",
+    ]);
+    mnt_cmd
+        .current_dir(&nested_lower)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = mnt_cmd.spawn().expect("spawn zero-config mount");
+    wait_for_ready_file(&ws.ready_file, &mut child, Duration::from_secs(10));
+    ws.children.push(child);
+    let idx_main = ws.children.len() - 1;
+
+    // 5. Launch a fake `claude` executable via `epochfs run --no-cgroup -- <bin>/claude`
+    // WITHOUT `--actor` or `--session`: auto-infers `agent:claude-code` + `claude-<8hex>`,
+    // exports `EPOCHFS_ACTOR` & `EPOCHFS_SESSION`, and runs zero-flag readset/claim/handoff!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_bin_dir = ws.root.join("fake_bin");
+        fs::create_dir_all(&fake_bin_dir).unwrap();
+        let fake_claude = fake_bin_dir.join("claude");
+        let bundle_path = ws.root.join("zero_cfg_handoff.json");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             cat src/lib.rs >/dev/null\n\
+             \"{bin}\" readset show --json >/dev/null\n\
+             \"{bin}\" claim add --kind TestResult --summary \"zero-config run claim\" --json\n\
+             \"{bin}\" handoff export --out \"{bundle}\" --json >/dev/null\n",
+            bin = epochfs_bin(),
+            bundle = bundle_path.display(),
+        );
+        fs::write(&fake_claude, script).unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run_out = ws
+            .cmd(&["run", "--no-cgroup", "--", fake_claude.to_str().unwrap()])
+            .current_dir(&ws.mnt)
+            .output()
+            .unwrap();
+        assert!(
+            run_out.status.success(),
+            "epochfs run failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let created_claim: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+        assert_eq!(created_claim["actor_id"], "agent:claude-code");
+        let sess = created_claim["session_id"].as_str().unwrap();
+        assert!(
+            sess.starts_with("claude-") && sess.len() == "claude-".len() + 8,
+            "unexpected inferred session: {sess}"
+        );
+        assert_eq!(created_claim["status"], "Fresh");
+
+        // Zero-flag handoff verify from inside mounted workspace CWD (`ws.mnt/src`).
+        let verify_out = ws
+            .cmd(&["handoff", "verify", bundle_path.to_str().unwrap(), "--json"])
+            .current_dir(ws.mnt.join("src"))
+            .output()
+            .unwrap();
+        assert!(verify_out.status.success());
+        let verify_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+        assert_eq!(verify_json["verdict"], "Accept");
+    }
+
+    // 6. Fork a branch `feat-z`, mount it, and verify CWD auto-discovery inside `mnt_feat`
+    // picks up BOTH the workspace AND the mounted branch `feat-z`!
+    let cp_out = ws
+        .cmd(&["checkpoint", "create", "cp-base", "--json"])
+        .current_dir(&ws.mnt)
+        .output()
+        .unwrap();
+    assert!(cp_out.status.success());
+
+    let fork_out = ws
+        .cmd(&["fork", "@cp:cp-base", "--name", "feat-z", "--json"])
+        .current_dir(&ws.mnt)
+        .output()
+        .unwrap();
+    assert!(fork_out.status.success());
+
+    let mnt_feat = ws.root.join("mnt_feat_z");
+    let rf_feat = ws.root.join("ready_feat_z");
+    fs::create_dir_all(&mnt_feat).unwrap();
+    let mut feat_cmd = ws.cmd(&[
+        "mount",
+        "--branch",
+        "feat-z",
+        "--mountpoint",
+        mnt_feat.to_str().unwrap(),
+        "--ready-file",
+        rf_feat.to_str().unwrap(),
+        "--coalesce-ms",
+        "100",
+    ]);
+    feat_cmd
+        .current_dir(&nested_lower)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut feat_child = feat_cmd.spawn().expect("spawn feat-z mount");
+    wait_for_ready_file(&rf_feat, &mut feat_child, Duration::from_secs(10));
+
+    let feat_cp_out = ws
+        .cmd(&["checkpoint", "create", "cp-on-feat", "--json"])
+        .current_dir(mnt_feat.join("src"))
+        .output()
+        .unwrap();
+    let _ = ws.run_output(&["unmount", "--mountpoint", mnt_feat.to_str().unwrap()]);
+    let _ = feat_child.wait();
+    run_fusermount_lazy_unmount(&mnt_feat);
+
+    assert!(
+        feat_cp_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&feat_cp_out.stderr)
+    );
+    let feat_cp: Value = serde_json::from_slice(&feat_cp_out.stdout).unwrap();
+    assert_eq!(
+        feat_cp["branch_id"], "feat-z",
+        "CWD mount auto-discovery must detect mounted branch feat-z: {feat_cp}"
+    );
+
+    ws.unmount_clean(idx_main);
+}

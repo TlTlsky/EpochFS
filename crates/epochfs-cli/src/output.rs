@@ -13,16 +13,18 @@ use epochfs_core::readset::{
 use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::WorkspaceStats;
 use epochfs_core::wal_meta::FsckReport;
-use serde_json::{Value, json};
+use epochfs_core::workspace::serde::{self, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(crate = "self::serde")]
 pub struct SecurityStateDirReport {
     pub path: String,
     pub mode: String,
     pub mode_ok: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(crate = "self::serde")]
 pub struct SecurityStatusReport {
     pub sensitive_rules: Vec<String>,
     pub redaction_rules: Vec<&'static str>,
@@ -31,25 +33,6 @@ pub struct SecurityStatusReport {
     pub meta_db_mode_ok: bool,
     pub large_file_threshold_bytes: u64,
     pub env_capture: &'static str,
-}
-
-impl SecurityStatusReport {
-    #[must_use]
-    pub fn to_json(&self) -> Value {
-        json!({
-            "sensitive_rules": self.sensitive_rules,
-            "redaction_rules": self.redaction_rules,
-            "redaction_rule_count": self.redaction_rule_count,
-            "state_dir": {
-                "path": self.state_dir.path,
-                "mode": self.state_dir.mode,
-                "mode_ok": self.state_dir.mode_ok,
-            },
-            "meta_db_mode_ok": self.meta_db_mode_ok,
-            "large_file_threshold_bytes": self.large_file_threshold_bytes,
-            "env_capture": self.env_capture,
-        })
-    }
 }
 
 pub fn print_security_status(report: &SecurityStatusReport) {

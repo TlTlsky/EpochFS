@@ -1,14 +1,36 @@
 use anyhow::Result;
-use epochfs_core::model::{OpKind, RelPath};
+use clap::Args;
+use epochfs_core::model::OpKind;
 use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::HistoryFilterExt;
 use epochfs_core::wal_meta::MetaDb;
 
-use crate::cmd_workspace::{
-    WorkspaceLocator, detect_mounted_branch, resolve_workspace, try_flush_all_reachable_daemons,
-    try_flush_branch_daemon, validate_ws_name,
-};
+use crate::cmd_workspace::{WorkspaceLocator, parse_rel_path_or_root, resolve_workspace};
 use crate::output::print_history;
+
+#[derive(Debug, Clone, Args)]
+pub struct HistoryArgs {
+    #[command(flatten)]
+    pub locator: WorkspaceLocator,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long)]
+    pub path: Option<String>,
+    #[arg(long)]
+    pub actor: Option<String>,
+    #[arg(long)]
+    pub session: Option<String>,
+    #[arg(long, value_parser = parse_op_kind)]
+    pub op: Option<OpKind>,
+    #[arg(long)]
+    pub since_seq: Option<u64>,
+    #[arg(long)]
+    pub until_seq: Option<u64>,
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    #[arg(long)]
+    pub json: bool,
+}
 
 pub fn parse_op_kind(raw: &str) -> std::result::Result<OpKind, String> {
     let normalized: String = raw
@@ -41,49 +63,24 @@ pub fn parse_op_kind(raw: &str) -> std::result::Result<OpKind, String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_history(
-    locator: WorkspaceLocator,
-    branch: Option<String>,
-    path: Option<String>,
-    actor: Option<String>,
-    session: Option<String>,
-    op: Option<OpKind>,
-    since_seq: Option<u64>,
-    until_seq: Option<u64>,
-    limit: usize,
-    json_out: bool,
-) -> Result<()> {
-    let (state_dir, _meta) = resolve_workspace(&locator)?;
-    let effective_branch = if let Some(b) = branch {
-        validate_ws_name(&b)?;
-        try_flush_branch_daemon(&state_dir, &b)?;
-        Some(b)
-    } else if let Some(ref mnt) = locator.mount {
-        let detected = detect_mounted_branch(&state_dir, mnt).unwrap_or_else(|| "main".to_string());
-        try_flush_branch_daemon(&state_dir, &detected)?;
-        Some(detected)
-    } else {
-        try_flush_all_reachable_daemons(&state_dir)?;
-        None
-    };
+pub fn run_history(args: HistoryArgs) -> Result<()> {
+    let ws = resolve_workspace(&args.locator)?;
+    let effective_branch = ws
+        .resolve_branch_filter_and_flush(args.branch, false, true)?
+        .map(|b| b.0);
+    let parsed_path = args.path.as_deref().map(parse_rel_path_or_root).transpose()?;
 
-    let parsed_path = match path {
-        Some(raw) if raw == "." => Some(RelPath::root()),
-        Some(raw) => Some(RelPath::parse_or_root(&raw)?),
-        None => None,
-    };
     let filter = HistoryFilterExt {
         branch: effective_branch,
         path: parsed_path,
-        actor,
-        session,
-        op,
-        since_seq,
-        until_seq,
-        limit,
+        actor: args.actor,
+        session: args.session,
+        op: args.op,
+        since_seq: args.since_seq,
+        until_seq: args.until_seq,
+        limit: args.limit,
     };
-    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     let mut events = db.query_history_ext(&filter)?;
     for ev in &mut events {
         if let Some(ref mut reason) = ev.meta.audit_reason {
@@ -96,7 +93,7 @@ pub fn run_history(
         }
     }
 
-    if json_out {
+    if args.json {
         println!("{}", serde_json::to_string_pretty(&events)?);
     } else {
         print_history(&events);

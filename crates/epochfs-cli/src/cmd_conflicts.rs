@@ -1,22 +1,37 @@
 use anyhow::{Result, bail};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::concurrency::resolve_conflict_with_journal;
 use epochfs_core::model::{
     BranchId, ConflictKeepStrategy, ConflictResolveReport, ConflictStatusFilter, RelPath,
 };
+use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::MetaDb;
-#[cfg(target_os = "linux")]
-use epochfs_linux::mount::{DaemonRequest, DaemonResponse};
 
-#[cfg(target_os = "linux")]
-use crate::cmd_workspace::{BranchDaemonCall, try_send_branch_daemon_request};
 use crate::cmd_workspace::{
-    WorkspaceLocator, branch_work_dir, detect_mounted_branch, open_offline_branch_journal,
-    resolve_target_branch, resolve_workspace, try_flush_all_reachable_daemons,
-    try_flush_branch_daemon, validate_identity_pair, validate_ws_name,
+    WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline, try_flush_branch_daemon,
+    validate_identity_pair,
 };
 use crate::output::{print_conflict_record, print_conflict_resolve_report, print_conflicts_list};
+
+#[derive(Debug, Clone, Args)]
+pub struct ConflictResolveArgs {
+    #[command(flatten)]
+    pub locator: WorkspaceLocator,
+    pub target: String,
+    #[arg(long, value_name = "STRATEGY")]
+    pub keep: ConflictKeepStrategy,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long, requires = "session")]
+    pub actor: Option<String>,
+    #[arg(long, requires = "actor")]
+    pub session: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
 
 #[derive(Debug, Subcommand)]
 pub enum ConflictsCommand {
@@ -44,23 +59,7 @@ pub enum ConflictsCommand {
         json: bool,
     },
     /// Resolve an open conflict by keeping curr, prev, or base
-    Resolve {
-        #[command(flatten)]
-        locator: WorkspaceLocator,
-        target: String,
-        #[arg(long, value_name = "STRATEGY")]
-        keep: ConflictKeepStrategy,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        force: bool,
-        #[arg(long, requires = "session")]
-        actor: Option<String>,
-        #[arg(long, requires = "actor")]
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Resolve(ConflictResolveArgs),
 }
 
 pub fn run_conflicts(cmd: ConflictsCommand) -> Result<()> {
@@ -78,18 +77,7 @@ pub fn run_conflicts(cmd: ConflictsCommand) -> Result<()> {
             branch,
             json: json_out,
         } => run_conflicts_inspect(locator, target, branch, json_out),
-        ConflictsCommand::Resolve {
-            locator,
-            target,
-            keep,
-            branch,
-            force,
-            actor,
-            session,
-            json: json_out,
-        } => run_conflicts_resolve(
-            locator, target, keep, branch, force, actor, session, json_out,
-        ),
+        ConflictsCommand::Resolve(args) => run_conflicts_resolve(args),
     }
 }
 
@@ -100,22 +88,10 @@ fn list_conflicts_for_locator(
     path: Option<String>,
 ) -> Result<Vec<epochfs_core::model::ConflictRecord>> {
     let parsed_path = path.as_deref().map(RelPath::new).transpose()?;
-    let (state_dir, _meta) = resolve_workspace(locator)?;
-    let branch_filter: Option<BranchId> = if let Some(b) = branch {
-        validate_ws_name(&b)?;
-        Some(BranchId::new(b))
-    } else if let Some(ref mnt) = locator.mount {
-        detect_mounted_branch(&state_dir, mnt).map(BranchId::new)
-    } else {
-        None
-    };
+    let ws = resolve_workspace(locator)?;
+    let branch_filter = ws.resolve_branch_filter_and_flush(branch, false, true)?;
 
-    match &branch_filter {
-        Some(b) => try_flush_branch_daemon(&state_dir, b.as_str())?,
-        None => try_flush_all_reachable_daemons(&state_dir)?,
-    }
-
-    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     Ok(db.list_conflicts(branch_filter.as_ref(), status, parsed_path.as_ref())?)
 }
 
@@ -124,30 +100,21 @@ fn inspect_conflict_for_locator(
     target: &str,
     branch: Option<String>,
 ) -> Result<epochfs_core::model::ConflictRecord> {
-    let (state_dir, _meta) = resolve_workspace(locator)?;
-    let target_branch = resolve_target_branch(&state_dir, locator, branch)?;
+    let ws = resolve_workspace(locator)?;
+    let target_branch = ws.target_branch(branch)?;
     let branch_id = BranchId::new(&target_branch);
 
-    try_flush_branch_daemon(&state_dir, &target_branch)?;
+    try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
-    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     db.get_conflict_by_id_or_seq(&branch_id, target)?
         .ok_or_else(|| anyhow::anyhow!("conflict '{target}' not found on branch '{target_branch}'"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_conflict_for_locator(
-    locator: &WorkspaceLocator,
-    target: &str,
-    keep: ConflictKeepStrategy,
-    branch: Option<String>,
-    force: bool,
-    actor: Option<String>,
-    session: Option<String>,
-) -> Result<ConflictResolveReport> {
-    let identity = validate_identity_pair(actor, session)?;
-    let (state_dir, meta) = resolve_workspace(locator)?;
-    let target_branch = resolve_target_branch(&state_dir, locator, branch)?;
+fn resolve_conflict_for_args(args: &ConflictResolveArgs) -> Result<ConflictResolveReport> {
+    let identity = validate_identity_pair(args.actor.clone(), args.session.clone())?;
+    let ws = resolve_workspace(&args.locator)?;
+    let target_branch = ws.target_branch(args.branch.clone())?;
     let branch_id = BranchId::new(&target_branch);
 
     let (actor_id, session_id) = match &identity {
@@ -155,54 +122,35 @@ fn resolve_conflict_for_locator(
         None => (None, None),
     };
 
-    #[cfg(target_os = "linux")]
-    let report_opt: Option<ConflictResolveReport> = {
-        let req = DaemonRequest::ResolveConflict {
-            conflict: target.to_string(),
-            strategy: keep,
-            force,
-            actor_id,
-            session_id,
-        };
-        match try_send_branch_daemon_request(&state_dir, &target_branch, &req)? {
-            BranchDaemonCall::Responded(DaemonResponse::ConflictResolved { report }) => {
-                Some(report)
-            }
-            BranchDaemonCall::Responded(DaemonResponse::Error { message }) => {
-                bail!("{message}")
-            }
-            BranchDaemonCall::Responded(other) => {
-                bail!("unexpected daemon response to ResolveConflict: {other:?}")
-            }
-            BranchDaemonCall::Unreachable => None,
-        }
+    let req = DaemonRequest::ResolveConflict {
+        conflict: args.target.clone(),
+        strategy: args.keep,
+        force: args.force,
+        actor_id,
+        session_id,
     };
-    #[cfg(not(target_os = "linux"))]
-    let report_opt: Option<ConflictResolveReport> = {
-        let _ = (force, actor_id, session_id);
-        None
-    };
-
-    match report_opt {
-        Some(report) => Ok(report),
-        None => {
-            let mut journal = open_offline_branch_journal(&state_dir, &branch_id)?;
-            if target_branch != "main" && journal.db().get_branch(&branch_id)?.is_none() {
-                bail!("branch '{target_branch}' does not exist; run `epochfs fork` first");
-            }
-            let work_dir = branch_work_dir(&state_dir, &meta, &target_branch)?;
-            let cas = CasStore::open(&state_dir, CasConfig::default())?;
+    run_branch_daemon_or_offline(
+        &ws.state_dir,
+        &branch_id,
+        &req,
+        |resp| match resp {
+            DaemonResponse::ConflictResolved { report } => Ok(report),
+            other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
+        },
+        |journal| {
+            let work_dir = ws.work_dir(&target_branch)?;
+            let cas = CasStore::open(&ws.state_dir, CasConfig::default())?;
             Ok(resolve_conflict_with_journal(
-                &mut journal,
+                journal,
                 &work_dir,
                 &branch_id,
                 &cas,
-                target,
-                keep,
+                &args.target,
+                args.keep,
                 identity,
             )?)
-        }
-    }
+        },
+    )
 }
 
 fn run_conflicts_list(
@@ -236,23 +184,12 @@ fn run_conflicts_inspect(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_conflicts_resolve(
-    locator: WorkspaceLocator,
-    target: String,
-    keep: ConflictKeepStrategy,
-    branch: Option<String>,
-    force: bool,
-    actor: Option<String>,
-    session: Option<String>,
-    json_out: bool,
-) -> Result<()> {
-    let report =
-        resolve_conflict_for_locator(&locator, &target, keep, branch, force, actor, session)?;
-    if json_out {
+fn run_conflicts_resolve(args: ConflictResolveArgs) -> Result<()> {
+    let report = resolve_conflict_for_args(&args)?;
+    if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_conflict_resolve_report(&report, force);
+        print_conflict_resolve_report(&report, args.force);
     }
     Ok(())
 }
@@ -465,15 +402,16 @@ mod tests {
         assert_eq!(by_id, by_at_seq);
         assert_eq!(by_id, by_bare_seq);
 
-        let report = resolve_conflict_for_locator(
-            &locator,
-            "@seq:1",
-            ConflictKeepStrategy::Prev,
-            None,
-            false,
-            Some("user:local".into()),
-            Some("human-main".into()),
-        )
+        let report = resolve_conflict_for_args(&ConflictResolveArgs {
+            locator: locator.clone(),
+            target: "@seq:1".into(),
+            keep: ConflictKeepStrategy::Prev,
+            branch: None,
+            force: false,
+            actor: Some("user:local".into()),
+            session: Some("human-main".into()),
+            json: false,
+        })
         .unwrap();
         assert_eq!(report.conflict_id, "cfl-1");
         assert_eq!(report.strategy, ConflictKeepStrategy::Prev);
@@ -501,17 +439,17 @@ mod tests {
             Some(ConflictKeepStrategy::Prev)
         );
 
-        // Resolving an already-resolved conflict returns an error.
         assert!(
-            resolve_conflict_for_locator(
-                &locator,
-                "cfl-1",
-                ConflictKeepStrategy::Curr,
-                None,
-                true,
-                None,
-                None,
-            )
+            resolve_conflict_for_args(&ConflictResolveArgs {
+                locator,
+                target: "cfl-1".into(),
+                keep: ConflictKeepStrategy::Curr,
+                branch: None,
+                force: true,
+                actor: None,
+                session: None,
+                json: false,
+            })
             .is_err()
         );
     }
@@ -570,15 +508,16 @@ mod tests {
             state_dir: Some(state_dir),
             ..Default::default()
         };
-        let report = resolve_conflict_for_locator(
-            &locator,
-            "cfl-1",
-            ConflictKeepStrategy::Prev,
-            None,
-            true,
-            Some("user:local".into()),
-            Some("human-cli".into()),
-        )
+        let report = resolve_conflict_for_args(&ConflictResolveArgs {
+            locator,
+            target: "cfl-1".into(),
+            keep: ConflictKeepStrategy::Prev,
+            branch: None,
+            force: true,
+            actor: Some("user:local".into()),
+            session: Some("human-cli".into()),
+            json: false,
+        })
         .unwrap();
         srv.join().unwrap();
         assert_eq!(report, expected_report);
