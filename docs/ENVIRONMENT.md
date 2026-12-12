@@ -2,7 +2,7 @@
 
 > **确认日期**：2026-12-10（代码定稿复核）  
 > **基准分支**：`feat/v2-restart`  
-> **对应基线**：`Cargo.lock`（共锁定 81 个 package，含 5 个工作区 crate：`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`，以及 76 个外部依赖）及 [方案规划书.md](file:///home/titi/competition_operatingsystem/docs/方案规划书.md) §3.2、§6.1.2、§8.2、§8.3.1、§9.2
+> **对应基线**：`Cargo.lock`（共锁定 81 个 package，含 5 个工作区 crate：`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`，以及 76 个外部依赖）及 [方案规划书.md](方案规划书.md) §3.2、§6.1.2、§8.2、§8.3.1、§9.2
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 2. 系统依赖确认表
 
-以下结果由 [scripts/build.sh](file:///home/titi/competition_operatingsystem/scripts/build.sh) 自动探测并输出至 `target/env_manifest.json`：
+以下结果由 [scripts/build.sh](../scripts/build.sh) 自动探测并输出至 `target/env_manifest.json`：
 
 | 组件 | 是否必需 | 实测版本 / 状态 | 状态 | 用途与说明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -39,7 +39,7 @@
 
 ## 3. Rust Crate 依赖确认表（`Cargo.lock` 对照 §8.3.1）
 
-下表依据 [Cargo.toml](file:///home/titi/competition_operatingsystem/Cargo.toml)、[Cargo.lock](file:///home/titi/competition_operatingsystem/Cargo.lock) 及 `cargo metadata --locked --offline` 实测提取，并与 [方案规划书.md](file:///home/titi/competition_operatingsystem/docs/方案规划书.md) §8.3.1 逐项交叉核对：
+下表依据 [Cargo.toml](../Cargo.toml)、[Cargo.lock](../Cargo.lock) 及 `cargo metadata --locked --offline` 实测提取，并与 [方案规划书.md](方案规划书.md) §8.3.1 逐项交叉核对：
 
 | Crate 名称 | `Cargo.lock` 锁定版本 | SPDX 许可证 | §8.3.1 规划口径 | 漂移与核对说明 |
 | :--- | :--- | :--- | :--- | :--- |

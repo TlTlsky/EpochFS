@@ -1,8 +1,23 @@
-# EpochFS
+# EpochFS（proj62：面向智能体的版本化工作区）
 
-面向编码智能体共享工作区的用户态版本化与操作归因文件系统。
+- **选题编号**：`proj62`
+- **赛题名称**：面向智能体的版本化工作区
+- **参赛单位与队伍**：燕山大学 ｜ 队伍 ID：`T2026102169913319` ｜ 队名：`agent不许下班`
 
-当开发者终端、多个编码智能体会话以及 `git`、`cargo`、`rustc`、`pytest` 等底层工具同时读写同一份代码目录时，传统 Git 只能记录人工提交节点，既无法分辨频繁自动修改的归属，也很难避免智能体复用已经过期的内容结论。EpochFS 通过纯 Rust 用户态 FUSE 拦截层与内容寻址存储（CAS + WAL），在不修改现有开发工具链的前提下，提供操作级主体归因、自动版本快照、检查点时间旅行、并发冲突控制、崩溃自愈及读依赖（ReadSet）因果失效能力。
+> **赛题背景与题目内容**：编码智能体在工作区中会在短时间内执行大量文件读取、创建、覆盖、删除以及 Shell、Git、编译器、包管理器和子智能体调用。当开发者与多个智能体共享同一工作区时，现有文件系统与 Git 难以回答“某次修改来自谁、通过什么工具完成、智能体读取并依赖了哪个文件版本、自动修改失败后如何恢复、并发写冲突如何处理并保留过程”。本项目围绕 `proj62` 要求的 **8 项核心任务**（真实工作区工具链透明兼容、多主体与工具链操作归因、自动版本与时间旅行、共享访问与并发一致性、崩溃恢复与数据完整性、ReadSet 读取依赖追踪与派生知识失效、与 Git 正交共存、量化评测与安全隐私合规）设计与实现用户态版本化文件系统 **EpochFS**。
+
+---
+
+## 核心特性概览
+
+当开发者终端、多个编码智能体会话以及 `git`、`cargo`、`rustc`、`pytest` 等工具同时读写同一目录时，EpochFS 通过纯 Rust 用户态 FUSE 拦截层与内容寻址存储（BLAKE3 CAS + CRC32C WAL/SQLite），在不修改开发工具链的前提下提供以下能力：
+
+- **工作区透明拦截与多视图强归因**：普通用户零 `sudo` 挂载，覆盖动态/静态编译程序及 Shell 嵌套子进程；针对共享同一后台守护进程 PID 的多会话（如 Antigravity `language_server`、Cursor、Windsurf、VS Code 等），支持 `epochfs view create` 独立挂载视图实现内核级 L3 会话区分，同时支持 `epochfs run` 结合 `cgroup v2 scope` / `subreaper` 自动识别主流编码智能体与子进程工具链。
+- **零配置自动发现**：在挂载目录或受控 `lower` 目录内执行 `status`/`history`/`diff`/`checkpoint`/`restore`/`fsck`/`mcp` 等命令时，自动定位对应工作区与活跃分支（支持 `EPOCHFS_MOUNT`、`EPOCHFS_WORKSPACE`、`EPOCHFS_STATE_DIR`、`EPOCHFS_LOWER` 及 `EPOCHFS_ACTOR`/`EPOCHFS_SESSION` 环境变量覆盖，也保留显式参数指定）。
+- **高频自动版本与时间旅行**：句柄生命周期 `staging` 隔离暂存、默认 200ms 突发写折叠、同会话 `O_APPEND` 追加保留、命名检查点（`checkpoint`）、差异对比（`diff`）、可审计回滚（`restore`/`rollback`）及写时派生隔离分支（`fork`）。
+- **并发控制与只读安全自检**：支持 `sidecar`（保留 `.epochfs-conflict.<session>.<ts>` 旁路副本）与 `reject`（`EAGAIN`）两种冲突策略；通过 `EPOCHFS_FAILPOINT` 与 `SIGKILL` 验证 `RPO = 0`，`epochfs fsck --check-only` 通过临时内存/只读 `MetaDb` 视图检查未重放的已提交 WAL 事务，保证检测过程对磁盘 `meta.db` 零副作用。
+- **ReadSet 因果绑定与通用 MCP 协作**：精确记录文件读取版本并在保留的 `O_RDONLY` FD 发生 `A -> B -> A` 跨会话变更后支持重绑定，底层文件内容变更时在同事务将关联 `Claim` 标记为 `Stale` 并拒绝过期交接包（`handoff verify` 返回码 `3`）；内建兼容 `2024-11-05` 至 `2025-11-25` 的 Stdio MCP Server（14 项协作工具）与 `epochfs agent config` 一键配置生成器（支持 13 类客户端）。
+- **Git 共存与隐私脱敏**：`.git/**` 划为保护透传域（豁免旁路冲突文件与 `restore` 覆写），内建 6 类线性密钥扫描脱敏规则（`openai`、`github`、`aws`、`google`、`bearer`、`private_key`）与默认敏感路径拦截规则。
 
 ---
 
@@ -28,11 +43,9 @@ bash scripts/build.sh --check-only
 
 ---
 
-## 快速上手与核心功能
+## 快速上手与常用命令
 
-### 1. 初始化、挂载与多视图归因
-
-针对长驻智能体服务（例如共享同一后台语言服务进程的多会话），EpochFS 支持为不同会话创建隔离挂载视图（`view create`），从而在内核请求层面实现强可信（L3）会话区分；对于独立 CLI 工具或子智能体，也可通过 `epochfs run` 结合 `cgroup v2 scope` 与 `PR_SET_CHILD_SUBREAPER` 追踪完整子进程树：
+### 1. 初始化、挂载与主体归因
 
 ```bash
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -41,28 +54,31 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 epochfs init --lower ~/ws_lower --name demo
 epochfs mount --lower ~/ws_lower --mountpoint ~/ws --coalesce-ms 200 --branch main --conflict-mode sidecar &
 
-# 为不同智能体会话创建独立 L3 挂载视图
+# 为共享守护进程的多个智能体会话创建独立 L3 挂载视图
 epochfs view create --workspace demo --actor agent:antigravity --session agy-s1 --dir ~/ws_agy_a
 epochfs view create --workspace demo --actor agent:antigravity --session agy-s2 --dir ~/ws_agy_b
 epochfs view list --workspace demo --json
 
-# 使用受控启动器运行独立工具链（支持 cgroup L3 与 --no-cgroup subreaper L2 降级）
+# 启动独立命令行智能体或工具链（省略 --actor/--session 时自动从命令推断主体并生成会话 ID）
+epochfs run -- claude -p "fix unit tests"
 epochfs run --actor agent:codex --session task-1 -- cargo test --manifest-path ~/ws/Cargo.toml
 ```
 
 ### 2. 版本历史、检查点恢复与分支派生
 
+在已挂载工作区目录内运行以下命令时可省略定位参数（也可显式指定 `--mount` / `--workspace` / `--lower` / `--state-dir`）：
+
 ```bash
-# 查看 6 要素审计历史与实时统计
-epochfs history --mount ~/ws --limit 20
-epochfs stats --workspace demo --json
-epochfs status --mount ~/ws --json
+# 查看 6 要素审计历史、工作区状态与统计信息
+epochfs history --limit 20
+epochfs stats --json
+epochfs status --json
 
 # 创建检查点、对比差异、安全回滚或派生隔离分支
-epochfs checkpoint create --mount ~/ws cp-init --note "baseline"
-epochfs diff --mount ~/ws @cp:cp-init
-epochfs restore --mount ~/ws cp-init            # 若存在活跃写句柄可按需加 --force
-epochfs fork --mount ~/ws cp-init --name branch-a
+epochfs checkpoint create cp-init --note "baseline"
+epochfs diff @cp:cp-init
+epochfs restore cp-init            # 若存在活跃写句柄可按需加 --force
+epochfs fork cp-init --name branch-a
 epochfs mount --workspace demo --branch branch-a --mountpoint ~/ws_branch_a &
 epochfs diff --workspace demo main@head branch-a@head
 ```
@@ -71,17 +87,15 @@ epochfs diff --workspace demo main@head branch-a@head
 
 ```bash
 # 查看或解决并发写冲突（支持 prev / curr / base 等保留策略）
-epochfs conflicts list --mount ~/ws --status open --json
-epochfs conflicts resolve --mount ~/ws @seq:42 --keep prev --json
+epochfs conflicts list --status open --json
+epochfs conflicts resolve @seq:42 --keep prev --json
 
-# 校验 WAL / SQLite / CAS 一致性（卸载态可离线修复并清理 cas/staging，保留用户临时文件）
+# 校验 WAL / SQLite / CAS 一致性（--check-only 严格只读，卸载态默认清理 staging 并自愈）
+epochfs fsck --workspace demo --check-only --verify-content --json
 epochfs fsck --workspace demo --json
-epochfs fsck --lower ~/ws_lower --check-only --verify-content
 ```
 
 ### 4. ReadSet 绑定、派生结论失效与任务交接 (`handoff`)
-
-当智能体读取文件后登记测试结论或风险分析（`claim add`），EpochFS 将其绑定至对应文件内容 BLAKE3 摘要；底层内容一旦被其他会话改写，同一 SQLite 事务内会立即将该结论置为 `STALE`，并拒绝过期的交接包（退出码 `3`）：
 
 ```bash
 epochfs readset show --mount ~/ws_agy_a --session agy-s1 --json
@@ -93,11 +107,22 @@ epochfs handoff export --workspace demo --session agy-s1 --out /tmp/handoff.json
 epochfs handoff verify --workspace demo /tmp/handoff.json --json
 ```
 
-### 5. Git 共存、安全脱敏、GC 与 MCP 服务
+### 5. 全主流智能体配置生成与 14 项 MCP 协作工具
 
-- `.git/**` 目录划入保护透传域，保留排他锁与只读权限，默认 `restore` 不覆盖 `.git/`；检测到 `.git/*.lock` 活动时主动退避并拦截并发恢复。
-- 默认排除 `.env*`、`*.pem`、`*.key`、`*credentials*`、`id_rsa*` 等敏感路径明文进入 CAS 与 ReadSet，支持 `.epochfsignore` 中的 `secret:` 规则与 `purge` 物理擦除。
-- 提供标准 Stdio JSON-RPC 2.0 MCP 服务（`epochfs mcp --workspace demo`），可直接对接支持 MCP 的编码智能体（配置示例见 [mcp_config.example.json](docs/mcp_config.example.json)）。
+- **一键生成客户端配置与项目工作流说明**：支持 `claude-code`、`cursor`、`windsurf`、`antigravity`、`gemini-cli`、`cline`、`roo`、`codex`、`opencode`、`vscode`、`zed`、`continue`、`agents-md` 共 13 种目标（完整示例见 [mcp_config.example.json](docs/mcp_config.example.json)）：
+
+```bash
+epochfs agent list
+epochfs agent config claude-code --out .mcp.json
+epochfs agent config codex --out .codex/config.toml
+epochfs agent config antigravity --out ~/.gemini/antigravity/mcp_config.json
+epochfs agent config agents-md --out AGENTS.md
+```
+
+- **Stdio MCP Server (`epochfs mcp` / `epochfs-mcp`)**：支持无参自动发现启动或按 `--workspace`/`--mount` 绑定启动，暴露 **14 个带权限注解的协作工具**：
+  - 只读状态与历史：`workspace_status`、`workspace_history`、`workspace_stats`、`workspace_branches`、`workspace_diff`
+  - 检查点与并发冲突：`workspace_checkpoint`、`conflicts_list`、`conflicts_resolve`
+  - 读依赖、结论与交接：`workspace_readset`、`claim_register`、`claim_list`、`claim_check`、`handoff_export`、`handoff_verify`
 
 ---
 
@@ -109,8 +134,8 @@ epochfs handoff verify --workspace demo /tmp/handoff.json --json
 ├── crates/
 │   ├── epochfs-core/           # 平台无关核心：CAS、CRC32C WAL + SQLite、写折叠、并发、恢复、ReadSet、安全与 GC
 │   ├── epochfs-linux/          # Linux 适配层：纯 Rust fuser 挂载、多视图管理、/proc 与 cgroup 归因探针
-│   ├── epochfs-cli/            # epochfs 命令行入口与受控会话启动器
-│   ├── epochfs-mcp/            # 面向编码智能体的 Stdio MCP 服务端
+│   ├── epochfs-cli/            # epochfs 命令行入口、受控启动器与多智能体配置生成器 (`cmd_agent`)
+│   ├── epochfs-mcp/            # 面向编码智能体的 Stdio MCP 服务端（14 项工具，兼容 2024-11-05 ~ 2025-11-25）
 │   └── epochfs-win/            # Windows 平台适配原型（路径规范化、Job Object 归因、进程内 NTFS 调度器）
 ├── fixtures/
 │   ├── static_patcher.c        # 静态链接 C 测试工具（验证无 LD_PRELOAD 盲区）
@@ -125,7 +150,8 @@ epochfs handoff verify --workspace demo /tmp/handoff.json --json
 ├── docs/
 │   ├── 方案规划书.md           # 详细系统设计与评测方案文档
 │   ├── ENVIRONMENT.md          # 环境约束与基线工具链说明
-│   └── WINDOWS.md              # Windows 平台适配与实测边界说明
+│   ├── WINDOWS.md              # Windows 平台适配与实测边界说明
+│   └── mcp_config.example.json # 主流编码智能体 MCP 配置样例
 └── eval/                       # 自动化测试与基准原始数据及汇总报告
 ```
 
@@ -151,10 +177,10 @@ bash scripts/eval_all.sh --run-id full_eval_run
 bash scripts/build_win.sh --check --test --demo
 ```
 
-### 最近一次全量验证摘要
+### 验证与基准数据摘要
 
-- **基础测试与兼容性**：Rust 测试 332 项 + Python 单元测试 25 项全部通过；POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入均已验证通过（详见 `eval/raw_results/regression_full/compat_report.json`）。
-- **多主体归因与 ReadSet（E2）**：独立视图多主体混测下会话级（Session）准确率 100.00%、工具级（Tool）准确率 80.00%、漏报率 FNR 0.00%；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
+- **基础测试与兼容性**：最新全量回归实测 **Rust 测试 364 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 `eval/raw_results/regression_full/compat_report.json`）。
+- **多主体归因与 ReadSet（E2，`full_eval_run`）**：独立视图多主体混测下会话级（Session）准确率 100.00%、工具级（Tool）准确率 80.00%、漏报率 FNR 0.00%；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
 - **跨平台扩展（Windows）**：已完成 `x86_64-pc-windows-gnu` 交叉编译，并在 Windows 11 真实 NTFS 目录通过了进程内调度器（`WinFsDispatcher`）与 Job Object 进程归因测试（25 项测试及演示校验通过，结果归档于 `eval/raw_results/windows_ntfs/`）；注：因宿主机未安装管理员权限的 WinFsp 内核驱动，未执行盘符挂载实测。
 
 **E3 性能对比摘要（vs `bare_ext4`，剔除预热轮次）**：
@@ -181,7 +207,7 @@ bash scripts/build_win.sh --check --test --demo
 | `E3 / MB-2 (total_ms)` | 327.11 ms | 1363.63 ms | 10016.40 ms | 30.62x |
 | `E3 / MB-3 (total_ms)` | 9.04 ms | 853.25 ms | 2953.17 ms | 326.51x |
 
-> E4 典型构建/改写负载下 突发写折叠比 `1.17x`（其余工作负载详见 `eval/reports/full_eval_run/summary.md`）。 完整原始 CSV/JSONL、统计置信区间及环境指纹清单保存在 `eval/raw_results/` 与 `eval/reports/full_eval_run/summary.md`。
+> E4 典型构建/改写负载下突发写折叠比 `1.17x`（其余工作负载详见 `eval/reports/full_eval_run/summary.md`）。完整原始 CSV/JSONL、统计置信区间及环境指纹清单保存在 `eval/raw_results/` 与 `eval/reports/full_eval_run/summary.md`。
 
 ---
 
