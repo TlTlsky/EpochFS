@@ -1,25 +1,25 @@
 {
   "schema_version": "1",
-  "generated_at_utc": "2026-12-11T09:03:20Z",
+  "generated_at_utc": "2026-12-12T09:05:20Z",
   "provenance": {
-    "collected_at_utc": "2026-12-11T09:03:20Z",
-    "git_commit": "4f0179335a43d5248d9ea7933c65f3d7bd4394f6",
+    "collected_at_utc": "2026-12-12T09:05:20Z",
+    "git_commit": "89003aaf27b76f757074f080fe8f4a62379d5ab7",
     "git_branch": "main",
     "git_dirty": false,
     "git_dirty_paths": [],
     "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
-    "epochfs_sha256": "09abd1b5208659721f23510392bf8eaba80bfaf9a3452d7afd8240608abde51c"
+    "epochfs_sha256": "9922f33fc363227c4a82fbafff3764c50aeabce475b723b4a0373c6e27e4fd85"
   },
   "mode": "full",
   "all_passed": true,
-  "elapsed_ms": 3717.326,
+  "elapsed_ms": 4675.471,
   "stage1_unit_and_integration_tests": {
     "pass": true,
-    "elapsed_ms": 19322.947,
+    "elapsed_ms": 20905.625,
     "rust": {
       "test_binaries": 29,
       "test_result_blocks": 33,
-      "passed": 332,
+      "passed": 364,
       "failed": 0,
       "ignored": 0
     },
@@ -33,7 +33,7 @@
   "e1_1_compatibility_suites": {
     "posix_semantics": {
       "pass": true,
-      "elapsed_ms": 65.589,
+      "elapsed_ms": 73.209,
       "checks": {
         "open_creat_excl_eexist": true,
         "open_trunc_append": true,
@@ -60,7 +60,7 @@
     },
     "static_binary": {
       "pass": true,
-      "elapsed_ms": 263.709,
+      "elapsed_ms": 272.766,
       "elf_static_no_pt_interp": true,
       "events_captured": 2,
       "tool_name_exact_rate": 1.0,
@@ -77,7 +77,7 @@
           "trust_level": "L3",
           "evidence": "MountView",
           "tool_name": "static_patcher",
-          "pid": 2078488,
+          "pid": 3660787,
           "pre_exists": false,
           "pre_blake3": null,
           "post_exists": true,
@@ -99,7 +99,7 @@
           "trust_level": "L3",
           "evidence": "MountView",
           "tool_name": "static_patcher",
-          "pid": 2078489,
+          "pid": 3660788,
           "pre_exists": true,
           "pre_blake3": "ad5c39ad4f21856b3921c210f82b11c86ef9287e7be686f82c8da53a4b5f6ee9",
           "post_exists": true,
@@ -113,15 +113,15 @@
     },
     "shell_subprocess_chain": {
       "pass": true,
-      "elapsed_ms": 208.513,
+      "elapsed_ms": 250.509,
       "nested_view_trust": "L3(MountView)",
       "epochfs_run_default_trust": "L3(CgroupScope)",
       "epochfs_run_subreaper_trust": "L2(ProcLineage)",
       "short_lived_probes": {
         "total": 12,
         "sub_5ms_samples": 12,
-        "median_duration_ms": 2.588,
-        "min_duration_ms": 2.332,
+        "median_duration_ms": 2.245,
+        "min_duration_ms": 1.655,
         "session_attribution_accuracy": 1.0,
         "tool_name_recognized": 12,
         "tool_name_recognition_rate": 1.0
@@ -129,7 +129,7 @@
     },
     "toolchain_integration": {
       "pass": true,
-      "elapsed_ms": 1889.421,
+      "elapsed_ms": 2262.361,
       "cargo_build_exit": 0,
       "cargo_test_exit": 0,
       "pytest_command": [
@@ -159,7 +159,7 @@
     },
     "git_coexistence": {
       "pass": true,
-      "elapsed_ms": 890.04,
+      "elapsed_ms": 1214.238,
       "commands_executed": 19,
       "git_coexist_log": "/home/titi/competition_operatingsystem/eval/raw_results/regression_full/git_coexist.log",
       "git_fsck_strict_exit": 0,
@@ -184,7 +184,7 @@
     },
     "boundary_probes": {
       "pass": true,
-      "elapsed_ms": 253.959,
+      "elapsed_ms": 397.822,
       "mmap_shared_probe": {
         "events_before_msync": 0,
         "events_after_msync_while_open": 1,
@@ -258,10 +258,10 @@
     {
       "boundary_id": "BND-SHARED-MOUNT-PID",
       "surface": "Shared single-mountpoint multi-session daemon PID",
-      "observed_behavior": "Active isolated L3 views=1; Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.",
+      "observed_behavior": "Active isolated L3 views=1; Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`, Cursor, Windsurf, or VS Code extension hosts) are honestly attributed to process/tool level (e.g. `agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs.",
       "probe_metrics": {
         "isolated_views_count": 1,
-        "shared_mount_pid_note": "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`) are honestly attributed to process/tool level (`agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs."
+        "shared_mount_pid_note": "Per-session isolated mount views (`epochfs view create`) provide kernel VFS entry-level L3 session isolation (MountView). On a single shared mountpoint, multiple sessions sharing one daemon PID (e.g. Antigravity `language_server`, Cursor, Windsurf, or VS Code extension hosts) are honestly attributed to process/tool level (e.g. `agent:antigravity`, L2 ProcLineage) without fabricating per-session IDs."
       }
     }
   ]
