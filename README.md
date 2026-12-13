@@ -99,6 +99,7 @@ epochfs handoff verify --workspace demo /tmp/handoff.json --json
 - 默认排除 `.env*`、`*.pem`、`*.key`、`*credentials*`、`id_rsa*` 等敏感路径明文进入 CAS 与 ReadSet，支持 `.epochfsignore` 中的 `secret:` 规则与 `purge` 物理擦除。
 - **零配置发现与通用智能体兼容**：在挂载目录或受控仓库内执行 `epochfs status`/`history`/`diff`/`mcp`（或设置 `EPOCHFS_MOUNT`/`EPOCHFS_WORKSPACE`/`EPOCHFS_SESSION`）可自动定位工作区与会话，`epochfs run -- <cmd>` 自动识别 Claude Code、Codex、Cursor、Windsurf、Gemini CLI、OpenCode、Aider、Copilot CLI、VS Code、Zed、Antigravity 等智能体身份。
 - **全版本 Stdio MCP 服务与一键配置生成**：兼容 MCP `2024-11-05` 至 `2025-11-25` 协议（14 项状态/历史/统计/分支/检查点/ReadSet/Claim/Handoff/冲突协作工具与 `readOnlyHint` 权限注解），支持无参全局启动（`epochfs mcp` / `epochfs-mcp`）或按工作区绑定，并可通过 `epochfs agent list` 与 `epochfs agent config <claude-code|codex|cursor|windsurf|opencode|vscode|zed|gemini-cli|antigravity|continue|agents-md> [--out <file>]` 一键生成原生配置（示例见 [mcp_config.example.json](docs/mcp_config.example.json)）。
+  - 协议兼容：按握手协商的 `protocolVersion`（`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）处理；JSON-RPC 批量请求（数组）仅在协商到 `2025-03-26` 时接受并按序返回响应数组（纯通知批次不应答、空数组返回 `-32600`），其余版本遵循各自规范拒绝批处理；`2025-06-18` 起附带 `structuredContent`
 
 ---
 
