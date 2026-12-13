@@ -102,16 +102,24 @@ impl TrackedWritableState {
         self.base_size = state.exists.then_some(state.size);
     }
 
-    pub(crate) fn active_entry(&self, fh: u64, ino: u64) -> ActiveHandleEntry {
+    pub(crate) fn active_entry(
+        &self,
+        fh: u64,
+        ino: u64,
+        view_id: String,
+        state: SharedWritableSlot,
+    ) -> ActiveHandleEntry {
         ActiveHandleEntry {
             fh,
             ino,
+            view_id,
             opened_rel_path: self.opened_rel_path.clone(),
             owner_pid: self.owner_pid,
             open_identity: self.open_identity.clone(),
             dirty: Arc::clone(&self.dirty_flag),
             detached: Arc::clone(&self.detached),
             unlinked: Arc::clone(&self.unlinked_flag),
+            state,
         }
     }
 
@@ -271,17 +279,101 @@ pub struct SetattrSpec {
     pub fh: Option<u64>,
 }
 
+pub(crate) type SharedWritableSlot = Arc<Mutex<Option<Box<TrackedWritableState>>>>;
+
+#[derive(Debug)]
+pub(crate) enum HandleEntry {
+    Local(Box<OpenHandle>),
+    SharedWritable { ino: u64, slot: SharedWritableSlot },
+}
+
+/// Per-view open file-handle table storing local handles directly and `TrackedWritable` handles
+/// in shared slots coordinated across views via [`ActiveHandleRegistry`].
+#[derive(Debug, Default)]
+pub struct HandleTable {
+    pub(crate) entries: HashMap<u64, HandleEntry>,
+    pub(crate) checked_out: Option<(u64, OpenHandle)>,
+}
+
+impl HandleTable {
+    /// Creates an empty [`HandleTable`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn check_in(&mut self) {
+        let Some((fh, open_handle)) = self.checked_out.take() else {
+            return;
+        };
+        match (self.entries.get_mut(&fh), open_handle.kind) {
+            (Some(HandleEntry::SharedWritable { slot, .. }), HandleKind::TrackedWritable(tw)) => {
+                tw.dirty_flag.store(tw.dirty, Ordering::Release);
+                if tw.unlinked {
+                    tw.unlinked_flag.store(true, Ordering::Release);
+                }
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(tw);
+            }
+            (Some(entry @ HandleEntry::Local(_)), kind) => {
+                *entry = HandleEntry::Local(Box::new(OpenHandle {
+                    ino: open_handle.ino,
+                    kind,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when `fh` is present in this view's handle table.
+    #[must_use]
+    pub fn contains_key(&self, fh: &u64) -> bool {
+        self.entries.contains_key(fh)
+    }
+
+    /// Mutably borrows the [`OpenHandle`] for `fh` (checking out shared `TrackedWritable` state
+    /// until the next mutable operation on this table).
+    pub fn get_mut(&mut self, fh: &u64) -> Option<&mut OpenHandle> {
+        self.check_in();
+        match self.entries.get_mut(fh)? {
+            HandleEntry::Local(h) => Some(h.as_mut()),
+            HandleEntry::SharedWritable { ino, slot } => {
+                let tw = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+                self.checked_out = Some((
+                    *fh,
+                    OpenHandle {
+                        ino: *ino,
+                        kind: HandleKind::TrackedWritable(tw),
+                    },
+                ));
+                self.checked_out.as_mut().map(|(_, h)| h)
+            }
+        }
+    }
+
+    pub(crate) fn get_entry(&self, fh: u64) -> Option<&HandleEntry> {
+        self.entries.get(&fh)
+    }
+
+    pub(crate) fn get_entry_mut(&mut self, fh: u64) -> Option<&mut HandleEntry> {
+        self.check_in();
+        self.entries.get_mut(&fh)
+    }
+}
+
 /// Snapshot entry for an active `TrackedWritable` handle across all views sharing a runtime.
 #[derive(Debug, Clone)]
 pub struct ActiveHandleEntry {
     pub fh: u64,
     pub ino: u64,
+    pub(crate) view_id: String,
     pub opened_rel_path: RelPath,
     pub owner_pid: u32,
     pub open_identity: AttributedIdentity,
     pub dirty: Arc<AtomicBool>,
     pub detached: Arc<AtomicBool>,
     pub unlinked: Arc<AtomicBool>,
+    pub(crate) state: SharedWritableSlot,
 }
 
 /// Thread-safe registry of open `TrackedWritable` handles across all views sharing [`SharedInterceptRuntime`].
@@ -462,7 +554,7 @@ pub struct ViewSessionCore {
     pub(crate) lower_dir: PathBuf,
     pub inodes: Arc<SharedInodeTable>,
     pub(crate) nlookup: HashMap<u64, u64>,
-    pub handles: HashMap<u64, OpenHandle>,
+    pub handles: HandleTable,
     pub(crate) dir_handles: HashMap<u64, Vec<DirEntryInfo>>,
     next_fh: u64,
     pub intercept: Option<ViewInterceptContext>,
@@ -483,7 +575,7 @@ impl ViewSessionCore {
             lower_dir,
             inodes: Arc::new(SharedInodeTable::new()),
             nlookup: HashMap::new(),
-            handles: HashMap::new(),
+            handles: HandleTable::new(),
             dir_handles: HashMap::new(),
             next_fh: 1,
             intercept: None,
@@ -504,7 +596,7 @@ impl ViewSessionCore {
             lower_dir,
             inodes,
             nlookup: HashMap::new(),
-            handles: HashMap::new(),
+            handles: HandleTable::new(),
             dir_handles: HashMap::new(),
             next_fh: 1,
             intercept: Some(ViewInterceptContext { view_id, shared }),
@@ -582,18 +674,37 @@ impl ViewSessionCore {
     /// Inserts `handle` at `fh`, pinning its inode in `SharedInodeTable` and registering
     /// `TrackedWritable` handles in [`ActiveHandleRegistry`].
     pub fn insert_handle(&mut self, fh: u64, handle: OpenHandle) {
-        self.inodes.pin(handle.ino);
-        let reg_entry = match &handle.kind {
-            HandleKind::TrackedWritable(tw) => Some(tw.active_entry(fh, handle.ino)),
-            _ => None,
-        };
-        if let Some(prev) = self.handles.insert(fh, handle) {
-            if matches!(prev.kind, HandleKind::TrackedWritable(_))
-                && let Some(ctx) = &self.intercept
-            {
-                ctx.shared.active_handles.unregister(fh);
+        self.handles.check_in();
+        let ino = handle.ino;
+        self.inodes.pin(ino);
+        let (table_entry, reg_entry) = match handle.kind {
+            HandleKind::TrackedWritable(tw) => {
+                tw.dirty_flag.store(tw.dirty, Ordering::Release);
+                if tw.unlinked {
+                    tw.unlinked_flag.store(true, Ordering::Release);
+                }
+                let slot: SharedWritableSlot = Arc::new(Mutex::new(None));
+                let active = tw.active_entry(fh, ino, self.view_id.clone(), Arc::clone(&slot));
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tw);
+                (HandleEntry::SharedWritable { ino, slot }, Some(active))
             }
-            self.inodes.unpin(prev.ino);
+            other => (
+                HandleEntry::Local(Box::new(OpenHandle { ino, kind: other })),
+                None,
+            ),
+        };
+        if let Some(prev) = self.handles.entries.insert(fh, table_entry) {
+            match prev {
+                HandleEntry::SharedWritable { ino: prev_ino, .. } => {
+                    if let Some(ctx) = &self.intercept {
+                        ctx.shared.active_handles.unregister(fh);
+                    }
+                    self.inodes.unpin(prev_ino);
+                }
+                HandleEntry::Local(prev_h) => {
+                    self.inodes.unpin(prev_h.ino);
+                }
+            }
         }
         if let Some(entry) = reg_entry
             && let Some(ctx) = &self.intercept
@@ -605,27 +716,42 @@ impl ViewSessionCore {
     /// Removes `fh` from the handle table, unpinning its inode in `SharedInodeTable` and
     /// unregistering any `TrackedWritable` entry from [`ActiveHandleRegistry`].
     pub fn remove_handle(&mut self, fh: u64) -> Option<OpenHandle> {
-        let removed = self.handles.remove(&fh);
-        if let Some(ref h) = removed {
-            if matches!(h.kind, HandleKind::TrackedWritable(_))
-                && let Some(ctx) = &self.intercept
-            {
-                ctx.shared.active_handles.unregister(fh);
+        self.handles.check_in();
+        let removed = self.handles.entries.remove(&fh)?;
+        match removed {
+            HandleEntry::SharedWritable { ino, slot } => {
+                if let Some(ctx) = &self.intercept {
+                    ctx.shared.active_handles.unregister(fh);
+                }
+                self.inodes.unpin(ino);
+                let tw = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+                Some(OpenHandle {
+                    ino,
+                    kind: HandleKind::TrackedWritable(tw),
+                })
             }
-            self.inodes.unpin(h.ino);
+            HandleEntry::Local(h) => {
+                self.inodes.unpin(h.ino);
+                Some(*h)
+            }
         }
-        removed
     }
 
     /// Releases all open handles, `nlookup` pins, and cached directory handles held by this view.
     pub fn release_all_view_pins(&mut self) {
-        for (fh, h) in self.handles.drain() {
-            if matches!(h.kind, HandleKind::TrackedWritable(_))
-                && let Some(ctx) = &self.intercept
-            {
-                ctx.shared.active_handles.unregister(fh);
+        self.handles.check_in();
+        for (fh, entry) in self.handles.entries.drain() {
+            match entry {
+                HandleEntry::SharedWritable { ino, .. } => {
+                    if let Some(ctx) = &self.intercept {
+                        ctx.shared.active_handles.unregister(fh);
+                    }
+                    self.inodes.unpin(ino);
+                }
+                HandleEntry::Local(h) => {
+                    self.inodes.unpin(h.ino);
+                }
             }
-            self.inodes.unpin(h.ino);
         }
         for (ino, count) in self.nlookup.drain() {
             if count > 0 {
@@ -635,12 +761,25 @@ impl ViewSessionCore {
         self.dir_handles.clear();
     }
 
-    /// Finds an open handle for `ino`, preferring `TrackedWritable` over read-only/passthrough handles.
+    /// Finds a local open handle for `ino` (or a currently checked-out handle).
     #[must_use]
     pub fn find_open_handle(&self, ino: u64) -> Option<&OpenHandle> {
+        if let Some((_, ref co_h)) = self.handles.checked_out
+            && co_h.ino == ino
+            && matches!(co_h.kind, HandleKind::TrackedWritable(_))
+        {
+            return Some(co_h);
+        }
         let mut fallback = None;
-        for h in self.handles.values() {
-            if h.ino == ino {
+        if let Some((_, ref co_h)) = self.handles.checked_out
+            && co_h.ino == ino
+        {
+            fallback = Some(co_h);
+        }
+        for entry in self.handles.entries.values() {
+            if let HandleEntry::Local(h) = entry
+                && h.ino == ino
+            {
                 if matches!(h.kind, HandleKind::TrackedWritable(_)) {
                     return Some(h);
                 }
@@ -656,43 +795,84 @@ impl ViewSessionCore {
     #[must_use]
     pub fn find_open_handle_id(&self, ino: u64) -> Option<u64> {
         let mut fallback = None;
-        for (&id, h) in &self.handles {
-            if h.ino == ino {
-                if matches!(h.kind, HandleKind::TrackedWritable(_)) {
+        for (&id, entry) in &self.handles.entries {
+            match entry {
+                HandleEntry::SharedWritable { ino: entry_ino, .. } if *entry_ino == ino => {
                     return Some(id);
                 }
-                if fallback.is_none() {
-                    fallback = Some(id);
+                HandleEntry::Local(h) if h.ino == ino => {
+                    if matches!(h.kind, HandleKind::TrackedWritable(_)) {
+                        return Some(id);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(id);
+                    }
                 }
+                _ => {}
             }
         }
         fallback
     }
 
-    pub(crate) fn find_open_staged_handle_for_pid(
+    pub(crate) fn stat_open_staged_handle_for_pid(
         &self,
         ino: u64,
         pid: u32,
-    ) -> Option<&OpenHandle> {
-        self.handles.values().find(|h| {
-            h.ino == ino
-                && matches!(
-                    &h.kind,
-                    HandleKind::TrackedWritable(tw)
-                        if tw.staged.is_some()
-                            && tw.dirty
-                            && !tw.is_detached()
-                            && !tw.is_unlinked()
-                )
-                && h.kind.should_flush(pid)
-        })
+    ) -> Option<std::result::Result<VfsAttr, VfsErrno>> {
+        if let Some((_, ref co_h)) = self.handles.checked_out
+            && co_h.ino == ino
+            && let HandleKind::TrackedWritable(tw) = &co_h.kind
+            && tw.staged.is_some()
+            && tw.dirty
+            && !tw.is_detached()
+            && !tw.is_unlinked()
+            && co_h.kind.should_flush(pid)
+        {
+            return Some(self.stat_tracked_writable(ino, tw));
+        }
+        for (&fh, entry) in &self.handles.entries {
+            if self
+                .handles
+                .checked_out
+                .as_ref()
+                .is_some_and(|(co_fh, _)| *co_fh == fh)
+            {
+                continue;
+            }
+            if let HandleEntry::SharedWritable {
+                ino: entry_ino,
+                slot,
+            } = entry
+                && *entry_ino == ino
+            {
+                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tw) = guard.as_deref()
+                    && tw.staged.is_some()
+                    && tw.dirty
+                    && !tw.is_detached()
+                    && !tw.is_unlinked()
+                    && (pid == tw.owner_pid || tw.writer_pids.contains(&pid))
+                {
+                    return Some(self.stat_tracked_writable(ino, tw));
+                }
+            }
+        }
+        None
     }
 
     /// Marks any open `TrackedWritable` handles for `ino` in this view as unlinked.
     pub fn mark_unlinked_handles(&mut self, ino: u64) {
-        for handle in self.handles.values_mut() {
-            if handle.ino == ino
-                && let HandleKind::TrackedWritable(tw) = &mut handle.kind
+        self.handles.check_in();
+        for entry in self.handles.entries.values() {
+            if let HandleEntry::SharedWritable {
+                ino: entry_ino,
+                slot,
+            } = entry
+                && *entry_ino == ino
+                && let Some(tw) = slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref_mut()
             {
                 tw.mark_unlinked();
             }
@@ -741,6 +921,54 @@ impl ViewSessionCore {
         Ok((rel_path, route))
     }
 
+    pub(crate) fn stat_tracked_writable(
+        &self,
+        ino: u64,
+        tw: &TrackedWritableState,
+    ) -> std::result::Result<VfsAttr, VfsErrno> {
+        let base_meta = match (&tw.lower_file, &tw.staged) {
+            (Some(lf), _) => lf.metadata().map_err(|e| io_errno(&e))?,
+            (None, Some(st)) => self
+                .resolve_abs(ino)
+                .ok()
+                .and_then(|(_, abs)| fs::symlink_metadata(&abs).ok())
+                .map_or_else(|| st.file().metadata().map_err(|e| io_errno(&e)), Ok)?,
+            (None, None) => return Err(errno::EBADF),
+        };
+        let mut attr = metadata_to_vfs_attr(ino, &base_meta);
+        if tw.dirty
+            && let Some(ref st) = tw.staged
+        {
+            attr.size = st.len();
+            attr.blocks = st.len().div_ceil(512);
+            attr.perm = st.mode() as u16;
+            if let Ok(st_meta) = st.file().metadata() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    attr.atime = system_time_from_unix(st_meta.atime(), st_meta.atime_nsec());
+                    attr.mtime = system_time_from_unix(st_meta.mtime(), st_meta.mtime_nsec());
+                }
+                #[cfg(not(unix))]
+                {
+                    if let Ok(at) = st_meta.accessed() {
+                        attr.atime = at;
+                    }
+                    if let Ok(mt) = st_meta.modified() {
+                        attr.mtime = mt;
+                    }
+                }
+            }
+        } else {
+            if let Some(ref st) = tw.staged {
+                attr.size = st.len();
+                attr.blocks = st.len().div_ceil(512);
+            }
+            attr.perm = (tw.pending_mode & 0o7777) as u16;
+        }
+        Ok(attr)
+    }
+
     /// Computes [`VfsAttr`] for an open `handle` (reflecting staged size, mode, and `atime`/`mtime` when dirty).
     pub fn stat_handle(
         &self,
@@ -754,46 +982,26 @@ impl ViewSessionCore {
                 let meta = file.metadata().map_err(|e| io_errno(&e))?;
                 Ok(metadata_to_vfs_attr(ino, &meta))
             }
-            HandleKind::TrackedWritable(tw) => {
-                let base_meta = match (&tw.lower_file, &tw.staged) {
-                    (Some(lf), _) => lf.metadata().map_err(|e| io_errno(&e))?,
-                    (None, Some(st)) => self
-                        .resolve_abs(ino)
-                        .ok()
-                        .and_then(|(_, abs)| fs::symlink_metadata(&abs).ok())
-                        .map_or_else(|| st.file().metadata().map_err(|e| io_errno(&e)), Ok)?,
-                    (None, None) => return Err(errno::EBADF),
-                };
-                let mut attr = metadata_to_vfs_attr(ino, &base_meta);
-                if tw.dirty
-                    && let Some(ref st) = tw.staged
-                {
-                    attr.size = st.len();
-                    attr.blocks = st.len().div_ceil(512);
-                    attr.perm = st.mode() as u16;
-                    if let Ok(st_meta) = st.file().metadata() {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            attr.atime =
-                                system_time_from_unix(st_meta.atime(), st_meta.atime_nsec());
-                            attr.mtime =
-                                system_time_from_unix(st_meta.mtime(), st_meta.mtime_nsec());
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            if let Ok(at) = st_meta.accessed() {
-                                attr.atime = at;
-                            }
-                            if let Ok(mt) = st_meta.modified() {
-                                attr.mtime = mt;
-                            }
-                        }
-                    }
-                } else {
-                    attr.perm = (tw.pending_mode & 0o7777) as u16;
-                }
-                Ok(attr)
+            HandleKind::TrackedWritable(tw) => self.stat_tracked_writable(ino, tw),
+        }
+    }
+
+    pub(crate) fn stat_handle_by_id(
+        &self,
+        ino: u64,
+        id: u64,
+    ) -> std::result::Result<VfsAttr, VfsErrno> {
+        if let Some((co_fh, ref co_h)) = self.handles.checked_out
+            && co_fh == id
+        {
+            return self.stat_handle(ino, co_h);
+        }
+        match self.handles.get_entry(id).ok_or(errno::EBADF)? {
+            HandleEntry::Local(h) => self.stat_handle(ino, h),
+            HandleEntry::SharedWritable { slot, .. } => {
+                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let tw = guard.as_deref().ok_or(errno::EBADF)?;
+                self.stat_tracked_writable(ino, tw)
             }
         }
     }
@@ -805,21 +1013,20 @@ impl ViewSessionCore {
         fh: Option<u64>,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
         if let Some(id) = fh {
-            let handle = self.handles.get(&id).ok_or(errno::EBADF)?;
-            return self.stat_handle(ino, handle);
+            return self.stat_handle_by_id(ino, id);
         }
         match self.resolve_abs(ino) {
             Ok((_, abs)) => match fs::symlink_metadata(&abs) {
                 Ok(meta) => Ok(metadata_to_vfs_attr(ino, &meta)),
                 Err(e) if io_errno(&e) == errno::ENOENT => {
-                    let handle = self.find_open_handle(ino).ok_or(errno::ENOENT)?;
-                    self.stat_handle(ino, handle)
+                    let id = self.find_open_handle_id(ino).ok_or(errno::ENOENT)?;
+                    self.stat_handle_by_id(ino, id)
                 }
                 Err(e) => Err(io_errno(&e)),
             },
             Err(e) if e == errno::ENOENT => {
-                let handle = self.find_open_handle(ino).ok_or(errno::ENOENT)?;
-                self.stat_handle(ino, handle)
+                let id = self.find_open_handle_id(ino).ok_or(errno::ENOENT)?;
+                self.stat_handle_by_id(ino, id)
             }
             Err(err) => Err(err),
         }
@@ -831,7 +1038,15 @@ impl ViewSessionCore {
         fh: Option<u64>,
     ) -> std::result::Result<SetattrTarget<'_>, VfsErrno> {
         if let Some(id) = fh {
-            let handle = self.handles.get(&id).ok_or(errno::EBADF)?;
+            if let Some((co_fh, ref co_h)) = self.handles.checked_out
+                && co_fh == id
+            {
+                let file = co_h.raw_lower_file().ok_or(errno::EBADF)?;
+                return Ok(SetattrTarget::Handle(file));
+            }
+            let HandleEntry::Local(handle) = self.handles.get_entry(id).ok_or(errno::EBADF)? else {
+                return Err(errno::EBADF);
+            };
             let file = handle.raw_lower_file().ok_or(errno::EBADF)?;
             return Ok(SetattrTarget::Handle(file));
         }

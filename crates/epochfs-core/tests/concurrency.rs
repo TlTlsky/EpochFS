@@ -432,6 +432,9 @@ fn conc2_sidecar_vs_reject_same_session_linearity_and_conflict_resolution() {
         .unwrap();
     v1.write_handle(104, s_fh1, 0, b"s1").unwrap();
     v1.release_handle(104, 1000, s_fh1).unwrap();
+    // `s_fh2` now rebases onto the committed `s1` (#9), so its write would otherwise fold
+    // into the same coalescer window; flush to keep `s1` as its own history point.
+    shared.flush_coalescer().unwrap();
     v1.write_handle(105, s_fh2, 0, b"s2").unwrap();
     v1.release_handle(105, 1000, s_fh2).unwrap();
     shared.flush_coalescer().unwrap();

@@ -40,8 +40,8 @@ pub use backing::{
     open_with_raw_flags, set_non_symlink_permissions,
 };
 pub use handles::{
-    ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, OpenHandle, SetattrSpec,
-    TrackedOpenMode, TrackedWritableState, ViewSessionCore,
+    ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, HandleTable, OpenHandle,
+    SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
 };
 
 /// Configuration for write-intercepted EpochFS VFS sessions.

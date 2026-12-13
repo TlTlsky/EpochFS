@@ -203,7 +203,7 @@ fn initialize_ping_notifications_tools_list_and_errors() {
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"workspace_checkpoint","arguments":{"name":"-evil"}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"claim_check","arguments":{"claim_id":"--all"}}}"#,
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"handoff_verify","arguments":{"bundle_path":"-bundle.json"}}}"#,
-        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"s1","kind":"Summary","summary":"ok","paths":[" "]}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"s1","kind":"Summary","summary":"ok","paths":[""]}}}"#,
     ];
 
     let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
@@ -838,39 +838,130 @@ fn json_rpc_batches_follow_negotiated_protocol_version() {
 }
 
 #[test]
+fn empty_and_malformed_objects_in_batches_emit_invalid_request_errors() {
+    let dir = TempDir::new("batch_empty_obj");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    // Exact Issue #15 sequence under 2025-03-26 on a single stdio connection:
+    // mixed batch (2 items), all-invalid [{}] batch (1 item), pure notification batch (0 lines),
+    // followed by a single ping succeeding on the same connection.
+    let issue_15_sequence = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"[{},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#,
+        r#"[{}]"#,
+        r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}]"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+    ];
+
+    let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &issue_15_sequence);
+    assert_eq!(responses.len(), 4, "responses: {responses:#?}");
+
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+
+    let mixed = responses[1].as_array().expect("mixed batch response array");
+    assert_eq!(mixed.len(), 2, "mixed: {mixed:#?}");
+    assert_eq!(mixed[0]["jsonrpc"], "2.0");
+    assert_eq!(mixed[0]["id"], Value::Null);
+    assert_eq!(mixed[0]["error"]["code"], -32600);
+    assert_eq!(mixed[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+    let all_invalid = responses[2]
+        .as_array()
+        .expect("all-invalid batch response array");
+    assert_eq!(all_invalid.len(), 1, "all_invalid: {all_invalid:#?}");
+    assert_eq!(all_invalid[0]["jsonrpc"], "2.0");
+    assert_eq!(all_invalid[0]["id"], Value::Null);
+    assert_eq!(all_invalid[0]["error"]["code"], -32600);
+
+    assert_eq!(
+        responses[3],
+        json!({"jsonrpc": "2.0", "id": 3, "result": {}})
+    );
+
+    // Additional JSON-RPC 2.0 edge cases: standalone `{}`, missing/non-string method without id,
+    // invalid id types (array/object/bool -> error id: null), scalar id on invalid request, and
+    // explicit `"id": null` request (must respond, never treated as notification).
+    let edge_requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+        r#"{}"#,
+        r#"[{"jsonrpc":"2.0"},{"jsonrpc":"2.0","method":42},{"method":"notifications/initialized"},{"jsonrpc":"2.0","id":[1],"method":"ping"},{"id":{"bad":true}},{"jsonrpc":"2.0","id":true,"method":"ping"},{"id":"keep-str"},{"jsonrpc":"2.0","id":99}]"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+    ];
+    let (edge_resps, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &edge_requests);
+    assert_eq!(edge_resps.len(), 4, "edge_resps: {edge_resps:#?}");
+
+    assert_eq!(edge_resps[1]["id"], Value::Null);
+    assert_eq!(edge_resps[1]["error"]["code"], -32600);
+
+    let edge_batch = edge_resps[2].as_array().expect("edge batch array");
+    assert_eq!(edge_batch.len(), 8, "edge_batch: {edge_batch:#?}");
+    for item in &edge_batch[..6] {
+        assert_eq!(item["id"], Value::Null, "expected null id: {item}");
+        assert_eq!(item["error"]["code"], -32600);
+    }
+    assert_eq!(edge_batch[6]["id"], "keep-str");
+    assert_eq!(edge_batch[6]["error"]["code"], -32600);
+    assert_eq!(edge_batch[7]["id"], 99);
+    assert_eq!(edge_batch[7]["error"]["code"], -32600);
+
+    assert_eq!(
+        edge_resps[3],
+        json!({"jsonrpc": "2.0", "id": null, "result": {}})
+    );
+}
+
+#[test]
 fn dash_leading_paths_are_bound_via_glued_path_literal() {
     let dir = TempDir::new("dashpaths");
     let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
 
     let requests = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"first","kind":"TestResult","summary":"Read file","paths":["-draft.txt","-draft,old.txt","--help"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"first","kind":"TestResult","summary":"Read file","paths":["-draft.txt","-draft,old.txt","--help","  "]}}}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"@cp:init","path":"-draft.txt"}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_history","arguments":{"path":"-draft.txt","limit":5}}}"#,
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"conflicts_list","arguments":{"path":"-draft.txt"}}}"#,
-        // Positional argv values keep rejecting a leading '-'.
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"-draft.txt"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"@cp:init","path":"  "}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"workspace_history","arguments":{"path":"  ","limit":5}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"conflicts_list","arguments":{"path":"  "}}}"#,
+        // Positional argv values and non-path fields keep rejecting leading '-' and whitespace-only strings,
+        // and zero-length paths remain rejected.
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"-draft.txt"}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"  "}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"  ","kind":"TestResult","summary":"Read file","paths":["  "]}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"first","kind":"TestResult","summary":"  ","paths":["  "]}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"first","kind":"TestResult","summary":"Read file","paths":[""]}}}"#,
     ];
 
     let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
-    assert_eq!(responses.len(), 6, "responses: {responses:#?}");
-    for resp in &responses[1..5] {
+    assert_eq!(responses.len(), 13, "responses: {responses:#?}");
+    for resp in &responses[1..8] {
         assert_eq!(
             resp["result"]["isError"], false,
             "unexpected tool error: {resp}"
         );
     }
-    assert_eq!(responses[5]["error"]["code"], -32602);
+    for resp in &responses[8..] {
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for invalid non-path/empty arg: {resp}"
+        );
+    }
 
     let log_contents = fs::read_to_string(&argv_log).expect("read argv log");
     let lines: Vec<&str> = log_contents.lines().collect();
     assert_eq!(
         lines,
         vec![
-            "ARGV: [claim] [add] [--workspace] [demo] [--session] [first] [--kind] [TestResult] [--summary] [Read file] [--json] [--path-literal=-draft.txt] [--path-literal=-draft,old.txt] [--path-literal=--help]",
+            "ARGV: [claim] [add] [--workspace] [demo] [--session] [first] [--kind] [TestResult] [--summary] [Read file] [--json] [--path-literal=-draft.txt] [--path-literal=-draft,old.txt] [--path-literal=--help] [--path-literal] [  ]",
             "ARGV: [diff] [--workspace] [demo] [--path-literal=-draft.txt] [--json] [@cp:init]",
             "ARGV: [history] [--workspace] [demo] [--path=-draft.txt] [--limit] [5] [--json]",
             "ARGV: [conflicts] [list] [--workspace] [demo] [--path=-draft.txt] [--json]",
+            "ARGV: [diff] [--workspace] [demo] [--path-literal] [  ] [--json] [@cp:init]",
+            "ARGV: [history] [--workspace] [demo] [--path] [  ] [--limit] [5] [--json]",
+            "ARGV: [conflicts] [list] [--workspace] [demo] [--path] [  ] [--json]",
         ]
     );
 }
