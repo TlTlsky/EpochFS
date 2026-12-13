@@ -968,6 +968,40 @@ fn git_file_mode(kind: FileKind, mode: u32) -> u32 {
     }
 }
 
+fn needs_git_c_quote(rel_path: &str) -> bool {
+    rel_path
+        .bytes()
+        .any(|b| b <= 0x1f || b == 0x7f || b == b'"' || b == b'\\')
+}
+
+fn format_git_diff_path(prefix: &str, rel_path: &str) -> String {
+    if !needs_git_c_quote(rel_path) {
+        return format!("{prefix}{rel_path}");
+    }
+    let mut out = String::with_capacity(prefix.len() + rel_path.len() + 8);
+    out.push('"');
+    out.push_str(prefix);
+    for ch in rel_path.chars() {
+        match ch {
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) <= 0x1f || (c as u32) == 0x7f => {
+                let _ = write!(out, "\\{:03o}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn split_diff_lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
@@ -983,36 +1017,30 @@ fn write_diff_line(out: &mut String, prefix: char, line: &str) {
 
 fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Result<FileDiff> {
     let p = r.rel_path.as_str();
+    let a_path = format_git_diff_path("a/", p);
+    let b_path = format_git_diff_path("b/", p);
     let mut patch = String::new();
-    let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+    let _ = writeln!(patch, "diff --git {a_path} {b_path}");
     let _ = writeln!(patch, "new file mode {:06o}", git_file_mode(r.kind, r.mode));
 
     let is_binary = match right_src.read_entry_payload(r)? {
         EntryPayload::Purged => {
             let _ = writeln!(patch, "--- /dev/null");
-            let _ = writeln!(patch, "+++ b/{p}");
+            let _ = writeln!(patch, "+++ {b_path}");
             let _ = writeln!(patch, "[purged]");
             false
         }
         EntryPayload::Bytes(new_bytes) => match r.kind {
-            FileKind::Symlink => {
-                let target = String::from_utf8_lossy(&new_bytes);
-                let _ = writeln!(patch, "--- /dev/null");
-                let _ = writeln!(patch, "+++ b/{p}");
-                let _ = writeln!(patch, "@@ -0,0 +1 @@");
-                let _ = writeln!(patch, "+symlink -> {target}");
-                false
-            }
-            FileKind::File => {
+            FileKind::File | FileKind::Symlink => {
                 if is_binary_payload(&new_bytes) {
-                    let _ = writeln!(patch, "Binary files /dev/null and b/{p} differ");
+                    let _ = writeln!(patch, "Binary files /dev/null and {b_path} differ");
                     true
                 } else {
                     let text = std::str::from_utf8(&new_bytes).unwrap_or("");
                     let new_lines = split_diff_lines(text);
                     if !new_lines.is_empty() {
                         let _ = writeln!(patch, "--- /dev/null");
-                        let _ = writeln!(patch, "+++ b/{p}");
+                        let _ = writeln!(patch, "+++ {b_path}");
                         let _ = writeln!(patch, "@@ -0,0 +1,{} @@", new_lines.len());
                         for line in new_lines {
                             write_diff_line(&mut patch, '+', line);
@@ -1043,8 +1071,10 @@ fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Result<FileDif
 
 fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Result<FileDiff> {
     let p = l.rel_path.as_str();
+    let a_path = format_git_diff_path("a/", p);
+    let b_path = format_git_diff_path("b/", p);
     let mut patch = String::new();
-    let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+    let _ = writeln!(patch, "diff --git {a_path} {b_path}");
     let _ = writeln!(
         patch,
         "deleted file mode {:06o}",
@@ -1053,29 +1083,21 @@ fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Result<FileDi
 
     let is_binary = match left_src.read_entry_payload(l)? {
         EntryPayload::Purged => {
-            let _ = writeln!(patch, "--- a/{p}");
+            let _ = writeln!(patch, "--- {a_path}");
             let _ = writeln!(patch, "+++ /dev/null");
             let _ = writeln!(patch, "[purged]");
             false
         }
         EntryPayload::Bytes(old_bytes) => match l.kind {
-            FileKind::Symlink => {
-                let target = String::from_utf8_lossy(&old_bytes);
-                let _ = writeln!(patch, "--- a/{p}");
-                let _ = writeln!(patch, "+++ /dev/null");
-                let _ = writeln!(patch, "@@ -1 +0,0 @@");
-                let _ = writeln!(patch, "-symlink -> {target}");
-                false
-            }
-            FileKind::File => {
+            FileKind::File | FileKind::Symlink => {
                 if is_binary_payload(&old_bytes) {
-                    let _ = writeln!(patch, "Binary files a/{p} and /dev/null differ");
+                    let _ = writeln!(patch, "Binary files {a_path} and /dev/null differ");
                     true
                 } else {
                     let text = std::str::from_utf8(&old_bytes).unwrap_or("");
                     let old_lines = split_diff_lines(text);
                     if !old_lines.is_empty() {
-                        let _ = writeln!(patch, "--- a/{p}");
+                        let _ = writeln!(patch, "--- {a_path}");
                         let _ = writeln!(patch, "+++ /dev/null");
                         let _ = writeln!(patch, "@@ -1,{} +0,0 @@", old_lines.len());
                         for line in old_lines {
@@ -1120,19 +1142,17 @@ fn build_both_diff(
             summary.mode_changes += 1;
         }
         let mut patch = String::new();
-        let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-        let _ = writeln!(
-            patch,
-            "old kind {:?} mode {:06o}",
-            l.kind,
-            git_file_mode(l.kind, l.mode)
-        );
-        let _ = writeln!(
-            patch,
-            "new kind {:?} mode {:06o}",
-            r.kind,
-            git_file_mode(r.kind, r.mode)
-        );
+        let mut is_binary = false;
+        if l.kind != FileKind::Dir {
+            let del = build_deleted_diff(l, left_src)?;
+            is_binary |= del.is_binary;
+            patch.push_str(&del.patch);
+        }
+        if r.kind != FileKind::Dir {
+            let add = build_added_diff(r, right_src)?;
+            is_binary |= add.is_binary;
+            patch.push_str(&add.patch);
+        }
         return Ok(Some(FileDiff {
             rel_path: l.rel_path.clone(),
             change: DiffChangeKind::TypeChanged,
@@ -1144,10 +1164,13 @@ fn build_both_diff(
             new_size: Some(r.size),
             old_hash: l.content_hash,
             new_hash: r.content_hash,
-            is_binary: false,
+            is_binary,
             patch,
         }));
     }
+
+    let a_path = format_git_diff_path("a/", p);
+    let b_path = format_git_diff_path("b/", p);
 
     if l.kind == FileKind::Dir {
         if l.mode == r.mode {
@@ -1155,7 +1178,7 @@ fn build_both_diff(
         }
         summary.mode_changes += 1;
         let mut patch = String::new();
-        let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+        let _ = writeln!(patch, "diff --git {a_path} {b_path}");
         let _ = writeln!(patch, "old mode {:06o}", git_file_mode(l.kind, l.mode));
         let _ = writeln!(patch, "new mode {:06o}", git_file_mode(r.kind, r.mode));
         return Ok(Some(FileDiff {
@@ -1188,7 +1211,7 @@ fn build_both_diff(
         summary.mode_changes += 1;
         let mut patch = String::new();
         if git_mode_changed {
-            let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+            let _ = writeln!(patch, "diff --git {a_path} {b_path}");
             let _ = writeln!(patch, "old mode {:06o}", old_git_mode);
             let _ = writeln!(patch, "new mode {:06o}", new_git_mode);
         }
@@ -1216,7 +1239,7 @@ fn build_both_diff(
     let old_payload = left_src.read_entry_payload(l)?;
     let new_payload = right_src.read_entry_payload(r)?;
     let mut patch = String::new();
-    let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+    let _ = writeln!(patch, "diff --git {a_path} {b_path}");
     if git_mode_changed {
         let _ = writeln!(patch, "old mode {:06o}", old_git_mode);
         let _ = writeln!(patch, "new mode {:06o}", new_git_mode);
@@ -1224,33 +1247,23 @@ fn build_both_diff(
 
     let is_binary = match (old_payload, new_payload) {
         (EntryPayload::Purged, _) | (_, EntryPayload::Purged) => {
-            let _ = writeln!(patch, "--- a/{p}");
-            let _ = writeln!(patch, "+++ b/{p}");
+            let _ = writeln!(patch, "--- {a_path}");
+            let _ = writeln!(patch, "+++ {b_path}");
             let _ = writeln!(patch, "[purged]");
             false
         }
         (EntryPayload::Bytes(old_bytes), EntryPayload::Bytes(new_bytes)) => match l.kind {
-            FileKind::Symlink => {
-                let old_target = String::from_utf8_lossy(&old_bytes);
-                let new_target = String::from_utf8_lossy(&new_bytes);
-                let _ = writeln!(patch, "--- a/{p}");
-                let _ = writeln!(patch, "+++ b/{p}");
-                let _ = writeln!(patch, "@@ -1 +1 @@");
-                let _ = writeln!(patch, "-symlink -> {old_target}");
-                let _ = writeln!(patch, "+symlink -> {new_target}");
-                false
-            }
-            FileKind::File => {
+            FileKind::File | FileKind::Symlink => {
                 if is_binary_payload(&old_bytes) || is_binary_payload(&new_bytes) {
-                    let _ = writeln!(patch, "Binary files a/{p} and b/{p} differ");
+                    let _ = writeln!(patch, "Binary files {a_path} and {b_path} differ");
                     true
                 } else {
                     let old_text = std::str::from_utf8(&old_bytes).unwrap_or("");
                     let new_text = std::str::from_utf8(&new_bytes).unwrap_or("");
                     let old_lines = split_diff_lines(old_text);
                     let new_lines = split_diff_lines(new_text);
-                    let _ = writeln!(patch, "--- a/{p}");
-                    let _ = writeln!(patch, "+++ b/{p}");
+                    let _ = writeln!(patch, "--- {a_path}");
+                    let _ = writeln!(patch, "+++ {b_path}");
                     let ops = myers_diff_lines(&old_lines, &new_lines);
                     format_unified_hunks(&ops, context_lines, &mut patch);
                     false
@@ -2523,5 +2536,57 @@ fn default_tool(name: &str) -> ToolContext {
         pid: std::process::id(),
         ppid: 0,
         exe_basename: "epochfs".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_git_diff_path;
+
+    #[test]
+    fn format_git_diff_path_quotes_control_chars_quotes_and_backslashes() {
+        // Unquoted paths (plain ASCII, spaces, leading/trailing spaces, commas, leading '-', UTF-8)
+        for plain in [
+            "src/lib.rs",
+            "space file.txt",
+            "  lead_space.txt",
+            "trail_space.txt  ",
+            "  ",
+            "dir,1/file,2.rs",
+            "-leading.txt",
+            "中文目录/测试文件.txt",
+        ] {
+            assert_eq!(format_git_diff_path("a/", plain), format!("a/{plain}"));
+            assert_eq!(format_git_diff_path("b/", plain), format!("b/{plain}"));
+        }
+
+        // Quoted paths (quote wraps the entire `a/...` / `b/...` prefix, core.quotepath=false style)
+        assert_eq!(
+            format_git_diff_path("a/", "notes\tv2.txt"),
+            "\"a/notes\\tv2.txt\""
+        );
+        assert_eq!(
+            format_git_diff_path("b/", "中文\t测试.txt"),
+            "\"b/中文\\t测试.txt\""
+        );
+        assert_eq!(
+            format_git_diff_path("a/", "trail.txt\t"),
+            "\"a/trail.txt\\t\""
+        );
+        assert_eq!(
+            format_git_diff_path("b/", "quote\"file.txt"),
+            "\"b/quote\\\"file.txt\""
+        );
+        assert_eq!(
+            format_git_diff_path("a/", r"back\slash.txt"),
+            r#""a/back\\slash.txt""#
+        );
+        assert_eq!(
+            format_git_diff_path(
+                "a/",
+                "ctrl_\x00_\x01_\x07_\x08_\t_\n_\x0b_\x0c_\r_\x1f_\x7f.txt"
+            ),
+            "\"a/ctrl_\\000_\\001_\\a_\\b_\\t_\\n_\\v_\\f_\\r_\\037_\\177.txt\""
+        );
     }
 }

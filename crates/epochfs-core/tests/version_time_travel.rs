@@ -13,8 +13,9 @@ use epochfs_core::model::{
 };
 use epochfs_core::version::{
     CheckpointOptions, DiffChangeKind, ForkOptions, HistoryFilterExt, RestoreOptions, RevisionSpec,
-    RevisionTarget, branch_work_dir, collect_workspace_stats, create_checkpoint, diff_revisions,
-    diff_revisions_with_context, fork_branch, restore_workspace, validate_checkpoint_name,
+    RevisionTarget, branch_work_dir, collect_workspace_stats, create_checkpoint,
+    create_checkpoint_with_journal, diff_revisions, diff_revisions_with_context, fork_branch,
+    restore_workspace, validate_checkpoint_name,
 };
 use epochfs_core::wal_meta::{Journal, MetaDb, RestoreIntent, WalWriter, encode_event, scan};
 use tempfile::tempdir;
@@ -433,10 +434,8 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
     journal
         .ensure_baseline_seeded(&lower, &cas, &router, &main)
         .unwrap();
-    drop(journal);
-
-    let cp0 = create_checkpoint(
-        &state,
+    let cp0 = create_checkpoint_with_journal(
+        &mut journal,
         &main,
         &CheckpointOptions {
             name: "base".into(),
@@ -450,6 +449,7 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
         },
     )
     .unwrap();
+    drop(journal);
     assert_eq!(cp0.name, "base");
 
     // Mutate lower_dir offline (without committing to meta.db or cas/) to test @work scanner.
@@ -521,8 +521,14 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
     assert!(by_path["exec.sh"].patch.contains("new mode 100755"));
 
     assert_eq!(by_path["sym"].change, DiffChangeKind::Modified);
-    assert!(by_path["sym"].patch.contains("-symlink -> target_v1"));
-    assert!(by_path["sym"].patch.contains("+symlink -> target_v2"));
+    assert!(
+        by_path["sym"].patch.contains(
+            "@@ -1,1 +1,1 @@\n-target_v1\n\\ No newline at end of file\n+target_v2\n\\ No newline at end of file\n"
+        ),
+        "unexpected symlink patch:\n{}",
+        by_path["sym"].patch
+    );
+    assert!(!by_path["sym"].patch.contains("symlink -> "));
 
     assert!(by_path["code.txt"].patch.contains("-line2"));
     assert!(by_path["code.txt"].patch.contains("+line2_changed"));
@@ -546,6 +552,7 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
 
 #[test]
 fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
     let tmp = tempdir().unwrap();
     let lower = tmp.path().join("lower");
     let state = tmp.path().join("state");
@@ -788,6 +795,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
 
 #[test]
 fn fork_branch_multibranch_locks_ancestors_shared_wal_and_stats() {
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
     let tmp = tempdir().unwrap();
     let lower = tmp.path().join("lower");
     let state = tmp.path().join("state");
@@ -1163,6 +1171,7 @@ fn wal_replay_reconstructs_checkpoint_restore_and_fork_into_fresh_meta_db() {
 
 #[test]
 fn concurrent_fork_branch_eliminates_toctou_and_replays_cleanly() {
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
     let tmp = tempdir().unwrap();
     let lower = tmp.path().join("lower");
     let state = tmp.path().join("state");
@@ -1278,8 +1287,13 @@ fn diff_revisions_with_context_honors_zero_and_large_context_lines() {
     assert!(d8.unified_text.contains(" L18"));
 }
 
+// Guards subprocess `fork()`/`execve()` windows so sibling test threads asserting immediate
+// `flock` release via `Journal::inspect` never observe a transient fd refcount during `fork()`.
+static SUBPROCESS_SPAWN_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn init_hermetic_git_repo(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
+    let _guard = SUBPROCESS_SPAWN_LOCK.write().unwrap();
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -1288,6 +1302,7 @@ fn init_hermetic_git_repo(dir: &Path) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("invoke git init");
+    drop(_guard);
     assert!(
         out.status.success(),
         "git init failed: {}",
@@ -1296,17 +1311,19 @@ fn init_hermetic_git_repo(dir: &Path) {
 }
 
 fn run_git_apply(repo_dir: &Path, patch_text: &str) -> std::process::Output {
-    let patch_path = repo_dir.join("change.patch");
+    let patch_path = repo_dir.join(".epochfs_test_change.patch");
     fs::write(&patch_path, patch_text.as_bytes()).unwrap();
+    let _guard = SUBPROCESS_SPAWN_LOCK.write().unwrap();
     let out = std::process::Command::new("sh")
         .arg("-c")
-        .arg("umask 022 && exec git -C \"$1\" -c core.autocrlf=false -c core.filemode=true apply change.patch")
+        .arg("umask 022 && exec git -C \"$1\" -c core.autocrlf=false -c core.filemode=true apply .epochfs_test_change.patch")
         .arg("sh")
         .arg(repo_dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("invoke git apply");
+    drop(_guard);
     assert!(
         out.status.success(),
         "git apply failed (status {:?}):\nstderr: {}\npatch:\n{}",
@@ -1376,14 +1393,12 @@ fn diff_file_modes_apply_cleanly_with_git_apply() {
     let cas = CasStore::open(&state, CasConfig::default()).unwrap();
     let router = PathRouter::load(&lower).unwrap();
     let main = BranchId::new("main");
-    {
-        let (mut journal, _) = Journal::open(&state).unwrap();
-        journal
-            .ensure_baseline_seeded(&lower, &cas, &router, &main)
-            .unwrap();
-    }
-    create_checkpoint(
-        &state,
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
         &main,
         &CheckpointOptions {
             name: "before".into(),
@@ -1440,113 +1455,110 @@ fn diff_file_modes_apply_cleanly_with_git_apply() {
     fs::remove_file(lower.join("old_link")).unwrap();
     symlink("new_target", lower.join("new_link")).unwrap();
 
-    {
-        for p in [
-            "add_reg.txt",
-            "add_script.sh",
-            "add_priv.txt",
-            "chmod_and_edit.sh",
-        ] {
-            cas.put_file(&lower.join(p)).unwrap();
-        }
-        cas.put_bytes(b"new_target").unwrap();
-
-        let (mut journal, _) = Journal::open(&state).unwrap();
-        journal
-            .commit(vec![
-                make_event(
-                    OpKind::Create,
-                    "main",
-                    "add_reg.txt",
-                    None,
-                    FileState::default(),
-                    file_state(b"new\n", 0o644),
-                ),
-                make_event(
-                    OpKind::Create,
-                    "main",
-                    "add_script.sh",
-                    None,
-                    FileState::default(),
-                    file_state(b"#!/bin/sh\necho run\n", 0o755),
-                ),
-                make_event(
-                    OpKind::Create,
-                    "main",
-                    "add_priv.txt",
-                    None,
-                    FileState::default(),
-                    file_state(b"private\n", 0o600),
-                ),
-                make_event(
-                    OpKind::Unlink,
-                    "main",
-                    "del_reg.txt",
-                    None,
-                    file_state(b"remove me\n", 0o644),
-                    FileState::default(),
-                ),
-                make_event(
-                    OpKind::Unlink,
-                    "main",
-                    "del_priv.txt",
-                    None,
-                    file_state(b"secret remove\n", 0o600),
-                    FileState::default(),
-                ),
-                make_event(
-                    OpKind::Chmod,
-                    "main",
-                    "chmod_only.sh",
-                    None,
-                    file_state(b"#!/bin/sh\necho ok\n", 0o644),
-                    file_state(b"#!/bin/sh\necho ok\n", 0o755),
-                ),
-                make_event(
-                    OpKind::Chmod,
-                    "main",
-                    "chmod_priv_exec.sh",
-                    None,
-                    file_state(b"#!/bin/sh\necho priv\n", 0o600),
-                    file_state(b"#!/bin/sh\necho priv\n", 0o700),
-                ),
-                make_event(
-                    OpKind::Write,
-                    "main",
-                    "chmod_and_edit.sh",
-                    None,
-                    file_state(b"#!/bin/sh\necho v1\n", 0o755),
-                    file_state(b"#!/bin/sh\necho v2\n", 0o644),
-                ),
-                make_event(
-                    OpKind::Chmod,
-                    "main",
-                    "chmod_nonexec.txt",
-                    None,
-                    file_state(b"stay non-exec\n", 0o644),
-                    file_state(b"stay non-exec\n", 0o600),
-                ),
-                make_event(
-                    OpKind::Unlink,
-                    "main",
-                    "old_link",
-                    None,
-                    sym_state(b"old_target"),
-                    FileState::default(),
-                ),
-                make_event(
-                    OpKind::Symlink,
-                    "main",
-                    "new_link",
-                    None,
-                    FileState::default(),
-                    sym_state(b"new_target"),
-                ),
-            ])
-            .unwrap();
+    for p in [
+        "add_reg.txt",
+        "add_script.sh",
+        "add_priv.txt",
+        "chmod_and_edit.sh",
+    ] {
+        cas.put_file(&lower.join(p)).unwrap();
     }
-    create_checkpoint(
-        &state,
+    cas.put_bytes(b"new_target").unwrap();
+
+    journal
+        .commit(vec![
+            make_event(
+                OpKind::Create,
+                "main",
+                "add_reg.txt",
+                None,
+                FileState::default(),
+                file_state(b"new\n", 0o644),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "add_script.sh",
+                None,
+                FileState::default(),
+                file_state(b"#!/bin/sh\necho run\n", 0o755),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "add_priv.txt",
+                None,
+                FileState::default(),
+                file_state(b"private\n", 0o600),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "del_reg.txt",
+                None,
+                file_state(b"remove me\n", 0o644),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "del_priv.txt",
+                None,
+                file_state(b"secret remove\n", 0o600),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Chmod,
+                "main",
+                "chmod_only.sh",
+                None,
+                file_state(b"#!/bin/sh\necho ok\n", 0o644),
+                file_state(b"#!/bin/sh\necho ok\n", 0o755),
+            ),
+            make_event(
+                OpKind::Chmod,
+                "main",
+                "chmod_priv_exec.sh",
+                None,
+                file_state(b"#!/bin/sh\necho priv\n", 0o600),
+                file_state(b"#!/bin/sh\necho priv\n", 0o700),
+            ),
+            make_event(
+                OpKind::Write,
+                "main",
+                "chmod_and_edit.sh",
+                None,
+                file_state(b"#!/bin/sh\necho v1\n", 0o755),
+                file_state(b"#!/bin/sh\necho v2\n", 0o644),
+            ),
+            make_event(
+                OpKind::Chmod,
+                "main",
+                "chmod_nonexec.txt",
+                None,
+                file_state(b"stay non-exec\n", 0o644),
+                file_state(b"stay non-exec\n", 0o600),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "old_link",
+                None,
+                sym_state(b"old_target"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "new_link",
+                None,
+                FileState::default(),
+                sym_state(b"new_target"),
+            ),
+        ])
+        .unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
         &main,
         &CheckpointOptions {
             name: "after".into(),
@@ -1554,6 +1566,7 @@ fn diff_file_modes_apply_cleanly_with_git_apply() {
         },
     )
     .unwrap();
+    drop(journal);
 
     for to_rev in ["@cp:after", "@work"] {
         let diff = diff_revisions(&state, &lower, &main, "@cp:before", to_rev, &[]).unwrap();
@@ -1665,6 +1678,8 @@ fn diff_file_modes_apply_cleanly_with_git_apply() {
         )
         .unwrap();
 
+        symlink("old_target", repo.join("old_link")).unwrap();
+
         let mut combined_patch = String::new();
         for name in [
             "add_reg.txt",
@@ -1676,6 +1691,8 @@ fn diff_file_modes_apply_cleanly_with_git_apply() {
             "chmod_priv_exec.sh",
             "del_priv.txt",
             "del_reg.txt",
+            "new_link",
+            "old_link",
         ] {
             combined_patch.push_str(&by_path[name].patch);
         }
@@ -1685,6 +1702,11 @@ fn diff_file_modes_apply_cleanly_with_git_apply() {
             out.stderr.is_empty(),
             "unexpected git apply warnings: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(fs::symlink_metadata(repo.join("old_link")).is_err());
+        assert_eq!(
+            fs::read_link(repo.join("new_link")).unwrap(),
+            Path::new("new_target")
         );
 
         let add_reg_meta = fs::symlink_metadata(repo.join("add_reg.txt")).unwrap();
@@ -1762,14 +1784,12 @@ fn diff_preserves_line_endings_and_trailing_newline_markers_under_git_apply() {
     let cas = CasStore::open(&state, CasConfig::default()).unwrap();
     let router = PathRouter::load(&lower).unwrap();
     let main = BranchId::new("main");
-    {
-        let (mut journal, _) = Journal::open(&state).unwrap();
-        journal
-            .ensure_baseline_seeded(&lower, &cas, &router, &main)
-            .unwrap();
-    }
-    create_checkpoint(
-        &state,
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
         &main,
         &CheckpointOptions {
             name: "before".into(),
@@ -1826,12 +1846,9 @@ fn diff_preserves_line_endings_and_trailing_newline_markers_under_git_apply() {
         ));
     }
 
-    {
-        let (mut journal, _) = Journal::open(&state).unwrap();
-        journal.commit(events).unwrap();
-    }
-    create_checkpoint(
-        &state,
+    journal.commit(events).unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
         &main,
         &CheckpointOptions {
             name: "after".into(),
@@ -1839,6 +1856,7 @@ fn diff_preserves_line_endings_and_trailing_newline_markers_under_git_apply() {
         },
     )
     .unwrap();
+    drop(journal);
 
     for to_rev in ["@cp:after", "@work"] {
         let diff = diff_revisions(&state, &lower, &main, "@cp:before", to_rev, &[]).unwrap();
@@ -1960,4 +1978,920 @@ fn diff_preserves_line_endings_and_trailing_newline_markers_under_git_apply() {
         assert!(!full_repo.join("del_crlf.txt").exists());
         assert!(!full_repo.join("del_empty.txt").exists());
     }
+}
+
+#[test]
+fn diff_symlinks_and_type_changes_apply_cleanly_with_git_apply() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("sub")).unwrap();
+    fs::create_dir_all(lower.join("dir_to_file")).unwrap();
+
+    // Target files so symlink target resolution (`fs::read`) can also be verified end-to-end.
+    fs::write(lower.join("old_doc.txt"), b"old resolved target\n").unwrap();
+    fs::write(lower.join("target_doc.txt"), b"new resolved target\n").unwrap();
+
+    // Baseline symlinks (modify, delete, trailing-newline target, multi-line target).
+    symlink("old_doc.txt", lower.join("mod_link")).unwrap();
+    symlink("old_doc.txt", lower.join("del_link")).unwrap();
+    symlink("old_nl_target\n", lower.join("nl_link")).unwrap();
+    symlink("dir_line1\nold_line2", lower.join("multi_link")).unwrap();
+
+    // Baseline entries for TypeChanged transitions:
+    // - File (0644 non-empty, 0755 executable, 0644 empty) -> Symlink
+    // - Symlink -> File (0644 non-empty, 0755 executable, 0644 empty)
+    // - Dir -> File and File -> Dir
+    fs::write(lower.join("file_to_sym"), b"was regular\n").unwrap();
+    fs::set_permissions(lower.join("file_to_sym"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::write(lower.join("exec_to_sym"), b"#!/bin/sh\necho old\n").unwrap();
+    fs::set_permissions(lower.join("exec_to_sym"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(lower.join("empty_to_sym"), b"").unwrap();
+    fs::set_permissions(
+        lower.join("empty_to_sym"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    symlink("old_doc.txt", lower.join("sym_to_file")).unwrap();
+    symlink("old_doc.txt", lower.join("sym_to_exec")).unwrap();
+    symlink("old_doc.txt", lower.join("sym_to_empty")).unwrap();
+
+    fs::write(lower.join("dir_to_file/child.txt"), b"old dir child\n").unwrap();
+    fs::write(lower.join("file_to_dir"), b"was file\n").unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
+        &main,
+        &CheckpointOptions {
+            name: "before".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Apply filesystem mutations for `@work` and commit matching journal events for `@cp:after`.
+    symlink("target_doc.txt", lower.join("add_link")).unwrap();
+    symlink("../target_doc.txt", lower.join("sub/nested_link")).unwrap();
+
+    fs::remove_file(lower.join("mod_link")).unwrap();
+    symlink("target_doc.txt", lower.join("mod_link")).unwrap();
+
+    fs::remove_file(lower.join("del_link")).unwrap();
+
+    fs::remove_file(lower.join("nl_link")).unwrap();
+    symlink("new_nl_target\n", lower.join("nl_link")).unwrap();
+
+    fs::remove_file(lower.join("multi_link")).unwrap();
+    symlink("dir_line1\nnew_line2", lower.join("multi_link")).unwrap();
+
+    fs::remove_file(lower.join("file_to_sym")).unwrap();
+    symlink("target_doc.txt", lower.join("file_to_sym")).unwrap();
+
+    fs::remove_file(lower.join("exec_to_sym")).unwrap();
+    symlink("target_doc.txt", lower.join("exec_to_sym")).unwrap();
+
+    fs::remove_file(lower.join("empty_to_sym")).unwrap();
+    symlink("target_doc.txt", lower.join("empty_to_sym")).unwrap();
+
+    fs::remove_file(lower.join("sym_to_file")).unwrap();
+    fs::write(lower.join("sym_to_file"), b"now regular\n").unwrap();
+    fs::set_permissions(lower.join("sym_to_file"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::remove_file(lower.join("sym_to_exec")).unwrap();
+    fs::write(lower.join("sym_to_exec"), b"#!/bin/sh\necho new\n").unwrap();
+    fs::set_permissions(lower.join("sym_to_exec"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::remove_file(lower.join("sym_to_empty")).unwrap();
+    fs::write(lower.join("sym_to_empty"), b"").unwrap();
+    fs::set_permissions(
+        lower.join("sym_to_empty"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::remove_dir_all(lower.join("dir_to_file")).unwrap();
+    fs::write(lower.join("dir_to_file"), b"replaced dir\n").unwrap();
+    fs::set_permissions(lower.join("dir_to_file"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::remove_file(lower.join("file_to_dir")).unwrap();
+    fs::create_dir_all(lower.join("file_to_dir")).unwrap();
+    fs::write(lower.join("file_to_dir/child.txt"), b"new dir child\n").unwrap();
+
+    for sym_target in [
+        b"target_doc.txt".as_slice(),
+        b"../target_doc.txt".as_slice(),
+        b"new_nl_target\n".as_slice(),
+        b"dir_line1\nnew_line2".as_slice(),
+    ] {
+        cas.put_bytes(sym_target).unwrap();
+    }
+    for reg in [
+        "sym_to_file",
+        "sym_to_exec",
+        "sym_to_empty",
+        "dir_to_file",
+        "file_to_dir/child.txt",
+    ] {
+        cas.put_file(&lower.join(reg)).unwrap();
+    }
+
+    journal
+        .commit(vec![
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "add_link",
+                None,
+                FileState::default(),
+                sym_state(b"target_doc.txt"),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "sub/nested_link",
+                None,
+                FileState::default(),
+                sym_state(b"../target_doc.txt"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "mod_link",
+                None,
+                sym_state(b"old_doc.txt"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "mod_link",
+                None,
+                FileState::default(),
+                sym_state(b"target_doc.txt"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "del_link",
+                None,
+                sym_state(b"old_doc.txt"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "nl_link",
+                None,
+                sym_state(b"old_nl_target\n"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "nl_link",
+                None,
+                FileState::default(),
+                sym_state(b"new_nl_target\n"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "multi_link",
+                None,
+                sym_state(b"dir_line1\nold_line2"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "multi_link",
+                None,
+                FileState::default(),
+                sym_state(b"dir_line1\nnew_line2"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "file_to_sym",
+                None,
+                file_state(b"was regular\n", 0o644),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "file_to_sym",
+                None,
+                FileState::default(),
+                sym_state(b"target_doc.txt"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "exec_to_sym",
+                None,
+                file_state(b"#!/bin/sh\necho old\n", 0o755),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "exec_to_sym",
+                None,
+                FileState::default(),
+                sym_state(b"target_doc.txt"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "empty_to_sym",
+                None,
+                file_state(b"", 0o644),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Symlink,
+                "main",
+                "empty_to_sym",
+                None,
+                FileState::default(),
+                sym_state(b"target_doc.txt"),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "sym_to_file",
+                None,
+                sym_state(b"old_doc.txt"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "sym_to_file",
+                None,
+                FileState::default(),
+                file_state(b"now regular\n", 0o644),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "sym_to_exec",
+                None,
+                sym_state(b"old_doc.txt"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "sym_to_exec",
+                None,
+                FileState::default(),
+                file_state(b"#!/bin/sh\necho new\n", 0o755),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "sym_to_empty",
+                None,
+                sym_state(b"old_doc.txt"),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "sym_to_empty",
+                None,
+                FileState::default(),
+                file_state(b"", 0o644),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "dir_to_file/child.txt",
+                None,
+                file_state(b"old dir child\n", 0o644),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Rmdir,
+                "main",
+                "dir_to_file",
+                None,
+                dir_state(0o755),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "dir_to_file",
+                None,
+                FileState::default(),
+                file_state(b"replaced dir\n", 0o644),
+            ),
+            make_event(
+                OpKind::Unlink,
+                "main",
+                "file_to_dir",
+                None,
+                file_state(b"was file\n", 0o644),
+                FileState::default(),
+            ),
+            make_event(
+                OpKind::Mkdir,
+                "main",
+                "file_to_dir",
+                None,
+                FileState::default(),
+                dir_state(0o755),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "file_to_dir/child.txt",
+                None,
+                FileState::default(),
+                file_state(b"new dir child\n", 0o644),
+            ),
+        ])
+        .unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
+        &main,
+        &CheckpointOptions {
+            name: "after".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(journal);
+
+    let seed_before_tree = |repo: &Path| {
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::create_dir_all(repo.join("dir_to_file")).unwrap();
+        fs::write(repo.join("old_doc.txt"), b"old resolved target\n").unwrap();
+        fs::write(repo.join("target_doc.txt"), b"new resolved target\n").unwrap();
+
+        symlink("old_doc.txt", repo.join("mod_link")).unwrap();
+        symlink("old_doc.txt", repo.join("del_link")).unwrap();
+        symlink("old_nl_target\n", repo.join("nl_link")).unwrap();
+        symlink("dir_line1\nold_line2", repo.join("multi_link")).unwrap();
+
+        fs::write(repo.join("file_to_sym"), b"was regular\n").unwrap();
+        fs::set_permissions(repo.join("file_to_sym"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(repo.join("exec_to_sym"), b"#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(repo.join("exec_to_sym"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join("empty_to_sym"), b"").unwrap();
+
+        symlink("old_doc.txt", repo.join("sym_to_file")).unwrap();
+        symlink("old_doc.txt", repo.join("sym_to_exec")).unwrap();
+        symlink("old_doc.txt", repo.join("sym_to_empty")).unwrap();
+
+        fs::write(repo.join("dir_to_file/child.txt"), b"old dir child\n").unwrap();
+        fs::write(repo.join("file_to_dir"), b"was file\n").unwrap();
+    };
+
+    for to_rev in ["@cp:after", "@work"] {
+        let rev_tag = to_rev.trim_start_matches('@').replace(':', "_");
+        let diff = diff_revisions(&state, &lower, &main, "@cp:before", to_rev, &[]).unwrap();
+        assert!(!diff.unified_text.contains("symlink -> "));
+        assert!(!diff.unified_text.contains("old kind "));
+        assert!(!diff.unified_text.contains("new kind "));
+
+        let by_path: std::collections::BTreeMap<_, _> = diff
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f))
+            .collect();
+
+        // Check structured TypeChanged metadata + JSON representation.
+        for (path, old_k, new_k, old_m, new_m) in [
+            (
+                "file_to_sym",
+                FileKind::File,
+                FileKind::Symlink,
+                0o644,
+                0o777,
+            ),
+            (
+                "exec_to_sym",
+                FileKind::File,
+                FileKind::Symlink,
+                0o755,
+                0o777,
+            ),
+            (
+                "empty_to_sym",
+                FileKind::File,
+                FileKind::Symlink,
+                0o644,
+                0o777,
+            ),
+            (
+                "sym_to_file",
+                FileKind::Symlink,
+                FileKind::File,
+                0o777,
+                0o644,
+            ),
+            (
+                "sym_to_exec",
+                FileKind::Symlink,
+                FileKind::File,
+                0o777,
+                0o755,
+            ),
+            (
+                "sym_to_empty",
+                FileKind::Symlink,
+                FileKind::File,
+                0o777,
+                0o644,
+            ),
+            ("dir_to_file", FileKind::Dir, FileKind::File, 0o755, 0o644),
+            ("file_to_dir", FileKind::File, FileKind::Dir, 0o644, 0o755),
+        ] {
+            let fd = by_path[path];
+            assert_eq!(fd.change, DiffChangeKind::TypeChanged, "path={path}");
+            assert_eq!(fd.old_kind, Some(old_k), "path={path}");
+            assert_eq!(fd.new_kind, Some(new_k), "path={path}");
+            assert_eq!(fd.old_mode, Some(old_m), "path={path}");
+            assert_eq!(fd.new_mode, Some(new_m), "path={path}");
+            let json_val = serde_json::to_value(fd).unwrap();
+            assert_eq!(json_val["change"], "TypeChanged");
+            assert_eq!(json_val["rel_path"], path);
+        }
+
+        // 1. Apply each individual `files[i].patch` one by one in a separate git repository!
+        let single_repo = tmp.path().join(format!("single_sym_{rev_tag}"));
+        init_hermetic_git_repo(&single_repo);
+        seed_before_tree(&single_repo);
+        for path in [
+            "add_link",
+            "sub/nested_link",
+            "mod_link",
+            "del_link",
+            "nl_link",
+            "multi_link",
+            "file_to_sym",
+            "exec_to_sym",
+            "empty_to_sym",
+            "sym_to_file",
+            "sym_to_exec",
+            "sym_to_empty",
+            "dir_to_file/child.txt",
+            "dir_to_file",
+            "file_to_dir",
+            "file_to_dir/child.txt",
+        ] {
+            let out = run_git_apply(&single_repo, &by_path[path].patch);
+            assert!(
+                out.stderr.is_empty(),
+                "warnings on {path}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // 2. Apply the full combined `diff.unified_text` in a temporary git repository and assert every entry!
+        let full_repo = tmp.path().join(format!("full_sym_{rev_tag}"));
+        init_hermetic_git_repo(&full_repo);
+        seed_before_tree(&full_repo);
+        let out = run_git_apply(&full_repo, &diff.unified_text);
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected git apply warnings: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert_eq!(
+            fs::read_link(full_repo.join("add_link")).unwrap(),
+            Path::new("target_doc.txt")
+        );
+        assert_eq!(
+            fs::read(full_repo.join("add_link")).unwrap(),
+            b"new resolved target\n"
+        );
+        assert_eq!(
+            fs::read_link(full_repo.join("sub/nested_link")).unwrap(),
+            Path::new("../target_doc.txt")
+        );
+        assert_eq!(
+            fs::read(full_repo.join("sub/nested_link")).unwrap(),
+            b"new resolved target\n"
+        );
+        assert_eq!(
+            fs::read_link(full_repo.join("mod_link")).unwrap(),
+            Path::new("target_doc.txt")
+        );
+        assert_eq!(
+            fs::read(full_repo.join("mod_link")).unwrap(),
+            b"new resolved target\n"
+        );
+        assert!(fs::symlink_metadata(full_repo.join("del_link")).is_err());
+
+        assert_eq!(
+            fs::read_link(full_repo.join("nl_link")).unwrap(),
+            Path::new("new_nl_target\n")
+        );
+        assert_eq!(
+            fs::read_link(full_repo.join("multi_link")).unwrap(),
+            Path::new("dir_line1\nnew_line2")
+        );
+
+        for sym_name in ["file_to_sym", "exec_to_sym", "empty_to_sym"] {
+            let meta = fs::symlink_metadata(full_repo.join(sym_name)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{sym_name} must be symlink");
+            assert_eq!(
+                fs::read_link(full_repo.join(sym_name)).unwrap(),
+                Path::new("target_doc.txt")
+            );
+            assert_eq!(
+                fs::read(full_repo.join(sym_name)).unwrap(),
+                b"new resolved target\n"
+            );
+        }
+
+        let m_s2f = fs::symlink_metadata(full_repo.join("sym_to_file")).unwrap();
+        assert!(m_s2f.file_type().is_file());
+        assert_eq!(m_s2f.mode() & 0o7777, 0o644);
+        assert_eq!(
+            fs::read(full_repo.join("sym_to_file")).unwrap(),
+            b"now regular\n"
+        );
+
+        let m_s2e = fs::symlink_metadata(full_repo.join("sym_to_exec")).unwrap();
+        assert!(m_s2e.file_type().is_file());
+        assert_eq!(m_s2e.mode() & 0o7777, 0o755);
+        assert_eq!(
+            fs::read(full_repo.join("sym_to_exec")).unwrap(),
+            b"#!/bin/sh\necho new\n"
+        );
+
+        let m_s2empty = fs::symlink_metadata(full_repo.join("sym_to_empty")).unwrap();
+        assert!(m_s2empty.file_type().is_file());
+        assert_eq!(m_s2empty.mode() & 0o7777, 0o644);
+        assert_eq!(fs::read(full_repo.join("sym_to_empty")).unwrap(), b"");
+
+        let m_d2f = fs::symlink_metadata(full_repo.join("dir_to_file")).unwrap();
+        assert!(m_d2f.file_type().is_file());
+        assert_eq!(
+            fs::read(full_repo.join("dir_to_file")).unwrap(),
+            b"replaced dir\n"
+        );
+
+        let m_f2d = fs::symlink_metadata(full_repo.join("file_to_dir/child.txt")).unwrap();
+        assert!(m_f2d.file_type().is_file());
+        assert_eq!(
+            fs::read(full_repo.join("file_to_dir/child.txt")).unwrap(),
+            b"new dir child\n"
+        );
+    }
+}
+
+#[test]
+fn diff_special_and_tab_paths_quote_headers_and_apply_cleanly_with_git_apply() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    let (mut journal, _) = Journal::open(&state).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower, &cas, &router, &main)
+        .unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
+        &main,
+        &CheckpointOptions {
+            name: "s0".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Cover all Issue #21 path categories (quoted and unquoted):
+    // (rel_path, expects_c_quoted_header)
+    let file_cases: &[(&str, bool)] = &[
+        ("notes\tv2.txt", true),
+        ("dir\t1/nested\tv2.txt", true),
+        ("中文\t测试.txt", true),
+        ("trailing_tab.txt\t", true),
+        ("\tleading_tab.txt", true),
+        ("quote\"file.txt", true),
+        ("quote\"and\ttab.txt", true),
+        ("multi\nline.txt", true),
+        ("ctrl_\x01_\x07_\x08_\x0b_\x0c_\r_\x1f_\x7f.txt", true),
+        ("hello world.txt", false),
+        ("  leading_space.txt", false),
+        ("trailing_space.txt  ", false),
+        ("   ", false),
+        ("中文目录/测试文件.txt", false),
+        ("dir,1/file,2.rs", false),
+        ("-leading-dash.txt", false),
+    ];
+
+    // Stage 1: Add all special-path files, plus a TAB-named symlink and a TAB-named File->Symlink target.
+    let mut add_events = Vec::new();
+    for (idx, &(rel, _)) in file_cases.iter().enumerate() {
+        let abs = lower.join(rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let body = format!("v1-content-{idx}\n");
+        fs::write(&abs, body.as_bytes()).unwrap();
+        cas.put_file(&abs).unwrap();
+        add_events.push(make_event(
+            OpKind::Create,
+            "main",
+            rel,
+            None,
+            FileState::default(),
+            file_state(body.as_bytes(), 0o644),
+        ));
+    }
+    symlink("notes\tv2.txt", lower.join("sym\tlink")).unwrap();
+    cas.put_bytes(b"notes\tv2.txt").unwrap();
+    add_events.push(make_event(
+        OpKind::Symlink,
+        "main",
+        "sym\tlink",
+        None,
+        FileState::default(),
+        sym_state(b"notes\tv2.txt"),
+    ));
+    fs::write(lower.join("type\tchange"), b"regular-v1\n").unwrap();
+    cas.put_file(&lower.join("type\tchange")).unwrap();
+    add_events.push(make_event(
+        OpKind::Create,
+        "main",
+        "type\tchange",
+        None,
+        FileState::default(),
+        file_state(b"regular-v1\n", 0o644),
+    ));
+
+    journal.commit(add_events).unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
+        &main,
+        &CheckpointOptions {
+            name: "s1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Stage 2: Modify all special-path files, retarget `sym\tlink`, and TypeChange `type\tchange` -> symlink.
+    let mut mod_events = Vec::new();
+    for (idx, &(rel, _)) in file_cases.iter().enumerate() {
+        let abs = lower.join(rel);
+        let old_body = format!("v1-content-{idx}\n");
+        let new_body = format!("v2-updated-{idx}\n");
+        fs::write(&abs, new_body.as_bytes()).unwrap();
+        cas.put_file(&abs).unwrap();
+        mod_events.push(make_event(
+            OpKind::Write,
+            "main",
+            rel,
+            None,
+            file_state(old_body.as_bytes(), 0o644),
+            file_state(new_body.as_bytes(), 0o644),
+        ));
+    }
+    fs::remove_file(lower.join("sym\tlink")).unwrap();
+    symlink("中文\t测试.txt", lower.join("sym\tlink")).unwrap();
+    cas.put_bytes("中文\t测试.txt".as_bytes()).unwrap();
+    mod_events.push(make_event(
+        OpKind::Unlink,
+        "main",
+        "sym\tlink",
+        None,
+        sym_state(b"notes\tv2.txt"),
+        FileState::default(),
+    ));
+    mod_events.push(make_event(
+        OpKind::Symlink,
+        "main",
+        "sym\tlink",
+        None,
+        FileState::default(),
+        sym_state("中文\t测试.txt".as_bytes()),
+    ));
+
+    fs::remove_file(lower.join("type\tchange")).unwrap();
+    symlink("notes\tv2.txt", lower.join("type\tchange")).unwrap();
+    mod_events.push(make_event(
+        OpKind::Unlink,
+        "main",
+        "type\tchange",
+        None,
+        file_state(b"regular-v1\n", 0o644),
+        FileState::default(),
+    ));
+    mod_events.push(make_event(
+        OpKind::Symlink,
+        "main",
+        "type\tchange",
+        None,
+        FileState::default(),
+        sym_state(b"notes\tv2.txt"),
+    ));
+
+    journal.commit(mod_events).unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
+        &main,
+        &CheckpointOptions {
+            name: "s2".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Stage 3: Delete all special-path entries in both `@cp:s3` and `@work`.
+    let mut del_events = Vec::new();
+    for (idx, &(rel, _)) in file_cases.iter().enumerate() {
+        let old_body = format!("v2-updated-{idx}\n");
+        fs::remove_file(lower.join(rel)).unwrap();
+        del_events.push(make_event(
+            OpKind::Unlink,
+            "main",
+            rel,
+            None,
+            file_state(old_body.as_bytes(), 0o644),
+            FileState::default(),
+        ));
+    }
+    fs::remove_file(lower.join("sym\tlink")).unwrap();
+    del_events.push(make_event(
+        OpKind::Unlink,
+        "main",
+        "sym\tlink",
+        None,
+        sym_state("中文\t测试.txt".as_bytes()),
+        FileState::default(),
+    ));
+    fs::remove_file(lower.join("type\tchange")).unwrap();
+    del_events.push(make_event(
+        OpKind::Unlink,
+        "main",
+        "type\tchange",
+        None,
+        sym_state(b"notes\tv2.txt"),
+        FileState::default(),
+    ));
+
+    journal.commit(del_events).unwrap();
+    create_checkpoint_with_journal(
+        &mut journal,
+        &main,
+        &CheckpointOptions {
+            name: "s3".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(journal);
+
+    // Verify Stage 0 -> Stage 1 (Added): headers, raw JSON `rel_path`, individual patches, and full patch!
+    let diff_add = diff_revisions(&state, &lower, &main, "@cp:s0", "@cp:s1", &[]).unwrap();
+    let by_path: std::collections::BTreeMap<_, _> = diff_add
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f))
+        .collect();
+    let json_val = serde_json::to_value(&diff_add).unwrap();
+    let json_paths: Vec<&str> = json_val["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["rel_path"].as_str().unwrap())
+        .collect();
+
+    for &(rel, expects_quoted) in file_cases {
+        let fd = by_path[rel];
+        assert_eq!(fd.rel_path.as_str(), rel, "rel_path must stay raw");
+        assert!(json_paths.contains(&rel), "JSON rel_path must stay raw");
+        assert!(fd.patch.contains("--- /dev/null\n"));
+        let first_line = fd.patch.lines().next().unwrap();
+        if expects_quoted {
+            assert!(
+                first_line.starts_with("diff --git \"a/") && first_line.ends_with('"'),
+                "expected C-quoted diff --git header for {rel:?}, got: {first_line}"
+            );
+            assert!(
+                fd.patch.contains("\n+++ \"b/"),
+                "expected C-quoted +++ header for {rel:?}, got:\n{}",
+                fd.patch
+            );
+        } else {
+            assert_eq!(
+                first_line,
+                format!("diff --git a/{rel} b/{rel}"),
+                "unexpected quoting on {rel:?}"
+            );
+            assert!(fd.patch.contains(&format!("\n+++ b/{rel}\n")));
+        }
+    }
+
+    let single_repo = tmp.path().join("single_special_add");
+    init_hermetic_git_repo(&single_repo);
+    for (idx, &(rel, _)) in file_cases.iter().enumerate() {
+        run_git_apply(&single_repo, &by_path[rel].patch);
+        assert_eq!(
+            fs::read(single_repo.join(rel)).unwrap(),
+            format!("v1-content-{idx}\n").as_bytes()
+        );
+    }
+
+    let apply_repo = tmp.path().join("special_paths_repo");
+    init_hermetic_git_repo(&apply_repo);
+    run_git_apply(&apply_repo, &diff_add.unified_text);
+
+    // Confirm `notes\tv2.txt` was NOT truncated to `notes`!
+    assert!(!apply_repo.join("notes").exists());
+    for (idx, &(rel, _)) in file_cases.iter().enumerate() {
+        assert_eq!(
+            fs::read(apply_repo.join(rel)).unwrap(),
+            format!("v1-content-{idx}\n").as_bytes()
+        );
+    }
+    assert_eq!(
+        fs::read_link(apply_repo.join("sym\tlink")).unwrap(),
+        Path::new("notes\tv2.txt")
+    );
+    assert_eq!(
+        fs::read(apply_repo.join("sym\tlink")).unwrap(),
+        b"v1-content-0\n"
+    );
+
+    // Verify Stage 1 -> Stage 2 (Modified + Symlink retarget + TypeChanged)
+    let diff_mod = diff_revisions(&state, &lower, &main, "@cp:s1", "@cp:s2", &[]).unwrap();
+    run_git_apply(&apply_repo, &diff_mod.unified_text);
+    assert!(!apply_repo.join("notes").exists());
+    for (idx, &(rel, _)) in file_cases.iter().enumerate() {
+        assert_eq!(
+            fs::read(apply_repo.join(rel)).unwrap(),
+            format!("v2-updated-{idx}\n").as_bytes()
+        );
+    }
+    assert_eq!(
+        fs::read_link(apply_repo.join("sym\tlink")).unwrap(),
+        Path::new("中文\t测试.txt")
+    );
+    assert!(
+        fs::symlink_metadata(apply_repo.join("type\tchange"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(apply_repo.join("type\tchange")).unwrap(),
+        Path::new("notes\tv2.txt")
+    );
+
+    // Verify Stage 2 -> Stage 3 (`@cp:s3` CAS and `@work` WorkDir) produce identical delete patches and apply cleanly!
+    let diff_del_cas = diff_revisions(&state, &lower, &main, "@cp:s2", "@cp:s3", &[]).unwrap();
+    let diff_del_work = diff_revisions(&state, &lower, &main, "@cp:s2", "@work", &[]).unwrap();
+    assert_eq!(diff_del_cas.unified_text, diff_del_work.unified_text);
+    run_git_apply(&apply_repo, &diff_del_work.unified_text);
+    for &(rel, _) in file_cases {
+        assert!(
+            fs::symlink_metadata(apply_repo.join(rel)).is_err(),
+            "expected deleted: {rel:?}"
+        );
+    }
+    assert!(fs::symlink_metadata(apply_repo.join("sym\tlink")).is_err());
+    assert!(fs::symlink_metadata(apply_repo.join("type\tchange")).is_err());
+
+    // Note: `RelPath::new` intentionally rejects `\` for cross-platform Windows path portability,
+    // while `version.rs`'s C-quoting helper escapes `\` -> `\\` (unit-tested in `version::tests`).
+    // Verify here that Git applies `"a/back\\slash.txt"` / `"b/back\\slash.txt"` cleanly on Linux.
+    assert!(RelPath::new(r"back\slash.txt").is_err());
+    let backslash_patch = concat!(
+        "diff --git \"a/back\\\\slash.txt\" \"b/back\\\\slash.txt\"\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ \"b/back\\\\slash.txt\"\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+backslash-ok\n",
+    );
+    run_git_apply(&apply_repo, backslash_patch);
+    assert_eq!(
+        fs::read(apply_repo.join(r"back\slash.txt")).unwrap(),
+        b"backslash-ok\n"
+    );
 }
