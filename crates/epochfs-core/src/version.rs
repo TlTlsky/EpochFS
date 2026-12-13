@@ -954,11 +954,38 @@ fn is_binary_payload(bytes: &[u8]) -> bool {
     prefix.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
+fn git_file_mode(kind: FileKind, mode: u32) -> u32 {
+    match kind {
+        FileKind::File => {
+            if (mode & 0o100) != 0 {
+                0o100755
+            } else {
+                0o100644
+            }
+        }
+        FileKind::Symlink => 0o120000,
+        FileKind::Dir => 0o040000 | (mode & 0o7777),
+    }
+}
+
+fn split_diff_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
+}
+
+fn write_diff_line(out: &mut String, prefix: char, line: &str) {
+    if let Some(body) = line.strip_suffix('\n') {
+        let _ = writeln!(out, "{prefix}{body}");
+    } else {
+        let _ = writeln!(out, "{prefix}{line}");
+        let _ = writeln!(out, "\\ No newline at end of file");
+    }
+}
+
 fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Result<FileDiff> {
     let p = r.rel_path.as_str();
     let mut patch = String::new();
     let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-    let _ = writeln!(patch, "new file mode {:06o}", r.mode);
+    let _ = writeln!(patch, "new file mode {:06o}", git_file_mode(r.kind, r.mode));
 
     let is_binary = match right_src.read_entry_payload(r)? {
         EntryPayload::Purged => {
@@ -982,13 +1009,13 @@ fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Result<FileDif
                     true
                 } else {
                     let text = std::str::from_utf8(&new_bytes).unwrap_or("");
-                    let new_lines: Vec<&str> = text.lines().collect();
-                    let _ = writeln!(patch, "--- /dev/null");
-                    let _ = writeln!(patch, "+++ b/{p}");
+                    let new_lines = split_diff_lines(text);
                     if !new_lines.is_empty() {
+                        let _ = writeln!(patch, "--- /dev/null");
+                        let _ = writeln!(patch, "+++ b/{p}");
                         let _ = writeln!(patch, "@@ -0,0 +1,{} @@", new_lines.len());
                         for line in new_lines {
-                            let _ = writeln!(patch, "+{line}");
+                            write_diff_line(&mut patch, '+', line);
                         }
                     }
                     false
@@ -1018,7 +1045,11 @@ fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Result<FileDi
     let p = l.rel_path.as_str();
     let mut patch = String::new();
     let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-    let _ = writeln!(patch, "deleted file mode {:06o}", l.mode);
+    let _ = writeln!(
+        patch,
+        "deleted file mode {:06o}",
+        git_file_mode(l.kind, l.mode)
+    );
 
     let is_binary = match left_src.read_entry_payload(l)? {
         EntryPayload::Purged => {
@@ -1042,13 +1073,13 @@ fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Result<FileDi
                     true
                 } else {
                     let text = std::str::from_utf8(&old_bytes).unwrap_or("");
-                    let old_lines: Vec<&str> = text.lines().collect();
-                    let _ = writeln!(patch, "--- a/{p}");
-                    let _ = writeln!(patch, "+++ /dev/null");
+                    let old_lines = split_diff_lines(text);
                     if !old_lines.is_empty() {
+                        let _ = writeln!(patch, "--- a/{p}");
+                        let _ = writeln!(patch, "+++ /dev/null");
                         let _ = writeln!(patch, "@@ -1,{} +0,0 @@", old_lines.len());
                         for line in old_lines {
-                            let _ = writeln!(patch, "-{line}");
+                            write_diff_line(&mut patch, '-', line);
                         }
                     }
                     false
@@ -1090,8 +1121,18 @@ fn build_both_diff(
         }
         let mut patch = String::new();
         let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-        let _ = writeln!(patch, "old kind {:?} mode {:06o}", l.kind, l.mode);
-        let _ = writeln!(patch, "new kind {:?} mode {:06o}", r.kind, r.mode);
+        let _ = writeln!(
+            patch,
+            "old kind {:?} mode {:06o}",
+            l.kind,
+            git_file_mode(l.kind, l.mode)
+        );
+        let _ = writeln!(
+            patch,
+            "new kind {:?} mode {:06o}",
+            r.kind,
+            git_file_mode(r.kind, r.mode)
+        );
         return Ok(Some(FileDiff {
             rel_path: l.rel_path.clone(),
             change: DiffChangeKind::TypeChanged,
@@ -1115,8 +1156,8 @@ fn build_both_diff(
         summary.mode_changes += 1;
         let mut patch = String::new();
         let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-        let _ = writeln!(patch, "old mode {:06o}", l.mode);
-        let _ = writeln!(patch, "new mode {:06o}", r.mode);
+        let _ = writeln!(patch, "old mode {:06o}", git_file_mode(l.kind, l.mode));
+        let _ = writeln!(patch, "new mode {:06o}", git_file_mode(r.kind, r.mode));
         return Ok(Some(FileDiff {
             rel_path: l.rel_path.clone(),
             change: DiffChangeKind::ModeChanged,
@@ -1139,12 +1180,18 @@ fn build_both_diff(
         return Ok(None);
     }
 
+    let old_git_mode = git_file_mode(l.kind, l.mode);
+    let new_git_mode = git_file_mode(r.kind, r.mode);
+    let git_mode_changed = old_git_mode != new_git_mode;
+
     if !content_changed && mode_changed {
         summary.mode_changes += 1;
         let mut patch = String::new();
-        let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-        let _ = writeln!(patch, "old mode {:06o}", l.mode);
-        let _ = writeln!(patch, "new mode {:06o}", r.mode);
+        if git_mode_changed {
+            let _ = writeln!(patch, "diff --git a/{p} b/{p}");
+            let _ = writeln!(patch, "old mode {:06o}", old_git_mode);
+            let _ = writeln!(patch, "new mode {:06o}", new_git_mode);
+        }
         return Ok(Some(FileDiff {
             rel_path: l.rel_path.clone(),
             change: DiffChangeKind::ModeChanged,
@@ -1170,9 +1217,9 @@ fn build_both_diff(
     let new_payload = right_src.read_entry_payload(r)?;
     let mut patch = String::new();
     let _ = writeln!(patch, "diff --git a/{p} b/{p}");
-    if mode_changed {
-        let _ = writeln!(patch, "old mode {:06o}", l.mode);
-        let _ = writeln!(patch, "new mode {:06o}", r.mode);
+    if git_mode_changed {
+        let _ = writeln!(patch, "old mode {:06o}", old_git_mode);
+        let _ = writeln!(patch, "new mode {:06o}", new_git_mode);
     }
 
     let is_binary = match (old_payload, new_payload) {
@@ -1200,8 +1247,8 @@ fn build_both_diff(
                 } else {
                     let old_text = std::str::from_utf8(&old_bytes).unwrap_or("");
                     let new_text = std::str::from_utf8(&new_bytes).unwrap_or("");
-                    let old_lines: Vec<&str> = old_text.lines().collect();
-                    let new_lines: Vec<&str> = new_text.lines().collect();
+                    let old_lines = split_diff_lines(old_text);
+                    let new_lines = split_diff_lines(new_text);
                     let _ = writeln!(patch, "--- a/{p}");
                     let _ = writeln!(patch, "+++ b/{p}");
                     let ops = myers_diff_lines(&old_lines, &new_lines);
@@ -1394,25 +1441,27 @@ fn format_unified_hunks(ops: &[LineEdit<'_>], context_lines: usize, out: &mut St
     }
 
     for (start, end) in groups {
-        let old_start = old_pos[start];
-        let new_start = new_pos[start];
-        let old_count = old_pos[end] - old_start;
-        let new_count = new_pos[end] - new_start;
+        let old_count = old_pos[end] - old_pos[start];
+        let new_count = new_pos[end] - new_pos[start];
+        let old_start = if old_count == 0 {
+            old_pos[start] - 1
+        } else {
+            old_pos[start]
+        };
+        let new_start = if new_count == 0 {
+            new_pos[start] - 1
+        } else {
+            new_pos[start]
+        };
         let _ = writeln!(
             out,
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
         );
         for op in &ops[start..end] {
             match op {
-                LineEdit::Equal(l) => {
-                    let _ = writeln!(out, " {l}");
-                }
-                LineEdit::Delete(l) => {
-                    let _ = writeln!(out, "-{l}");
-                }
-                LineEdit::Insert(l) => {
-                    let _ = writeln!(out, "+{l}");
-                }
+                LineEdit::Equal(l) => write_diff_line(out, ' ', l),
+                LineEdit::Delete(l) => write_diff_line(out, '-', l),
+                LineEdit::Insert(l) => write_diff_line(out, '+', l),
             }
         }
     }

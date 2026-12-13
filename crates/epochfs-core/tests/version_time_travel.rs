@@ -510,15 +510,15 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
         .collect();
 
     assert_eq!(by_path["added.txt"].change, DiffChangeKind::Added);
-    assert!(by_path["added.txt"].patch.contains("new file mode"));
+    assert!(by_path["added.txt"].patch.contains("new file mode 100644"));
 
     assert_eq!(by_path["bin.dat"].change, DiffChangeKind::Modified);
     assert!(by_path["bin.dat"].is_binary);
     assert!(by_path["bin.dat"].patch.contains("Binary files"));
 
     assert_eq!(by_path["exec.sh"].change, DiffChangeKind::ModeChanged);
-    assert!(by_path["exec.sh"].patch.contains("old mode 000644"));
-    assert!(by_path["exec.sh"].patch.contains("new mode 000755"));
+    assert!(by_path["exec.sh"].patch.contains("old mode 100644"));
+    assert!(by_path["exec.sh"].patch.contains("new mode 100755"));
 
     assert_eq!(by_path["sym"].change, DiffChangeKind::Modified);
     assert!(by_path["sym"].patch.contains("-symlink -> target_v1"));
@@ -1276,4 +1276,688 @@ fn diff_revisions_with_context_honors_zero_and_large_context_lines() {
     assert!(d8.unified_text.contains("@@ -2,17 +2,17 @@"));
     assert!(d8.unified_text.contains(" L02"));
     assert!(d8.unified_text.contains(" L18"));
+}
+
+fn init_hermetic_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["init", "-q"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("invoke git init");
+    assert!(
+        out.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_git_apply(repo_dir: &Path, patch_text: &str) -> std::process::Output {
+    let patch_path = repo_dir.join("change.patch");
+    fs::write(&patch_path, patch_text.as_bytes()).unwrap();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 022 && exec git -C \"$1\" -c core.autocrlf=false -c core.filemode=true apply change.patch")
+        .arg("sh")
+        .arg(repo_dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("invoke git apply");
+    assert!(
+        out.status.success(),
+        "git apply failed (status {:?}):\nstderr: {}\npatch:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        patch_text
+    );
+    fs::remove_file(&patch_path).unwrap();
+    out
+}
+
+#[test]
+fn diff_file_modes_apply_cleanly_with_git_apply() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    // Seed baseline files before checkpoint `before`:
+    // - `del_reg.txt` (0644) to be deleted
+    // - `del_priv.txt` (0600) to be deleted
+    // - `chmod_only.sh` (0644 -> 0755, mode-only)
+    // - `chmod_priv_exec.sh` (0600 -> 0700, mode-only with non-standard perms)
+    // - `chmod_and_edit.sh` (0755 -> 0644 + content modification)
+    // - `chmod_nonexec.txt` (0644 -> 0600, non-exec mode tweak without content change)
+    // - `old_link` (symlink to be deleted)
+    fs::write(lower.join("del_reg.txt"), b"remove me\n").unwrap();
+    fs::set_permissions(lower.join("del_reg.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::write(lower.join("del_priv.txt"), b"secret remove\n").unwrap();
+    fs::set_permissions(
+        lower.join("del_priv.txt"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    fs::write(lower.join("chmod_only.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(
+        lower.join("chmod_only.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::write(lower.join("chmod_priv_exec.sh"), b"#!/bin/sh\necho priv\n").unwrap();
+    fs::set_permissions(
+        lower.join("chmod_priv_exec.sh"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    fs::write(lower.join("chmod_and_edit.sh"), b"#!/bin/sh\necho v1\n").unwrap();
+    fs::set_permissions(
+        lower.join("chmod_and_edit.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    fs::write(lower.join("chmod_nonexec.txt"), b"stay non-exec\n").unwrap();
+    fs::set_permissions(
+        lower.join("chmod_nonexec.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    symlink("old_target", lower.join("old_link")).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "before".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Perform mutations and commit to journal so both `@cp:before..@cp:after` and `@cp:before..@work` are tested.
+    fs::write(lower.join("add_reg.txt"), b"new\n").unwrap();
+    fs::set_permissions(lower.join("add_reg.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::write(lower.join("add_script.sh"), b"#!/bin/sh\necho run\n").unwrap();
+    fs::set_permissions(
+        lower.join("add_script.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    fs::write(lower.join("add_priv.txt"), b"private\n").unwrap();
+    fs::set_permissions(
+        lower.join("add_priv.txt"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    fs::remove_file(lower.join("del_reg.txt")).unwrap();
+    fs::remove_file(lower.join("del_priv.txt")).unwrap();
+
+    fs::set_permissions(
+        lower.join("chmod_only.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::set_permissions(
+        lower.join("chmod_priv_exec.sh"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    fs::write(lower.join("chmod_and_edit.sh"), b"#!/bin/sh\necho v2\n").unwrap();
+    fs::set_permissions(
+        lower.join("chmod_and_edit.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::set_permissions(
+        lower.join("chmod_nonexec.txt"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    fs::remove_file(lower.join("old_link")).unwrap();
+    symlink("new_target", lower.join("new_link")).unwrap();
+
+    {
+        for p in [
+            "add_reg.txt",
+            "add_script.sh",
+            "add_priv.txt",
+            "chmod_and_edit.sh",
+        ] {
+            cas.put_file(&lower.join(p)).unwrap();
+        }
+        cas.put_bytes(b"new_target").unwrap();
+
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "add_reg.txt",
+                    None,
+                    FileState::default(),
+                    file_state(b"new\n", 0o644),
+                ),
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "add_script.sh",
+                    None,
+                    FileState::default(),
+                    file_state(b"#!/bin/sh\necho run\n", 0o755),
+                ),
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "add_priv.txt",
+                    None,
+                    FileState::default(),
+                    file_state(b"private\n", 0o600),
+                ),
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "del_reg.txt",
+                    None,
+                    file_state(b"remove me\n", 0o644),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "del_priv.txt",
+                    None,
+                    file_state(b"secret remove\n", 0o600),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "chmod_only.sh",
+                    None,
+                    file_state(b"#!/bin/sh\necho ok\n", 0o644),
+                    file_state(b"#!/bin/sh\necho ok\n", 0o755),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "chmod_priv_exec.sh",
+                    None,
+                    file_state(b"#!/bin/sh\necho priv\n", 0o600),
+                    file_state(b"#!/bin/sh\necho priv\n", 0o700),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "chmod_and_edit.sh",
+                    None,
+                    file_state(b"#!/bin/sh\necho v1\n", 0o755),
+                    file_state(b"#!/bin/sh\necho v2\n", 0o644),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "chmod_nonexec.txt",
+                    None,
+                    file_state(b"stay non-exec\n", 0o644),
+                    file_state(b"stay non-exec\n", 0o600),
+                ),
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "old_link",
+                    None,
+                    sym_state(b"old_target"),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Symlink,
+                    "main",
+                    "new_link",
+                    None,
+                    FileState::default(),
+                    sym_state(b"new_target"),
+                ),
+            ])
+            .unwrap();
+    }
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "after".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for to_rev in ["@cp:after", "@work"] {
+        let diff = diff_revisions(&state, &lower, &main, "@cp:before", to_rev, &[]).unwrap();
+        let by_path: std::collections::BTreeMap<_, _> = diff
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f))
+            .collect();
+
+        assert!(
+            by_path["add_reg.txt"]
+                .patch
+                .contains("new file mode 100644")
+        );
+        assert!(
+            by_path["add_script.sh"]
+                .patch
+                .contains("new file mode 100755")
+        );
+        assert!(
+            by_path["add_priv.txt"]
+                .patch
+                .contains("new file mode 100644")
+        );
+        assert!(
+            by_path["del_reg.txt"]
+                .patch
+                .contains("deleted file mode 100644")
+        );
+        assert!(
+            by_path["del_priv.txt"]
+                .patch
+                .contains("deleted file mode 100644")
+        );
+        assert!(by_path["chmod_only.sh"].patch.contains("old mode 100644"));
+        assert!(by_path["chmod_only.sh"].patch.contains("new mode 100755"));
+        assert!(
+            by_path["chmod_priv_exec.sh"]
+                .patch
+                .contains("old mode 100644")
+        );
+        assert!(
+            by_path["chmod_priv_exec.sh"]
+                .patch
+                .contains("new mode 100755")
+        );
+        assert!(
+            by_path["chmod_and_edit.sh"]
+                .patch
+                .contains("old mode 100755")
+        );
+        assert!(
+            by_path["chmod_and_edit.sh"]
+                .patch
+                .contains("new mode 100644")
+        );
+        assert_eq!(
+            by_path["chmod_nonexec.txt"].change,
+            DiffChangeKind::ModeChanged
+        );
+        assert_eq!(by_path["chmod_nonexec.txt"].old_mode, Some(0o644));
+        assert_eq!(by_path["chmod_nonexec.txt"].new_mode, Some(0o600));
+        assert!(by_path["chmod_nonexec.txt"].patch.is_empty());
+        assert!(
+            by_path["old_link"]
+                .patch
+                .contains("deleted file mode 120000")
+        );
+        assert!(by_path["new_link"].patch.contains("new file mode 120000"));
+
+        // Verify applying every regular-file patch individually AND together in a real git repo!
+        let repo = tmp.path().join(format!(
+            "git_apply_modes_{}",
+            to_rev.trim_start_matches('@').replace(':', "_")
+        ));
+        init_hermetic_git_repo(&repo);
+
+        fs::write(repo.join("del_reg.txt"), b"remove me\n").unwrap();
+        fs::set_permissions(repo.join("del_reg.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        fs::write(repo.join("del_priv.txt"), b"secret remove\n").unwrap();
+        fs::set_permissions(repo.join("del_priv.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::write(repo.join("chmod_only.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(
+            repo.join("chmod_only.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        fs::write(repo.join("chmod_priv_exec.sh"), b"#!/bin/sh\necho priv\n").unwrap();
+        fs::set_permissions(
+            repo.join("chmod_priv_exec.sh"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        fs::write(repo.join("chmod_and_edit.sh"), b"#!/bin/sh\necho v1\n").unwrap();
+        fs::set_permissions(
+            repo.join("chmod_and_edit.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        fs::write(repo.join("chmod_nonexec.txt"), b"stay non-exec\n").unwrap();
+        fs::set_permissions(
+            repo.join("chmod_nonexec.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let mut combined_patch = String::new();
+        for name in [
+            "add_reg.txt",
+            "add_script.sh",
+            "add_priv.txt",
+            "chmod_and_edit.sh",
+            "chmod_nonexec.txt",
+            "chmod_only.sh",
+            "chmod_priv_exec.sh",
+            "del_priv.txt",
+            "del_reg.txt",
+        ] {
+            combined_patch.push_str(&by_path[name].patch);
+        }
+
+        let out = run_git_apply(&repo, &combined_patch);
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected git apply warnings: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let add_reg_meta = fs::symlink_metadata(repo.join("add_reg.txt")).unwrap();
+        assert!(
+            add_reg_meta.file_type().is_file(),
+            "expected regular file, not directory"
+        );
+        assert_eq!(add_reg_meta.mode() & 0o7777, 0o644);
+        assert_eq!(fs::read(repo.join("add_reg.txt")).unwrap(), b"new\n");
+
+        let add_script_meta = fs::symlink_metadata(repo.join("add_script.sh")).unwrap();
+        assert!(add_script_meta.file_type().is_file());
+        assert_eq!(add_script_meta.mode() & 0o7777, 0o755);
+        assert_eq!(
+            fs::read(repo.join("add_script.sh")).unwrap(),
+            b"#!/bin/sh\necho run\n"
+        );
+
+        let add_priv_meta = fs::symlink_metadata(repo.join("add_priv.txt")).unwrap();
+        assert!(add_priv_meta.file_type().is_file());
+        assert_eq!(add_priv_meta.mode() & 0o7777, 0o644);
+        assert_eq!(fs::read(repo.join("add_priv.txt")).unwrap(), b"private\n");
+
+        assert!(!repo.join("del_reg.txt").exists());
+        assert!(!repo.join("del_priv.txt").exists());
+
+        let chmod_only_meta = fs::symlink_metadata(repo.join("chmod_only.sh")).unwrap();
+        assert!(chmod_only_meta.file_type().is_file());
+        assert_eq!(chmod_only_meta.mode() & 0o7777, 0o755);
+        assert_eq!(
+            fs::read(repo.join("chmod_only.sh")).unwrap(),
+            b"#!/bin/sh\necho ok\n"
+        );
+
+        let chmod_priv_meta = fs::symlink_metadata(repo.join("chmod_priv_exec.sh")).unwrap();
+        assert!(chmod_priv_meta.file_type().is_file());
+        assert_ne!(chmod_priv_meta.mode() & 0o100, 0);
+
+        let chmod_edit_meta = fs::symlink_metadata(repo.join("chmod_and_edit.sh")).unwrap();
+        assert!(chmod_edit_meta.file_type().is_file());
+        assert_eq!(chmod_edit_meta.mode() & 0o7777, 0o644);
+        assert_eq!(
+            fs::read(repo.join("chmod_and_edit.sh")).unwrap(),
+            b"#!/bin/sh\necho v2\n"
+        );
+    }
+}
+
+#[test]
+fn diff_preserves_line_endings_and_trailing_newline_markers_under_git_apply() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    let modified_cases: &[(&str, &[u8], &[u8])] = &[
+        ("add_lf.txt", b"line", b"line\n"),
+        ("drop_lf.txt", b"line\n", b"line"),
+        ("lf_to_crlf.txt", b"first\nsecond\n", b"first\r\nsecond\r\n"),
+        ("body_drop_lf.txt", b"old\n", b"new"),
+        ("body_keep_lf.txt", b"old\n", b"new\n"),
+        ("ctx_no_lf.txt", b"top\nmid\ntail", b"TOP\nmid\ntail"),
+        ("both_no_lf.txt", b"alpha\nold_tail", b"alpha\nnew_tail"),
+        ("empty_to_no_lf.txt", b"", b"born"),
+        ("no_lf_to_empty.txt", b"vanish", b""),
+    ];
+
+    for &(name, before, _) in modified_cases {
+        fs::write(lower.join(name), before).unwrap();
+    }
+    fs::write(lower.join("del_no_lf.txt"), b"bye_no_lf").unwrap();
+    fs::write(lower.join("del_crlf.txt"), b"d1\r\nd2\r\n").unwrap();
+    fs::write(lower.join("del_empty.txt"), b"").unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "before".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut events = Vec::new();
+    for &(name, before, after) in modified_cases {
+        fs::write(lower.join(name), after).unwrap();
+        cas.put_file(&lower.join(name)).unwrap();
+        events.push(make_event(
+            OpKind::Write,
+            "main",
+            name,
+            None,
+            file_state(before, 0o644),
+            file_state(after, 0o644),
+        ));
+    }
+
+    let added_cases: &[(&str, &[u8])] = &[
+        ("add_no_lf.txt", b"fresh_no_lf"),
+        ("add_crlf.txt", b"c1\r\nc2\r\n"),
+        ("add_empty.txt", b""),
+    ];
+    for &(name, after) in added_cases {
+        fs::write(lower.join(name), after).unwrap();
+        cas.put_file(&lower.join(name)).unwrap();
+        events.push(make_event(
+            OpKind::Create,
+            "main",
+            name,
+            None,
+            FileState::default(),
+            file_state(after, 0o644),
+        ));
+    }
+
+    for &(name, before) in &[
+        ("del_no_lf.txt", b"bye_no_lf" as &[u8]),
+        ("del_crlf.txt", b"d1\r\nd2\r\n"),
+        ("del_empty.txt", b""),
+    ] {
+        fs::remove_file(lower.join(name)).unwrap();
+        events.push(make_event(
+            OpKind::Unlink,
+            "main",
+            name,
+            None,
+            file_state(before, 0o644),
+            FileState::default(),
+        ));
+    }
+
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal.commit(events).unwrap();
+    }
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "after".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for to_rev in ["@cp:after", "@work"] {
+        let diff = diff_revisions(&state, &lower, &main, "@cp:before", to_rev, &[]).unwrap();
+        let by_path: std::collections::BTreeMap<_, _> = diff
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f))
+            .collect();
+
+        // Explicit patch hunk assertions for Issue #17 reproduction matrix:
+        assert!(
+            by_path["add_lf.txt"]
+                .patch
+                .contains("@@ -1,1 +1,1 @@\n-line\n\\ No newline at end of file\n+line\n"),
+            "unexpected patch:\n{}",
+            by_path["add_lf.txt"].patch
+        );
+        assert!(
+            by_path["drop_lf.txt"]
+                .patch
+                .contains("@@ -1,1 +1,1 @@\n-line\n+line\n\\ No newline at end of file\n"),
+            "unexpected patch:\n{}",
+            by_path["drop_lf.txt"].patch
+        );
+        assert!(
+            by_path["lf_to_crlf.txt"]
+                .patch
+                .contains("@@ -1,2 +1,2 @@\n-first\n-second\n+first\r\n+second\r\n"),
+            "unexpected patch:\n{}",
+            by_path["lf_to_crlf.txt"].patch
+        );
+        assert!(
+            by_path["body_drop_lf.txt"]
+                .patch
+                .contains("@@ -1,1 +1,1 @@\n-old\n+new\n\\ No newline at end of file\n"),
+            "unexpected patch:\n{}",
+            by_path["body_drop_lf.txt"].patch
+        );
+        assert!(
+            by_path["body_keep_lf.txt"]
+                .patch
+                .contains("@@ -1,1 +1,1 @@\n-old\n+new\n"),
+            "unexpected patch:\n{}",
+            by_path["body_keep_lf.txt"].patch
+        );
+        assert!(
+            !by_path["body_keep_lf.txt"]
+                .patch
+                .contains("\\ No newline at end of file")
+        );
+        assert_ne!(
+            by_path["body_drop_lf.txt"]
+                .patch
+                .lines()
+                .skip(3)
+                .collect::<Vec<_>>(),
+            by_path["body_keep_lf.txt"]
+                .patch
+                .lines()
+                .skip(3)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            by_path["ctx_no_lf.txt"]
+                .patch
+                .contains(" tail\n\\ No newline at end of file\n"),
+            "unexpected patch:\n{}",
+            by_path["ctx_no_lf.txt"].patch
+        );
+
+        // Apply each file's patch individually in an isolated temporary git repository AND apply unified_text as a whole!
+        for &(name, before, after) in modified_cases {
+            let single_repo = tmp.path().join(format!(
+                "single_{}_{}",
+                to_rev.trim_start_matches('@').replace(':', "_"),
+                name
+            ));
+            init_hermetic_git_repo(&single_repo);
+            fs::write(single_repo.join(name), before).unwrap();
+            run_git_apply(&single_repo, &by_path[name].patch);
+            assert_eq!(
+                fs::read(single_repo.join(name)).unwrap(),
+                after,
+                "byte mismatch after git apply for {name} ({to_rev})"
+            );
+        }
+
+        let full_repo = tmp.path().join(format!(
+            "full_eol_{}",
+            to_rev.trim_start_matches('@').replace(':', "_")
+        ));
+        init_hermetic_git_repo(&full_repo);
+        for &(name, before, _) in modified_cases {
+            fs::write(full_repo.join(name), before).unwrap();
+        }
+        fs::write(full_repo.join("del_no_lf.txt"), b"bye_no_lf").unwrap();
+        fs::write(full_repo.join("del_crlf.txt"), b"d1\r\nd2\r\n").unwrap();
+        fs::write(full_repo.join("del_empty.txt"), b"").unwrap();
+
+        run_git_apply(&full_repo, &diff.unified_text);
+
+        for &(name, _, after) in modified_cases {
+            assert_eq!(
+                fs::read(full_repo.join(name)).unwrap(),
+                after,
+                "full unified_text byte mismatch for {name}"
+            );
+        }
+        assert_eq!(
+            fs::read(full_repo.join("body_drop_lf.txt")).unwrap(),
+            b"new"
+        );
+        for &(name, after) in added_cases {
+            let meta = fs::symlink_metadata(full_repo.join(name)).unwrap();
+            assert!(meta.file_type().is_file());
+            assert_eq!(fs::read(full_repo.join(name)).unwrap(), after);
+        }
+        assert!(!full_repo.join("del_no_lf.txt").exists());
+        assert!(!full_repo.join("del_crlf.txt").exists());
+        assert!(!full_repo.join("del_empty.txt").exists());
+    }
 }
