@@ -308,7 +308,14 @@ pub fn check_offline_read_only(
     let mut warnings = Vec::new();
 
     let db_path = state_dir.join("meta.db");
-    let db_opt = match MetaDb::open_read_only_offline(&db_path) {
+    // `meta.db` is shared by all branches: if another branch still holds its lock (live writer),
+    // use the normal locking reader instead of the lock-free offline snapshot.
+    let db_res = if Journal::any_lock_held(state_dir)? {
+        MetaDb::open_read_only(&db_path)
+    } else {
+        MetaDb::open_read_only_offline(&db_path)
+    };
+    let db_opt = match db_res {
         Ok(db) => Some(db),
         Err(EpochError::NotFound(_)) => {
             warnings.push(format!("meta.db not found at {}", db_path.display()));
