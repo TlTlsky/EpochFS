@@ -1877,3 +1877,376 @@ fn conc6_cross_session_chmod_survives_content_only_handle_close() {
         daemon.shutdown();
     }
 }
+
+#[test]
+fn conc7_o_trunc_supersedes_same_session_dirty_sibling_fsync_and_pwrite_across_matrix() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping conc7 #13 test: FUSE unavailable");
+        return;
+    }
+
+    for (mode, window) in [
+        (ConflictMode::Sidecar, Duration::ZERO),
+        (ConflictMode::Sidecar, Duration::from_millis(200)),
+        (ConflictMode::Reject, Duration::ZERO),
+        (ConflictMode::Reject, Duration::from_millis(200)),
+    ] {
+        let mut seed_storage: Vec<(String, Vec<u8>)> = Vec::new();
+        for idx in 0..5 {
+            seed_storage.push((format!("sv_fsync_{idx}.txt"), b"00000000".to_vec()));
+            seed_storage.push((format!("sv_pwrite_{idx}.txt"), b"00000000".to_vec()));
+            seed_storage.push((format!("mv_fsync_{idx}.txt"), b"00000000".to_vec()));
+            seed_storage.push((format!("mv_pwrite_{idx}.txt"), b"00000000".to_vec()));
+        }
+        let seeds: Vec<(&str, &[u8])> = seed_storage
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+
+        let tag = format!("conc7-{mode:?}-{}", window.as_millis());
+        let (root, lower, state_dir, mut daemon) =
+            setup_seeded_main_env(&tag, window, mode, &seeds);
+        let mnt_a = daemon.create_view(&root.path().join("a"), "a", "agent:writer", "writer");
+        let mnt_b = daemon.create_view(&root.path().join("b"), "b", "agent:writer", "writer");
+
+        let open_rdwr = |p: &Path| OpenOptions::new().read(true).write(true).open(p).unwrap();
+        let open_wr_trunc = |p: &Path| {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_TRUNC)
+                .open(p)
+                .unwrap()
+        };
+
+        for idx in 0..5 {
+            // 1. Single-view #13 Case 1: `a` stages `AAAA`, `b` opens `O_WRONLY | O_TRUNC` + closes,
+            //    `a` only executes `fsync` + `close` -> must remain `b""`.
+            let sv_f = format!("sv_fsync_{idx}.txt");
+            let a = open_rdwr(&mnt_a.join(&sv_f));
+            assert_eq!(a.write_at(b"AAAA", 0).unwrap(), 4);
+            let b = open_wr_trunc(&mnt_a.join(&sv_f));
+            drop(b);
+            assert_eq!(fs::read(mnt_a.join(&sv_f)).unwrap(), b"");
+            a.sync_all().unwrap();
+            drop(a);
+            assert_eq!(fs::read(mnt_a.join(&sv_f)).unwrap(), b"", "{tag} {sv_f}");
+
+            // 2. Single-view #13 Case 2: after `close(b)`, `pwrite(a, b"X", 1)` + `fsync(a)` + `close(a)`
+            //    -> must yield two bytes `00 58` (`b"\x00X"`), never `AXAA0000`.
+            let sv_w = format!("sv_pwrite_{idx}.txt");
+            let a = open_rdwr(&mnt_a.join(&sv_w));
+            assert_eq!(a.write_at(b"AAAA", 0).unwrap(), 4);
+            let b = open_wr_trunc(&mnt_a.join(&sv_w));
+            drop(b);
+            assert_eq!(fs::read(mnt_a.join(&sv_w)).unwrap(), b"");
+            assert_eq!(a.write_at(b"X", 1).unwrap(), 1);
+            a.sync_all().unwrap();
+            drop(a);
+            assert_eq!(
+                fs::read(mnt_a.join(&sv_w)).unwrap(),
+                b"\x00X",
+                "{tag} {sv_w}"
+            );
+
+            // 3. Multi-view same-session (`a` on view `a`, `b` with `O_TRUNC` on view `b`).
+            let mv_f = format!("mv_fsync_{idx}.txt");
+            let a = open_rdwr(&mnt_a.join(&mv_f));
+            assert_eq!(a.write_at(b"AAAA", 0).unwrap(), 4);
+            let b = open_wr_trunc(&mnt_b.join(&mv_f));
+            drop(b);
+            assert_eq!(fs::read(mnt_a.join(&mv_f)).unwrap(), b"");
+            assert_eq!(fs::read(mnt_b.join(&mv_f)).unwrap(), b"");
+            a.sync_all().unwrap();
+            drop(a);
+
+            let mv_w = format!("mv_pwrite_{idx}.txt");
+            let a = open_rdwr(&mnt_a.join(&mv_w));
+            assert_eq!(a.write_at(b"AAAA", 0).unwrap(), 4);
+            let b = open_wr_trunc(&mnt_b.join(&mv_w));
+            drop(b);
+            assert_eq!(a.write_at(b"X", 1).unwrap(), 1);
+            a.sync_all().unwrap();
+            drop(a);
+
+            for (name, expected) in [
+                (&sv_f, &b""[..]),
+                (&sv_w, &b"\x00X"[..]),
+                (&mv_f, &b""[..]),
+                (&mv_w, &b"\x00X"[..]),
+            ] {
+                for base in [&mnt_a, &mnt_b, &daemon.mnt, &lower] {
+                    assert_eq!(
+                        fs::read(base.join(name)).unwrap(),
+                        expected,
+                        "{tag} {name} in {}",
+                        base.display()
+                    );
+                }
+            }
+        }
+
+        let mnt_main = daemon.mnt.clone();
+        daemon.shutdown();
+        assert!(!is_fuse_mounted(&mnt_main));
+        assert!(!is_fuse_mounted(&mnt_a));
+        assert!(!is_fuse_mounted(&mnt_b));
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let conflicts = db
+            .list_conflicts(None, ConflictStatusFilter::All, None)
+            .unwrap();
+        assert!(conflicts.is_empty(), "{tag}: {conflicts:?}");
+        for idx in 0..5 {
+            for (name, expected) in [
+                (format!("sv_fsync_{idx}.txt"), &b""[..]),
+                (format!("sv_pwrite_{idx}.txt"), &b"\x00X"[..]),
+                (format!("mv_fsync_{idx}.txt"), &b""[..]),
+                (format!("mv_pwrite_{idx}.txt"), &b"\x00X"[..]),
+            ] {
+                let rel = RelPath::new(&name).unwrap();
+                assert_eq!(
+                    db.get_tree_entry(&BranchId::new("main"), &rel)
+                        .unwrap()
+                        .expect("tree entry")
+                        .content_hash,
+                    Some(ContentHash::of(expected)),
+                    "{tag} {name}"
+                );
+            }
+        }
+        drop(db);
+
+        let fsck =
+            check_offline_read_only(&state_dir, &lower, &BranchId::new("main"), true).unwrap();
+        assert!(fsck.ok, "{tag} fsck failed: {fsck:?}");
+        assert!(fsck.errors.is_empty(), "{tag} fsck errors: {fsck:?}");
+        assert_eq!(fsck.dangling_refs, 0, "{tag}");
+        assert_eq!(fsck.cas.hash_mismatches, 0, "{tag}");
+        assert_eq!(fsck.lower_sync.drifted_paths, 0, "{tag}");
+    }
+
+    // Cross-session control on real FUSE: another session's `O_TRUNC` must still conflict
+    // (`Sidecar` records 1 conflict + empty sidecar; `Reject` returns `EAGAIN` and preserves `b""`).
+    for mode in [ConflictMode::Sidecar, ConflictMode::Reject] {
+        let tag = format!("conc7-cross-{mode:?}");
+        let (root, lower, state_dir, mut daemon) = setup_seeded_main_env(
+            &tag,
+            Duration::from_millis(50),
+            mode,
+            &[("cross.txt", b"00000000")],
+        );
+        let mnt_s1 = daemon.create_view(&root.path().join("s1"), "s1", "agent:s1", "s1");
+        let mnt_s2 = daemon.create_view(&root.path().join("s2"), "s2", "agent:s2", "s2");
+
+        let a = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mnt_s1.join("cross.txt"))
+            .unwrap();
+        assert_eq!(a.write_at(b"AAAA", 0).unwrap(), 4);
+        let b = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_TRUNC)
+            .open(mnt_s2.join("cross.txt"))
+            .unwrap();
+        drop(b);
+        assert_eq!(fs::read(mnt_s2.join("cross.txt")).unwrap(), b"");
+
+        match mode {
+            ConflictMode::Sidecar => {
+                a.sync_all().unwrap();
+                drop(a);
+                assert_eq!(fs::read(lower.join("cross.txt")).unwrap(), b"AAAA0000");
+                daemon.shutdown();
+                let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+                let conflicts = db
+                    .list_conflicts(None, ConflictStatusFilter::Open, None)
+                    .unwrap();
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].prev_hash, Some(ContentHash::of(b"")));
+                let sc = conflicts[0].sidecar_path.as_ref().expect("sidecar");
+                assert_eq!(fs::read(lower.join(sc.as_str())).unwrap(), b"");
+            }
+            ConflictMode::Reject => {
+                assert_eq!(a.sync_all().unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+                let raw_fd = a.into_raw_fd();
+                // SAFETY: `raw_fd` was extracted via `into_raw_fd`.
+                let rc = unsafe { libc::close(raw_fd) };
+                assert_eq!(rc, -1);
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EAGAIN)
+                );
+                assert_eq!(fs::read(lower.join("cross.txt")).unwrap(), b"");
+                daemon.shutdown();
+                let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+                assert!(
+                    db.list_conflicts(None, ConflictStatusFilter::All, None)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        let fsck =
+            check_offline_read_only(&state_dir, &lower, &BranchId::new("main"), true).unwrap();
+        assert!(fsck.ok && fsck.errors.is_empty(), "{tag}: {fsck:?}");
+    }
+}
+
+#[test]
+fn conc8_multiview_same_session_disjoint_pwrite_and_o_append_preserve_writes_and_order() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+    use std::os::unix::fs::FileExt;
+
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping conc8 #14 test: FUSE unavailable");
+        return;
+    }
+
+    for (mode, window) in [
+        (ConflictMode::Sidecar, Duration::ZERO),
+        (ConflictMode::Sidecar, Duration::from_millis(200)),
+        (ConflictMode::Reject, Duration::ZERO),
+        (ConflictMode::Reject, Duration::from_millis(200)),
+    ] {
+        let mut seed_storage: Vec<(String, Vec<u8>)> = Vec::new();
+        for idx in 0..5 {
+            seed_storage.push((format!("pwrite_{idx}.txt"), b"00000000".to_vec()));
+            seed_storage.push((format!("append_{idx}.txt"), b"seed\n".to_vec()));
+        }
+        seed_storage.push(("mv_src.txt".to_string(), b"00000000".to_vec()));
+        let seeds: Vec<(&str, &[u8])> = seed_storage
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+
+        let tag = format!("conc8-{mode:?}-{}", window.as_millis());
+        let (root, lower, state_dir, mut daemon) =
+            setup_seeded_main_env(&tag, window, mode, &seeds);
+        let mnt_a = daemon.create_view(&root.path().join("a"), "a", "agent:writer", "writer");
+        let mnt_b = daemon.create_view(&root.path().join("b"), "b", "agent:writer", "writer");
+
+        for idx in 0..5 {
+            // 1. #14 Case 1: two L3 views (`a` and `b`) of same session pre-open `pwrite_{idx}.txt`,
+            //    `a` writes `AAAA` at 0 + `fsync`, then `b` writes `BBBB` at 4 + `fsync` -> `AAAABBBB`.
+            let pw_name = format!("pwrite_{idx}.txt");
+            let x = mnt_a.join(&pw_name);
+            let y = mnt_b.join(&pw_name);
+            let a = OpenOptions::new().read(true).write(true).open(&x).unwrap();
+            let b = OpenOptions::new().read(true).write(true).open(&y).unwrap();
+            assert_eq!(a.write_at(b"AAAA", 0).unwrap(), 4);
+            a.sync_all().unwrap();
+            assert_eq!(fs::read(&y).unwrap(), b"AAAA0000", "{tag} {pw_name}");
+            assert_eq!(b.write_at(b"BBBB", 4).unwrap(), 4);
+            b.sync_all().unwrap();
+            drop(b);
+            drop(a);
+
+            // 2. #14 Case 2: two L3 views open `O_RDWR | O_APPEND`, write `one\n` via `a`,
+            //    `two\n` via `b`, `three\n` via `a`, close `b` first then `fsync` + close `a`.
+            let ap_name = format!("append_{idx}.txt");
+            let mut fa = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(mnt_a.join(&ap_name))
+                .unwrap();
+            let mut fb = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(mnt_b.join(&ap_name))
+                .unwrap();
+            fa.write_all(b"one\n").unwrap();
+            fb.write_all(b"two\n").unwrap();
+            fa.write_all(b"three\n").unwrap();
+            drop(fb);
+            fa.sync_all().unwrap();
+            drop(fa);
+
+            for (name, expected) in [
+                (&pw_name, &b"AAAABBBB"[..]),
+                (&ap_name, &b"seed\none\ntwo\nthree\n"[..]),
+            ] {
+                for base in [&mnt_a, &mnt_b, &daemon.mnt, &lower] {
+                    assert_eq!(
+                        fs::read(base.join(name)).unwrap(),
+                        expected,
+                        "{tag} {name} in {}",
+                        base.display()
+                    );
+                }
+            }
+        }
+
+        // 3. Cross-view rename mid-stream: `a` stages `AAAA` before rename, `b` opens renamed path
+        //    in view `b` and writes `BBBB` at offset 4 -> seals `a` first and yields `AAAABBBB`.
+        let a_mv = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mnt_a.join("mv_src.txt"))
+            .unwrap();
+        assert_eq!(a_mv.write_at(b"AAAA", 0).unwrap(), 4);
+        fs::rename(mnt_a.join("mv_src.txt"), mnt_a.join("mv_dst.txt")).unwrap();
+        let b_mv = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mnt_b.join("mv_dst.txt"))
+            .unwrap();
+        assert_eq!(b_mv.write_at(b"BBBB", 4).unwrap(), 4);
+        b_mv.sync_all().unwrap();
+        drop(b_mv);
+        drop(a_mv);
+        for base in [&mnt_a, &mnt_b, &daemon.mnt, &lower] {
+            assert_eq!(
+                fs::read(base.join("mv_dst.txt")).unwrap(),
+                b"AAAABBBB",
+                "{tag}"
+            );
+        }
+
+        let mnt_main = daemon.mnt.clone();
+        daemon.shutdown();
+        assert!(!is_fuse_mounted(&mnt_main));
+        assert!(!is_fuse_mounted(&mnt_a));
+        assert!(!is_fuse_mounted(&mnt_b));
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let conflicts = db
+            .list_conflicts(None, ConflictStatusFilter::All, None)
+            .unwrap();
+        assert!(conflicts.is_empty(), "{tag}: {conflicts:?}");
+        for idx in 0..5 {
+            let pw_rel = RelPath::new(&format!("pwrite_{idx}.txt")).unwrap();
+            let ap_rel = RelPath::new(&format!("append_{idx}.txt")).unwrap();
+            assert_eq!(
+                db.get_tree_entry(&BranchId::new("main"), &pw_rel)
+                    .unwrap()
+                    .expect("pwrite tree entry")
+                    .content_hash,
+                Some(ContentHash::of(b"AAAABBBB")),
+                "{tag} {pw_rel}"
+            );
+            assert_eq!(
+                db.get_tree_entry(&BranchId::new("main"), &ap_rel)
+                    .unwrap()
+                    .expect("append tree entry")
+                    .content_hash,
+                Some(ContentHash::of(b"seed\none\ntwo\nthree\n")),
+                "{tag} {ap_rel}"
+            );
+        }
+        drop(db);
+
+        let fsck =
+            check_offline_read_only(&state_dir, &lower, &BranchId::new("main"), true).unwrap();
+        assert!(fsck.ok, "{tag} fsck failed: {fsck:?}");
+        assert!(fsck.errors.is_empty(), "{tag} fsck errors: {fsck:?}");
+        assert_eq!(fsck.dangling_refs, 0, "{tag}");
+        assert_eq!(fsck.cas.hash_mismatches, 0, "{tag}");
+        assert_eq!(fsck.lower_sync.drifted_paths, 0, "{tag}");
+    }
+}

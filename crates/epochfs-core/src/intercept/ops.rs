@@ -35,8 +35,9 @@ use super::backing::{
     remove_lower_entry, validate_rename_flags, write_all_at,
 };
 use super::handles::{
-    DirEntryInfo, HandleKind, OpenHandle, SetattrSpec, SetattrTarget, TrackedOpenMode,
-    TrackedWritableState, ViewSessionCore, path_to_relpath, record_writer_pid,
+    DirEntryInfo, HandleEntry, HandleKind, OpenHandle, SetattrSpec, SetattrTarget,
+    SharedWritableSlot, TrackedOpenMode, TrackedWritableState, ViewSessionCore, path_to_relpath,
+    record_writer_pid,
 };
 use super::{SharedInterceptRuntime, ViewInterceptContext, now_unix_ms, now_unix_ns};
 
@@ -146,6 +147,8 @@ enum SealAction {
     },
     CommitImmediate(Box<WorkspaceEvent>),
 }
+
+type PendingReadSetRecord = (SessionId, RelPath, ContentHash);
 
 impl ViewSessionCore {
     fn acquire_create_lock<'a>(
@@ -480,7 +483,19 @@ impl ViewSessionCore {
         let shared = &ctx.shared;
         let acc = flags & open_flags::O_ACCMODE;
         let append_mode = (flags & open_flags::O_APPEND) != 0;
-        let mode = before_state.mode;
+        let (mode, create_count_pending) = if matches!(open_mode, TrackedOpenMode::Existing)
+            && (flags & open_flags::O_TRUNC) != 0
+            && self.inodes.is_live(ino)
+        {
+            supersede_same_session_siblings_on_open_trunc(
+                shared,
+                ino,
+                &before_state,
+                &open_identity,
+            )
+        } else {
+            (before_state.mode, false)
+        };
 
         let (lower_file, staged, had_trunc, dirty, pending_mode) = match open_mode {
             TrackedOpenMode::CreatedEmpty => {
@@ -562,7 +577,7 @@ impl ViewSessionCore {
                     append_mode,
                     had_trunc,
                     is_new_file: false,
-                    create_count_pending: false,
+                    create_count_pending,
                     dirty,
                     dirty_flag: Arc::new(AtomicBool::new(dirty)),
                     detached: Arc::new(AtomicBool::new(false)),
@@ -635,20 +650,32 @@ impl ViewSessionCore {
         is_release: bool,
         acquire_conc_lock: bool,
     ) -> std::result::Result<(), VfsErrno> {
-        let Some(ctx) = self.intercept.as_ref() else {
+        self.handles.check_in();
+        let Some(ctx) = self.intercept.as_ref().cloned() else {
             return if self.handles.contains_key(&fh) {
                 Ok(())
             } else {
                 Err(errno::EBADF)
             };
         };
+        if let Some(HandleEntry::SharedWritable { ino, slot }) = self.handles.get_entry(fh) {
+            let ino = *ino;
+            let slot = Arc::clone(slot);
+            return seal_shared_tracked_slot(
+                &slot,
+                &ctx,
+                (caller_pid, caller_uid),
+                (fh, ino),
+                (fsync_requested, is_release, acquire_conc_lock),
+            );
+        }
+
         let shared = &ctx.shared;
-        let Some(handle) = self.handles.get_mut(&fh) else {
+        let inodes = Arc::clone(&self.inodes);
+        let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
             return Err(errno::EBADF);
         };
         let ino = handle.ino;
-        let mut sealed_baseline: Option<(FileState, AttributedIdentity)> = None;
-        let mut seal_err: Option<VfsErrno> = None;
 
         let action = match &mut handle.kind {
             HandleKind::Passthrough { file } => {
@@ -664,7 +691,7 @@ impl ViewSessionCore {
             HandleKind::TrackedReadOnly { file, .. } => {
                 if fsync_requested {
                     file.sync_all().map_err(|e| io_errno(&e))?;
-                    if let Some(rel) = self.inodes.get_live_rel(ino)
+                    if let Some(rel) = inodes.get_live_rel(ino)
                         && let Ok(rel_path) = path_to_relpath(&rel)
                     {
                         SealAction::SyncLowerAndFlushTracked(rel_path)
@@ -697,65 +724,10 @@ impl ViewSessionCore {
                     SealAction::None
                 }
             }
-            HandleKind::TrackedWritable(tw) => {
-                let prev_baseline = tw.before_state.clone();
-                let res = seal_tracked_writable_with_retries(
-                    tw,
-                    &self.inodes,
-                    &self.lower_dir,
-                    ctx,
-                    (caller_pid, caller_uid),
-                    (fh, ino),
-                    (fsync_requested, is_release, acquire_conc_lock),
-                );
-                // The live `lower_dir` file was replaced (even if a later parent-dir fsync
-                // failed): sibling handles of this session must rebase onto the new content.
-                if !tw.is_unlinked() && tw.before_state.exists && tw.before_state != prev_baseline {
-                    sealed_baseline = Some((tw.before_state.clone(), tw.open_identity.clone()));
-                }
-                res.unwrap_or_else(|err| {
-                    seal_err = Some(err);
-                    SealAction::None
-                })
-            }
+            HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
         };
-        if let Some((committed, identity)) = sealed_baseline
-            && let Some(rel) = self.inodes.get_live_rel(ino)
-        {
-            refresh_sibling_handles_after_seal(
-                &mut self.handles,
-                shared,
-                &self.lower_dir.join(rel),
-                (fh, ino),
-                &committed,
-                &identity,
-            );
-        }
-        if let Some(err) = seal_err {
-            return Err(err);
-        }
 
-        match action {
-            SealAction::None => Ok(()),
-            SealAction::SyncLowerAndFlushTracked(rel_path) => {
-                shared.flush_path_or_prefix_errno(&rel_path)
-            }
-            SealAction::BypassSeal {
-                matched_rule,
-                group_prefix,
-                open_identity,
-            } => ctx.record_bypass_write(
-                group_prefix,
-                caller_pid,
-                caller_uid,
-                open_identity.as_ref(),
-                &matched_rule,
-            ),
-            SealAction::GitObserve { open_identity } => {
-                ctx.observe_git_change(caller_pid, caller_uid, Some(&open_identity), false)
-            }
-            SealAction::CommitImmediate(ev) => shared.commit_events_errno(vec![*ev]),
-        }
+        execute_seal_action(&ctx, (caller_pid, caller_uid), action)
     }
 
     /// Resolves a child entry under `parent`, incrementing `nlookup` and returning its [`VfsAttr`].
@@ -815,9 +787,9 @@ impl ViewSessionCore {
         fh: Option<u64>,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
         if fh.is_none()
-            && let Some(handle) = self.find_open_staged_handle_for_pid(ino, caller_pid)
+            && let Some(attr_res) = self.stat_open_staged_handle_for_pid(ino, caller_pid)
         {
-            self.stat_handle(ino, handle)
+            attr_res
         } else {
             self.stat_ino_or_fh(ino, fh)
         }
@@ -1706,8 +1678,12 @@ impl ViewSessionCore {
                                     return Err(err);
                                 }
                             }
-                            if let Some(handle) = self.handles.get_mut(&fh)
-                                && let HandleKind::TrackedWritable(tw) = &mut handle.kind
+                            if let Some(HandleEntry::SharedWritable { slot, .. }) =
+                                self.handles.get_entry(fh)
+                                && let Some(tw) = slot
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_deref_mut()
                             {
                                 tw.create_count_pending = true;
                             }
@@ -1772,6 +1748,79 @@ impl ViewSessionCore {
         Err(EAGAIN_ERRNO)
     }
 
+    fn read_tracked_writable_inner(
+        &self,
+        tw: &TrackedWritableState,
+        offset: u64,
+        size: u32,
+    ) -> std::result::Result<(Vec<u8>, Option<PendingReadSetRecord>), VfsErrno> {
+        if tw.is_detached() {
+            return Err(errno::ESTALE);
+        }
+        if let Some(ref st) = tw.staged {
+            let bytes = st.read_at(offset, size).map_err(|e| io_errno(&e))?;
+            return Ok((bytes, None));
+        }
+        let Some(ref file) = tw.lower_file else {
+            return Err(errno::EBADF);
+        };
+        let bytes = read_up_to_at(file, offset, size)?;
+        // Best-effort ReadSet capture on O_RDWR handles: O_RDWR is not opened with
+        // `FOPEN_DIRECT_IO` (reply_flags=0), so the kernel page cache may serve
+        // subsequent reads without invoking `read_handle`.
+        let pending_readset = if !tw.dirty_flag.load(Ordering::Acquire)
+            && !tw.had_trunc
+            && tw.base_exists
+            && !tw.opened_rel_path.is_root()
+            && let Some(hash) = tw.base_hash
+            && let Some(ctx) = self.intercept.as_ref()
+            && !ctx.shared.concurrency.is_readset_recorded(
+                &tw.open_identity.session_id,
+                &ctx.shared.branch_id,
+                &tw.opened_rel_path,
+                hash,
+            ) {
+            Some((
+                tw.open_identity.session_id.clone(),
+                tw.opened_rel_path.clone(),
+                hash,
+            ))
+        } else {
+            None
+        };
+        Ok((bytes, pending_readset))
+    }
+
+    fn finish_tracked_writable_read(
+        &self,
+        bytes: Vec<u8>,
+        pending_readset: Option<(SessionId, RelPath, ContentHash)>,
+    ) -> std::result::Result<Vec<u8>, VfsErrno> {
+        if let Some((session_id, opened_rel_path, hash)) = pending_readset
+            && let Some(ctx) = self.intercept.as_ref()
+        {
+            ctx.shared
+                .engine
+                .with_journal_mut(false, |journal| {
+                    let seq = journal
+                        .db()
+                        .max_seq_for_branch(&ctx.shared.branch_id)?
+                        .unwrap_or(0);
+                    record_readset_in_journal(
+                        ctx,
+                        journal,
+                        &session_id,
+                        &opened_rel_path,
+                        hash,
+                        seq,
+                    )
+                    .map(|_| ())
+                })
+                .map_err(|_| errno::EIO)?;
+        }
+        Ok(bytes)
+    }
+
     /// Reads up to `size` bytes at `offset` from open handle `fh`.
     pub fn read_handle(
         &self,
@@ -1782,55 +1831,29 @@ impl ViewSessionCore {
         if offset < 0 {
             return Err(errno::EINVAL);
         }
-        let Some(handle) = self.handles.get(&fh) else {
-            return Err(errno::EBADF);
+        if let Some((co_fh, ref co_h)) = self.handles.checked_out
+            && co_fh == fh
+            && let HandleKind::TrackedWritable(tw) = &co_h.kind
+        {
+            let (bytes, pending) = self.read_tracked_writable_inner(tw, offset as u64, size)?;
+            return self.finish_tracked_writable_read(bytes, pending);
+        }
+        let handle = match self.handles.get_entry(fh) {
+            Some(HandleEntry::SharedWritable { slot, .. }) => {
+                let (bytes, pending) = {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let tw = guard.as_deref().ok_or(errno::EBADF)?;
+                    self.read_tracked_writable_inner(tw, offset as u64, size)?
+                };
+                return self.finish_tracked_writable_read(bytes, pending);
+            }
+            Some(HandleEntry::Local(h)) => h,
+            None => return Err(errno::EBADF),
         };
         match &handle.kind {
-            HandleKind::TrackedWritable(tw) if tw.is_detached() => Err(errno::ESTALE),
             HandleKind::TrackedWritable(tw) => {
-                if let Some(ref st) = tw.staged {
-                    return st.read_at(offset as u64, size).map_err(|e| io_errno(&e));
-                }
-                let Some(ref file) = tw.lower_file else {
-                    return Err(errno::EBADF);
-                };
-                let bytes = read_up_to_at(file, offset as u64, size)?;
-                // Best-effort ReadSet capture on O_RDWR handles: O_RDWR is not opened with
-                // `FOPEN_DIRECT_IO` (reply_flags=0), so the kernel page cache may serve
-                // subsequent reads without invoking `read_handle`.
-                if !tw.dirty_flag.load(Ordering::Acquire)
-                    && !tw.had_trunc
-                    && tw.base_exists
-                    && !tw.opened_rel_path.is_root()
-                    && let Some(hash) = tw.base_hash
-                    && let Some(ctx) = self.intercept.as_ref()
-                    && !ctx.shared.concurrency.is_readset_recorded(
-                        &tw.open_identity.session_id,
-                        &ctx.shared.branch_id,
-                        &tw.opened_rel_path,
-                        hash,
-                    )
-                {
-                    ctx.shared
-                        .engine
-                        .with_journal_mut(false, |journal| {
-                            let seq = journal
-                                .db()
-                                .max_seq_for_branch(&ctx.shared.branch_id)?
-                                .unwrap_or(0);
-                            record_readset_in_journal(
-                                ctx,
-                                journal,
-                                &tw.open_identity.session_id,
-                                &tw.opened_rel_path,
-                                hash,
-                                seq,
-                            )
-                            .map(|_| ())
-                        })
-                        .map_err(|_| errno::EIO)?;
-                }
-                Ok(bytes)
+                let (bytes, pending) = self.read_tracked_writable_inner(tw, offset as u64, size)?;
+                self.finish_tracked_writable_read(bytes, pending)
             }
             HandleKind::Passthrough { file } | HandleKind::Bypassed { file, .. } => {
                 read_up_to_at(file, offset as u64, size)
@@ -1950,18 +1973,46 @@ impl ViewSessionCore {
         if offset < 0 {
             return Err(errno::EINVAL);
         }
+        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         self.seal_dirty_sibling_writers(fh);
-        let Some(handle) = self.handles.get_mut(&fh) else {
+        if let Some(HandleEntry::SharedWritable { ino, slot }) = self.handles.get_entry(fh) {
+            let ino_is_live = self.inodes.is_live(*ino);
+            let slot = Arc::clone(slot);
+            let Some(ctx) = self.intercept.as_ref() else {
+                return Err(errno::EIO);
+            };
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+            if tw.is_detached() {
+                return Err(errno::ESTALE);
+            }
+            if tw.is_unlinked() || !ino_is_live {
+                tw.mark_unlinked();
+                tw.wrote_after_unlink = true;
+            }
+            let st = tw
+                .ensure_staged(&ctx.shared.staging, fh, false)
+                .map_err(|e| io_errno(&e))?;
+            let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
+            record_writer_pid(&mut tw.writer_pids, caller_pid);
+            tw.mark_dirty();
+            tw.write_ops = tw.write_ops.saturating_add(1);
+            if written > 0 {
+                tw.pending_mtime = PendingFileTime::Omit;
+            }
+            return Ok(written as u32);
+        }
+
+        let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
             return Err(errno::EBADF);
         };
-        let ino_is_live = self.inodes.is_live(handle.ino);
         match &mut handle.kind {
             HandleKind::Passthrough { file } => {
                 let written = write_all_at(file, offset as u64, data)?;
-                if let Some(ctx) = self.intercept.as_ref() {
-                    ctx.shared.mark_git_passthrough_dirty(fh);
+                if let Some(ref shared) = barrier {
+                    shared.mark_git_passthrough_dirty(fh);
                 }
                 Ok(written)
             }
@@ -1977,74 +2028,87 @@ impl ViewSessionCore {
                 Ok(written)
             }
             HandleKind::TrackedReadOnly { .. } => Err(errno::EBADF),
-            HandleKind::TrackedWritable(tw) => {
-                if tw.is_detached() {
-                    return Err(errno::ESTALE);
-                }
-                if tw.is_unlinked() || !ino_is_live {
-                    tw.mark_unlinked();
-                    tw.wrote_after_unlink = true;
-                }
-                let Some(ctx) = self.intercept.as_ref() else {
-                    return Err(errno::EIO);
-                };
-                let st = tw
-                    .ensure_staged(&ctx.shared.staging, fh, false)
-                    .map_err(|e| io_errno(&e))?;
-                let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
-                record_writer_pid(&mut tw.writer_pids, caller_pid);
-                tw.mark_dirty();
-                tw.write_ops = tw.write_ops.saturating_add(1);
-                if written > 0 {
-                    tw.pending_mtime = PendingFileTime::Omit;
-                }
-                Ok(written as u32)
-            }
+            HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
         }
     }
 
     /// Seals unsealed writes buffered on other same-session `TrackedWritable` handles of the
-    /// same inode before `fh` mutates it, so per-handle staging preserves the order in which
-    /// writes were issued (as on a native filesystem where all descriptors share one inode)
-    /// instead of the order in which handles happen to be closed (#5). The sealed siblings'
+    /// same inode across all views on this branch before `fh` mutates it, so per-handle staging
+    /// preserves the order in which writes were issued (as on a native filesystem where all
+    /// descriptors share one inode) instead of handle close order (#5, #14). The sealed siblings'
     /// committed state then becomes `fh`'s merge baseline via
-    /// [`refresh_sibling_handles_after_seal`]. Failures are left for the sibling's own
+    /// [`refresh_sibling_handles_after_seal_shared`]. Failures are left for the sibling's own
     /// `flush`/`fsync`/`release` to report.
     fn seal_dirty_sibling_writers(&mut self, fh: u64) {
-        let Some(OpenHandle {
-            ino,
-            kind: HandleKind::TrackedWritable(tw),
-        }) = self.handles.get(&fh)
-        else {
+        self.handles.check_in();
+        let Some(shared) = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared)) else {
             return;
         };
-        if self.intercept.is_none() || tw.is_detached() || tw.is_unlinked() {
+        let Some(HandleEntry::SharedWritable { ino, slot }) = self.handles.get_entry(fh) else {
+            return;
+        };
+        let ino = *ino;
+        if !self.inodes.is_live(ino) {
             return;
         }
-        let ino = *ino;
-        let siblings: Vec<(u64, u32)> = self
-            .handles
-            .iter()
-            .filter_map(|(&other_fh, h)| match &h.kind {
-                HandleKind::TrackedWritable(other)
-                    if other_fh != fh
-                        && h.ino == ino
-                        && (other.dirty || other.is_new_file)
-                        && !other.conflict_rejected
-                        && !other.is_detached()
-                        && !other.is_unlinked()
-                        && other.open_identity.actor_id == tw.open_identity.actor_id
-                        && other.open_identity.session_id == tw.open_identity.session_id =>
-                {
-                    Some((other_fh, other.owner_pid))
-                }
-                _ => None,
+        let (actor_id, session_id) = {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tw) = guard.as_deref() else {
+                return;
+            };
+            if tw.is_detached() || tw.is_unlinked() {
+                return;
+            }
+            (
+                tw.open_identity.actor_id.clone(),
+                tw.open_identity.session_id.clone(),
+            )
+        };
+
+        let mut siblings: Vec<_> = shared
+            .active_handles
+            .snapshot()
+            .into_iter()
+            .filter(|entry| {
+                entry.fh != fh
+                    && entry.ino == ino
+                    && !entry.detached.load(Ordering::Acquire)
+                    && !entry.unlinked.load(Ordering::Acquire)
+                    && entry.open_identity.actor_id == actor_id
+                    && entry.open_identity.session_id == session_id
             })
             .collect();
-        for (other_fh, owner_pid) in siblings {
-            if let Err(err) = self.seal_handle_caller_inner(owner_pid, 0, other_fh, false, false) {
+        siblings.sort_by_key(|e| e.fh);
+
+        for entry in siblings {
+            let owner_pid = {
+                let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(other) = guard.as_deref() else {
+                    continue;
+                };
+                if (!other.dirty && !other.is_new_file)
+                    || other.conflict_rejected
+                    || other.is_detached()
+                    || other.is_unlinked()
+                {
+                    continue;
+                }
+                other.owner_pid
+            };
+            let sibling_ctx = ViewInterceptContext {
+                view_id: entry.view_id,
+                shared: Arc::clone(&shared),
+            };
+            if let Err(err) = seal_shared_tracked_slot(
+                &entry.state,
+                &sibling_ctx,
+                (owner_pid, 0),
+                (entry.fh, entry.ino),
+                (false, false, true),
+            ) {
                 eprintln!(
-                    "epochfs: failed to seal sibling handle {other_fh} before writing via {fh}: errno {err}"
+                    "epochfs: failed to seal sibling handle {} before writing via {fh}: errno {err}",
+                    entry.fh
                 );
             }
         }
@@ -2057,17 +2121,22 @@ impl ViewSessionCore {
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
+        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let Some(handle) = self.handles.get(&fh) else {
-            return Err(errno::EBADF);
+        let should_flush = match self.handles.get_entry(fh) {
+            Some(HandleEntry::SharedWritable { slot, .. }) => {
+                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let tw = guard.as_deref().ok_or(errno::EBADF)?;
+                if tw.is_detached() {
+                    return Err(errno::ESTALE);
+                }
+                caller_pid == tw.owner_pid || tw.writer_pids.contains(&caller_pid)
+            }
+            Some(HandleEntry::Local(handle)) => handle.kind.should_flush(caller_pid),
+            None => return Err(errno::EBADF),
         };
-        if let HandleKind::TrackedWritable(tw) = &handle.kind
-            && tw.is_detached()
-        {
-            return Err(errno::ESTALE);
-        }
-        if handle.kind.should_flush(caller_pid) {
+        if should_flush {
             self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, false)?;
         }
         Ok(())
@@ -2080,12 +2149,17 @@ impl ViewSessionCore {
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
+        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let is_detached = matches!(
-            self.handles.get(&fh).map(|h| &h.kind),
-            Some(HandleKind::TrackedWritable(tw)) if tw.is_detached()
-        );
+        let is_detached = match self.handles.get_entry(fh) {
+            Some(HandleEntry::SharedWritable { slot, .. }) => slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                .is_some_and(TrackedWritableState::is_detached),
+            _ => false,
+        };
         if is_detached {
             if let Some(mut removed) = self.remove_handle(fh)
                 && let HandleKind::TrackedWritable(tw) = &mut removed.kind
@@ -2111,12 +2185,14 @@ impl ViewSessionCore {
         fh: u64,
         datasync: bool,
     ) -> std::result::Result<(), VfsErrno> {
+        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         if self.intercept.is_some() {
+            self.seal_dirty_sibling_writers(fh);
             return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false);
         }
-        let Some(handle) = self.handles.get(&fh) else {
+        let Some(HandleEntry::Local(handle)) = self.handles.get_entry(fh) else {
             return Err(errno::EBADF);
         };
         let Some(file) = handle.raw_lower_file() else {
@@ -2242,30 +2318,42 @@ impl ViewSessionCore {
                                 .resolve_caller(caller_pid, caller_uid)
                         });
                     if let Some(ref caller_identity) = caller_identity {
-                        let dirty_fhs: Vec<u64> = self
-                            .handles
-                            .iter()
-                            .filter_map(|(&open_fh, h)| {
-                                (h.ino == ino
-                                    && matches!(
-                                        &h.kind,
-                                        HandleKind::TrackedWritable(tw)
-                                            if tw.dirty
-                                                && !tw.is_detached()
-                                                && tw.open_identity.actor_id
-                                                    == caller_identity.actor_id
-                                                && tw.open_identity.session_id
-                                                    == caller_identity.session_id
-                                    ))
-                                .then_some(open_fh)
+                        self.handles.check_in();
+                        let mut dirty_entries: Vec<_> = shared
+                            .active_handles
+                            .snapshot()
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.ino == ino
+                                    && !entry.detached.load(Ordering::Acquire)
+                                    && !entry.unlinked.load(Ordering::Acquire)
+                                    && entry.open_identity.actor_id == caller_identity.actor_id
+                                    && entry.open_identity.session_id == caller_identity.session_id
                             })
                             .collect();
-                        for open_fh in dirty_fhs {
-                            // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
-                            // so skip `concurrency.acquire` to avoid same-thread deadlock.
-                            self.seal_handle_caller_inner_with_lock(
-                                caller_pid, caller_uid, open_fh, false, false, false,
-                            )?;
+                        dirty_entries.sort_by_key(|e| e.fh);
+                        for entry in dirty_entries {
+                            let is_dirty = entry
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_deref()
+                                .is_some_and(|tw| tw.dirty && !tw.is_detached());
+                            if is_dirty {
+                                // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
+                                // so skip `concurrency.acquire` to avoid same-thread deadlock.
+                                let entry_ctx = ViewInterceptContext {
+                                    view_id: entry.view_id,
+                                    shared: Arc::clone(&shared),
+                                };
+                                seal_shared_tracked_slot(
+                                    &entry.state,
+                                    &entry_ctx,
+                                    (caller_pid, caller_uid),
+                                    (entry.fh, entry.ino),
+                                    (false, false, false),
+                                )?;
+                            }
                         }
                     }
                     let updated_after_state = if mode.is_some() || size.is_some() {
@@ -2338,7 +2426,7 @@ impl ViewSessionCore {
                         None
                     };
                     if let Some(ref caller_identity) = caller_identity {
-                        self.refresh_open_handles_after_path_setattr(
+                        refresh_open_handles_after_path_setattr_shared(
                             ino,
                             &abs,
                             &shared,
@@ -2445,9 +2533,13 @@ impl ViewSessionCore {
         } = spec;
         let has_any_time = atime.is_some() || mtime.is_some();
 
-        if let Some(handle) = self.handles.get(&id)
-            && let HandleKind::TrackedWritable(tw) = &handle.kind
-            && tw.is_detached()
+        self.handles.check_in();
+        if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(id)
+            && slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                .is_some_and(TrackedWritableState::is_detached)
         {
             return Err(errno::ESTALE);
         }
@@ -2456,6 +2548,7 @@ impl ViewSessionCore {
         }
         let cur_attr = self.stat_ino_or_fh(ino, Some(id))?;
         check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid)?;
+        let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
         let mut bypass_record: Option<(String, RelPath, Option<AttributedIdentity>)> = None;
         let mut tracked_chmod: Option<(
             MultiLockGuard<'_>,
@@ -2464,19 +2557,69 @@ impl ViewSessionCore {
             FileState,
             BranchId,
         )> = None;
-        {
-            let ctx = self.intercept.as_ref().expect("intercept checked");
-            let shared = &ctx.shared;
-            let Some(handle) = self.handles.get_mut(&id) else {
+        if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(id) {
+            let slot = Arc::clone(slot);
+            let ino_is_live = self.inodes.is_live(ino);
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+            if tw.is_detached() {
+                return Err(errno::ESTALE);
+            }
+            if mode.is_some() || size.is_some() {
+                if tw.is_unlinked() || !ino_is_live {
+                    tw.mark_unlinked();
+                    if size.is_some() && !tw.is_new_file && !tw.create_count_pending {
+                        tw.wrote_after_unlink = true;
+                    }
+                }
+                tw.ensure_staged(&shared.staging, id, size == Some(0))
+                    .map_err(|e| io_errno(&e))?;
+                if let Some(m) = mode {
+                    tw.pending_mode = m & 0o7777;
+                    if let Some(st) = tw.staged.as_mut() {
+                        st.set_mode(tw.pending_mode);
+                    }
+                    tw.mark_dirty();
+                }
+                if let Some(new_size) = size {
+                    tw.staged
+                        .as_mut()
+                        .expect("staged initialized above")
+                        .set_len(new_size)
+                        .map_err(|e| io_errno(&e))?;
+                    tw.had_trunc = true;
+                    tw.mark_dirty();
+                    tw.write_ops = tw.write_ops.saturating_add(1);
+                    tw.pending_mtime = PendingFileTime::Omit;
+                }
+            }
+            if has_any_time {
+                if atime.is_some() {
+                    tw.pending_atime = atime;
+                }
+                if mtime.is_some() {
+                    tw.pending_mtime = mtime;
+                }
+                if let Some(st) = tw.staged.as_ref() {
+                    apply_fd_utimens(st.file(), atime, mtime)?;
+                } else if let Some(lf) = tw.lower_file.as_ref() {
+                    apply_fd_utimens(lf, atime, mtime)?;
+                }
+            }
+            if mode.is_some() || size.is_some() || has_any_time {
+                record_writer_pid(&mut tw.writer_pids, caller_pid);
+            }
+        } else {
+            let inodes = Arc::clone(&self.inodes);
+            let lower_dir = self.lower_dir.clone();
+            let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(id) else {
                 return Err(errno::EBADF);
             };
             match &mut handle.kind {
                 HandleKind::Passthrough { file } => {
                     apply_handle_setattr(file, mode, size, atime, mtime)?;
-                    if size.is_some()
-                        && let Some(ctx) = self.intercept.as_ref()
-                    {
-                        ctx.shared.mark_git_passthrough_dirty(id);
+                    if size.is_some() {
+                        shared.mark_git_passthrough_dirty(id);
                     }
                 }
                 HandleKind::Bypassed {
@@ -2506,7 +2649,7 @@ impl ViewSessionCore {
                     if let Some(m) = mode {
                         let mut completed = false;
                         for _attempt in 0..MAX_CREATE_RETRIES {
-                            let Some(rel) = self.inodes.get_live_rel(ino) else {
+                            let Some(rel) = inodes.get_live_rel(ino) else {
                                 apply_handle_setattr(file, Some(m), None, atime, mtime)?;
                                 completed = true;
                                 break;
@@ -2515,7 +2658,7 @@ impl ViewSessionCore {
                             let _conc_lock = shared
                                 .concurrency
                                 .acquire(path_and_inode_lock_keys(&rel_path, ino));
-                            let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                            let Some(live_rel) = inodes.get_live_rel(ino) else {
                                 drop(_conc_lock);
                                 apply_handle_setattr(file, Some(m), None, atime, mtime)?;
                                 completed = true;
@@ -2528,15 +2671,15 @@ impl ViewSessionCore {
                             }
                             match shared.route(&rel_path) {
                                 PathRoute::Tracked => {
-                                    let abs = self.lower_dir.join(&rel);
+                                    let abs = lower_dir.join(&rel);
                                     shared.flush_path_or_prefix_errno(&rel_path)?;
                                     let before_state =
-                                        capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                        capture_runtime_tracked_state(&abs, &rel_path, &shared)
                                             .map_err(|e| io_errno(&e))?;
                                     apply_handle_setattr(file, Some(m), None, atime, mtime)?;
                                     if before_state.exists {
                                         let after_state =
-                                            capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                            capture_runtime_tracked_state(&abs, &rel_path, &shared)
                                                 .map_err(|e| io_errno(&e))?;
                                         tracked_chmod = Some((
                                             _conc_lock,
@@ -2574,55 +2717,7 @@ impl ViewSessionCore {
                         apply_fd_utimens(file, atime, mtime)?;
                     }
                 }
-                HandleKind::TrackedWritable(tw) => {
-                    if tw.is_detached() {
-                        return Err(errno::ESTALE);
-                    }
-                    if mode.is_some() || size.is_some() {
-                        if tw.is_unlinked() || !self.inodes.is_live(ino) {
-                            tw.mark_unlinked();
-                            if size.is_some() && !tw.is_new_file && !tw.create_count_pending {
-                                tw.wrote_after_unlink = true;
-                            }
-                        }
-                        tw.ensure_staged(&shared.staging, id, size == Some(0))
-                            .map_err(|e| io_errno(&e))?;
-                        if let Some(m) = mode {
-                            tw.pending_mode = m & 0o7777;
-                            if let Some(st) = tw.staged.as_mut() {
-                                st.set_mode(tw.pending_mode);
-                            }
-                            tw.mark_dirty();
-                        }
-                        if let Some(new_size) = size {
-                            tw.staged
-                                .as_mut()
-                                .expect("staged initialized above")
-                                .set_len(new_size)
-                                .map_err(|e| io_errno(&e))?;
-                            tw.had_trunc = true;
-                            tw.mark_dirty();
-                            tw.write_ops = tw.write_ops.saturating_add(1);
-                            tw.pending_mtime = PendingFileTime::Omit;
-                        }
-                    }
-                    if has_any_time {
-                        if atime.is_some() {
-                            tw.pending_atime = atime;
-                        }
-                        if mtime.is_some() {
-                            tw.pending_mtime = mtime;
-                        }
-                        if let Some(st) = tw.staged.as_ref() {
-                            apply_fd_utimens(st.file(), atime, mtime)?;
-                        } else if let Some(lf) = tw.lower_file.as_ref() {
-                            apply_fd_utimens(lf, atime, mtime)?;
-                        }
-                    }
-                    if mode.is_some() || size.is_some() || has_any_time {
-                        record_writer_pid(&mut tw.writer_pids, caller_pid);
-                    }
-                }
+                HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
             }
         }
         if let Some((_conc_lock, rel_path, before_state, after_state, branch_id)) = tracked_chmod {
@@ -2651,88 +2746,6 @@ impl ViewSessionCore {
             )?;
         }
         self.stat_ino_or_fh(ino, Some(id))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn refresh_open_handles_after_path_setattr(
-        &mut self,
-        ino: u64,
-        abs: &Path,
-        shared: &SharedInterceptRuntime,
-        caller_identity: &AttributedIdentity,
-        mode: Option<u32>,
-        size: Option<u64>,
-        atime: PendingFileTime,
-        mtime: PendingFileTime,
-        updated_after_state: Option<&FileState>,
-    ) {
-        for (&open_fh, h) in &mut self.handles {
-            if h.ino == ino
-                && let HandleKind::TrackedWritable(tw) = &mut h.kind
-                && !tw.is_detached()
-            {
-                let same_session = tw.open_identity.actor_id == caller_identity.actor_id
-                    && tw.open_identity.session_id == caller_identity.session_id;
-                if same_session {
-                    if let Some(new_after) = updated_after_state {
-                        tw.update_committed_baseline(new_after);
-                    }
-                    if let Some(m) = mode {
-                        tw.pending_mode = m & 0o7777;
-                        if let Some(st) = tw.staged.as_mut() {
-                            st.set_mode(tw.pending_mode);
-                        }
-                    }
-                    if size.is_some() {
-                        tw.lower_file = open_with_raw_flags(
-                            abs,
-                            open_flags::O_RDONLY,
-                            None,
-                            open_flags::O_NOFOLLOW,
-                        )
-                        .ok();
-                        if let Some(st) = tw.staged.take() {
-                            let _ = st.discard();
-                        }
-                        tw.staged_base_len = 0;
-                        if tw.lower_file.is_none() {
-                            if let Some(new_after) = updated_after_state {
-                                tw.staged = rematerialize_unreadable_truncated_stage(
-                                    shared,
-                                    open_fh,
-                                    tw.append_mode,
-                                    tw.pending_mode,
-                                    new_after,
-                                );
-                                tw.staged_base_len = tw
-                                    .staged
-                                    .as_ref()
-                                    .map_or(0, crate::staging::StagedFile::len);
-                            }
-                            tw.dirty = false;
-                            tw.dirty_flag.store(false, Ordering::Release);
-                        }
-                        if mtime.is_omit() {
-                            tw.pending_mtime = PendingFileTime::Omit;
-                        }
-                    }
-                    if atime.is_some() {
-                        tw.pending_atime = atime;
-                    }
-                    if mtime.is_some() {
-                        tw.pending_mtime = mtime;
-                    }
-                    if (atime.is_some() || mtime.is_some())
-                        && let Some(st) = tw.staged.as_ref()
-                        && let Err(e) = apply_fd_utimens(st.file(), atime, mtime)
-                    {
-                        eprintln!(
-                            "epochfs: failed to update timestamps on staged handle {open_fh}: {e}"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     /// Enumerates `.`, `..`, and non-internal children of directory `ino` without inserting unpinned inodes.
@@ -2861,34 +2874,192 @@ fn rematerialize_unreadable_truncated_stage(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn refresh_open_handles_after_path_setattr_shared(
+    ino: u64,
+    abs: &Path,
+    shared: &SharedInterceptRuntime,
+    caller_identity: &AttributedIdentity,
+    mode: Option<u32>,
+    size: Option<u64>,
+    atime: PendingFileTime,
+    mtime: PendingFileTime,
+    updated_after_state: Option<&FileState>,
+) {
+    let entries: Vec<_> = shared
+        .active_handles
+        .snapshot()
+        .into_iter()
+        .filter(|entry| {
+            entry.ino == ino
+                && !entry.detached.load(Ordering::Acquire)
+                && entry.open_identity.actor_id == caller_identity.actor_id
+                && entry.open_identity.session_id == caller_identity.session_id
+        })
+        .collect();
+    for entry in entries {
+        let open_fh = entry.fh;
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tw) = guard.as_deref_mut() else {
+            continue;
+        };
+        if tw.is_detached() {
+            continue;
+        }
+        if let Some(new_after) = updated_after_state {
+            tw.update_committed_baseline(new_after);
+        }
+        if let Some(m) = mode {
+            tw.pending_mode = m & 0o7777;
+            if let Some(st) = tw.staged.as_mut() {
+                st.set_mode(tw.pending_mode);
+            }
+        }
+        if size.is_some() {
+            tw.lower_file =
+                open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW).ok();
+            if let Some(st) = tw.staged.take() {
+                let _ = st.discard();
+            }
+            tw.staged_base_len = 0;
+            if tw.lower_file.is_none() {
+                if let Some(new_after) = updated_after_state {
+                    tw.staged = rematerialize_unreadable_truncated_stage(
+                        shared,
+                        open_fh,
+                        tw.append_mode,
+                        tw.pending_mode,
+                        new_after,
+                    );
+                    tw.staged_base_len = tw
+                        .staged
+                        .as_ref()
+                        .map_or(0, crate::staging::StagedFile::len);
+                }
+                tw.dirty = false;
+                tw.dirty_flag.store(false, Ordering::Release);
+            }
+            if mtime.is_omit() {
+                tw.pending_mtime = PendingFileTime::Omit;
+            }
+        }
+        if atime.is_some() {
+            tw.pending_atime = atime;
+        }
+        if mtime.is_some() {
+            tw.pending_mtime = mtime;
+        }
+        if (atime.is_some() || mtime.is_some())
+            && let Some(st) = tw.staged.as_ref()
+            && let Err(e) = apply_fd_utimens(st.file(), atime, mtime)
+        {
+            eprintln!("epochfs: failed to update timestamps on staged handle {open_fh}: {e}");
+        }
+    }
+}
+
+/// In POSIX, `open(..., O_TRUNC)` truncates the inode immediately upon open, superseding any
+/// unflushed bytes buffered on same-session sibling handles across all views on the same branch
+/// (#13, #14) without touching cross-session handles (`CONC-2`).
+fn supersede_same_session_siblings_on_open_trunc(
+    shared: &SharedInterceptRuntime,
+    ino: u64,
+    before_state: &FileState,
+    open_identity: &AttributedIdentity,
+) -> (u32, bool) {
+    let mut effective_mode = before_state.mode;
+    let mut inherit_create_count_pending = false;
+    let mut entries: Vec<_> = shared
+        .active_handles
+        .snapshot()
+        .into_iter()
+        .filter(|entry| {
+            entry.ino == ino
+                && !entry.detached.load(Ordering::Acquire)
+                && !entry.unlinked.load(Ordering::Acquire)
+                && entry.open_identity.actor_id == open_identity.actor_id
+                && entry.open_identity.session_id == open_identity.session_id
+        })
+        .collect();
+    entries.sort_by_key(|e| e.fh);
+
+    for entry in &entries {
+        let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tw) = guard.as_deref()
+            && !tw.is_detached()
+            && !tw.is_unlinked()
+            && tw.dirty
+            && tw
+                .base_mode
+                .is_some_and(|bm| tw.pending_mode & 0o7777 != bm & 0o7777)
+        {
+            effective_mode = tw.pending_mode & 0o7777;
+        }
+    }
+
+    for entry in entries {
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tw) = guard.as_deref_mut() else {
+            continue;
+        };
+        if tw.is_detached() || tw.is_unlinked() {
+            continue;
+        }
+        if tw.create_count_pending {
+            tw.create_count_pending = false;
+            inherit_create_count_pending = true;
+        }
+        if let Some(st) = tw.staged.take() {
+            let _ = st.discard();
+        }
+        tw.pending_mode = effective_mode;
+        tw.staged = shared
+            .staging
+            .create_empty(entry.fh, tw.append_mode, tw.pending_mode)
+            .ok();
+        tw.staged_base_len = 0;
+        tw.clear_dirty_flags();
+        tw.conflict_rejected = false;
+        tw.pending_mtime = PendingFileTime::Omit;
+        tw.update_committed_baseline(before_state);
+    }
+
+    (effective_mode, inherit_create_count_pending)
+}
+
 /// Same-session handles share one inode on a native filesystem: once `sealed_fh` replaced the
-/// `lower_dir` file with `committed`, clean sibling handles of the same session drop their
-/// open-time snapshot (stale `lower_file` / staged copy) and adopt `committed` as their merge
-/// baseline, so their next write applies on top of it instead of reverting it (#9, #5).
-/// Dirty siblings keep their own base; [`ViewSessionCore::seal_dirty_sibling_writers`] seals
-/// them before another handle mutates the file.
-fn refresh_sibling_handles_after_seal(
-    handles: &mut std::collections::HashMap<u64, OpenHandle>,
+/// `lower_dir` file with `committed`, clean sibling handles of the same session across all views
+/// on this branch drop their open-time snapshot (stale `lower_file` / staged copy) and adopt
+/// `committed` as their merge baseline, so their next write applies on top of it instead of
+/// reverting it (#9, #5, #14). Dirty siblings keep their own base;
+/// [`ViewSessionCore::seal_dirty_sibling_writers`] seals them before another handle mutates the file.
+fn refresh_sibling_handles_after_seal_shared(
     shared: &SharedInterceptRuntime,
     abs: &Path,
     (sealed_fh, ino): (u64, u64),
     committed: &FileState,
     identity: &AttributedIdentity,
 ) {
-    for (&open_fh, h) in handles.iter_mut() {
-        if open_fh == sealed_fh || h.ino != ino {
-            continue;
-        }
-        let HandleKind::TrackedWritable(tw) = &mut h.kind else {
+    let entries: Vec<_> = shared
+        .active_handles
+        .snapshot()
+        .into_iter()
+        .filter(|entry| {
+            entry.fh != sealed_fh
+                && entry.ino == ino
+                && !entry.detached.load(Ordering::Acquire)
+                && !entry.unlinked.load(Ordering::Acquire)
+                && entry.open_identity.actor_id == identity.actor_id
+                && entry.open_identity.session_id == identity.session_id
+        })
+        .collect();
+    for entry in entries {
+        let open_fh = entry.fh;
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tw) = guard.as_deref_mut() else {
             continue;
         };
-        if tw.is_detached()
-            || tw.is_unlinked()
-            || tw.dirty
-            || tw.is_new_file
-            || tw.open_identity.actor_id != identity.actor_id
-            || tw.open_identity.session_id != identity.session_id
-        {
+        if tw.is_detached() || tw.is_unlinked() || tw.dirty || tw.is_new_file {
             continue;
         }
         if let Some(st) = tw.staged.take() {
@@ -2914,114 +3085,158 @@ fn refresh_sibling_handles_after_seal(
     }
 }
 
-fn seal_tracked_writable_with_retries(
+fn execute_seal_action(
+    ctx: &ViewInterceptContext,
+    (caller_pid, caller_uid): (u32, u32),
+    action: SealAction,
+) -> std::result::Result<(), VfsErrno> {
+    let shared = &ctx.shared;
+    match action {
+        SealAction::None => Ok(()),
+        SealAction::SyncLowerAndFlushTracked(rel_path) => {
+            shared.flush_path_or_prefix_errno(&rel_path)
+        }
+        SealAction::BypassSeal {
+            matched_rule,
+            group_prefix,
+            open_identity,
+        } => ctx.record_bypass_write(
+            group_prefix,
+            caller_pid,
+            caller_uid,
+            open_identity.as_ref(),
+            &matched_rule,
+        ),
+        SealAction::GitObserve { open_identity } => {
+            ctx.observe_git_change(caller_pid, caller_uid, Some(&open_identity), false)
+        }
+        SealAction::CommitImmediate(ev) => shared.commit_events_errno(vec![*ev]),
+    }
+}
+
+fn seal_clean_tracked_handle(
     tw: &mut TrackedWritableState,
-    inodes: &SharedInodeTable,
+    shared: &SharedInterceptRuntime,
     lower_dir: &Path,
+    rel_opt: Option<PathBuf>,
+    fsync_requested: bool,
+) -> std::result::Result<SealAction, VfsErrno> {
+    if fsync_requested {
+        if let Some(ref lf) = tw.lower_file {
+            lf.sync_all().map_err(|e| io_errno(&e))?;
+        }
+        if tw.pending_parent_fsync {
+            if let Some(ref rel) = rel_opt
+                && let Some(parent) = lower_dir.join(rel).parent()
+            {
+                shared
+                    .staging
+                    .sync_parent_dir(parent)
+                    .map_err(|e| io_errno(&e))?;
+            }
+            tw.pending_parent_fsync = false;
+        }
+        if let Some(rel) = rel_opt
+            && let Ok(rel_path) = path_to_relpath(&rel)
+            && matches!(shared.route(&rel_path), PathRoute::Tracked)
+        {
+            return Ok(SealAction::SyncLowerAndFlushTracked(rel_path));
+        }
+    }
+    Ok(SealAction::None)
+}
+
+fn seal_shared_tracked_slot(
+    slot: &SharedWritableSlot,
     ctx: &ViewInterceptContext,
     caller: (u32, u32),
     ids: (u64, u64),
     flags: (bool, bool, bool),
-) -> std::result::Result<SealAction, VfsErrno> {
+) -> std::result::Result<(), VfsErrno> {
     let (fh, ino) = ids;
     let (fsync_requested, is_release, acquire_conc_lock) = flags;
     let shared = &ctx.shared;
+    let inodes = &shared.inodes;
+    let lower_dir = &shared.lower_dir;
 
     for _attempt in 0..MAX_CREATE_RETRIES {
         let rel_opt = inodes.get_live_rel(ino);
         let fallback_rel_opt = inodes.get_rel(ino);
         let ino_is_live = inodes.is_live(ino);
 
-        if tw.is_detached() {
-            return Err(errno::ESTALE);
-        }
-        if tw.conflict_rejected {
-            return if is_release {
-                tw.reset_seal_state();
-                Ok(SealAction::None)
-            } else {
-                Err(EAGAIN_ERRNO)
-            };
-        }
-        if tw.is_unlinked() || !ino_is_live {
-            return seal_unlinked_tracked_writable(
-                tw,
-                ctx,
-                caller,
-                ids,
-                is_release,
-                fallback_rel_opt.as_deref(),
-            );
-        }
-        if !tw.dirty && !tw.is_new_file {
-            if fsync_requested {
-                if let Some(ref lf) = tw.lower_file {
-                    lf.sync_all().map_err(|e| io_errno(&e))?;
-                }
-                if tw.pending_parent_fsync {
-                    if let Some(ref rel) = rel_opt
-                        && let Some(parent) = lower_dir.join(rel).parent()
-                    {
-                        shared
-                            .staging
-                            .sync_parent_dir(parent)
-                            .map_err(|e| io_errno(&e))?;
-                    }
-                    tw.pending_parent_fsync = false;
-                }
-                if let Some(rel) = rel_opt
-                    && let Ok(rel_path) = path_to_relpath(&rel)
-                    && matches!(shared.route(&rel_path), PathRoute::Tracked)
-                {
-                    return Ok(SealAction::SyncLowerAndFlushTracked(rel_path));
-                }
+        let (rel, rel_path, abs, opened_rel_path) = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+            if tw.is_detached() {
+                return Err(errno::ESTALE);
             }
-            return Ok(SealAction::None);
-        }
-        if shared.engine.has_error() {
-            return Err(errno::EIO);
-        }
-        let Some(rel) = rel_opt else {
-            return Err(errno::ENOENT);
-        };
-        let rel_path = path_to_relpath(&rel)?;
-        let route = shared.route(&rel_path);
-        let abs = lower_dir.join(&rel);
-
-        match route {
-            PathRoute::Tracked => {
-                let _conc_lock = if acquire_conc_lock {
-                    let mut lock_keys = path_and_inode_lock_keys(&rel_path, ino);
-                    if !tw.opened_rel_path.is_root() && tw.opened_rel_path != rel_path {
-                        lock_keys.push(LockKey::Path(tw.opened_rel_path.clone()));
-                    }
-                    let lock = shared.concurrency.acquire(lock_keys);
-                    match inodes.get_live_rel(ino) {
-                        Some(live_rel) if live_rel == rel => Some(lock),
-                        _ => {
-                            drop(lock);
-                            std::thread::yield_now();
-                            continue;
-                        }
-                    }
+            if tw.conflict_rejected {
+                return if is_release {
+                    tw.reset_seal_state();
+                    Ok(())
                 } else {
-                    None
+                    Err(EAGAIN_ERRNO)
                 };
-
-                return seal_live_tracked_route(
+            }
+            if tw.is_unlinked() || !ino_is_live {
+                let action = seal_unlinked_tracked_writable(
                     tw,
-                    lower_dir,
                     ctx,
                     caller,
                     ids,
-                    (&abs, &rel_path),
-                    fsync_requested,
-                );
+                    is_release,
+                    fallback_rel_opt.as_deref(),
+                )?;
+                drop(guard);
+                return execute_seal_action(ctx, caller, action);
             }
-            PathRoute::Bypassed { .. } | PathRoute::GitProtected => {
-                tw.promote_non_tracked_staged(&shared.staging, fh, &abs, fsync_requested)?;
-                return Ok(
-                    if let PathRoute::Bypassed {
+            if !tw.dirty && !tw.is_new_file {
+                let action =
+                    seal_clean_tracked_handle(tw, shared, lower_dir, rel_opt, fsync_requested)?;
+                drop(guard);
+                return execute_seal_action(ctx, caller, action);
+            }
+            if shared.engine.has_error() {
+                return Err(errno::EIO);
+            }
+            let Some(rel) = rel_opt else {
+                return Err(errno::ENOENT);
+            };
+            let rel_path = path_to_relpath(&rel)?;
+            let route = shared.route(&rel_path);
+            let abs = lower_dir.join(&rel);
+            match route {
+                PathRoute::Tracked => {
+                    if !acquire_conc_lock {
+                        let mut promoted = None;
+                        let res = seal_live_tracked_route(
+                            tw,
+                            lower_dir,
+                            ctx,
+                            caller,
+                            ids,
+                            (&abs, &rel_path),
+                            fsync_requested,
+                            &mut promoted,
+                        );
+                        drop(guard);
+                        if let Some((committed, identity)) = promoted {
+                            refresh_sibling_handles_after_seal_shared(
+                                shared,
+                                &abs,
+                                (fh, ino),
+                                &committed,
+                                &identity,
+                            );
+                        }
+                        let action = res?;
+                        return execute_seal_action(ctx, caller, action);
+                    }
+                    (rel, rel_path, abs, tw.opened_rel_path.clone())
+                }
+                PathRoute::Bypassed { .. } | PathRoute::GitProtected => {
+                    tw.promote_non_tracked_staged(&shared.staging, fh, &abs, fsync_requested)?;
+                    let action = if let PathRoute::Bypassed {
                         matched_rule,
                         group_prefix,
                     } = route
@@ -3033,10 +3248,63 @@ fn seal_tracked_writable_with_retries(
                         }
                     } else {
                         SealAction::None
-                    },
-                );
+                    };
+                    drop(guard);
+                    return execute_seal_action(ctx, caller, action);
+                }
             }
+        };
+
+        let mut lock_keys = path_and_inode_lock_keys(&rel_path, ino);
+        if !opened_rel_path.is_root() && opened_rel_path != rel_path {
+            lock_keys.push(LockKey::Path(opened_rel_path));
         }
+        let _conc_lock = shared.concurrency.acquire(lock_keys);
+        let live_matches = inodes
+            .get_live_rel(ino)
+            .is_some_and(|live_rel| live_rel == rel);
+        if !live_matches || !matches!(shared.route(&rel_path), PathRoute::Tracked) {
+            drop(_conc_lock);
+            std::thread::yield_now();
+            continue;
+        }
+
+        let mut promoted = None;
+        let res = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+            if tw.is_detached()
+                || tw.conflict_rejected
+                || tw.is_unlinked()
+                || (!tw.dirty && !tw.is_new_file)
+            {
+                drop(guard);
+                drop(_conc_lock);
+                continue;
+            }
+            seal_live_tracked_route(
+                tw,
+                lower_dir,
+                ctx,
+                caller,
+                ids,
+                (&abs, &rel_path),
+                fsync_requested,
+                &mut promoted,
+            )
+        };
+        if let Some((committed, identity)) = promoted {
+            refresh_sibling_handles_after_seal_shared(
+                shared,
+                &abs,
+                (fh, ino),
+                &committed,
+                &identity,
+            );
+        }
+        drop(_conc_lock);
+        let action = res?;
+        return execute_seal_action(ctx, caller, action);
     }
     Err(EAGAIN_ERRNO)
 }
@@ -3203,6 +3471,7 @@ fn resolve_tracked_write_conflict(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seal_live_tracked_route(
     tw: &mut TrackedWritableState,
     lower_dir: &Path,
@@ -3211,6 +3480,7 @@ fn seal_live_tracked_route(
     (fh, ino): (u64, u64),
     (abs, rel_path): (&Path, &RelPath),
     fsync_requested: bool,
+    promoted_for_siblings: &mut Option<(FileState, AttributedIdentity)>,
 ) -> std::result::Result<SealAction, VfsErrno> {
     let shared = &ctx.shared;
     let ident = ctx.resolve_with_handle(caller_pid, caller_uid, Some(&tw.open_identity));
@@ -3348,6 +3618,9 @@ fn seal_live_tracked_route(
         tw.opened_rel_path = rel_path.clone();
     }
 
+    // The live `lower_dir` file was replaced (even if a later parent-dir fsync fails):
+    // same-session sibling handles across all views on this branch must rebase onto `after_state`.
+    *promoted_for_siblings = Some((after_state.clone(), tw.open_identity.clone()));
     tw.update_committed_baseline(&after_state);
     tw.conflict_rejected = false;
     tw.clear_dirty_flags();
@@ -4611,5 +4884,339 @@ mod tests {
         assert_eq!(mode_of("own.txt"), 0o640);
 
         assert_eq!(conflict_count(&shared), 0);
+    }
+
+    /// Resolves named views (`"a"`, `"b"`, `"c"`) to one shared `(agent:writer, writer)` session.
+    struct SharedWriterViewsProbe;
+
+    impl AttributionProbe for SharedWriterViewsProbe {
+        fn resolve(&self, _view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new("agent:writer"),
+                session_id: SessionId::new("writer"),
+                tool: ToolContext {
+                    tool_name: "python3".into(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "python3".into(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    #[test]
+    fn o_trunc_supersedes_same_session_dirty_siblings_and_preserves_cross_session_conflicts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower_dir, shared) = shared_runtime_with_files(
+            dir.path(),
+            &[
+                ("fsync_only.txt", b"00000000"),
+                ("write_after.txt", b"00000000"),
+                ("write_before_close.txt", b"00000000"),
+                ("fsync_before_close.txt", b"00000000"),
+                ("from_empty.txt", b""),
+            ],
+            Arc::new(DummyProbe),
+        );
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let rdwr = open_flags::O_RDWR;
+        let wr_trunc = open_flags::O_WRONLY | open_flags::O_TRUNC;
+
+        // #13 Case 1: `a` stages `AAAA`, `b` opens `O_TRUNC` and closes, `a` only `fsync`s + closes.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("fsync_only.txt"));
+        let (a, _) = core.open_existing(601, 1000, ino, rdwr).unwrap();
+        core.write_handle(601, a, 0, b"AAAA").unwrap();
+        let (b, _) = core.open_existing(601, 1000, ino, wr_trunc).unwrap();
+        assert_eq!(core.read_handle(a, 0, 16).unwrap(), b"");
+        assert_eq!(core.stat_ino_or_fh(ino, Some(a)).unwrap().size, 0);
+        core.flush_handle(601, 1000, b).unwrap();
+        core.release_handle(601, 1000, b).unwrap();
+        assert_eq!(fs::read(lower_dir.join("fsync_only.txt")).unwrap(), b"");
+        core.fsync_handle(601, 1000, a, false).unwrap();
+        core.flush_handle(601, 1000, a).unwrap();
+        core.release_handle(601, 1000, a).unwrap();
+        assert_eq!(fs::read(lower_dir.join("fsync_only.txt")).unwrap(), b"");
+
+        // #13 Case 2: after `close(b)`, `pwrite(a, b"X", 1)` zero-extends from 0-byte baseline -> `\0X`.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("write_after.txt"));
+        let (a, _) = core.open_existing(601, 1000, ino, rdwr).unwrap();
+        core.write_handle(601, a, 0, b"AAAA").unwrap();
+        let (b, _) = core.open_existing(601, 1000, ino, wr_trunc).unwrap();
+        core.flush_handle(601, 1000, b).unwrap();
+        core.release_handle(601, 1000, b).unwrap();
+        assert_eq!(fs::read(lower_dir.join("write_after.txt")).unwrap(), b"");
+        core.write_handle(601, a, 1, b"X").unwrap();
+        core.fsync_handle(601, 1000, a, false).unwrap();
+        core.flush_handle(601, 1000, a).unwrap();
+        core.release_handle(601, 1000, a).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("write_after.txt")).unwrap(),
+            b"\x00X"
+        );
+
+        // `pwrite(a, b"X", 1)` issued BEFORE `close(b)` still lands on top of `b`'s truncation.
+        let ino = core
+            .inodes
+            .get_or_alloc(PathBuf::from("write_before_close.txt"));
+        let (a, _) = core.open_existing(601, 1000, ino, rdwr).unwrap();
+        core.write_handle(601, a, 0, b"AAAA").unwrap();
+        let (b, _) = core.open_existing(601, 1000, ino, wr_trunc).unwrap();
+        core.write_handle(601, a, 1, b"X").unwrap();
+        core.flush_handle(601, 1000, b).unwrap();
+        core.release_handle(601, 1000, b).unwrap();
+        core.fsync_handle(601, 1000, a, false).unwrap();
+        core.release_handle(601, 1000, a).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("write_before_close.txt")).unwrap(),
+            b"\x00X"
+        );
+
+        // `fsync(a)` issued BEFORE `close(b)` seals `b`'s truncation and does not resurrect `AAAA`.
+        let ino = core
+            .inodes
+            .get_or_alloc(PathBuf::from("fsync_before_close.txt"));
+        let (a, _) = core.open_existing(601, 1000, ino, rdwr).unwrap();
+        core.write_handle(601, a, 0, b"AAAA").unwrap();
+        let (b, _) = core.open_existing(601, 1000, ino, wr_trunc).unwrap();
+        core.fsync_handle(601, 1000, a, false).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("fsync_before_close.txt")).unwrap(),
+            b""
+        );
+        core.release_handle(601, 1000, a).unwrap();
+        core.release_handle(601, 1000, b).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("fsync_before_close.txt")).unwrap(),
+            b""
+        );
+
+        // Starting from an already-empty file (`prev_baseline == after_state == b""`).
+        let ino = core.inodes.get_or_alloc(PathBuf::from("from_empty.txt"));
+        let (a, _) = core.open_existing(601, 1000, ino, rdwr).unwrap();
+        core.write_handle(601, a, 0, b"AAAA").unwrap();
+        let (b, _) = core.open_existing(601, 1000, ino, wr_trunc).unwrap();
+        core.release_handle(601, 1000, b).unwrap();
+        core.fsync_handle(601, 1000, a, false).unwrap();
+        core.release_handle(601, 1000, a).unwrap();
+        assert_eq!(fs::read(lower_dir.join("from_empty.txt")).unwrap(), b"");
+
+        assert_eq!(conflict_count(&shared), 0);
+
+        // Cross-session control (`Sidecar` and `Reject`): another session's `O_TRUNC` must NOT
+        // silently discard `view_s1`'s dirty staged bytes.
+        let dir_cs = tempfile::TempDir::new().unwrap();
+        let (lower_cs, shared_cs) = shared_runtime_with_files(
+            dir_cs.path(),
+            &[("sidecar.txt", b"00000000"), ("reject.txt", b"00000000")],
+            Arc::new(PerViewProbe),
+        );
+        let mut v_s1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s1");
+        let mut v_s2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s2");
+
+        // Sidecar mode: s2 truncates to `""`, then s1 flushes `AAAA0000` -> conflict + empty sidecar.
+        let ino_sc = v_s1.inodes.get_or_alloc(PathBuf::from("sidecar.txt"));
+        let (a_sc, _) = v_s1.open_existing(701, 1000, ino_sc, rdwr).unwrap();
+        v_s1.write_handle(701, a_sc, 0, b"AAAA").unwrap();
+        let (b_sc, _) = v_s2.open_existing(702, 1000, ino_sc, wr_trunc).unwrap();
+        v_s2.release_handle(702, 1000, b_sc).unwrap();
+        assert_eq!(fs::read(lower_cs.join("sidecar.txt")).unwrap(), b"");
+        v_s1.fsync_handle(701, 1000, a_sc, false).unwrap();
+        v_s1.release_handle(701, 1000, a_sc).unwrap();
+        assert_eq!(fs::read(lower_cs.join("sidecar.txt")).unwrap(), b"AAAA0000");
+        assert_eq!(conflict_count(&shared_cs), 1);
+
+        // Reject mode: s2 truncates to `""`, then s1's fsync/flush returns EAGAIN without clobbering.
+        shared_cs.set_conflict_mode(ConflictMode::Reject);
+        let ino_rj = v_s1.inodes.get_or_alloc(PathBuf::from("reject.txt"));
+        let (a_rj, _) = v_s1.open_existing(701, 1000, ino_rj, rdwr).unwrap();
+        v_s1.write_handle(701, a_rj, 0, b"AAAA").unwrap();
+        let (b_rj, _) = v_s2.open_existing(702, 1000, ino_rj, wr_trunc).unwrap();
+        v_s2.release_handle(702, 1000, b_rj).unwrap();
+        assert_eq!(fs::read(lower_cs.join("reject.txt")).unwrap(), b"");
+        assert_eq!(v_s1.fsync_handle(701, 1000, a_rj, false), Err(EAGAIN_ERRNO));
+        assert_eq!(v_s1.flush_handle(701, 1000, a_rj), Err(EAGAIN_ERRNO));
+        v_s1.release_handle(701, 1000, a_rj).unwrap();
+        assert_eq!(fs::read(lower_cs.join("reject.txt")).unwrap(), b"");
+    }
+
+    #[test]
+    fn multiview_same_session_coordinates_pwrite_o_append_o_trunc_rename_and_isolates_branches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower_dir, shared) = shared_runtime_with_files(
+            dir.path(),
+            &[
+                ("pwrite.txt", b"00000000"),
+                ("append.log", b"seed\n"),
+                ("mv_trunc1.txt", b"00000000"),
+                ("mv_trunc2.txt", b"00000000"),
+                ("before_mv.txt", b"00000000"),
+                ("victim.txt", b"00000000"),
+                ("replacement.txt", b"RRRRRRRR"),
+                ("branch_iso.txt", b"00000000"),
+            ],
+            Arc::new(SharedWriterViewsProbe),
+        );
+        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "a");
+        let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "b");
+        let rdwr = open_flags::O_RDWR;
+        let wr_trunc = open_flags::O_WRONLY | open_flags::O_TRUNC;
+
+        // #14 Case 1: two views (`a` and `b`) of same session pre-open `pwrite.txt` (`O_RDWR`).
+        let ino = view_a.inodes.get_or_alloc(PathBuf::from("pwrite.txt"));
+        let (a, _) = view_a.open_existing(801, 1000, ino, rdwr).unwrap();
+        let (b, _) = view_b.open_existing(801, 1000, ino, rdwr).unwrap();
+        view_a.write_handle(801, a, 0, b"AAAA").unwrap();
+        view_a.fsync_handle(801, 1000, a, false).unwrap();
+        assert_eq!(view_b.read_handle(b, 0, 16).unwrap(), b"AAAA0000");
+        view_b.write_handle(801, b, 4, b"BBBB").unwrap();
+        view_b.fsync_handle(801, 1000, b, false).unwrap();
+        assert_eq!(view_a.read_handle(a, 0, 16).unwrap(), b"AAAABBBB");
+        view_b.flush_handle(801, 1000, b).unwrap();
+        view_b.release_handle(801, 1000, b).unwrap();
+        view_a.flush_handle(801, 1000, a).unwrap();
+        view_a.release_handle(801, 1000, a).unwrap();
+        assert_eq!(fs::read(lower_dir.join("pwrite.txt")).unwrap(), b"AAAABBBB");
+
+        // #14 Case 2: two views `O_RDWR | O_APPEND`, write `one`, `two`, `three`, close `b` then `a`.
+        let ino_app = view_a.inodes.get_or_alloc(PathBuf::from("append.log"));
+        let app_flags = open_flags::O_RDWR | open_flags::O_APPEND;
+        let (a, _) = view_a.open_existing(801, 1000, ino_app, app_flags).unwrap();
+        let (b, _) = view_b.open_existing(801, 1000, ino_app, app_flags).unwrap();
+        view_a.write_handle(801, a, 0, b"one\n").unwrap();
+        view_b.write_handle(801, b, 0, b"two\n").unwrap();
+        view_a.write_handle(801, a, 0, b"three\n").unwrap();
+        view_b.flush_handle(801, 1000, b).unwrap();
+        view_b.release_handle(801, 1000, b).unwrap();
+        view_a.fsync_handle(801, 1000, a, false).unwrap();
+        view_a.flush_handle(801, 1000, a).unwrap();
+        view_a.release_handle(801, 1000, a).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("append.log")).unwrap(),
+            b"seed\none\ntwo\nthree\n"
+        );
+
+        // #13 across two views (`a` dirty in view `a`, `O_TRUNC` opened in view `b`).
+        let ino_t1 = view_a.inodes.get_or_alloc(PathBuf::from("mv_trunc1.txt"));
+        let (a, _) = view_a.open_existing(801, 1000, ino_t1, rdwr).unwrap();
+        view_a.write_handle(801, a, 0, b"AAAA").unwrap();
+        let (b, _) = view_b.open_existing(801, 1000, ino_t1, wr_trunc).unwrap();
+        view_b.release_handle(801, 1000, b).unwrap();
+        view_a.fsync_handle(801, 1000, a, false).unwrap();
+        view_a.release_handle(801, 1000, a).unwrap();
+        assert_eq!(fs::read(lower_dir.join("mv_trunc1.txt")).unwrap(), b"");
+
+        let ino_t2 = view_a.inodes.get_or_alloc(PathBuf::from("mv_trunc2.txt"));
+        let (a, _) = view_a.open_existing(801, 1000, ino_t2, rdwr).unwrap();
+        view_a.write_handle(801, a, 0, b"AAAA").unwrap();
+        let (b, _) = view_b.open_existing(801, 1000, ino_t2, wr_trunc).unwrap();
+        view_b.release_handle(801, 1000, b).unwrap();
+        view_a.write_handle(801, a, 1, b"X").unwrap();
+        view_a.fsync_handle(801, 1000, a, false).unwrap();
+        view_a.release_handle(801, 1000, a).unwrap();
+        assert_eq!(fs::read(lower_dir.join("mv_trunc2.txt")).unwrap(), b"\x00X");
+
+        // Live rename between `a`'s dirty write and `b`'s open/write in view `b`: same underlying inode.
+        let ino_mv = view_a.inodes.get_or_alloc(PathBuf::from("before_mv.txt"));
+        let (a, _) = view_a.open_existing(801, 1000, ino_mv, rdwr).unwrap();
+        view_a.write_handle(801, a, 0, b"AAAA").unwrap();
+        view_a
+            .rename_op(
+                801,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("before_mv.txt"),
+                ROOT_INODE_ID,
+                OsStr::new("after_mv.txt"),
+                0,
+            )
+            .unwrap();
+        let attr_after = view_b
+            .lookup_op(ROOT_INODE_ID, OsStr::new("after_mv.txt"))
+            .unwrap();
+        assert_eq!(attr_after.ino, ino_mv);
+        let (b, _) = view_b
+            .open_existing(801, 1000, attr_after.ino, rdwr)
+            .unwrap();
+        view_b.write_handle(801, b, 4, b"BBBB").unwrap();
+        view_b.release_handle(801, 1000, b).unwrap();
+        view_a.release_handle(801, 1000, a).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("after_mv.txt")).unwrap(),
+            b"AAAABBBB"
+        );
+
+        // Rename-overwrite detaches old inode (`victim.txt`), so new `"victim.txt"` handle in view `b`
+        // never cross-seals or collides with orphaned `a` in view `a`.
+        let ino_victim = view_a.inodes.get_or_alloc(PathBuf::from("victim.txt"));
+        let _ino_rep = view_a.inodes.get_or_alloc(PathBuf::from("replacement.txt"));
+        let (a_orph, _) = view_a.open_existing(801, 1000, ino_victim, rdwr).unwrap();
+        view_a
+            .rename_op(
+                801,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("replacement.txt"),
+                ROOT_INODE_ID,
+                OsStr::new("victim.txt"),
+                0,
+            )
+            .unwrap();
+        let attr_new = view_b
+            .lookup_op(ROOT_INODE_ID, OsStr::new("victim.txt"))
+            .unwrap();
+        assert_ne!(attr_new.ino, ino_victim);
+        let (b_new, _) = view_b.open_existing(801, 1000, attr_new.ino, rdwr).unwrap();
+        view_a.write_handle(801, a_orph, 0, b"ORPH").unwrap();
+        view_b.write_handle(801, b_new, 0, b"NEW!").unwrap();
+        view_b.release_handle(801, 1000, b_new).unwrap();
+        view_a.release_handle(801, 1000, a_orph).unwrap();
+        assert_eq!(fs::read(lower_dir.join("victim.txt")).unwrap(), b"NEW!RRRR");
+
+        // Multi-branch isolation: a second branch runtime with identical `(agent:writer, writer)`
+        // and relative path `"branch_iso.txt"` never seals, refreshes, or truncates `main`'s handles.
+        let feat_dir = dir.path().join("feat_env");
+        let state_feat = feat_dir.join("state");
+        let lower_feat = feat_dir.join("lower");
+        fs::create_dir_all(&lower_feat).unwrap();
+        fs::write(lower_feat.join("branch_iso.txt"), b"FFFFFFFF").unwrap();
+        let (journal_feat, _) =
+            Journal::open_for_branch(&state_feat, &BranchId::new("feat")).unwrap();
+        let cas_feat = CasStore::open(&state_feat, Default::default()).unwrap();
+        let shared_feat = SharedInterceptRuntime::new(
+            lower_feat.clone(),
+            journal_feat,
+            cas_feat,
+            InterceptConfig {
+                state_dir: state_feat,
+                branch_id: BranchId::new("feat"),
+                coalesce_window: Duration::from_millis(50),
+            },
+            Arc::new(SharedWriterViewsProbe),
+        )
+        .unwrap();
+        let mut view_feat = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_feat), "a");
+
+        let ino_main_iso = view_a.inodes.get_or_alloc(PathBuf::from("branch_iso.txt"));
+        let ino_feat_iso = view_feat
+            .inodes
+            .get_or_alloc(PathBuf::from("branch_iso.txt"));
+        let (fh_main, _) = view_a.open_existing(801, 1000, ino_main_iso, rdwr).unwrap();
+        view_a.write_handle(801, fh_main, 0, b"MMMM").unwrap();
+        let (fh_feat, _) = view_feat
+            .open_existing(801, 1000, ino_feat_iso, wr_trunc)
+            .unwrap();
+        view_feat.release_handle(801, 1000, fh_feat).unwrap();
+        assert_eq!(fs::read(lower_feat.join("branch_iso.txt")).unwrap(), b"");
+        view_a.fsync_handle(801, 1000, fh_main, false).unwrap();
+        view_a.release_handle(801, 1000, fh_main).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("branch_iso.txt")).unwrap(),
+            b"MMMM0000"
+        );
+
+        assert_eq!(conflict_count(&shared), 0);
+        assert_eq!(conflict_count(&shared_feat), 0);
     }
 }
