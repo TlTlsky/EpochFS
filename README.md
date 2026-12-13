@@ -13,7 +13,7 @@
 当开发者终端、多个编码智能体会话以及 `git`、`cargo`、`rustc`、`pytest` 等工具同时读写同一目录时，EpochFS 通过纯 Rust 用户态 FUSE 拦截层与内容寻址存储（BLAKE3 CAS + CRC32C WAL/SQLite），在不修改开发工具链的前提下提供以下能力：
 
 - **工作区透明拦截与多视图强归因**：普通用户零 `sudo` 挂载，覆盖动态/静态编译程序及 Shell 嵌套子进程；针对共享同一后台守护进程 PID 的多会话（如 Antigravity `language_server`、Cursor、Windsurf、VS Code 等），支持 `epochfs view create` 独立挂载视图实现内核级 L3 会话区分，同时支持 `epochfs run` 结合 `cgroup v2 scope` / `subreaper` 自动识别主流编码智能体与子进程工具链。
-- **零配置自动发现**：在挂载目录或受控 `lower` 目录内执行 `status`/`history`/`diff`/`checkpoint`/`restore`/`fsck`/`mcp` 等命令时，自动定位对应工作区与活跃分支（支持 `EPOCHFS_MOUNT`、`EPOCHFS_WORKSPACE`、`EPOCHFS_STATE_DIR`、`EPOCHFS_LOWER` 及 `EPOCHFS_ACTOR`/`EPOCHFS_SESSION` 环境变量覆盖，也保留显式参数指定）。
+- **零配置自动发现与会话筛选**：在挂载目录（含独立视图子目录）或受控 `lower` 目录内执行 `status`/`history`/`diff`/`checkpoint`/`restore`/`fsck`/`mcp` 等命令时，自动定位对应工作区（挂载目录内同时定位活跃分支；支持 `EPOCHFS_MOUNT`、`EPOCHFS_STATE_DIR`、`EPOCHFS_WORKSPACE`、`EPOCHFS_LOWER` 或显式参数覆盖），但当前目录不会将记录隐式筛选为该视图的会话。`ReadSet` 与 `Claim` 可显式指定 `--session`/`session` 或使用 `EPOCHFS_SESSION`（两者都没有时 `ReadSet` 会列出所有会话，登记 `Claim` 则需补充会话；`EPOCHFS_ACTOR` 可补充默认主体），按会话查询 `History` 请显式传入 `--session`/`session`。
 - **高频自动版本与时间旅行**：句柄生命周期 `staging` 隔离暂存、默认 200ms 突发写折叠、同会话 `O_APPEND` 追加保留、命名检查点（`checkpoint`）、差异对比（`diff`）、可审计回滚（`restore`/`rollback`）及写时派生隔离分支（`fork`）。
 - **并发控制与只读安全自检**：支持 `sidecar`（保留 `.epochfs-conflict.<session>.<ts>` 旁路副本）与 `reject`（`EAGAIN`）两种冲突策略；通过 `EPOCHFS_FAILPOINT` 与 `SIGKILL` 验证 `RPO = 0`，`epochfs fsck --check-only` 通过临时内存/只读 `MetaDb` 视图检查未重放的已提交 WAL 事务，保证检测过程对磁盘 `meta.db` 零副作用。
 - **ReadSet 因果绑定与通用 MCP 协作**：精确记录文件读取版本并在保留的 `O_RDONLY` FD 发生 `A -> B -> A` 跨会话变更后支持重绑定，底层文件内容变更时在同事务将关联 `Claim` 标记为 `Stale` 并拒绝过期交接包（`handoff verify` 返回码 `3`）；内建兼容 `2024-11-05` 至 `2025-11-25` 的 Stdio MCP Server（14 项协作工具）与 `epochfs agent config` 一键配置生成器（支持 13 类客户端）。
@@ -123,6 +123,8 @@ epochfs agent config agents-md --out AGENTS.md
   - 只读状态与历史：`workspace_status`、`workspace_history`、`workspace_stats`、`workspace_branches`、`workspace_diff`
   - 检查点与并发冲突：`workspace_checkpoint`、`conflicts_list`、`conflicts_resolve`
   - 读依赖、结论与交接：`workspace_readset`、`claim_register`、`claim_list`、`claim_check`、`handoff_export`、`handoff_verify`
+  - 会话绑定与筛选：无参启动仅定位工作区（及挂载分支），不隐式筛选当前视图会话；`workspace_readset`、`claim_register`、`handoff_export` 支持显式 `session` 或 `EPOCHFS_SESSION`（均未提供时 `workspace_readset` 列出所有会话，后两者返回 `-32602`），按会话筛选 `workspace_history` 与 `claim_list` 需显式传入 `session`
+  - 协议兼容：按握手协商的 `protocolVersion`（`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）处理；JSON-RPC 批量请求（数组）仅在协商到 `2025-03-26` 时接受并按序返回响应数组（纯通知批次不应答、空数组返回 `-32600`），其余版本遵循各自规范拒绝批处理；`2025-06-18` 起附带 `structuredContent`
 
 ---
 
@@ -179,7 +181,7 @@ bash scripts/build_win.sh --check --test --demo
 
 ### 验证与基准数据摘要
 
-- **基础测试与兼容性**：最新全量回归实测 **Rust 测试 364 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 `eval/raw_results/regression_full/compat_report.json`）。
+- **基础测试与兼容性**：最新全量回归实测 **Rust 测试 391 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 `eval/raw_results/regression_full/compat_report.json`）。
 - **多主体归因与 ReadSet（E2，`full_eval_run`）**：独立视图多主体混测下会话级（Session）准确率 100.00%、工具级（Tool）准确率 80.00%、漏报率 FNR 0.00%；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
 - **跨平台扩展（Windows）**：已完成 `x86_64-pc-windows-gnu` 交叉编译，并在 Windows 11 真实 NTFS 目录通过了进程内调度器（`WinFsDispatcher`）与 Job Object 进程归因测试（25 项测试及演示校验通过，结果归档于 `eval/raw_results/windows_ntfs/`）；注：因宿主机未安装管理员权限的 WinFsp 内核驱动，未执行盘符挂载实测。
 

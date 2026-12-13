@@ -1,25 +1,25 @@
 {
   "schema_version": "1",
-  "generated_at_utc": "2026-12-12T09:05:20Z",
+  "generated_at_utc": "2026-12-13T22:24:05Z",
   "provenance": {
-    "collected_at_utc": "2026-12-12T09:05:20Z",
-    "git_commit": "89003aaf27b76f757074f080fe8f4a62379d5ab7",
+    "collected_at_utc": "2026-12-13T22:24:05Z",
+    "git_commit": "8b7c4e62f9abe5be2d9a5a8773b8de6dd6ed78ca",
     "git_branch": "main",
     "git_dirty": false,
     "git_dirty_paths": [],
     "epochfs_bin": "/home/titi/competition_operatingsystem/target/release/epochfs",
-    "epochfs_sha256": "9922f33fc363227c4a82fbafff3764c50aeabce475b723b4a0373c6e27e4fd85"
+    "epochfs_sha256": "cd473f3902cceb601981a503c0651f5051306b9e2eb5c30772646afc2ca07bec"
   },
   "mode": "full",
   "all_passed": true,
-  "elapsed_ms": 4675.471,
+  "elapsed_ms": 4193.02,
   "stage1_unit_and_integration_tests": {
     "pass": true,
-    "elapsed_ms": 20905.625,
+    "elapsed_ms": 30309.578,
     "rust": {
-      "test_binaries": 29,
-      "test_result_blocks": 33,
-      "passed": 364,
+      "test_binaries": 30,
+      "test_result_blocks": 34,
+      "passed": 391,
       "failed": 0,
       "ignored": 0
     },
@@ -33,7 +33,7 @@
   "e1_1_compatibility_suites": {
     "posix_semantics": {
       "pass": true,
-      "elapsed_ms": 73.209,
+      "elapsed_ms": 65.145,
       "checks": {
         "open_creat_excl_eexist": true,
         "open_trunc_append": true,
@@ -60,7 +60,7 @@
     },
     "static_binary": {
       "pass": true,
-      "elapsed_ms": 272.766,
+      "elapsed_ms": 267.292,
       "elf_static_no_pt_interp": true,
       "events_captured": 2,
       "tool_name_exact_rate": 1.0,
@@ -77,7 +77,7 @@
           "trust_level": "L3",
           "evidence": "MountView",
           "tool_name": "static_patcher",
-          "pid": 3660787,
+          "pid": 37748,
           "pre_exists": false,
           "pre_blake3": null,
           "post_exists": true,
@@ -99,7 +99,7 @@
           "trust_level": "L3",
           "evidence": "MountView",
           "tool_name": "static_patcher",
-          "pid": 3660788,
+          "pid": 37749,
           "pre_exists": true,
           "pre_blake3": "ad5c39ad4f21856b3921c210f82b11c86ef9287e7be686f82c8da53a4b5f6ee9",
           "post_exists": true,
@@ -113,15 +113,15 @@
     },
     "shell_subprocess_chain": {
       "pass": true,
-      "elapsed_ms": 250.509,
+      "elapsed_ms": 289.511,
       "nested_view_trust": "L3(MountView)",
       "epochfs_run_default_trust": "L3(CgroupScope)",
       "epochfs_run_subreaper_trust": "L2(ProcLineage)",
       "short_lived_probes": {
         "total": 12,
         "sub_5ms_samples": 12,
-        "median_duration_ms": 2.245,
-        "min_duration_ms": 1.655,
+        "median_duration_ms": 2.211,
+        "min_duration_ms": 1.782,
         "session_attribution_accuracy": 1.0,
         "tool_name_recognized": 12,
         "tool_name_recognition_rate": 1.0
@@ -129,7 +129,7 @@
     },
     "toolchain_integration": {
       "pass": true,
-      "elapsed_ms": 2262.361,
+      "elapsed_ms": 1765.838,
       "cargo_build_exit": 0,
       "cargo_test_exit": 0,
       "pytest_command": [
@@ -139,7 +139,7 @@
         "-q"
       ],
       "pytest_exit": 0,
-      "bypass_events_count": 9,
+      "bypass_events_count": 7,
       "bypass_group_paths": [
         ".pytest_cache",
         "py_audit/__pycache__",
@@ -159,7 +159,7 @@
     },
     "git_coexistence": {
       "pass": true,
-      "elapsed_ms": 1214.238,
+      "elapsed_ms": 1191.014,
       "commands_executed": 19,
       "git_coexist_log": "/home/titi/competition_operatingsystem/eval/raw_results/regression_full/git_coexist.log",
       "git_fsck_strict_exit": 0,
@@ -184,7 +184,7 @@
     },
     "boundary_probes": {
       "pass": true,
-      "elapsed_ms": 397.822,
+      "elapsed_ms": 391.549,
       "mmap_shared_probe": {
         "events_before_msync": 0,
         "events_after_msync_while_open": 1,
