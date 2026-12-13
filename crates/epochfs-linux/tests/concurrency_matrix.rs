@@ -2250,3 +2250,349 @@ fn conc8_multiview_same_session_disjoint_pwrite_and_o_append_preserve_writes_and
         assert_eq!(fsck.lower_sync.drifted_paths, 0, "{tag}");
     }
 }
+
+fn monotonic_clock_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `CLOCK_MONOTONIC` is always valid on Linux and `ts` points to stack storage.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+    (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+}
+
+fn conc9_child_worker_loop() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::FileExt;
+
+    let blocks = [vec![b'A'; 4096], vec![b'B'; 4096]];
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    let mut current: Option<(usize, fs::File)> = None;
+
+    for line in BufReader::new(stdin.lock()).lines() {
+        let line = line.expect("worker stdin read");
+        if line == "QUIT" {
+            break;
+        } else if let Some(rest) = line.strip_prefix("OPEN ") {
+            let (side_str, path_str) = rest.split_once(' ').expect("OPEN <side> <path>");
+            let side: usize = side_str.parse().expect("side index");
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path_str)
+                .unwrap_or_else(|e| panic!("worker open {path_str} failed: {e}"));
+            current = Some((side, file));
+            writeln!(stdout, "WORKER OPENED").unwrap();
+            stdout.flush().unwrap();
+        } else if line == "WRITE_NOW" {
+            let (side, file) = current.as_ref().expect("open file for WRITE_NOW");
+            let n = file
+                .write_at(&blocks[*side], (4096 * *side) as u64)
+                .expect("worker write_at");
+            assert_eq!(n, 4096);
+            writeln!(stdout, "WORKER WRITTEN").unwrap();
+            stdout.flush().unwrap();
+        } else if let Some(ns_str) = line.strip_prefix("WRITE_AT ") {
+            let target_ns: u64 = ns_str.parse().expect("target_ns");
+            let (side, file) = current.as_ref().expect("open file for WRITE_AT");
+            while monotonic_clock_ns() < target_ns {
+                std::hint::spin_loop();
+            }
+            let n = file
+                .write_at(&blocks[*side], (4096 * *side) as u64)
+                .expect("worker timed write_at");
+            assert_eq!(n, 4096);
+            writeln!(stdout, "WORKER WRITTEN").unwrap();
+            stdout.flush().unwrap();
+        } else if line == "FSYNC" {
+            let (_, file) = current.as_ref().expect("open file for FSYNC");
+            file.sync_all().expect("worker fsync");
+            writeln!(stdout, "WORKER FSYNCED").unwrap();
+            stdout.flush().unwrap();
+        } else if line == "CLOSE" {
+            drop(current.take());
+            writeln!(stdout, "WORKER CLOSED").unwrap();
+            stdout.flush().unwrap();
+        } else {
+            panic!("unknown conc9 worker command: {line}");
+        }
+    }
+}
+
+struct Conc9WorkerProc {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: io::BufReader<std::process::ChildStdout>,
+}
+
+impl Conc9WorkerProc {
+    fn spawn() -> Self {
+        let mut child = Command::new(std::env::current_exe().expect("current_exe"))
+            .arg("--exact")
+            .arg("conc9_multiview_same_session_simultaneous_disjoint_pwrite_preserves_all_blocks")
+            .arg("--nocapture")
+            .env("EPOCHFS_CONC9_WORKER", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn conc9 worker process");
+        let stdin = child.stdin.take().expect("worker stdin");
+        let stdout = io::BufReader::new(child.stdout.take().expect("worker stdout"));
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn send(&mut self, cmd: &str) {
+        writeln!(self.stdin, "{cmd}").expect("write worker cmd");
+        self.stdin.flush().expect("flush worker cmd");
+    }
+
+    fn expect_reply(&mut self, expected: &str) {
+        use std::io::BufRead;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).expect("read worker reply");
+            assert!(n > 0, "conc9 worker EOF while waiting for {expected}");
+            if let Some(payload) = line.trim_end().strip_prefix("WORKER ") {
+                assert_eq!(payload, expected, "unexpected worker reply");
+                return;
+            }
+        }
+    }
+
+    fn quit(mut self) {
+        let _ = writeln!(self.stdin, "QUIT");
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let status = self.child.wait().expect("wait conc9 worker");
+        assert!(status.success(), "conc9 worker exited with {status}");
+    }
+}
+
+#[test]
+fn conc9_multiview_same_session_simultaneous_disjoint_pwrite_preserves_all_blocks() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+    use std::os::unix::fs::FileExt;
+
+    if std::env::var_os("EPOCHFS_CONC9_WORKER").is_some() {
+        conc9_child_worker_loop();
+        return;
+    }
+
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping conc9 #16 test: FUSE unavailable");
+        return;
+    }
+
+    let init_8k = vec![b'0'; 8192];
+    let block_a = vec![b'A'; 4096];
+    let block_b = vec![b'B'; 4096];
+    let mut expected_8k = Vec::with_capacity(8192);
+    expected_8k.extend_from_slice(&block_a);
+    expected_8k.extend_from_slice(&block_b);
+    let expected_hash = ContentHash::of(&expected_8k);
+
+    let mut worker0 = Conc9WorkerProc::spawn();
+    let mut worker1 = Conc9WorkerProc::spawn();
+
+    for (mode, window) in [
+        (ConflictMode::Reject, Duration::ZERO),
+        (ConflictMode::Reject, Duration::from_millis(200)),
+        (ConflictMode::Sidecar, Duration::ZERO),
+        (ConflictMode::Sidecar, Duration::from_millis(200)),
+    ] {
+        let mt_count = 16usize;
+        let mp_barrier_count = 16usize;
+        let mp_timed_count = 24usize;
+        let sv_timed_count = 4usize;
+
+        let mut all_names = Vec::new();
+        for i in 0..mt_count {
+            all_names.push(format!("mt-block-{i}"));
+        }
+        for i in 0..mp_barrier_count {
+            all_names.push(format!("mp-bar-{i}"));
+        }
+        for i in 0..mp_timed_count {
+            all_names.push(format!("mp-clk-{i}"));
+        }
+        for i in 0..sv_timed_count {
+            all_names.push(format!("sv-clk-{i}"));
+        }
+        let seeds: Vec<(&str, &[u8])> = all_names
+            .iter()
+            .map(|name| (name.as_str(), init_8k.as_slice()))
+            .collect();
+
+        let tag = format!("conc9-{mode:?}-{}", window.as_millis());
+        let (root, lower, state_dir, mut daemon) =
+            setup_seeded_main_env(&tag, window, mode, &seeds);
+        let mnt_a = daemon.create_view(&root.path().join("a"), "a", "agent:writer", "writer");
+        let mnt_b = daemon.create_view(&root.path().join("b"), "b", "agent:writer", "writer");
+
+        // 1. Multi-thread dual-view simultaneous disjoint 4 KiB pwrite (Barrier + monotonic clock,
+        //    both (a, b) and (b, a) fsync orders).
+        for i in 0..mt_count {
+            let name = format!("mt-block-{i}");
+            let path_a = mnt_a.join(&name);
+            let path_b = mnt_b.join(&name);
+            let fd_a = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path_a)
+                .unwrap();
+            let fd_b = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path_b)
+                .unwrap();
+            let use_clock = i >= mt_count / 2;
+            let gate = Barrier::new(2);
+            let target_ns = monotonic_clock_ns() + 600_000;
+
+            thread::scope(|s| {
+                let ha = s.spawn(|| {
+                    gate.wait();
+                    if use_clock {
+                        while monotonic_clock_ns() < target_ns {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    fd_a.write_at(&block_a, 0).unwrap()
+                });
+                let hb = s.spawn(|| {
+                    gate.wait();
+                    if use_clock {
+                        while monotonic_clock_ns() < target_ns {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    fd_b.write_at(&block_b, 4096).unwrap()
+                });
+                assert_eq!(ha.join().unwrap(), 4096);
+                assert_eq!(hb.join().unwrap(), 4096);
+            });
+
+            if i % 2 == 0 {
+                fd_a.sync_all().unwrap();
+                fd_b.sync_all().unwrap();
+            } else {
+                fd_b.sync_all().unwrap();
+                fd_a.sync_all().unwrap();
+            }
+            drop(fd_b);
+            drop(fd_a);
+
+            let data_a = fs::read(&path_a).unwrap();
+            assert_eq!(data_a, fs::read(&path_b).unwrap(), "{tag} {name}");
+            assert_eq!(data_a, expected_8k, "{tag} {name}");
+        }
+
+        // 2. Multi-process dual-view simultaneous disjoint 4 KiB pwrite:
+        //    - process-barrier immediate launch (`mp-bar-*`)
+        //    - synchronized `CLOCK_MONOTONIC + 1_000_000 ns` launch (`mp-clk-*`)
+        //    - single-view synchronized `CLOCK_MONOTONIC` control (`sv-clk-*`)
+        let mut proc_cases: Vec<(String, PathBuf, PathBuf, bool)> = Vec::new();
+        for i in 0..mp_barrier_count {
+            let name = format!("mp-bar-{i}");
+            proc_cases.push((name.clone(), mnt_a.join(&name), mnt_b.join(&name), false));
+        }
+        for i in 0..mp_timed_count {
+            let name = format!("mp-clk-{i}");
+            proc_cases.push((name.clone(), mnt_a.join(&name), mnt_b.join(&name), true));
+        }
+        for i in 0..sv_timed_count {
+            let name = format!("sv-clk-{i}");
+            proc_cases.push((name.clone(), mnt_a.join(&name), mnt_a.join(&name), true));
+        }
+
+        for (idx, (name, p0, p1, timed)) in proc_cases.iter().enumerate() {
+            worker0.send(&format!("OPEN 0 {}", p0.display()));
+            worker1.send(&format!("OPEN 1 {}", p1.display()));
+            worker0.expect_reply("OPENED");
+            worker1.expect_reply("OPENED");
+
+            if *timed {
+                let target_ns = monotonic_clock_ns() + 1_000_000;
+                let cmd = format!("WRITE_AT {target_ns}");
+                worker0.send(&cmd);
+                worker1.send(&cmd);
+            } else {
+                worker0.send("WRITE_NOW");
+                worker1.send("WRITE_NOW");
+            }
+            worker0.expect_reply("WRITTEN");
+            worker1.expect_reply("WRITTEN");
+
+            if idx % 2 == 0 {
+                worker0.send("FSYNC");
+                worker0.expect_reply("FSYNCED");
+                worker1.send("FSYNC");
+                worker1.expect_reply("FSYNCED");
+            } else {
+                worker1.send("FSYNC");
+                worker1.expect_reply("FSYNCED");
+                worker0.send("FSYNC");
+                worker0.expect_reply("FSYNCED");
+            }
+
+            worker1.send("CLOSE");
+            worker0.send("CLOSE");
+            worker1.expect_reply("CLOSED");
+            worker0.expect_reply("CLOSED");
+
+            let data_a = fs::read(mnt_a.join(name)).unwrap();
+            let data_b = fs::read(mnt_b.join(name)).unwrap();
+            assert_eq!(data_a, data_b, "{tag} {name} view mismatch");
+            assert_eq!(data_a, expected_8k, "{tag} {name} lost 4 KiB block");
+        }
+
+        let mnt_main = daemon.mnt.clone();
+        daemon.shutdown();
+        assert!(!is_fuse_mounted(&mnt_main));
+        assert!(!is_fuse_mounted(&mnt_a));
+        assert!(!is_fuse_mounted(&mnt_b));
+
+        // Verify lower files post-unmount, zero conflict rows, tree_entries hashes, and fsck.
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let conflicts = db
+            .list_conflicts(None, ConflictStatusFilter::All, None)
+            .unwrap();
+        assert!(conflicts.is_empty(), "{tag}: {conflicts:?}");
+        for name in &all_names {
+            assert_eq!(
+                fs::read(lower.join(name)).unwrap(),
+                expected_8k,
+                "{tag} post-unmount lower {name}"
+            );
+            let rel = RelPath::new(name).unwrap();
+            assert_eq!(
+                db.get_tree_entry(&BranchId::new("main"), &rel)
+                    .unwrap()
+                    .expect("tree entry")
+                    .content_hash,
+                Some(expected_hash),
+                "{tag} tree_entries {name}"
+            );
+        }
+        drop(db);
+
+        let fsck =
+            check_offline_read_only(&state_dir, &lower, &BranchId::new("main"), true).unwrap();
+        assert!(fsck.ok, "{tag} fsck failed: {fsck:?}");
+        assert!(fsck.errors.is_empty(), "{tag} fsck errors: {fsck:?}");
+        assert_eq!(fsck.dangling_refs, 0, "{tag}");
+        assert_eq!(fsck.cas.hash_mismatches, 0, "{tag}");
+        assert_eq!(fsck.lower_sync.drifted_paths, 0, "{tag}");
+    }
+
+    worker0.quit();
+    worker1.quit();
+}
