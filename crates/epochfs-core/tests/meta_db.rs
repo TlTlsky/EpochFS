@@ -770,3 +770,38 @@ fn legacy_legacy_v1_meta_db_read_only_compat() {
         Err(EpochError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn open_read_only_offline_handles_uri_special_chars_and_creates_no_sidecars() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("we?ird #dir %41 &mode=rw ü");
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("meta.db");
+    {
+        let db = MetaDb::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), "1");
+    }
+    let names = |d: &std::path::Path| {
+        let mut v: Vec<_> = fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&dir), vec![std::ffi::OsString::from("meta.db")]);
+
+    let db = MetaDb::open_read_only_offline(&db_path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), "1");
+    assert!(
+        db.conn().execute("DELETE FROM meta_kv", []).is_err(),
+        "offline connection must be read-only"
+    );
+    drop(db);
+    assert_eq!(names(&dir), vec![std::ffi::OsString::from("meta.db")]);
+
+    assert!(matches!(
+        MetaDb::open_read_only_offline(dir.join("absent.db")),
+        Err(EpochError::NotFound(_))
+    ));
+}

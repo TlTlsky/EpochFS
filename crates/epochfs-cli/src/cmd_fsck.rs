@@ -88,7 +88,7 @@ fn execute_fsck(
             if !db_path.exists() {
                 bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
             }
-            let db = MetaDb::open_read_only(&db_path)?;
+            let db = MetaDb::open_read_only_offline(&db_path)?;
             if db.get_branch(branch_id)?.is_none() {
                 bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
             }
@@ -252,5 +252,61 @@ mod tests {
         assert_eq!(fs::metadata(&wal_path).unwrap().len(), 3);
         assert_eq!(fs::read(&wal_path).unwrap(), b"EPO");
         assert_eq!(fs::read(&db_path).unwrap(), db_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_fsck_check_only_runs_in_non_writable_state_dir_without_sqlite_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn listing(dir: &std::path::Path) -> Vec<(String, u32, Vec<u8>)> {
+            let mut out: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let path = e.unwrap().path();
+                    let meta = fs::symlink_metadata(&path).unwrap();
+                    let bytes = if meta.is_file() {
+                        fs::read(&path).unwrap()
+                    } else {
+                        Vec::new()
+                    };
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, meta.permissions().mode(), bytes)
+                })
+                .collect();
+            out.sort();
+            out
+        }
+
+        let dir = TestDir::new("ro_state_check_only");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("hello.txt"), b"seed\n").unwrap();
+        let branch_id = BranchId::new("main");
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+            let router = PathRouter::load(&lower).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+                .unwrap();
+            write_workspace_json(&state, "demo-ro-fsck", &lower).unwrap();
+        }
+        let before = listing(&state);
+        assert!(!state.join("meta.db-wal").exists() && !state.join("meta.db-shm").exists());
+
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+        let res = execute_fsck(&state, &lower, &branch_id, true, true);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let (rep, online) = res.unwrap();
+        assert!(!online);
+        assert_eq!(rep.mode, FsckMode::OfflineCheck);
+        assert!(rep.ok, "errors: {:?}", rep.errors);
+        assert_eq!(listing(&state), before);
+
+        let (rep, _) = execute_fsck(&state, &lower, &branch_id, true, true).unwrap();
+        assert!(rep.ok, "errors: {:?}", rep.errors);
+        assert_eq!(listing(&state), before);
     }
 }

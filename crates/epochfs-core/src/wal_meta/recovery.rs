@@ -308,7 +308,7 @@ pub fn check_offline_read_only(
     let mut warnings = Vec::new();
 
     let db_path = state_dir.join("meta.db");
-    let db_opt = match MetaDb::open_read_only(&db_path) {
+    let db_opt = match MetaDb::open_read_only_offline(&db_path) {
         Ok(db) => Some(db),
         Err(EpochError::NotFound(_)) => {
             warnings.push(format!("meta.db not found at {}", db_path.display()));
