@@ -464,6 +464,12 @@ impl Journal {
         }
     }
 
+    /// Returns `true` if the `main` state lock or any per-branch lock is currently held (probe only).
+    pub(crate) fn any_lock_held(state_dir: &Path) -> Result<bool> {
+        Ok(probe_state_lock(&state_dir.join("lock"))?
+            || probe_branch_locks(&state_dir.join("locks"))?)
+    }
+
     /// Inspects WAL, `meta.db`, and lock status read-only without taking the lock or mutating files.
     pub fn inspect(state_dir: &Path) -> Result<JournalStatus> {
         let mut locked = probe_state_lock(&state_dir.join("lock"))?;

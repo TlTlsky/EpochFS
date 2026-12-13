@@ -21,6 +21,9 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Fallback MCP protocol version when the client requests an unsupported version.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+/// The only negotiated MCP protocol version whose spec includes JSON-RPC batching
+/// (added in 2025-03-26, removed again from 2025-06-18 onward).
+const BATCHING_PROTOCOL_VERSION: &str = "2025-03-26";
 /// Default timeout for each `epochfs` subprocess invocation.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -182,6 +185,42 @@ fn process_line(
             );
         }
     };
+    let Value::Array(batch) = parsed else {
+        return process_message(&parsed, false, epochfs_bin, locator_args, timeout, state);
+    };
+    if state.protocol_version != BATCHING_PROTOCOL_VERSION {
+        return Some(
+            RpcError::new(
+                INVALID_REQUEST,
+                format!(
+                    "JSON-RPC batch requests are not supported in protocol version {}",
+                    state.protocol_version
+                ),
+            )
+            .into_response(Value::Null),
+        );
+    }
+    if batch.is_empty() {
+        return Some(
+            RpcError::new(INVALID_REQUEST, "empty JSON-RPC batch").into_response(Value::Null),
+        );
+    }
+    let responses: Vec<Value> = batch
+        .iter()
+        .filter_map(|msg| process_message(msg, true, epochfs_bin, locator_args, timeout, state))
+        .collect();
+    // A batch consisting solely of notifications yields no response at all.
+    (!responses.is_empty()).then_some(Value::Array(responses))
+}
+
+fn process_message(
+    parsed: &Value,
+    in_batch: bool,
+    epochfs_bin: &Path,
+    locator_args: &[OsString],
+    timeout: Duration,
+    state: &mut ConnState,
+) -> Option<Value> {
     let Some(obj) = parsed.as_object() else {
         return Some(
             RpcError::new(INVALID_REQUEST, "request must be a JSON object")
@@ -207,6 +246,15 @@ fn process_line(
     else {
         return Some(RpcError::new(INVALID_REQUEST, "missing or invalid method").into_response(id));
     };
+    if in_batch && method == "initialize" {
+        return Some(
+            RpcError::new(
+                INVALID_REQUEST,
+                "initialize must not be part of a JSON-RPC batch",
+            )
+            .into_response(id),
+        );
+    }
     match handle_request(
         method,
         obj.get("params"),
@@ -426,6 +474,10 @@ fn check_raw_str(val: &str, reject_dash: bool) -> Result<(), &'static str> {
 struct CheckedStr<const NO_DASH: bool>(String);
 type ArgStr = CheckedStr<true>;
 type TextStr = CheckedStr<false>;
+/// Workspace-relative path values; a leading '-' is a legal filename (e.g. `-draft.txt`).
+/// They are only ever emitted as `--flag=value` (see [`CmdBuilder::flag`]), never as
+/// positional argv, so they cannot be parsed as CLI options.
+type PathStr = CheckedStr<false>;
 
 impl<const NO_DASH: bool> Deref for CheckedStr<NO_DASH> {
     type Target = str;
@@ -457,7 +509,7 @@ enum ToolCall {
     },
     WorkspaceHistory {
         branch: Option<ArgStr>,
-        path: Option<ArgStr>,
+        path: Option<PathStr>,
         actor: Option<ArgStr>,
         session: Option<ArgStr>,
         op: Option<ArgStr>,
@@ -468,7 +520,7 @@ enum ToolCall {
     WorkspaceDiff {
         from: ArgStr,
         to: Option<ArgStr>,
-        path: Option<ArgStr>,
+        path: Option<PathStr>,
         branch: Option<ArgStr>,
     },
     WorkspaceCheckpoint {
@@ -486,7 +538,7 @@ enum ToolCall {
         branch: Option<ArgStr>,
         kind: ArgStr,
         summary: TextStr,
-        paths: Option<Vec<ArgStr>>,
+        paths: Option<Vec<PathStr>>,
     },
     ClaimList {
         branch: Option<ArgStr>,
@@ -512,7 +564,7 @@ enum ToolCall {
     ConflictsList {
         branch: Option<ArgStr>,
         status: Option<ArgStr>,
-        path: Option<ArgStr>,
+        path: Option<PathStr>,
     },
     ConflictsResolve {
         target: ArgStr,
@@ -535,6 +587,9 @@ impl CmdBuilder {
         argv.extend(locator.iter().cloned());
         Self(argv)
     }
+    /// Appends an option with its value. Values starting with '-' are glued as
+    /// `--flag=value` so the CLI parser always binds them to `flag` and never
+    /// reads them as a separate option.
     fn flag(mut self, flag: &str, val: &str) -> Self {
         if val.starts_with('-') {
             self.0.push(OsString::from(format!("{flag}={val}")));

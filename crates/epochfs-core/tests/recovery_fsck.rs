@@ -1111,3 +1111,218 @@ fn check_offline_read_only_catches_corrupt_cas_and_undecodable_wal_and_projects_
         corrupt_payload_check.errors
     );
 }
+
+/// Recursively snapshots `(relative path, mode, file bytes)` so tests can assert a directory is untouched.
+fn snapshot_dir(root: &Path) -> std::collections::BTreeMap<String, (u32, Option<Vec<u8>>)> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, (u32, Option<Vec<u8>>)>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(root).unwrap().display().to_string();
+            let mode = meta.permissions().mode();
+            if meta.is_dir() {
+                out.insert(rel, (mode, None));
+                walk(root, &path, out);
+            } else {
+                out.insert(rel, (mode, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Asserts `dir` matches `before` exactly, naming only the differing entries on failure.
+fn assert_dir_unchanged(
+    dir: &Path,
+    before: &std::collections::BTreeMap<String, (u32, Option<Vec<u8>>)>,
+) {
+    let after = snapshot_dir(dir);
+    let changed: Vec<&String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    assert!(changed.is_empty(), "state dir entries changed: {changed:?}");
+}
+
+/// Makes `dir` read+execute only (`0500`) and restores `0700` on drop, even if the test panics.
+struct ReadOnlyDirGuard<'a>(&'a Path);
+
+impl<'a> ReadOnlyDirGuard<'a> {
+    fn new(dir: &'a Path) -> Self {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ReadOnlyDirGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn check_offline_read_only_succeeds_in_non_writable_state_dir_without_sqlite_sidecars() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("hello.txt"), b"seed\n").unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+    }
+    let db_wal = state_dir.join("meta.db-wal");
+    let db_shm = state_dir.join("meta.db-shm");
+    assert!(!db_wal.exists() && !db_shm.exists());
+
+    // 1. Clean, read-only state dir: check completes and leaves every byte/mode/entry untouched.
+    let before = snapshot_dir(&state_dir);
+    {
+        let _ro = ReadOnlyDirGuard::new(&state_dir);
+        let report = check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+        assert!(report.ok, "errors: {:?}", report.errors);
+        assert_eq!(report.mode, FsckMode::OfflineCheck);
+        assert!(report.cas.objects_verified > 0);
+    }
+    assert_dir_unchanged(&state_dir, &before);
+    // 2. Writable state dir: still no `meta.db-wal`/`-shm` sidecars are created.
+    let report = check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+    assert!(report.ok, "errors: {:?}", report.errors);
+    assert_dir_unchanged(&state_dir, &before);
+
+    // 3. Read-only state dir with an unreplayed committed WAL tx (ephemeral replay path) still
+    // reports the missing CAS object without touching the state dir.
+    let missing_hash = ContentHash::of(b"missing-cas-under-readonly-state");
+    {
+        let (mut wal, _) = WalWriter::open(state_dir.join("wal").join("wal.log")).unwrap();
+        let mut ev = make_event(
+            OpKind::Create,
+            "main",
+            "pending.txt",
+            FileState::default(),
+            file_state(b"missing-cas-under-readonly-state", 0o644),
+        );
+        ev.seq = 1_000;
+        ev.tx_id = 1_000;
+        wal.append_tx(&[encode_event(&ev).unwrap()]).unwrap();
+    }
+    let before = snapshot_dir(&state_dir);
+    {
+        let _ro = ReadOnlyDirGuard::new(&state_dir);
+        let report = check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+        assert!(!report.ok);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("pending replay into meta.db")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.dangling_refs, 1);
+        assert_eq!(report.dangling[0].hash, missing_hash);
+    }
+    assert_dir_unchanged(&state_dir, &before);
+}
+
+#[test]
+fn check_offline_read_only_reads_committed_frames_in_existing_sqlite_wal() {
+    use epochfs_core::wal_meta::check_offline_read_only;
+    use rusqlite::config::DbConfig;
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("hello.txt"), b"seed\n").unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+    }
+
+    // Keep committed pages in `meta.db-wal` (not checkpointed into `meta.db`): an extra connection
+    // that never checkpoints on close outlives the journal's connection.
+    let db_path = state_dir.join("meta.db");
+    let pinned = rusqlite::Connection::open(&db_path).unwrap();
+    pinned
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    pinned
+        .query_row("SELECT count(*) FROM meta_kv", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    let missing = b"only-in-sqlite-wal";
+    let missing_hash = ContentHash::of(missing);
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        let ev = make_event(
+            OpKind::Create,
+            "main",
+            "wal-only.txt",
+            FileState::default(),
+            file_state(missing, 0o644),
+        );
+        journal.commit(vec![ev]).unwrap();
+    }
+    drop(pinned);
+    let db_wal = state_dir.join("meta.db-wal");
+    assert!(
+        fs::metadata(&db_wal).unwrap().len() > 0,
+        "test setup expects committed frames left in meta.db-wal"
+    );
+
+    // Also covers a leftover `meta.db-wal` without `meta.db-shm`, which a plain read-only SQLite
+    // connection cannot open in a non-writable directory.
+    for drop_shm in [false, true] {
+        if drop_shm {
+            fs::remove_file(state_dir.join("meta.db-shm")).unwrap();
+        }
+        let before = snapshot_dir(&state_dir);
+        {
+            let _ro = ReadOnlyDirGuard::new(&state_dir);
+            let report =
+                check_offline_read_only(&state_dir, &work_dir, &main_branch, true).unwrap();
+            // The tx is visible through `meta.db-wal`, so nothing is pending replay and the
+            // dangling reference comes straight from the committed SQLite WAL frames.
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("pending replay into meta.db")),
+                "warnings: {:?}",
+                report.warnings
+            );
+            assert!(!report.ok);
+            assert_eq!(report.dangling_refs, 1);
+            assert_eq!(report.dangling[0].hash, missing_hash);
+            assert!(
+                report.dangling[0]
+                    .references
+                    .contains(&"tree:main:wal-only.txt".to_string()),
+                "references: {:?}",
+                report.dangling[0].references
+            );
+        }
+        assert_dir_unchanged(&state_dir, &before);
+    }
+}

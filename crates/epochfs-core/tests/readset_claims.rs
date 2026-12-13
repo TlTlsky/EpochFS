@@ -1890,3 +1890,117 @@ fn test_retained_rdonly_fd_rebinds_readset_on_a_b_a_and_detects_stale_reread_on_
         assert_eq!(fresh_claim.dependencies[0].bound_hash, hash_a);
     }
 }
+
+/// Issue #7 exact sequence across two views (writer / reader), without any intermediate re-read on
+/// the retained fd: A (fdA kept) -> B (read on a second fd, closed) -> A, then read fdA again.
+#[test]
+fn test_retained_rdonly_fd_across_two_views_rebinds_readset_after_a_b_a() {
+    use epochfs_core::wal_meta::Journal;
+
+    struct ViewProbe;
+    impl AttributionProbe for ViewProbe {
+        fn resolve(&self, view_id: &str, _pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(view_id),
+                tool: test_tool("vfs-two-views"),
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    fs::write(lower_dir.join("versions.txt"), b"version-A").unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+    let shared = SharedInterceptRuntime::new(
+        lower_dir,
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_millis(20),
+        },
+        Arc::new(ViewProbe),
+    )
+    .unwrap();
+    let mut writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "writer");
+    let mut reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "reader");
+    let w_ino = writer
+        .lookup_op(ROOT_INODE_ID, OsStr::new("versions.txt"))
+        .unwrap()
+        .ino;
+    let r_ino = reader
+        .lookup_op(ROOT_INODE_ID, OsStr::new("versions.txt"))
+        .unwrap()
+        .ino;
+
+    let commit = |v: &mut ViewSessionCore, bytes: &[u8]| {
+        let (fh, _) = v
+            .open_existing(202, 1000, w_ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .unwrap();
+        v.write_handle(202, fh, 0, bytes).unwrap();
+        v.flush_handle(202, 1000, fh).unwrap();
+        v.release_handle(202, 1000, fh).unwrap();
+        shared.flush_coalescer().unwrap();
+    };
+    let reader_session = SessionId::new("reader");
+    let bound_hash = || {
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let rs = readset_status(&db, Some(&reader_session), &branch, false).unwrap();
+        assert_eq!(rs.len(), 1);
+        (rs[0].content_hash, rs[0].status)
+    };
+    let hash_a = ContentHash::of(b"version-A");
+    let hash_b = ContentHash::of(b"version-B");
+
+    // 1. Reader keeps `fdA` after reading A.
+    let (fd_a, _) = reader
+        .open_existing(101, 1000, r_ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(reader.read_handle(fd_a, 0, 64).unwrap(), b"version-A");
+    assert_eq!(bound_hash(), (hash_a, ClaimStatus::Fresh));
+
+    // 2. Writer commits B; reader reads it on another fd and closes that fd.
+    commit(&mut writer, b"version-B");
+    let (fd_b, _) = reader
+        .open_existing(101, 1000, r_ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(reader.read_handle(fd_b, 0, 64).unwrap(), b"version-B");
+    reader.release_handle(101, 1000, fd_b).unwrap();
+    assert_eq!(bound_hash(), (hash_b, ClaimStatus::Fresh));
+
+    // 3. Writer restores A; reader re-reads offset 0 on the retained `fdA`.
+    commit(&mut writer, b"version-A");
+    assert_eq!(reader.read_handle(fd_a, 0, 64).unwrap(), b"version-A");
+
+    // 4. ReadSet and a new claim bind the A the reader last actually read, hence `Fresh`.
+    assert_eq!(bound_hash(), (hash_a, ClaimStatus::Fresh));
+    let mut db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+    let claim = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: reader_session.clone(),
+            actor_id: Some(ActorId::new("agent:reader")),
+            kind: ClaimKind::TestResult,
+            summary: "Checked retained fd".to_string(),
+            paths: Some(vec![RelPath::new("versions.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(claim.status, ClaimStatus::Fresh);
+    assert_eq!(claim.dependencies[0].bound_hash, hash_a);
+    reader.release_handle(101, 1000, fd_a).unwrap();
+}

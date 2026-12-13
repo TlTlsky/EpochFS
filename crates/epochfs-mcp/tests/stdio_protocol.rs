@@ -195,14 +195,15 @@ fn initialize_ping_notifications_tools_list_and_errors() {
         r#"[1, 2, 3]"#,
         // 8. -32601 Method not found
         r#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#,
-        // 9. -32602 Invalid params (unknown tool, missing required, leading '-' injection)
+        // 9. -32602 Invalid params (unknown tool, missing required, leading '-' injection on
+        //    positional args, empty path)
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"workspace_diff","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"--help"}}}"#,
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"workspace_checkpoint","arguments":{"name":"-evil"}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"claim_check","arguments":{"claim_id":"--all"}}}"#,
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"handoff_verify","arguments":{"bundle_path":"-bundle.json"}}}"#,
-        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"s1","kind":"Summary","summary":"ok","paths":["-flag"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"s1","kind":"Summary","summary":"ok","paths":[" "]}}}"#,
     ];
 
     let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
@@ -757,6 +758,119 @@ fn comma_containing_paths_pass_intact_without_delimiter_splitting() {
             "ARGV: [claim] [add] [--workspace] [demo] [--session] [agy-s1] [--kind] [Summary] [--summary] [comma paths] [--json] [--path-literal] [dir,1/file,2.rs] [--path-literal] [a,b,c.txt]",
             "ARGV: [history] [--workspace] [demo] [--path] [dir,1/file,2.rs] [--limit] [5] [--json]",
             "ARGV: [conflicts] [list] [--workspace] [demo] [--path] [dir,1/file,2.rs] [--json]",
+        ]
+    );
+}
+
+#[test]
+fn json_rpc_batches_follow_negotiated_protocol_version() {
+    let dir = TempDir::new("batch");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    let requests = [
+        // Before initialize the default (2025-06-18) applies: batches are rejected.
+        r#"[{"jsonrpc":"2.0","id":100,"method":"ping"}]"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"stdio-test","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        // 2025-03-26: batch answered with one response per request, in order.
+        r#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"},{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_status","arguments":{}}}]"#,
+        // Notification-only batch: no response at all.
+        r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}]"#,
+        // Empty batch: single Invalid Request.
+        r#"[]"#,
+        // Mixed batch: invalid element, notification (skipped), initialize (forbidden in batch), ping.
+        r#"[1,{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-11-25"}},{"jsonrpc":"2.0","id":6,"method":"ping"}]"#,
+        // Renegotiate to 2025-06-18: batches are rejected again.
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        r#"[{"jsonrpc":"2.0","id":8,"method":"ping"}]"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#,
+    ];
+
+    let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
+    assert_eq!(responses.len(), 8, "responses: {responses:#?}");
+
+    assert_eq!(responses[0]["id"], Value::Null);
+    assert_eq!(responses[0]["error"]["code"], -32600);
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2025-06-18")
+    );
+
+    assert_eq!(responses[1]["result"]["protocolVersion"], "2025-03-26");
+
+    let batch = responses[2].as_array().expect("batch response array");
+    assert_eq!(batch.len(), 3, "batch: {batch:#?}");
+    assert_eq!(batch[0]["id"], 2);
+    assert_eq!(batch[0]["result"], json!({}));
+    assert_eq!(batch[1]["id"], 3);
+    assert_eq!(batch[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(batch[2]["id"], 4);
+    assert_eq!(batch[2]["result"]["isError"], false);
+
+    // `[]` -> single error object (not an array); notification-only batch produced nothing.
+    assert!(responses[3].is_object());
+    assert_eq!(responses[3]["id"], Value::Null);
+    assert_eq!(responses[3]["error"]["code"], -32600);
+
+    let mixed = responses[4].as_array().expect("mixed batch array");
+    assert_eq!(mixed.len(), 3, "mixed: {mixed:#?}");
+    assert_eq!(mixed[0]["id"], Value::Null);
+    assert_eq!(mixed[0]["error"]["code"], -32600);
+    assert_eq!(mixed[1]["id"], 5);
+    assert_eq!(mixed[1]["error"]["code"], -32600);
+    assert_eq!(mixed[2]["id"], 6);
+    assert_eq!(mixed[2]["result"], json!({}));
+
+    // The forbidden in-batch initialize must not have changed the negotiated version.
+    assert_eq!(responses[5]["id"], 7);
+    assert_eq!(responses[5]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(responses[6]["id"], Value::Null);
+    assert_eq!(responses[6]["error"]["code"], -32600);
+    assert_eq!(responses[7]["id"], 9);
+    assert_eq!(responses[7]["result"], json!({}));
+
+    assert_eq!(
+        fs::read_to_string(&argv_log).unwrap().trim(),
+        "ARGV: [status] [--workspace] [demo] [--json]"
+    );
+}
+
+#[test]
+fn dash_leading_paths_are_bound_via_glued_path_literal() {
+    let dir = TempDir::new("dashpaths");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_register","arguments":{"session":"first","kind":"TestResult","summary":"Read file","paths":["-draft.txt","-draft,old.txt","--help"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"@cp:init","path":"-draft.txt"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_history","arguments":{"path":"-draft.txt","limit":5}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"conflicts_list","arguments":{"path":"-draft.txt"}}}"#,
+        // Positional argv values keep rejecting a leading '-'.
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_diff","arguments":{"from":"-draft.txt"}}}"#,
+    ];
+
+    let (responses, _) = run_mcp_subprocess(&stub_bin, &argv_log, &[], &requests);
+    assert_eq!(responses.len(), 6, "responses: {responses:#?}");
+    for resp in &responses[1..5] {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
+    }
+    assert_eq!(responses[5]["error"]["code"], -32602);
+
+    let log_contents = fs::read_to_string(&argv_log).expect("read argv log");
+    let lines: Vec<&str> = log_contents.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ARGV: [claim] [add] [--workspace] [demo] [--session] [first] [--kind] [TestResult] [--summary] [Read file] [--json] [--path-literal=-draft.txt] [--path-literal=-draft,old.txt] [--path-literal=--help]",
+            "ARGV: [diff] [--workspace] [demo] [--path-literal=-draft.txt] [--json] [@cp:init]",
+            "ARGV: [history] [--workspace] [demo] [--path=-draft.txt] [--limit] [5] [--json]",
+            "ARGV: [conflicts] [list] [--workspace] [demo] [--path=-draft.txt] [--json]",
         ]
     );
 }

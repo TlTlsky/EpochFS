@@ -107,6 +107,8 @@ const SELECT_EVENTS_SQL: &str = "SELECT seq, tx_id, timestamp_ns, actor_id, sess
 /// Materialized SQLite WAL index (`meta.db`) backing fast event queries and future tables.
 pub struct MetaDb {
     conn: Connection,
+    /// Private temporary copy backing `conn` (see [`MetaDb::open_read_only_offline`]); dropped after `conn`.
+    _snapshot: Option<EphemeralDbGuard>,
 }
 
 /// RAII cleanup guard removing the private temporary directory backing an ephemeral [`MetaDb`].
@@ -120,26 +122,13 @@ impl Drop for EphemeralDbGuard {
     }
 }
 
-impl MetaDb {
-    /// Opens an initialized in-memory `MetaDb` (used for read-only `fsck --check-only` replay when `meta.db` is absent).
-    pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION],
-        )?;
-        Ok(Self { conn })
-    }
-
-    /// Snapshots this `MetaDb` (reading through `meta.db-wal` if present) into an isolated `0700`/`0600`
-    /// temporary SQLite file outside `state_dir` via `VACUUM INTO`, leaving the source `meta.db` untouched.
-    pub fn clone_to_ephemeral(&self) -> Result<(Self, EphemeralDbGuard)> {
+impl EphemeralDbGuard {
+    /// Creates a fresh private (`0700`) directory under the system temp dir.
+    fn create() -> Result<Self> {
         static EPHEMERAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let base = std::env::temp_dir();
         let pid = std::process::id();
-        let dir = loop {
+        loop {
             let seq = EPHEMERAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ns = fsutil::now_unix_ns();
             let cand = base.join(format!("epochfs-fsck-ephemeral-{pid}-{ns}-{seq}"));
@@ -151,14 +140,37 @@ impl MetaDb {
             }
             match builder.create(&cand) {
                 Ok(()) => {
-                    fsutil::set_path_mode(&cand, DIR_MODE)?;
-                    break cand;
+                    let guard = Self { dir: cand };
+                    fsutil::set_path_mode(&guard.dir, DIR_MODE)?;
+                    return Ok(guard);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(EpochError::Io(e)),
             }
-        };
-        let guard = EphemeralDbGuard { dir };
+        }
+    }
+}
+
+impl MetaDb {
+    /// Opens an initialized in-memory `MetaDb` (used for read-only `fsck --check-only` replay when `meta.db` is absent).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
+            params![SCHEMA_VERSION],
+        )?;
+        Ok(Self {
+            conn,
+            _snapshot: None,
+        })
+    }
+
+    /// Snapshots this `MetaDb` (reading through `meta.db-wal` if present) into an isolated `0700`/`0600`
+    /// temporary SQLite file outside `state_dir` via `VACUUM INTO`, leaving the source `meta.db` untouched.
+    pub fn clone_to_ephemeral(&self) -> Result<(Self, EphemeralDbGuard)> {
+        let guard = EphemeralDbGuard::create()?;
         let dst_path = guard.dir.join("meta.db");
         let dst_str = dst_path.to_str().ok_or_else(|| {
             EpochError::Storage(format!(
@@ -202,7 +214,10 @@ impl MetaDb {
             params![SCHEMA_VERSION],
         )?;
 
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            _snapshot: None,
+        };
         let ver = db.schema_version()?;
         if ver != SCHEMA_VERSION {
             return Err(EpochError::Storage(format!(
@@ -215,25 +230,53 @@ impl MetaDb {
     /// Opens an existing `meta.db` read-only with a 5s busy timeout so readers never block or mutate WAL/schema.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-                return Err(EpochError::Storage(format!(
-                    "meta.db path must be a regular non-symlink file: {}",
-                    path.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(EpochError::NotFound(format!(
-                    "meta.db not found: {}",
-                    path.display()
-                )));
-            }
-            Err(e) => return Err(EpochError::Io(e)),
-        }
+        ensure_existing_db_file(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_millis(5000))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            _snapshot: None,
+        })
+    }
+
+    /// Opens an existing `meta.db` for strictly read-only offline inspection (`fsck --check-only`).
+    ///
+    /// A plain read-only connection to a WAL-mode database still has to create `meta.db-wal`/`-shm`,
+    /// which fails in a non-writable state directory and leaves auxiliary files behind otherwise.
+    /// When no non-empty `meta.db-wal` exists, the main file already holds every committed page, so it
+    /// is opened with `immutable=1` (no locking, no auxiliary files). A non-empty `meta.db-wal` may hold
+    /// committed pages not yet checkpointed: `meta.db` and `meta.db-wal` are then copied into a private
+    /// temporary directory and read from there, so SQLite's WAL recovery never rewrites `meta.db-shm`
+    /// in `state_dir` (and works without it). Callers must ensure no writer is active (offline only).
+    pub fn open_read_only_offline(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        ensure_existing_db_file(path)?;
+        let mut wal_name = path.as_os_str().to_os_string();
+        wal_name.push("-wal");
+        let wal_has_frames = match fs::symlink_metadata(Path::new(&wal_name)) {
+            Ok(m) => m.len() > 0,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+        if wal_has_frames {
+            let snapshot = EphemeralDbGuard::create()?;
+            let copy = snapshot.dir.join("meta.db");
+            fs::copy(path, &copy)?;
+            fs::copy(Path::new(&wal_name), snapshot.dir.join("meta.db-wal"))?;
+            let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            return Ok(Self {
+                conn,
+                _snapshot: Some(snapshot),
+            });
+        }
+        let conn = Connection::open_with_flags(
+            immutable_read_only_uri(path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        Ok(Self {
+            conn,
+            _snapshot: None,
+        })
     }
 
     /// Returns a reference to the underlying `rusqlite` connection.
@@ -1246,6 +1289,59 @@ fn from_i64(val: i64, label: &str) -> Result<u64> {
 
 fn to_u32(val: i64) -> Result<u32> {
     u32::try_from(val).map_err(|_| EpochError::Storage(format!("pid/ppid out of range: {val}")))
+}
+
+/// Ensures `path` names an existing regular non-symlink `meta.db` file.
+fn ensure_existing_db_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "meta.db path must be a regular non-symlink file: {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(EpochError::NotFound(format!(
+                "meta.db not found: {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+    Ok(())
+}
+
+/// Builds a `file:` URI opening `path` read-only with `immutable=1` (percent-encoding reserved bytes).
+fn immutable_read_only_uri(path: &Path) -> Result<String> {
+    #[cfg(unix)]
+    let raw: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let raw: Vec<u8> = path
+        .to_str()
+        .ok_or_else(|| EpochError::Storage(format!("non-UTF-8 meta.db path: {}", path.display())))?
+        .replace('\\', "/")
+        .into_bytes();
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    for b in raw {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    // Absolute paths get an empty authority (`file:///abs`, `file:///C:/x`); relative stay `file:rel`.
+    let prefix = if encoded.starts_with('/') {
+        "file://"
+    } else if path.is_absolute() {
+        "file:///"
+    } else {
+        "file:"
+    };
+    Ok(format!("{prefix}{encoded}?mode=ro&immutable=1"))
 }
 
 fn precreate_private_db_file(path: &Path, parent: Option<&Path>) -> Result<()> {
