@@ -34,12 +34,16 @@ impl Drop for TempDir {
     }
 }
 
-/// Seeds a workspace whose `first` session ReadSet contains dash-leading paths.
+/// Seeds a workspace whose `first` session ReadSet contains dash-leading and whitespace-only paths.
 fn seed_state(root: &Path) -> PathBuf {
     let lower = root.join("lower");
     let state = root.join("state");
     fs::create_dir_all(&lower).unwrap();
-    let files: [(&str, &[u8]); 2] = [("-draft.txt", b"draft\n"), ("-draft,old.txt", b"old\n")];
+    let files: [(&str, &[u8]); 3] = [
+        ("-draft.txt", b"draft\n"),
+        ("-draft,old.txt", b"old\n"),
+        ("  ", b"two spaces\n"),
+    ];
     for (name, data) in files {
         fs::write(lower.join(name), data).unwrap();
     }
@@ -140,6 +144,58 @@ fn epochfs_mcp_entry_accepts_batches_only_under_2025_03_26() {
 }
 
 #[test]
+fn epochfs_mcp_entry_empty_object_batches_return_invalid_request_under_2025_03_26() {
+    let dir = TempDir::new("batch_empty_obj");
+    let state = seed_state(&dir.0);
+    let resps = run_epochfs_mcp(
+        &state,
+        &[
+            initialize(1, "2025-03-26"),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.into(),
+            r#"[{},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#.into(),
+            r#"[{}]"#.into(),
+            r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#.into(),
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#.into(),
+            r#"[{"jsonrpc":"2.0","id":null,"method":"ping"},{"jsonrpc":"2.0","id":[1],"method":"ping"},{"id":{"bad":true}}]"#.into(),
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#.into(),
+        ],
+    );
+    assert_eq!(resps.len(), 6, "responses: {resps:#?}");
+    assert_eq!(resps[0]["id"], 1);
+    assert_eq!(resps[0]["result"]["protocolVersion"], "2025-03-26");
+
+    let mixed = resps[1].as_array().expect("mixed batch response array");
+    assert_eq!(mixed.len(), 2, "mixed: {mixed:#?}");
+    assert_eq!(mixed[0]["id"], Value::Null);
+    assert_eq!(mixed[0]["error"]["code"], -32600);
+    assert_eq!(mixed[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+    let single_invalid = resps[2].as_array().expect("[{}] response array");
+    assert_eq!(
+        single_invalid.len(),
+        1,
+        "single_invalid: {single_invalid:#?}"
+    );
+    assert_eq!(single_invalid[0]["id"], Value::Null);
+    assert_eq!(single_invalid[0]["error"]["code"], -32600);
+
+    assert_eq!(resps[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+
+    let id_cases = resps[4].as_array().expect("id cases batch array");
+    assert_eq!(id_cases.len(), 3, "id_cases: {id_cases:#?}");
+    assert_eq!(
+        id_cases[0],
+        json!({"jsonrpc": "2.0", "id": null, "result": {}})
+    );
+    assert_eq!(id_cases[1]["id"], Value::Null);
+    assert_eq!(id_cases[1]["error"]["code"], -32600);
+    assert_eq!(id_cases[2]["id"], Value::Null);
+    assert_eq!(id_cases[2]["error"]["code"], -32600);
+
+    assert_eq!(resps[5], json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+}
+
+#[test]
 fn epochfs_mcp_entry_claim_register_binds_dash_leading_readset_paths() {
     let dir = TempDir::new("dash");
     let state = seed_state(&dir.0);
@@ -147,28 +203,68 @@ fn epochfs_mcp_entry_claim_register_binds_dash_leading_readset_paths() {
         json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
             .to_string()
     };
-    let resps = run_epochfs_mcp(
+    // Exact string extraction from `workspace_readset` -> `claim_register` (and other path tools).
+    let readset_resps = run_epochfs_mcp(
         &state,
         &[
             initialize(1, "2025-11-25"),
             call(2, "workspace_readset", json!({ "session": "first" })),
+        ],
+    );
+    let entries = readset_resps[1]["result"]["structuredContent"]["data"]
+        .as_array()
+        .expect("readset data array");
+    let rel_paths: Vec<String> = entries
+        .iter()
+        .map(|e| e["rel_path"].as_str().unwrap().to_string())
+        .collect();
+    for expected in ["-draft.txt", "-draft,old.txt", "  "] {
+        assert!(
+            rel_paths.iter().any(|p| p == expected),
+            "missing {expected:?} in readset {rel_paths:?}"
+        );
+    }
+
+    let resps = run_epochfs_mcp(
+        &state,
+        &[
+            initialize(1, "2025-11-25"),
             call(
-                3,
+                2,
                 "claim_register",
                 json!({ "session": "first", "kind": "TestResult", "summary": "Read file", "paths": ["-draft.txt"] }),
             ),
             call(
-                4,
+                3,
                 "claim_register",
                 json!({ "session": "first", "kind": "Summary", "summary": "comma", "paths": ["-draft,old.txt"] }),
             ),
+            call(
+                4,
+                "claim_register",
+                json!({ "session": "first", "kind": "TestResult", "summary": "Read file", "paths": ["  "] }),
+            ),
+            call(
+                5,
+                "workspace_diff",
+                json!({ "from": "@head", "to": "@work", "path": "  " }),
+            ),
+            call(6, "workspace_history", json!({ "path": "  " })),
+            call(7, "conflicts_list", json!({ "path": "  " })),
+            call(
+                8,
+                "claim_register",
+                json!({ "session": "first", "kind": "TestResult", "summary": "empty", "paths": [""] }),
+            ),
         ],
     );
-    assert_eq!(resps.len(), 4, "responses: {resps:#?}");
-    let readset = resps[1]["result"]["structuredContent"].to_string();
-    assert!(readset.contains("\"-draft.txt\""), "readset: {readset}");
+    assert_eq!(resps.len(), 8, "responses: {resps:#?}");
 
-    for (resp, expected) in [(&resps[2], "-draft.txt"), (&resps[3], "-draft,old.txt")] {
+    for (resp, expected) in [
+        (&resps[1], "-draft.txt"),
+        (&resps[2], "-draft,old.txt"),
+        (&resps[3], "  "),
+    ] {
         assert_eq!(resp["result"]["isError"], false, "claim failed: {resp}");
         let claim = &resp["result"]["structuredContent"];
         assert_eq!(claim["status"], "Fresh", "claim: {claim}");
@@ -180,4 +276,8 @@ fn epochfs_mcp_entry_claim_register_binds_dash_leading_readset_paths() {
             .collect();
         assert_eq!(deps, vec![expected]);
     }
+    for resp in &resps[4..7] {
+        assert_eq!(resp["result"]["isError"], false, "path tool failed: {resp}");
+    }
+    assert_eq!(resps[7]["error"]["code"], -32602);
 }

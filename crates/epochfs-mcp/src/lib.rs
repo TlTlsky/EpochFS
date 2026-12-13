@@ -227,16 +227,20 @@ fn process_message(
                 .into_response(Value::Null),
         );
     };
-    let raw_id = obj.get("id")?;
-    if !matches!(raw_id, Value::Null | Value::String(_) | Value::Number(_)) {
-        return Some(
-            RpcError::new(INVALID_REQUEST, "invalid request id type").into_response(Value::Null),
-        );
-    }
-    let id = raw_id.clone();
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::Null | Value::String(_) | Value::Number(_))) => Some(v.clone()),
+        Some(_) => {
+            return Some(
+                RpcError::new(INVALID_REQUEST, "invalid request id type")
+                    .into_response(Value::Null),
+            );
+        }
+    };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(
-            RpcError::new(INVALID_REQUEST, "missing or invalid jsonrpc version").into_response(id),
+            RpcError::new(INVALID_REQUEST, "missing or invalid jsonrpc version")
+                .into_response(id.unwrap_or(Value::Null)),
         );
     }
     let Some(method) = obj
@@ -244,8 +248,12 @@ fn process_message(
         .and_then(Value::as_str)
         .filter(|m| !m.is_empty())
     else {
-        return Some(RpcError::new(INVALID_REQUEST, "missing or invalid method").into_response(id));
+        return Some(
+            RpcError::new(INVALID_REQUEST, "missing or invalid method")
+                .into_response(id.unwrap_or(Value::Null)),
+        );
     };
+    let id = id?;
     if in_batch && method == "initialize" {
         return Some(
             RpcError::new(
@@ -458,8 +466,8 @@ fn handle_tools_list(params: Option<&Value>) -> Result<Value, RpcError> {
     }))
 }
 
-fn check_raw_str(val: &str, reject_dash: bool) -> Result<(), &'static str> {
-    if val.trim().is_empty() {
+fn check_raw_str(val: &str, reject_dash: bool, trim_empty: bool) -> Result<(), &'static str> {
+    if (if trim_empty { val.trim() } else { val }).is_empty() {
         return Err("must not be empty");
     }
     if val.contains('\0') {
@@ -471,25 +479,27 @@ fn check_raw_str(val: &str, reject_dash: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-struct CheckedStr<const NO_DASH: bool>(String);
+struct CheckedStr<const NO_DASH: bool, const TRIM_EMPTY: bool = true>(String);
 type ArgStr = CheckedStr<true>;
 type TextStr = CheckedStr<false>;
-/// Workspace-relative path values; a leading '-' is a legal filename (e.g. `-draft.txt`).
-/// They are only ever emitted as `--flag=value` (see [`CmdBuilder::flag`]), never as
-/// positional argv, so they cannot be parsed as CLI options.
-type PathStr = CheckedStr<false>;
+/// Workspace-relative path values; leading '-' or whitespace-only filenames (e.g. `-draft.txt`,
+/// `"  "`) are legal on POSIX and in `RelPath`, and they are always bound to an explicit `--flag`
+/// (never positional argv) so they cannot be parsed as CLI options.
+type PathStr = CheckedStr<false, false>;
 
-impl<const NO_DASH: bool> Deref for CheckedStr<NO_DASH> {
+impl<const NO_DASH: bool, const TRIM_EMPTY: bool> Deref for CheckedStr<NO_DASH, TRIM_EMPTY> {
     type Target = str;
     fn deref(&self) -> &str {
         &self.0
     }
 }
 
-impl<'de, const NO_DASH: bool> Deserialize<'de> for CheckedStr<NO_DASH> {
+impl<'de, const NO_DASH: bool, const TRIM_EMPTY: bool> Deserialize<'de>
+    for CheckedStr<NO_DASH, TRIM_EMPTY>
+{
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        check_raw_str(&s, NO_DASH).map_err(D::Error::custom)?;
+        check_raw_str(&s, NO_DASH, TRIM_EMPTY).map_err(D::Error::custom)?;
         Ok(Self(s))
     }
 }
@@ -679,7 +689,8 @@ fn non_empty_env(var: &str) -> Result<Option<ArgStr>, RpcError> {
     if s.trim().is_empty() {
         return Ok(None);
     }
-    check_raw_str(s, true).map_err(|msg| RpcError::invalid_params(format!("env '{var}' {msg}")))?;
+    check_raw_str(s, true, true)
+        .map_err(|msg| RpcError::invalid_params(format!("env '{var}' {msg}")))?;
     Ok(Some(CheckedStr(s.to_string())))
 }
 
