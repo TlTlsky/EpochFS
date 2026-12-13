@@ -1799,3 +1799,81 @@ fn conc5_parallel_fork_and_simultaneous_branch_mounts_isolated() {
         assert!(fs::symlink_metadata(daemon_socket_for_branch(&state_dir, branch)).is_err());
     }
 }
+
+#[test]
+fn conc6_cross_session_chmod_survives_content_only_handle_close() {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping conc6 test: FUSE unavailable");
+        return;
+    }
+
+    for (mode, window) in [
+        (ConflictMode::Sidecar, Duration::from_millis(200)),
+        (ConflictMode::Reject, Duration::ZERO),
+    ] {
+        let (root, lower, state_dir, mut daemon) = setup_seeded_main_env(
+            &format!("conc6-{mode:?}"),
+            window,
+            mode,
+            &[("sample.txt", b"00000000")],
+        );
+        fs::set_permissions(lower.join("sample.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        let mnt_a = daemon.create_view(
+            &root.path().join("mnt_a"),
+            "agy-a",
+            "agent:antigravity",
+            "agy-a",
+        );
+        let mnt_b = daemon.create_view(
+            &root.path().join("mnt_b"),
+            "agy-b",
+            "agent:antigravity",
+            "agy-b",
+        );
+        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        // #10: A holds an O_RDWR fd, B chmods 0600, then A only writes content.
+        let fd_a = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mnt_a.join("sample.txt"))
+            .unwrap();
+        fs::set_permissions(mnt_b.join("sample.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(mode_of(&mnt_b.join("sample.txt")), 0o600);
+        fd_a.write_all_at(b"XX", 1).unwrap();
+        fd_a.sync_all().unwrap();
+        drop(fd_a);
+        daemon.flush();
+
+        for p in [
+            lower.join("sample.txt"),
+            mnt_a.join("sample.txt"),
+            mnt_b.join("sample.txt"),
+        ] {
+            assert_eq!(
+                fs::read(&p).unwrap(),
+                b"0XX00000",
+                "{mode:?} {}",
+                p.display()
+            );
+            assert_eq!(mode_of(&p), 0o600, "{mode:?} {}", p.display());
+        }
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let conflicts = db
+            .list_conflicts(None, ConflictStatusFilter::All, None)
+            .unwrap();
+        assert!(conflicts.is_empty(), "{mode:?}: {conflicts:?}");
+        let entry = db
+            .get_tree_entry(&BranchId::new("main"), &RelPath::new("sample.txt").unwrap())
+            .unwrap()
+            .expect("sample.txt tree entry");
+        assert_eq!(entry.content_hash, Some(ContentHash::of(b"0XX00000")));
+        assert_eq!(entry.mode & 0o7777, 0o600);
+        drop(db);
+
+        daemon.shutdown();
+    }
+}

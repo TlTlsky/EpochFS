@@ -1572,17 +1572,22 @@ fn test15_same_session_concurrent_o_append_preserves_all_lines_without_conflicts
 
         h1.write_all(l1.as_bytes()).unwrap();
         h2.write_all(l2.as_bytes()).unwrap();
+        expected.push_str(&l1);
+        expected.push_str(&l2);
+        if round == 3 {
+            // A further append on h1 after h2's write must still land last (#5).
+            let l3 = format!("round-{round}-handle-1-again\n");
+            h1.write_all(l3.as_bytes()).unwrap();
+            expected.push_str(&l3);
+        }
 
+        // Append order follows write(2) order regardless of close order (#5).
         if round % 2 == 0 {
             drop(h1);
             drop(h2);
-            expected.push_str(&l1);
-            expected.push_str(&l2);
         } else {
             drop(h2);
             drop(h1);
-            expected.push_str(&l2);
-            expected.push_str(&l1);
         }
 
         assert_eq!(
@@ -1613,6 +1618,127 @@ fn test15_same_session_concurrent_o_append_preserves_all_lines_without_conflicts
         assert!(
             !name.contains(".epochfs-conflict."),
             "unexpected conflict sidecar in lower_dir: {name}"
+        );
+    }
+}
+
+#[test]
+fn test16_same_session_independent_handles_keep_fsynced_positional_writes() {
+    use epochfs_core::model::ConflictStatusFilter;
+
+    if !fuse_available() {
+        eprintln!(
+            "skipping test16_same_session_independent_handles_keep_fsynced_positional_writes: FUSE unavailable"
+        );
+        return;
+    }
+
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let seeds: [(&str, &[u8]); 5] = [
+        ("closed.txt", b"00000000"),
+        ("held.txt", b"00000000"),
+        ("trunc.txt", b"00000000"),
+        ("reopen.txt", b"00000000"),
+        ("dup.txt", b"00000000"),
+    ];
+    let (lower, mnt, state_dir, session) =
+        setup_intercepted_mount(root.path(), "t16", Duration::from_millis(200), &seeds);
+    let rw = |name: &str| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mnt.join(name))
+            .unwrap()
+    };
+    let check = |name: &str, expected: &[u8]| {
+        assert_eq!(fs::read(mnt.join(name)).unwrap(), expected, "mount {name}");
+        assert_eq!(
+            fs::read(lower.join(name)).unwrap(),
+            expected,
+            "lower {name}"
+        );
+    };
+
+    // #9: `a` writes + fsyncs + closes before the independently opened `b` writes.
+    let a = rw("closed.txt");
+    let b = rw("closed.txt");
+    a.write_all_at(b"AAAA", 0).unwrap();
+    a.sync_all().unwrap();
+    assert_eq!(fs::read(mnt.join("closed.txt")).unwrap(), b"AAAA0000");
+    drop(a);
+    b.write_all_at(b"BBBB", 4).unwrap();
+    b.sync_all().unwrap();
+    drop(b);
+    check("closed.txt", b"AAAABBBB");
+
+    // `a` stays open until `b` has synced.
+    let a = rw("held.txt");
+    let b = rw("held.txt");
+    a.write_all_at(b"AAAA", 0).unwrap();
+    a.sync_all().unwrap();
+    b.write_all_at(b"BBBB", 4).unwrap();
+    b.sync_all().unwrap();
+    drop(a);
+    drop(b);
+    check("held.txt", b"AAAABBBB");
+
+    // `a` truncates to 3 bytes and syncs; `b` then rewrites one byte.
+    let a = rw("trunc.txt");
+    let b = rw("trunc.txt");
+    a.set_len(3).unwrap();
+    a.sync_all().unwrap();
+    drop(a);
+    b.write_all_at(b"X", 1).unwrap();
+    b.sync_all().unwrap();
+    drop(b);
+    check("trunc.txt", b"0X0");
+
+    // Controls: `b` reopened after `a` closed, and `b = dup(a)`.
+    let a = rw("reopen.txt");
+    a.write_all_at(b"AAAA", 0).unwrap();
+    a.sync_all().unwrap();
+    drop(a);
+    let b = rw("reopen.txt");
+    b.write_all_at(b"BBBB", 4).unwrap();
+    b.sync_all().unwrap();
+    drop(b);
+    check("reopen.txt", b"AAAABBBB");
+
+    let a = rw("dup.txt");
+    let b = a.try_clone().unwrap();
+    a.write_all_at(b"AAAA", 0).unwrap();
+    a.sync_all().unwrap();
+    drop(a);
+    b.write_all_at(b"BBBB", 4).unwrap();
+    b.sync_all().unwrap();
+    drop(b);
+    check("dup.txt", b"AAAABBBB");
+
+    thread::sleep(Duration::from_millis(300));
+    session.join();
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    let conflicts = db
+        .list_conflicts(None, ConflictStatusFilter::All, None)
+        .unwrap();
+    assert!(
+        conflicts.is_empty(),
+        "same-session handles must not conflict: {conflicts:?}"
+    );
+    let tree = db.list_tree_entries(&BranchId::new("main")).unwrap();
+    for (name, expected) in [
+        ("closed.txt", &b"AAAABBBB"[..]),
+        ("held.txt", b"AAAABBBB"),
+        ("trunc.txt", b"0X0"),
+    ] {
+        let entry = tree
+            .iter()
+            .find(|e| e.rel_path.as_str() == name)
+            .unwrap_or_else(|| panic!("{name} missing from tree_entries"));
+        assert_eq!(
+            entry.content_hash,
+            Some(ContentHash::of(expected)),
+            "{name}"
         );
     }
 }

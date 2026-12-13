@@ -647,6 +647,8 @@ impl ViewSessionCore {
             return Err(errno::EBADF);
         };
         let ino = handle.ino;
+        let mut sealed_baseline: Option<(FileState, AttributedIdentity)> = None;
+        let mut seal_err: Option<VfsErrno> = None;
 
         let action = match &mut handle.kind {
             HandleKind::Passthrough { file } => {
@@ -695,16 +697,43 @@ impl ViewSessionCore {
                     SealAction::None
                 }
             }
-            HandleKind::TrackedWritable(tw) => seal_tracked_writable_with_retries(
-                tw,
-                &self.inodes,
-                &self.lower_dir,
-                ctx,
-                (caller_pid, caller_uid),
-                (fh, ino),
-                (fsync_requested, is_release, acquire_conc_lock),
-            )?,
+            HandleKind::TrackedWritable(tw) => {
+                let prev_baseline = tw.before_state.clone();
+                let res = seal_tracked_writable_with_retries(
+                    tw,
+                    &self.inodes,
+                    &self.lower_dir,
+                    ctx,
+                    (caller_pid, caller_uid),
+                    (fh, ino),
+                    (fsync_requested, is_release, acquire_conc_lock),
+                );
+                // The live `lower_dir` file was replaced (even if a later parent-dir fsync
+                // failed): sibling handles of this session must rebase onto the new content.
+                if !tw.is_unlinked() && tw.before_state.exists && tw.before_state != prev_baseline {
+                    sealed_baseline = Some((tw.before_state.clone(), tw.open_identity.clone()));
+                }
+                res.unwrap_or_else(|err| {
+                    seal_err = Some(err);
+                    SealAction::None
+                })
+            }
         };
+        if let Some((committed, identity)) = sealed_baseline
+            && let Some(rel) = self.inodes.get_live_rel(ino)
+        {
+            refresh_sibling_handles_after_seal(
+                &mut self.handles,
+                shared,
+                &self.lower_dir.join(rel),
+                (fh, ino),
+                &committed,
+                &identity,
+            );
+        }
+        if let Some(err) = seal_err {
+            return Err(err);
+        }
 
         match action {
             SealAction::None => Ok(()),
@@ -1923,6 +1952,7 @@ impl ViewSessionCore {
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        self.seal_dirty_sibling_writers(fh);
         let Some(handle) = self.handles.get_mut(&fh) else {
             return Err(errno::EBADF);
         };
@@ -1969,6 +1999,53 @@ impl ViewSessionCore {
                     tw.pending_mtime = PendingFileTime::Omit;
                 }
                 Ok(written as u32)
+            }
+        }
+    }
+
+    /// Seals unsealed writes buffered on other same-session `TrackedWritable` handles of the
+    /// same inode before `fh` mutates it, so per-handle staging preserves the order in which
+    /// writes were issued (as on a native filesystem where all descriptors share one inode)
+    /// instead of the order in which handles happen to be closed (#5). The sealed siblings'
+    /// committed state then becomes `fh`'s merge baseline via
+    /// [`refresh_sibling_handles_after_seal`]. Failures are left for the sibling's own
+    /// `flush`/`fsync`/`release` to report.
+    fn seal_dirty_sibling_writers(&mut self, fh: u64) {
+        let Some(OpenHandle {
+            ino,
+            kind: HandleKind::TrackedWritable(tw),
+        }) = self.handles.get(&fh)
+        else {
+            return;
+        };
+        if self.intercept.is_none() || tw.is_detached() || tw.is_unlinked() {
+            return;
+        }
+        let ino = *ino;
+        let siblings: Vec<(u64, u32)> = self
+            .handles
+            .iter()
+            .filter_map(|(&other_fh, h)| match &h.kind {
+                HandleKind::TrackedWritable(other)
+                    if other_fh != fh
+                        && h.ino == ino
+                        && (other.dirty || other.is_new_file)
+                        && !other.conflict_rejected
+                        && !other.is_detached()
+                        && !other.is_unlinked()
+                        && other.open_identity.actor_id == tw.open_identity.actor_id
+                        && other.open_identity.session_id == tw.open_identity.session_id =>
+                {
+                    Some((other_fh, other.owner_pid))
+                }
+                _ => None,
+            })
+            .collect();
+        for (other_fh, owner_pid) in siblings {
+            if let Err(err) = self.seal_handle_caller_inner(owner_pid, 0, other_fh, false, false) {
+                eprintln!(
+                    "epochfs: failed to seal sibling handle {other_fh} before writing via {fh}: errno {err}"
+                );
             }
         }
     }
@@ -2373,6 +2450,9 @@ impl ViewSessionCore {
             && tw.is_detached()
         {
             return Err(errno::ESTALE);
+        }
+        if mode.is_some() || size.is_some() {
+            self.seal_dirty_sibling_writers(id);
         }
         let cur_attr = self.stat_ino_or_fh(ino, Some(id))?;
         check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid)?;
@@ -2781,6 +2861,59 @@ fn rematerialize_unreadable_truncated_stage(
     }
 }
 
+/// Same-session handles share one inode on a native filesystem: once `sealed_fh` replaced the
+/// `lower_dir` file with `committed`, clean sibling handles of the same session drop their
+/// open-time snapshot (stale `lower_file` / staged copy) and adopt `committed` as their merge
+/// baseline, so their next write applies on top of it instead of reverting it (#9, #5).
+/// Dirty siblings keep their own base; [`ViewSessionCore::seal_dirty_sibling_writers`] seals
+/// them before another handle mutates the file.
+fn refresh_sibling_handles_after_seal(
+    handles: &mut std::collections::HashMap<u64, OpenHandle>,
+    shared: &SharedInterceptRuntime,
+    abs: &Path,
+    (sealed_fh, ino): (u64, u64),
+    committed: &FileState,
+    identity: &AttributedIdentity,
+) {
+    for (&open_fh, h) in handles.iter_mut() {
+        if open_fh == sealed_fh || h.ino != ino {
+            continue;
+        }
+        let HandleKind::TrackedWritable(tw) = &mut h.kind else {
+            continue;
+        };
+        if tw.is_detached()
+            || tw.is_unlinked()
+            || tw.dirty
+            || tw.is_new_file
+            || tw.open_identity.actor_id != identity.actor_id
+            || tw.open_identity.session_id != identity.session_id
+        {
+            continue;
+        }
+        if let Some(st) = tw.staged.take() {
+            let _ = st.discard();
+        }
+        tw.pending_mode = committed.mode & 0o7777;
+        tw.lower_file =
+            open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW).ok();
+        if tw.lower_file.is_none() {
+            tw.staged = rematerialize_unreadable_truncated_stage(
+                shared,
+                open_fh,
+                tw.append_mode,
+                tw.pending_mode,
+                committed,
+            );
+        }
+        tw.staged_base_len = tw
+            .staged
+            .as_ref()
+            .map_or(0, crate::staging::StagedFile::len);
+        tw.update_committed_baseline(committed);
+    }
+}
+
 fn seal_tracked_writable_with_retries(
     tw: &mut TrackedWritableState,
     inodes: &SharedInodeTable,
@@ -3085,6 +3218,15 @@ fn seal_live_tracked_route(
     let prev_state =
         capture_runtime_tracked_state(abs, rel_path, shared).map_err(|e| io_errno(&e))?;
 
+    // Permission bits merge independently of content (#10): a handle that never changed the
+    // mode relative to its baseline must not revert a chmod committed after it was opened.
+    if prev_state.exists
+        && let Some(base_mode) = tw.base_mode
+        && tw.pending_mode & 0o7777 == base_mode & 0o7777
+        && prev_state.mode & 0o7777 != base_mode & 0o7777
+    {
+        tw.pending_mode = prev_state.mode & 0o7777;
+    }
     let pending_mode = tw.pending_mode;
     {
         let st = tw
@@ -4207,5 +4349,267 @@ mod tests {
 
         core.release_handle(501, 1000, fh_clean).unwrap();
         core.release_handle(501, 1000, fh_staged).unwrap();
+    }
+
+    /// Resolves every view to its own `agent:<view>` actor / `<view>` session (per-session mounts).
+    struct PerViewProbe;
+
+    impl AttributionProbe for PerViewProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(view_id),
+                tool: ToolContext {
+                    tool_name: "test".into(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "test".into(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    fn shared_runtime_with_files(
+        dir: &Path,
+        files: &[(&str, &[u8])],
+        probe: Arc<dyn AttributionProbe>,
+    ) -> (PathBuf, Arc<SharedInterceptRuntime>) {
+        let state_dir = dir.join("state");
+        let lower_dir = dir.join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        for (rel, bytes) in files {
+            fs::write(lower_dir.join(rel), bytes).unwrap();
+        }
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_millis(200),
+            },
+            probe,
+        )
+        .unwrap();
+        (lower_dir, shared)
+    }
+
+    fn conflict_count(shared: &SharedInterceptRuntime) -> usize {
+        shared.flush_coalescer().unwrap();
+        shared
+            .engine
+            .with_journal_mut(false, |j| {
+                j.db()
+                    .list_conflicts(None, crate::model::ConflictStatusFilter::All, None)
+            })
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn same_session_independent_handles_keep_fsynced_disjoint_writes_and_truncate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower_dir, shared) = shared_runtime_with_files(
+            dir.path(),
+            &[
+                ("closed.txt", b"00000000"),
+                ("held.txt", b"00000000"),
+                ("trunc.txt", b"00000000"),
+                ("dup.txt", b"00000000"),
+            ],
+            Arc::new(DummyProbe),
+        );
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let rdwr = open_flags::O_RDWR;
+
+        // #9: `a` writes + fsyncs + closes, then the independently opened `b` writes.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("closed.txt"));
+        let (a, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        let (b, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        core.write_handle(401, a, 0, b"AAAA").unwrap();
+        core.fsync_handle(401, 1000, a, false).unwrap();
+        assert_eq!(fs::read(lower_dir.join("closed.txt")).unwrap(), b"AAAA0000");
+        assert_eq!(core.read_handle(b, 0, 16).unwrap(), b"AAAA0000");
+        core.flush_handle(401, 1000, a).unwrap();
+        core.release_handle(401, 1000, a).unwrap();
+        core.write_handle(401, b, 4, b"BBBB").unwrap();
+        core.fsync_handle(401, 1000, b, false).unwrap();
+        core.flush_handle(401, 1000, b).unwrap();
+        core.release_handle(401, 1000, b).unwrap();
+        assert_eq!(fs::read(lower_dir.join("closed.txt")).unwrap(), b"AAAABBBB");
+
+        // Same, but `a` stays open until `b` has synced (and unsynced interleaving afterwards).
+        let ino = core.inodes.get_or_alloc(PathBuf::from("held.txt"));
+        let (a, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        let (b, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        core.write_handle(401, a, 0, b"AAAA").unwrap();
+        core.fsync_handle(401, 1000, a, false).unwrap();
+        core.write_handle(401, b, 4, b"BBBB").unwrap();
+        core.fsync_handle(401, 1000, b, false).unwrap();
+        assert_eq!(fs::read(lower_dir.join("held.txt")).unwrap(), b"AAAABBBB");
+        core.write_handle(401, a, 0, b"C").unwrap();
+        core.write_handle(401, b, 7, b"D").unwrap();
+        core.release_handle(401, 1000, a).unwrap();
+        core.release_handle(401, 1000, b).unwrap();
+        assert_eq!(fs::read(lower_dir.join("held.txt")).unwrap(), b"CAAABBBD");
+
+        // `a` truncates to 3 bytes and syncs; `b` then rewrites a single byte.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("trunc.txt"));
+        let (a, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        let (b, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        core.setattr_op(
+            401,
+            1000,
+            ino,
+            SetattrSpec {
+                size: Some(3),
+                fh: Some(a),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.fsync_handle(401, 1000, a, false).unwrap();
+        core.release_handle(401, 1000, a).unwrap();
+        core.write_handle(401, b, 1, b"X").unwrap();
+        core.fsync_handle(401, 1000, b, false).unwrap();
+        core.release_handle(401, 1000, b).unwrap();
+        assert_eq!(fs::read(lower_dir.join("trunc.txt")).unwrap(), b"0X0");
+
+        // Control: a reopened handle after `a` closed.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("dup.txt"));
+        let (a, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        core.write_handle(401, a, 0, b"AAAA").unwrap();
+        core.fsync_handle(401, 1000, a, false).unwrap();
+        core.release_handle(401, 1000, a).unwrap();
+        let (b, _) = core.open_existing(401, 1000, ino, rdwr).unwrap();
+        core.write_handle(401, b, 4, b"BBBB").unwrap();
+        core.release_handle(401, 1000, b).unwrap();
+        assert_eq!(fs::read(lower_dir.join("dup.txt")).unwrap(), b"AAAABBBB");
+
+        assert_eq!(conflict_count(&shared), 0);
+    }
+
+    #[test]
+    fn same_session_o_append_handles_keep_write_order_despite_reverse_close() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower_dir, shared) = shared_runtime_with_files(
+            dir.path(),
+            &[("two.log", b"seed\n"), ("three.log", b"seed\n")],
+            Arc::new(DummyProbe),
+        );
+        let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let flags = open_flags::O_WRONLY | open_flags::O_APPEND;
+
+        // #5: write via fd1 then fd2, close fd2 first.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("two.log"));
+        let (fd1, _) = core.open_existing(402, 1000, ino, flags).unwrap();
+        let (fd2, _) = core.open_existing(402, 1000, ino, flags).unwrap();
+        core.write_handle(402, fd1, 0, b"one\n").unwrap();
+        core.write_handle(402, fd2, 0, b"two\n").unwrap();
+        core.flush_handle(402, 1000, fd2).unwrap();
+        core.release_handle(402, 1000, fd2).unwrap();
+        core.flush_handle(402, 1000, fd1).unwrap();
+        core.release_handle(402, 1000, fd1).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("two.log")).unwrap(),
+            b"seed\none\ntwo\n"
+        );
+
+        // A further fd1 append after fd2's write, same reverse close order.
+        let ino = core.inodes.get_or_alloc(PathBuf::from("three.log"));
+        let (fd1, _) = core.open_existing(402, 1000, ino, flags).unwrap();
+        let (fd2, _) = core.open_existing(402, 1000, ino, flags).unwrap();
+        core.write_handle(402, fd1, 0, b"one\n").unwrap();
+        core.write_handle(402, fd2, 0, b"two\n").unwrap();
+        core.write_handle(402, fd1, 0, b"three\n").unwrap();
+        core.release_handle(402, 1000, fd2).unwrap();
+        core.release_handle(402, 1000, fd1).unwrap();
+        assert_eq!(
+            fs::read(lower_dir.join("three.log")).unwrap(),
+            b"seed\none\ntwo\nthree\n"
+        );
+
+        assert_eq!(conflict_count(&shared), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_only_handle_keeps_cross_session_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower_dir, shared) = shared_runtime_with_files(
+            dir.path(),
+            &[("sample.txt", b"00000000"), ("own.txt", b"00000000")],
+            Arc::new(PerViewProbe),
+        );
+        for name in ["sample.txt", "own.txt"] {
+            fs::set_permissions(lower_dir.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-a");
+        let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-b");
+        let mode_of = |name: &str| {
+            fs::metadata(lower_dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+
+        // #10: B chmods 0600 while A holds an O_RDWR handle that only writes content.
+        let ino_a = view_a.inodes.get_or_alloc(PathBuf::from("sample.txt"));
+        let (fh, _) = view_a
+            .open_existing(501, 1000, ino_a, open_flags::O_RDWR)
+            .unwrap();
+        let ino_b = view_b.inodes.get_or_alloc(PathBuf::from("sample.txt"));
+        let attr = view_b
+            .setattr_op(
+                502,
+                1000,
+                ino_b,
+                SetattrSpec {
+                    mode: Some(0o600),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(attr.perm & 0o7777, 0o600);
+        view_a.write_handle(501, fh, 1, b"XX").unwrap();
+        view_a.fsync_handle(501, 1000, fh, false).unwrap();
+        view_a.release_handle(501, 1000, fh).unwrap();
+        assert_eq!(fs::read(lower_dir.join("sample.txt")).unwrap(), b"0XX00000");
+        assert_eq!(mode_of("sample.txt"), 0o600);
+        assert_eq!(
+            view_a.getattr_op(501, ino_a, None).unwrap().perm & 0o7777,
+            0o600
+        );
+
+        // A handle that changed the mode itself still wins over the older baseline.
+        let ino_own = view_a.inodes.get_or_alloc(PathBuf::from("own.txt"));
+        let (fh, _) = view_a
+            .open_existing(501, 1000, ino_own, open_flags::O_RDWR)
+            .unwrap();
+        view_a
+            .setattr_op(
+                501,
+                1000,
+                ino_own,
+                SetattrSpec {
+                    mode: Some(0o640),
+                    fh: Some(fh),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        view_a.write_handle(501, fh, 0, b"Y").unwrap();
+        view_a.release_handle(501, 1000, fh).unwrap();
+        assert_eq!(mode_of("own.txt"), 0o640);
+
+        assert_eq!(conflict_count(&shared), 0);
     }
 }
