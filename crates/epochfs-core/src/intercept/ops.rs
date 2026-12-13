@@ -35,9 +35,9 @@ use super::backing::{
     remove_lower_entry, validate_rename_flags, write_all_at,
 };
 use super::handles::{
-    DirEntryInfo, HandleEntry, HandleKind, OpenHandle, SetattrSpec, SetattrTarget,
-    SharedWritableSlot, TrackedOpenMode, TrackedWritableState, ViewSessionCore, path_to_relpath,
-    record_writer_pid,
+    DirEntryInfo, HandleEntry, HandleKind, OpenHandle, SessionInodeGuard, SetattrSpec,
+    SetattrTarget, SharedWritableSlot, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
+    path_to_relpath, record_writer_pid,
 };
 use super::{SharedInterceptRuntime, ViewInterceptContext, now_unix_ms, now_unix_ns};
 
@@ -151,6 +151,20 @@ enum SealAction {
 type PendingReadSetRecord = (SessionId, RelPath, ContentHash);
 
 impl ViewSessionCore {
+    fn lock_handle_session_inode<'a>(
+        &self,
+        shared: Option<&'a Arc<SharedInterceptRuntime>>,
+        fh: u64,
+    ) -> Option<SessionInodeGuard<'a>> {
+        let shared = shared?;
+        let (ino, actor_id, session_id) = self.handles.shared_writable_session_key(fh)?;
+        Some(
+            shared
+                .session_inode_locks
+                .acquire(ino, &actor_id, &session_id),
+        )
+    }
+
     fn acquire_create_lock<'a>(
         &self,
         shared: &'a SharedInterceptRuntime,
@@ -411,6 +425,16 @@ impl ViewSessionCore {
             ))
         } else {
             let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+            let open_identity = self
+                .intercept
+                .as_ref()
+                .expect("intercept checked")
+                .resolve_caller(caller_pid, caller_uid);
+            let _session_lock = shared.session_inode_locks.acquire(
+                ino,
+                &open_identity.actor_id,
+                &open_identity.session_id,
+            );
             let _conc_lock = shared
                 .concurrency
                 .acquire(path_and_inode_lock_keys(rel_path, ino));
@@ -420,13 +444,11 @@ impl ViewSessionCore {
             if live_rel != Path::new(rel_path.as_str()) {
                 return Ok(OpenTrackedOutcome::RelChanged);
             }
-            let (before_state, open_identity) = {
+            let before_state = {
                 let ctx = self.intercept.as_ref().expect("intercept checked");
-                let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
                 ctx.on_external_access_with_identity(rel_path, &open_identity)?;
-                let before_state = capture_runtime_tracked_state(abs, rel_path, &ctx.shared)
-                    .map_err(|e| io_errno(&e))?;
-                (before_state, open_identity)
+                capture_runtime_tracked_state(abs, rel_path, &ctx.shared)
+                    .map_err(|e| io_errno(&e))?
             };
             let (fh, reply_flags) = self.open_tracked_writable_inner(
                 ino,
@@ -456,6 +478,10 @@ impl ViewSessionCore {
     ) -> std::result::Result<(u64, u32), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let _session_lock = barrier.as_ref().map(|s| {
+            s.session_inode_locks
+                .acquire(ino, &open_identity.actor_id, &open_identity.session_id)
+        });
         self.open_tracked_writable_inner(
             ino,
             abs,
@@ -618,8 +644,10 @@ impl ViewSessionCore {
         fh: u64,
         fsync_requested: bool,
     ) -> std::result::Result<(), VfsErrno> {
+        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
         self.seal_handle_caller_inner(caller_pid, caller_uid, fh, fsync_requested, false)
     }
 
@@ -658,7 +686,7 @@ impl ViewSessionCore {
                 Err(errno::EBADF)
             };
         };
-        if let Some(HandleEntry::SharedWritable { ino, slot }) = self.handles.get_entry(fh) {
+        if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh) {
             let ino = *ino;
             let slot = Arc::clone(slot);
             return seal_shared_tracked_slot(
@@ -1976,8 +2004,9 @@ impl ViewSessionCore {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
         self.seal_dirty_sibling_writers(fh);
-        if let Some(HandleEntry::SharedWritable { ino, slot }) = self.handles.get_entry(fh) {
+        if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh) {
             let ino_is_live = self.inodes.is_live(*ino);
             let slot = Arc::clone(slot);
             let Some(ctx) = self.intercept.as_ref() else {
@@ -2044,7 +2073,7 @@ impl ViewSessionCore {
         let Some(shared) = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared)) else {
             return;
         };
-        let Some(HandleEntry::SharedWritable { ino, slot }) = self.handles.get_entry(fh) else {
+        let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh) else {
             return;
         };
         let ino = *ino;
@@ -2124,6 +2153,7 @@ impl ViewSessionCore {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
         let should_flush = match self.handles.get_entry(fh) {
             Some(HandleEntry::SharedWritable { slot, .. }) => {
                 let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -2152,6 +2182,7 @@ impl ViewSessionCore {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
         let is_detached = match self.handles.get_entry(fh) {
             Some(HandleEntry::SharedWritable { slot, .. }) => slot
                 .lock()
@@ -2188,6 +2219,7 @@ impl ViewSessionCore {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
         if self.intercept.is_some() {
             self.seal_dirty_sibling_writers(fh);
             return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false);
@@ -2281,15 +2313,29 @@ impl ViewSessionCore {
                 PathRoute::Tracked => {
                     let shared =
                         Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+                    let caller_identity =
+                        (mode.is_some() || size.is_some() || has_any_time).then(|| {
+                            self.intercept
+                                .as_ref()
+                                .expect("intercept checked")
+                                .resolve_caller(caller_pid, caller_uid)
+                        });
+                    let _session_lock = caller_identity.as_ref().map(|ident| {
+                        shared
+                            .session_inode_locks
+                            .acquire(ino, &ident.actor_id, &ident.session_id)
+                    });
                     let _conc_lock = shared
                         .concurrency
                         .acquire(path_and_inode_lock_keys(&rel_path, ino));
                     let Some(live_rel) = self.inodes.get_live_rel(ino) else {
                         drop(_conc_lock);
+                        drop(_session_lock);
                         return self.setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec);
                     };
                     if live_rel != rel {
                         drop(_conc_lock);
+                        drop(_session_lock);
                         std::thread::yield_now();
                         continue;
                     }
@@ -2298,6 +2344,7 @@ impl ViewSessionCore {
                         Ok(m) => m,
                         Err(e) if io_errno(&e) == errno::ENOENT => {
                             drop(_conc_lock);
+                            drop(_session_lock);
                             if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
                                 std::thread::yield_now();
                                 continue;
@@ -2310,13 +2357,6 @@ impl ViewSessionCore {
                     let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
                     check_chown_noop(cur_uid, cur_gid, uid, gid)?;
 
-                    let caller_identity =
-                        (mode.is_some() || size.is_some() || has_any_time).then(|| {
-                            self.intercept
-                                .as_ref()
-                                .expect("intercept checked")
-                                .resolve_caller(caller_pid, caller_uid)
-                        });
                     if let Some(ref caller_identity) = caller_identity {
                         self.handles.check_in();
                         let mut dirty_entries: Vec<_> = shared
@@ -2534,6 +2574,8 @@ impl ViewSessionCore {
         let has_any_time = atime.is_some() || mtime.is_some();
 
         self.handles.check_in();
+        let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+        let _session_lock = self.lock_handle_session_inode(Some(&shared), id);
         if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(id)
             && slot
                 .lock()
@@ -2548,7 +2590,6 @@ impl ViewSessionCore {
         }
         let cur_attr = self.stat_ino_or_fh(ino, Some(id))?;
         check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid)?;
-        let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
         let mut bypass_record: Option<(String, RelPath, Option<AttributedIdentity>)> = None;
         let mut tracked_chmod: Option<(
             MultiLockGuard<'_>,
@@ -3039,6 +3080,7 @@ fn refresh_sibling_handles_after_seal_shared(
     (sealed_fh, ino): (u64, u64),
     committed: &FileState,
     identity: &AttributedIdentity,
+    pending_parent_fsync: bool,
 ) {
     let entries: Vec<_> = shared
         .active_handles
@@ -3081,6 +3123,7 @@ fn refresh_sibling_handles_after_seal_shared(
             .staged
             .as_ref()
             .map_or(0, crate::staging::StagedFile::len);
+        tw.pending_parent_fsync |= pending_parent_fsync;
         tw.update_committed_baseline(committed);
     }
 }
@@ -3227,6 +3270,7 @@ fn seal_shared_tracked_slot(
                                 (fh, ino),
                                 &committed,
                                 &identity,
+                                !fsync_requested,
                             );
                         }
                         let action = res?;
@@ -3300,6 +3344,7 @@ fn seal_shared_tracked_slot(
                 (fh, ino),
                 &committed,
                 &identity,
+                !fsync_requested,
             );
         }
         drop(_conc_lock);
@@ -5218,5 +5263,216 @@ mod tests {
 
         assert_eq!(conflict_count(&shared), 0);
         assert_eq!(conflict_count(&shared_feat), 0);
+    }
+
+    #[test]
+    fn multiview_same_session_simultaneous_disjoint_pwrite_preserves_both_blocks() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        let init_8k = vec![b'0'; 8192];
+        let block_a = vec![b'A'; 4096];
+        let block_b = vec![b'B'; 4096];
+        let mut expected_8k = Vec::with_capacity(8192);
+        expected_8k.extend_from_slice(&block_a);
+        expected_8k.extend_from_slice(&block_b);
+
+        for (mode, window) in [
+            (ConflictMode::Reject, Duration::ZERO),
+            (ConflictMode::Reject, Duration::from_millis(200)),
+            (ConflictMode::Sidecar, Duration::ZERO),
+            (ConflictMode::Sidecar, Duration::from_millis(200)),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let state_dir = dir.path().join("state");
+            let lower_dir = dir.path().join("lower");
+            fs::create_dir_all(&lower_dir).unwrap();
+
+            let file_count = 32usize;
+            for i in 0..file_count {
+                fs::write(lower_dir.join(format!("block-{i}")), &init_8k).unwrap();
+            }
+            fs::write(lower_dir.join("append_race.log"), b"seed\n").unwrap();
+
+            let (journal, _) = Journal::open(&state_dir).unwrap();
+            let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+            let shared = SharedInterceptRuntime::new(
+                lower_dir.clone(),
+                journal,
+                cas,
+                InterceptConfig {
+                    state_dir,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: window,
+                },
+                Arc::new(SharedWriterViewsProbe),
+            )
+            .unwrap();
+            shared.set_conflict_mode(mode);
+
+            let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "a");
+            let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "b");
+            let rdwr = open_flags::O_RDWR;
+
+            for i in 0..file_count {
+                let name = format!("block-{i}");
+                let ino = view_a.inodes.get_or_alloc(PathBuf::from(&name));
+                let (fh_a, _) = view_a.open_existing(901, 1000, ino, rdwr).unwrap();
+                let (fh_b, _) = view_b.open_existing(902, 1000, ino, rdwr).unwrap();
+
+                let use_monotonic_deadline = i >= file_count / 2;
+                let gate = Barrier::new(2);
+                let deadline = Instant::now() + Duration::from_micros(400);
+
+                std::thread::scope(|s| {
+                    let h_a = s.spawn(|| {
+                        if use_monotonic_deadline {
+                            gate.wait();
+                            while Instant::now() < deadline {
+                                std::hint::spin_loop();
+                            }
+                        } else {
+                            gate.wait();
+                        }
+                        view_a.write_handle(901, fh_a, 0, &block_a)
+                    });
+                    let h_b = s.spawn(|| {
+                        if use_monotonic_deadline {
+                            gate.wait();
+                            while Instant::now() < deadline {
+                                std::hint::spin_loop();
+                            }
+                        } else {
+                            gate.wait();
+                        }
+                        view_b.write_handle(902, fh_b, 4096, &block_b)
+                    });
+                    assert_eq!(h_a.join().unwrap(), Ok(4096));
+                    assert_eq!(h_b.join().unwrap(), Ok(4096));
+                });
+
+                if i % 2 == 0 {
+                    view_a.fsync_handle(901, 1000, fh_a, false).unwrap();
+                    view_b.fsync_handle(902, 1000, fh_b, false).unwrap();
+                } else {
+                    view_b.fsync_handle(902, 1000, fh_b, false).unwrap();
+                    view_a.fsync_handle(901, 1000, fh_a, false).unwrap();
+                }
+
+                assert_eq!(view_a.read_handle(fh_a, 0, 8192).unwrap(), expected_8k);
+                assert_eq!(view_b.read_handle(fh_b, 0, 8192).unwrap(), expected_8k);
+
+                view_b.flush_handle(902, 1000, fh_b).unwrap();
+                view_b.release_handle(902, 1000, fh_b).unwrap();
+                view_a.flush_handle(901, 1000, fh_a).unwrap();
+                view_a.release_handle(901, 1000, fh_a).unwrap();
+
+                assert_eq!(
+                    fs::read(lower_dir.join(&name)).unwrap(),
+                    expected_8k,
+                    "failed at {mode:?} window={window:?} file={name}"
+                );
+            }
+
+            // Simultaneous cross-view same-session O_APPEND must also preserve both appends.
+            let ino_app = view_a.inodes.get_or_alloc(PathBuf::from("append_race.log"));
+            let app_flags = open_flags::O_RDWR | open_flags::O_APPEND;
+            let (fh_a, _) = view_a.open_existing(901, 1000, ino_app, app_flags).unwrap();
+            let (fh_b, _) = view_b.open_existing(902, 1000, ino_app, app_flags).unwrap();
+            let gate = Barrier::new(2);
+            std::thread::scope(|s| {
+                let h_a = s.spawn(|| {
+                    gate.wait();
+                    view_a.write_handle(901, fh_a, 0, b"alpha\n")
+                });
+                let h_b = s.spawn(|| {
+                    gate.wait();
+                    view_b.write_handle(902, fh_b, 0, b"beta\n")
+                });
+                assert_eq!(h_a.join().unwrap(), Ok(6));
+                assert_eq!(h_b.join().unwrap(), Ok(5));
+            });
+            view_b.release_handle(902, 1000, fh_b).unwrap();
+            view_a.release_handle(901, 1000, fh_a).unwrap();
+            let app_res = fs::read(lower_dir.join("append_race.log")).unwrap();
+            assert!(
+                app_res == b"seed\nalpha\nbeta\n" || app_res == b"seed\nbeta\nalpha\n",
+                "unexpected O_APPEND output: {:?}",
+                String::from_utf8_lossy(&app_res)
+            );
+
+            assert_eq!(conflict_count(&shared), 0);
+            assert_eq!(shared.session_inode_locks.active_keys_count(), 0);
+            assert_eq!(shared.concurrency.active_lock_keys_count(), 0);
+        }
+
+        // Cross-session control: simultaneous pwrite across two different sessions still triggers
+        // genuine write-write conflict handling (`Sidecar` and `Reject`).
+        let dir_cs = tempfile::TempDir::new().unwrap();
+        let (lower_cs, shared_cs) = shared_runtime_with_files(
+            dir_cs.path(),
+            &[("cs_sidecar.bin", &init_8k), ("cs_reject.bin", &init_8k)],
+            Arc::new(PerViewProbe),
+        );
+        let mut s1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s1");
+        let mut s2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s2");
+        let ino_sc = s1.inodes.get_or_alloc(PathBuf::from("cs_sidecar.bin"));
+        let (fh_1, _) = s1
+            .open_existing(911, 1000, ino_sc, open_flags::O_RDWR)
+            .unwrap();
+        let (fh_2, _) = s2
+            .open_existing(912, 1000, ino_sc, open_flags::O_RDWR)
+            .unwrap();
+        let gate = Barrier::new(2);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                gate.wait();
+                s1.write_handle(911, fh_1, 0, &block_a)
+            });
+            let h2 = s.spawn(|| {
+                gate.wait();
+                s2.write_handle(912, fh_2, 4096, &block_b)
+            });
+            assert_eq!(h1.join().unwrap(), Ok(4096));
+            assert_eq!(h2.join().unwrap(), Ok(4096));
+        });
+        s1.fsync_handle(911, 1000, fh_1, false).unwrap();
+        s2.fsync_handle(912, 1000, fh_2, false).unwrap();
+        s1.release_handle(911, 1000, fh_1).unwrap();
+        s2.release_handle(912, 1000, fh_2).unwrap();
+        assert_eq!(conflict_count(&shared_cs), 1);
+
+        shared_cs.set_conflict_mode(ConflictMode::Reject);
+        let ino_rj = s1.inodes.get_or_alloc(PathBuf::from("cs_reject.bin"));
+        let (fh_1, _) = s1
+            .open_existing(911, 1000, ino_rj, open_flags::O_RDWR)
+            .unwrap();
+        let (fh_2, _) = s2
+            .open_existing(912, 1000, ino_rj, open_flags::O_RDWR)
+            .unwrap();
+        let gate = Barrier::new(2);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                gate.wait();
+                s1.write_handle(911, fh_1, 0, &block_a)
+            });
+            let h2 = s.spawn(|| {
+                gate.wait();
+                s2.write_handle(912, fh_2, 4096, &block_b)
+            });
+            assert_eq!(h1.join().unwrap(), Ok(4096));
+            assert_eq!(h2.join().unwrap(), Ok(4096));
+        });
+        s1.fsync_handle(911, 1000, fh_1, false).unwrap();
+        assert_eq!(s2.fsync_handle(912, 1000, fh_2, false), Err(EAGAIN_ERRNO));
+        s1.release_handle(911, 1000, fh_1).unwrap();
+        s2.release_handle(912, 1000, fh_2).unwrap();
+        let mut expected_s1_winner = vec![b'A'; 4096];
+        expected_s1_winner.extend_from_slice(&vec![b'0'; 4096]);
+        assert_eq!(
+            fs::read(lower_cs.join("cs_reject.bin")).unwrap(),
+            expected_s1_winner
+        );
+        assert_eq!(shared_cs.session_inode_locks.active_keys_count(), 0);
     }
 }

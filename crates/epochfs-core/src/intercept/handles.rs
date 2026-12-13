@@ -7,10 +7,10 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::coalesce::PathRoute;
-use crate::model::{ContentHash, FileState, InFlightHandleInfo, RelPath, SessionId};
+use crate::model::{ActorId, ContentHash, FileState, InFlightHandleInfo, RelPath, SessionId};
 use crate::platform::AttributedIdentity;
 use crate::runtime::SharedInodeTable;
 #[cfg(unix)]
@@ -281,10 +281,102 @@ pub struct SetattrSpec {
 
 pub(crate) type SharedWritableSlot = Arc<Mutex<Option<Box<TrackedWritableState>>>>;
 
+type SessionInodeKey = (u64, ActorId, SessionId);
+
+#[derive(Debug, Default)]
+struct SessionInodeSlot {
+    busy: Mutex<bool>,
+    cvar: Condvar,
+}
+
+#[derive(Debug)]
+struct SessionInodeEntry {
+    slot: Arc<SessionInodeSlot>,
+    refs: usize,
+}
+
+/// Refcounted per-`(ino, actor_id, session_id)` lock table serializing same-session handle
+/// mutations and seals across views sharing a [`SharedInterceptRuntime`], without blocking
+/// cross-session staged writes or readers.
+#[derive(Debug, Default)]
+pub(crate) struct SessionInodeLocks {
+    entries: Mutex<HashMap<SessionInodeKey, SessionInodeEntry>>,
+}
+
+pub(crate) struct SessionInodeGuard<'a> {
+    table: &'a SessionInodeLocks,
+    key: SessionInodeKey,
+    slot: Arc<SessionInodeSlot>,
+}
+
+impl SessionInodeLocks {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn acquire(
+        &self,
+        ino: u64,
+        actor_id: &ActorId,
+        session_id: &SessionId,
+    ) -> SessionInodeGuard<'_> {
+        let key = (ino, actor_id.clone(), session_id.clone());
+        let slot = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(key.clone()).or_insert_with(|| SessionInodeEntry {
+                slot: Arc::new(SessionInodeSlot::default()),
+                refs: 0,
+            });
+            entry.refs += 1;
+            Arc::clone(&entry.slot)
+        };
+        let mut busy = slot.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            busy = slot.cvar.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy = true;
+        drop(busy);
+        SessionInodeGuard {
+            table: self,
+            key,
+            slot,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn active_keys_count(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl Drop for SessionInodeGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut busy = self.slot.busy.lock().unwrap_or_else(|e| e.into_inner());
+            *busy = false;
+            self.slot.cvar.notify_one();
+        }
+        let mut map = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.refs = entry.refs.saturating_sub(1);
+            if entry.refs == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum HandleEntry {
     Local(Box<OpenHandle>),
-    SharedWritable { ino: u64, slot: SharedWritableSlot },
+    SharedWritable {
+        ino: u64,
+        actor_id: ActorId,
+        session_id: SessionId,
+        slot: SharedWritableSlot,
+    },
 }
 
 /// Per-view open file-handle table storing local handles directly and `TrackedWritable` handles
@@ -337,7 +429,7 @@ impl HandleTable {
         self.check_in();
         match self.entries.get_mut(fh)? {
             HandleEntry::Local(h) => Some(h.as_mut()),
-            HandleEntry::SharedWritable { ino, slot } => {
+            HandleEntry::SharedWritable { ino, slot, .. } => {
                 let tw = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
                 self.checked_out = Some((
                     *fh,
@@ -348,6 +440,18 @@ impl HandleTable {
                 ));
                 self.checked_out.as_mut().map(|(_, h)| h)
             }
+        }
+    }
+
+    pub(crate) fn shared_writable_session_key(&self, fh: u64) -> Option<(u64, ActorId, SessionId)> {
+        match self.entries.get(&fh)? {
+            HandleEntry::SharedWritable {
+                ino,
+                actor_id,
+                session_id,
+                ..
+            } => Some((*ino, actor_id.clone(), session_id.clone())),
+            HandleEntry::Local(_) => None,
         }
     }
 
@@ -683,10 +787,20 @@ impl ViewSessionCore {
                 if tw.unlinked {
                     tw.unlinked_flag.store(true, Ordering::Release);
                 }
+                let actor_id = tw.open_identity.actor_id.clone();
+                let session_id = tw.open_identity.session_id.clone();
                 let slot: SharedWritableSlot = Arc::new(Mutex::new(None));
                 let active = tw.active_entry(fh, ino, self.view_id.clone(), Arc::clone(&slot));
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tw);
-                (HandleEntry::SharedWritable { ino, slot }, Some(active))
+                (
+                    HandleEntry::SharedWritable {
+                        ino,
+                        actor_id,
+                        session_id,
+                        slot,
+                    },
+                    Some(active),
+                )
             }
             other => (
                 HandleEntry::Local(Box::new(OpenHandle { ino, kind: other })),
@@ -719,7 +833,7 @@ impl ViewSessionCore {
         self.handles.check_in();
         let removed = self.handles.entries.remove(&fh)?;
         match removed {
-            HandleEntry::SharedWritable { ino, slot } => {
+            HandleEntry::SharedWritable { ino, slot, .. } => {
                 if let Some(ctx) = &self.intercept {
                     ctx.shared.active_handles.unregister(fh);
                 }
@@ -842,6 +956,7 @@ impl ViewSessionCore {
             if let HandleEntry::SharedWritable {
                 ino: entry_ino,
                 slot,
+                ..
             } = entry
                 && *entry_ino == ino
             {
@@ -867,6 +982,7 @@ impl ViewSessionCore {
             if let HandleEntry::SharedWritable {
                 ino: entry_ino,
                 slot,
+                ..
             } = entry
                 && *entry_ino == ino
                 && let Some(tw) = slot
