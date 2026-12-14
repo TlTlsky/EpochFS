@@ -1,10 +1,32 @@
 # EpochFS（proj62：面向智能体的版本化工作区）
 
-- **选题编号**：`proj62`
-- **赛题名称**：面向智能体的版本化工作区
-- **参赛单位与队伍**：燕山大学 ｜ 队伍 ID：`T2026102169913319` ｜ 队名：`agent不许下班`
+- **竞赛赛道**：2026 年全国大学生计算机系统能力大赛 · 操作系统设计赛（华北区域赛 / 功能挑战赛道）
+- **选题编号与名称**：`proj62` — 面向智能体的版本化工作区
+- **参赛单位与队伍**：燕山大学 ｜ 队伍 ID：`T2026102169913319` ｜ 队名：`Agent不许下班` ｜ 成员：吴昊天、李明哲
 
 > **赛题背景与题目内容**：编码智能体在工作区中会在短时间内执行大量文件读取、创建、覆盖、删除以及 Shell、Git、编译器、包管理器和子智能体调用。当开发者与多个智能体共享同一工作区时，现有文件系统与 Git 难以回答“某次修改来自谁、通过什么工具完成、智能体读取并依赖了哪个文件版本、自动修改失败后如何恢复、并发写冲突如何处理并保留过程”。本项目围绕 `proj62` 要求的 **8 项核心任务**（真实工作区工具链透明兼容、多主体与工具链操作归因、自动版本与时间旅行、共享访问与并发一致性、崩溃恢复与数据完整性、ReadSet 读取依赖追踪与派生知识失效、与 Git 正交共存、量化评测与安全隐私合规）设计与实现用户态版本化文件系统 **EpochFS**。
+
+---
+
+## 项目文档与成果演示视频
+
+### 1. 成果演示视频（百度网盘）
+
+- **分享文件**：`Agent不许下班 视频-面向智能体的版本化工作区`
+- **百度网盘链接**：[https://pan.baidu.com/s/1m3gvCYfeCDrQ_6Ac11gQlg?pwd=mvd7](https://pan.baidu.com/s/1m3gvCYfeCDrQ_6Ac11gQlg?pwd=mvd7)
+- **提取码**：`mvd7`
+- **演示内容**：系统讲解并实机演示赛题背景与内核拦截选型、纯 Rust FUSE 免特权挂载与多视图破解共享守护进程 PID 归因、静态编译程序穿透、双智能体会话 ReadSet 依赖绑定与过期交接包拒收、写句柄暂存折叠与时间旅行分支派生、五类共享并发一致性与 `SIGKILL` 强杀崩溃恢复、Git 正交共存与敏感凭据脱敏、14 项 MCP 协作工具接入、Windows 11 NTFS 跨平台验证及三组基线量化评测复现。
+
+### 2. 项目文档导航
+
+| 文档路径 | 内容说明 |
+| :--- | :--- |
+| **[EpochFS-比赛文档.pdf](EpochFS-比赛文档.pdf)** | **正式比赛技术文档（主文档，23 页）**：包含目标描述、赛题分析与相关资料调研、系统框架设计、开发计划、比赛重要进展、系统测试情况、主要问题与解决方法、分工和协作、仓库目录与文件描述、比赛收获及开源合规声明 |
+| **[docs/方案规划书.md](docs/方案规划书.md)** | 系统架构设计方案与 E1–E6 量化评测规划书 |
+| **[docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)** | Linux / WSL2 运行环境约束、零特权依赖基线与构建预检说明 |
+| **[docs/WINDOWS.md](docs/WINDOWS.md)** | Windows 11 平台适配层（`epochfs-win`）、NTFS 语义映射与 Job Object 归因说明 |
+| **[docs/mcp_config.example.json](docs/mcp_config.example.json)** | 主流编码智能体客户端 MCP 服务接入配置样例 |
+| **[eval/reports/full_eval_run/summary.md](eval/reports/full_eval_run/summary.md)** | 六维自动化评测统计汇总报告（含归因准确率、性能 95% 置信区间、存储去重与规模扩展性） |
 
 ---
 
@@ -132,6 +154,7 @@ epochfs agent config agents-md --out AGENTS.md
 
 ```text
 .
+├── EpochFS-比赛文档.pdf        # 比赛正式技术文档（赛题分析、架构设计、测试数据、问题排查与分工总结）
 ├── Cargo.toml                  # Cargo Workspace（core / linux / cli / mcp / win）
 ├── crates/
 │   ├── epochfs-core/           # 平台无关核心：CAS、CRC32C WAL + SQLite、写折叠、并发、恢复、ReadSet、安全与 GC
@@ -181,9 +204,9 @@ bash scripts/build_win.sh --check --test --demo
 
 ### 验证与基准数据摘要
 
-- **基础测试与兼容性**：最新全量回归实测 **Rust 测试 391 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 `eval/raw_results/regression_full/compat_report.json`）。
-- **多主体归因与 ReadSet（E2，`full_eval_run`）**：独立视图多主体混测下会话级（Session）准确率 100.00%、工具级（Tool）准确率 80.00%、漏报率 FNR 0.00%；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
-- **跨平台扩展（Windows）**：已完成 `x86_64-pc-windows-gnu` 交叉编译，并在 Windows 11 真实 NTFS 目录通过了进程内调度器（`WinFsDispatcher`）与 Job Object 进程归因测试（25 项测试及演示校验通过，结果归档于 `eval/raw_results/windows_ntfs/`）；注：因宿主机未安装管理员权限的 WinFsp 内核驱动，未执行盘符挂载实测。
+- **基础测试与兼容性**：最新全量回归实测 **Rust 测试 391 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 [compat_report.json](eval/raw_results/regression_full/compat_report.json)）。
+- **多主体归因与 ReadSet（E2，`full_eval_run`）**：独立视图多主体混测 900 次读写零漏报（FNR 0.00%）、会话级（Session）归因准确率 100.00%（900/900），其中 720 次文件变更事件的主体、会话与工具级（Tool）归因准确率均达 100.00%（720/720；180 次纯读取按会话去重记入 `ReadSet`，两表无权合并全操作口径为 80.00%）；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
+- **跨平台扩展（Windows）**：已完成 `x86_64-pc-windows-gnu` 交叉编译，并在 Windows 11 真实 NTFS 目录通过了进程内调度器（`WinFsDispatcher`）与 Job Object 进程归因测试（25 项测试及演示校验通过，结果归档于 [eval/raw_results/windows_ntfs/](eval/raw_results/windows_ntfs/)）；注：因宿主机未安装管理员权限的 WinFsp 内核驱动，未执行盘符挂载实测。
 
 **E3 性能对比摘要（vs `bare_ext4`，剔除预热轮次）**：
 
@@ -209,7 +232,7 @@ bash scripts/build_win.sh --check --test --demo
 | `E3 / MB-2 (total_ms)` | 327.11 ms | 1363.63 ms | 10016.40 ms | 30.62x |
 | `E3 / MB-3 (total_ms)` | 9.04 ms | 853.25 ms | 2953.17 ms | 326.51x |
 
-> E4 典型构建/改写负载下突发写折叠比 `1.17x`（其余工作负载详见 `eval/reports/full_eval_run/summary.md`）。完整原始 CSV/JSONL、统计置信区间及环境指纹清单保存在 `eval/raw_results/` 与 `eval/reports/full_eval_run/summary.md`。
+> E4 典型构建/改写负载下突发写折叠比 `1.17x`（其余工作负载详见 [eval/reports/full_eval_run/summary.md](eval/reports/full_eval_run/summary.md)）。完整原始 CSV/JSONL、统计置信区间及环境指纹清单保存在 [eval/raw_results/](eval/raw_results/) 与 [eval/reports/full_eval_run/summary.md](eval/reports/full_eval_run/summary.md)。
 
 ---
 
