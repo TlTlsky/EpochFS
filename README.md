@@ -243,6 +243,10 @@ bash scripts/build_win.sh --check --test --demo
 - **共享挂载点下的多会话复用进程**：当同一后台守护进程在完全相同的挂载目录上并发运行多个未加隔离的会话时，若未通过 `epochfs view create` 创建独立视图或显式使用 `epochfs run`，系统将诚实归因至进程/工具层级或标记为 `UNKNOWN_SESSION`，不伪造会话标识。
 - **WSL2 虚拟磁盘边界**：崩溃恢复严格针对用户态进程 `SIGKILL` 与异常退出场景；物理整机掉电的持久化仍受限于宿主机 Hyper-V 虚拟块设备缓存语义。
 
+## AI 辅助工具使用说明
+
+本项目总体架构、核心状态机（CAS/WAL 持久化、多视图归因、并发控制、崩溃恢复与 ReadSet 核验）及评测方案设计均由参赛队员主导完成。开发过程中主要使用 Google Antigravity 与 Codex 作为辅助智能体，用于技术资料检索、部分样板代码补全、项目测试（单元测试与边缘回归用例构建）及文档文字校对，所有合入代码与测试结果均经队员人工审查与实机复核（同时二者亦作为本赛题被接入和评测的目标智能体客户端）。
+
 ## License
 
 本项目代码采用 `MIT OR Apache-2.0` 双重开源许可证，详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
