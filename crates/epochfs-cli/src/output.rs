@@ -36,8 +36,10 @@ pub struct SecurityStatusReport {
 }
 
 pub fn print_security_status(report: &SecurityStatusReport) {
-    println!(
+    localized!(
+        println,
         "state_dir: {} (mode={}, mode_ok={})\nmeta_db_mode_ok: {}\nlarge_file_threshold_bytes: {}\nenv_capture: {}\nsensitive_rules ({}): {}\nredaction_rules ({}): {}",
+        "状态目录：{}（权限={}，权限符合要求={}）\n元数据库权限符合要求：{}\n大文件阈值（字节）：{}\n环境变量采集：{}\n敏感文件规则（{}）：{}\n脱敏规则（{}）：{}",
         report.state_dir.path,
         report.state_dir.mode,
         report.state_dir.mode_ok,
@@ -89,8 +91,10 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
         .unwrap_or_default();
     let conflict = match &ev.meta.conflict_status {
         ConflictStatus::None => String::new(),
-        ConflictStatus::WriteWriteConflict { base, prev, curr } => format!(
+        ConflictStatus::WriteWriteConflict { base, prev, curr } => localized!(
+            format,
             " CONFLICT(base={},prev={},curr={})",
+            " 写入冲突（基线={}，前一版={}，当前版={}）",
             opt_short_digest(base.as_ref()),
             opt_short_digest(prev.as_ref()),
             opt_short_digest(curr.as_ref()),
@@ -106,8 +110,10 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
                 .as_deref()
                 .map(|d| format!(",lost_found={d}"))
                 .unwrap_or_default();
-            format!(
+            localized!(
+                format,
                 " RECOVERY(id={},aborted={},reverted={}{},quarantined={}{})",
+                " 恢复（编号={}，已中止={}，已还原={}{}，已隔离={}{}）",
                 r.recovery_id,
                 r.aborted_txs.len(),
                 r.reverted_paths.len(),
@@ -117,8 +123,10 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
             )
         })
         .unwrap_or_default();
-    format!(
+    localized!(
+        format,
         "#{:<5} {:?} branch={} path={} actor={}/{} tool={}({}) trust={:?}({:?}) {}..{} ops={}{}{}{}",
+        "#{:<5} {:?} 分支={} 路径={} 操作者={}/{} 工具={}({}) 可信度={:?}({:?}) {}..{} 操作次数={}{}{}{}",
         ev.seq,
         ev.op,
         ev.branch_id,
@@ -140,7 +148,7 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
 
 pub fn print_history(events: &[WorkspaceEvent]) {
     if events.is_empty() {
-        println!("no events found");
+        localized!(println, "no events found", "暂无历史事件");
         return;
     }
     for ev in events {
@@ -149,8 +157,10 @@ pub fn print_history(events: &[WorkspaceEvent]) {
 }
 
 pub fn print_stats(stats: &WorkspaceStats, bypass_rules: &[String]) {
-    println!(
+    localized!(
+        println,
         "branch: {}\nevents: total={} write={} raw_write_ops={} coalescing_ratio={:.2}\nbypass: events={} raw_ops={}\ntree: entries={} logical_bytes={} root={}\ncas: objects={} logical_bytes={} physical_bytes={} dedup_ratio={:.4}\nbypass_rules: {}",
+        "分支：{}\n事件：共 {} 条，写入 {} 条，原始写入 {} 次，写合并比 {:.2}\n旁路：{} 条事件，{} 次原始操作\n文件树：{} 个条目，{} 逻辑字节，根哈希={}\nCAS：{} 个对象，{} 逻辑字节，{} 物理字节，原去重比={:.4}\n旁路规则：{}",
         stats.branch_id,
         stats.total_events,
         stats.write_events,
@@ -170,8 +180,10 @@ pub fn print_stats(stats: &WorkspaceStats, bypass_rules: &[String]) {
 }
 
 pub fn print_checkpoint_record(cp: &CheckpointRecord, show_handles: bool) {
-    println!(
+    localized!(
+        println,
         "cp_id: {}\nname: {}\nbranch: {}\nseq: {}\ntree_root: {}\nnote: {}\ncreated_ns: {}\nin_flight_handles: {}",
+        "检查点编号：{}\n名称：{}\n分支：{}\n事件序号：{}\n文件树根哈希：{}\n备注：{}\n创建时间（纳秒）：{}\n活动句柄数：{}",
         cp.cp_id,
         cp.name,
         cp.branch_id,
@@ -183,9 +195,15 @@ pub fn print_checkpoint_record(cp: &CheckpointRecord, show_handles: bool) {
     );
     if show_handles && !cp.in_flight_handles.is_empty() {
         for h in &cp.in_flight_handles {
-            println!(
+            localized!(
+                println,
                 "  - pid={} actor={}/{} path={} dirty={}",
-                h.pid, h.actor_id, h.session_id, h.rel_path, h.dirty
+                "  - 进程={} 操作者={}/{} 路径={} 有未写回数据={}",
+                h.pid,
+                h.actor_id,
+                h.session_id,
+                h.rel_path,
+                h.dirty
             );
         }
     }
@@ -193,17 +211,19 @@ pub fn print_checkpoint_record(cp: &CheckpointRecord, show_handles: bool) {
 
 pub fn print_checkpoint_list(checkpoints: &[CheckpointRecord]) {
     if checkpoints.is_empty() {
-        println!("no checkpoints found");
+        localized!(println, "no checkpoints found", "暂无检查点");
         return;
     }
     for cp in checkpoints {
         let note = cp
             .note
             .as_deref()
-            .map(|n| format!(" note={n:?}"))
+            .map(|n| localized!(format, " note={n:?}", " 备注={n:?}"))
             .unwrap_or_default();
-        println!(
+        localized!(
+            println,
             "#{} {} branch={} seq={} root={} in_flight={}{}",
+            "检查点 #{} {} 分支={} 序号={} 根哈希={} 活动句柄={}{}",
             cp.cp_id,
             cp.name,
             cp.branch_id,
@@ -216,8 +236,10 @@ pub fn print_checkpoint_list(checkpoints: &[CheckpointRecord]) {
 }
 
 pub fn print_restore_report(report: &RestoreReport, force: bool) {
-    println!(
+    localized!(
+        println,
         "branch: {}\ntarget_rev: {} (seq={})\naudit_seq: {}\nrestored_files: {}\ndeleted_files: {}",
+        "分支：{}\n恢复目标：{}（序号={}）\n审计序号：{}\n已恢复文件数：{}\n已删除文件数：{}",
         report.branch_id,
         report.target_rev,
         report.target_seq,
@@ -226,11 +248,19 @@ pub fn print_restore_report(report: &RestoreReport, force: bool) {
         report.deleted_files,
     );
     if force || report.detached_handles > 0 {
-        println!("detached_handles: {}", report.detached_handles);
+        localized!(
+            println,
+            "detached_handles: {}",
+            "已分离句柄数：{}",
+            report.detached_handles
+        );
     }
-    println!(
+    localized!(
+        println,
         "note: .git/ protected (skipped={}), bypass paths preserved (skipped={})",
-        report.skipped_git, report.skipped_bypass,
+        "已保护 .git/ 目录（跳过 {} 项），已保留旁路路径（跳过 {} 项）",
+        report.skipped_git,
+        report.skipped_bypass,
     );
 }
 
@@ -240,15 +270,21 @@ pub fn print_branch_record(b: &BranchRecord) {
         (Some(pb), None) => pb.to_string(),
         _ => "(root)".to_string(),
     };
-    println!(
+    localized!(
+        println,
         "branch: {}\nparent: {}\nfork_event_seq: {}\nhead_tree_root: {}\ncreated_ns: {}",
-        b.branch_id, parent, b.fork_event_seq, b.head_tree_root, b.created_ns,
+        "分支：{}\n父分支：{}\n分叉事件序号：{}\n当前文件树根哈希：{}\n创建时间（纳秒）：{}",
+        b.branch_id,
+        parent,
+        b.fork_event_seq,
+        b.head_tree_root,
+        b.created_ns,
     );
 }
 
 pub fn print_branches(branches: &[BranchRecord]) {
     if branches.is_empty() {
-        println!("no branches found");
+        localized!(println, "no branches found", "暂无分支");
         return;
     }
     for b in branches {
@@ -257,8 +293,10 @@ pub fn print_branches(branches: &[BranchRecord]) {
             (Some(pb), None) => pb.to_string(),
             _ => "-".to_string(),
         };
-        println!(
+        localized!(
+            println,
             "{} parent={} fork_seq={} root={}",
+            "{} 父分支={} 分叉序号={} 根哈希={}",
             b.branch_id,
             parent,
             b.fork_event_seq,
@@ -273,14 +311,20 @@ pub fn format_conflict_list_line(c: &ConflictRecord) -> String {
     let sidecar = c
         .sidecar_path
         .as_ref()
-        .map(|p| format!(" sidecar={p}"))
+        .map(|p| localized!(format, " sidecar={p}", " 冲突副本={p}"))
         .unwrap_or_default();
     let resolved = match (c.resolved_seq, c.resolved_strategy) {
-        (Some(seq), Some(strategy)) => format!(" resolved=@seq:{seq}({strategy})"),
+        (Some(seq), Some(strategy)) => localized!(
+            format,
+            " resolved=@seq:{seq}({strategy})",
+            " 已裁决=@seq:{seq}({strategy})"
+        ),
         _ => String::new(),
     };
-    format!(
+    localized!(
+        format,
         "{} [{}] branch={} seq={} path={} base={} prev={}/{}({}) curr={}/{}({}){}{}",
+        "冲突 {} [{}] 分支={} 序号={} 路径={} 基线={} 前一版={}/{}({}) 当前版={}/{}({}){}{}",
         c.conflict_id,
         c.status,
         c.branch_id,
@@ -300,7 +344,7 @@ pub fn format_conflict_list_line(c: &ConflictRecord) -> String {
 
 pub fn print_conflicts_list(conflicts: &[ConflictRecord]) {
     if conflicts.is_empty() {
-        println!("no conflicts found");
+        localized!(println, "no conflicts found", "暂无写入冲突");
         return;
     }
     for c in conflicts {
@@ -315,8 +359,10 @@ pub fn print_conflict_record(c: &ConflictRecord) {
         (None, Some(s)) => s.to_string(),
         (None, None) => "(unknown)".to_string(),
     };
-    println!(
+    localized!(
+        println,
         "conflict_id: {}\nstatus: {}\nbranch: {}\nevent_seq: {}\npath: {}\nbase: {} (mode={}, size={})\nprev: {} ({}, mode={}, size={})\ncurr: {}/{} ({}, mode={}, size={})\nsidecar_path: {}\ncreated_ns: {}\nresolved_seq: {}\nresolved_strategy: {}\nresolved_ns: {}",
+        "冲突编号：{}\n状态：{}\n分支：{}\n事件序号：{}\n路径：{}\n基线：{}（权限={}，大小={}）\n前一版：{}（{}，权限={}，大小={}）\n当前版：{}/{}（{}，权限={}，大小={}）\n冲突副本：{}\n创建时间（纳秒）：{}\n裁决序号：{}\n裁决策略：{}\n裁决时间（纳秒）：{}",
         c.conflict_id,
         c.status,
         c.branch_id,
@@ -360,8 +406,10 @@ pub fn print_conflict_record(c: &ConflictRecord) {
 }
 
 pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool) {
-    println!(
+    localized!(
+        println,
         "conflict_id: {}\nbranch: {}\nevent_seq: {}\npath: {}\nstrategy: {}\naudit_seq: {}\nkept_hash: {}\nremoved_sidecar: {}\ndeleted_target: {}",
+        "已裁决冲突：{}\n分支：{}\n事件序号：{}\n路径：{}\n裁决策略：{}\n审计序号：{}\n保留内容哈希：{}\n移除的冲突副本：{}\n已删除目标：{}",
         report.conflict_id,
         report.branch_id,
         report.event_seq,
@@ -379,15 +427,27 @@ pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool
         report.deleted_target,
     );
     if force || report.detached_handles > 0 {
-        println!("detached_handles: {}", report.detached_handles);
+        localized!(
+            println,
+            "detached_handles: {}",
+            "已分离句柄数：{}",
+            report.detached_handles
+        );
     }
 }
 
 pub fn print_fsck_report(report: &FsckReport) {
     let ws = report.ws_id.as_deref().unwrap_or("(unknown)");
-    let status = if report.ok { "OK" } else { "FAILED" };
-    println!(
+    let status = match (crate::i18n::chinese(), report.ok) {
+        (true, true) => "通过",
+        (true, false) => "未通过",
+        (false, true) => "OK",
+        (false, false) => "FAILED",
+    };
+    localized!(
+        println,
         "fsck: {status} (mode={}, ws_id={ws}, branch={}, duration_ms={})\nstate_dir: {}\nwal: frames={} valid_len={} torn_tail_repaired={} committed={} replayed={} incomplete={} aborted={} invalid={}\ntemp: cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} skipped_live={} residue_remaining={}\ncas: referenced={} scanned={} verified={} mismatches={} dangling_refs={} tombstoned_refs={}\nlower_sync: triggered={} reason={} checked={} drifted={} reverted={} quarantined={} lost_found={} recovery_seq={}",
+        "一致性检查：{status}（模式={}，工作区={ws}，分支={}，耗时={} 毫秒）\n状态目录：{}\nWAL：帧数={} 有效长度={} 已修复破损尾部={} 已提交={} 已重放={} 未完成={} 已中止={} 无效={}\n临时文件：已移除 CAS 临时文件={} 已隔离暂存文件={} 已隔离替换文件={} 已移除状态临时文件={} 跳过使用中={} 残留={}\nCAS：被引用={} 已扫描={} 已核验={} 哈希不符={} 悬空引用={} 已标记删除的引用={}\n底层目录同步：已触发={} 原因={} 已检查={} 偏离={} 已还原={} 已隔离={} 隔离目录={} 恢复序号={}",
         report.mode,
         report.branch,
         report.duration_ms,
@@ -425,23 +485,27 @@ pub fn print_fsck_report(report: &FsckReport) {
             .map_or_else(|| "-".to_string(), |s| s.to_string()),
     );
     if !report.damaged_checkpoints.is_empty() {
-        println!(
+        localized!(
+            println,
             "damaged_checkpoints: {}",
+            "受损检查点：{}",
             report.damaged_checkpoints.join(", ")
         );
     }
     for d in &report.dangling {
-        println!(
+        localized!(
+            println,
             "dangling: {} refs=[{}]",
+            "悬空对象：{} 引用=[{}]",
             d.hash.to_hex(),
             d.references.join(", ")
         );
     }
     for w in &report.warnings {
-        println!("warning: {w}");
+        localized!(println, "warning: {w}", "警告：{w}");
     }
     for e in &report.errors {
-        println!("error: {e}");
+        localized!(println, "error: {e}", "错误：{e}");
     }
 }
 
@@ -454,8 +518,10 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
     let op = reason
         .op
         .map_or_else(|| "-".to_string(), |o| format!("{o:?}"));
-    format!(
+    localized!(
+        format,
         "{} ({:?}: bound={} curr={} by={} {} op={})",
+        "{}（{:?}：绑定版本={} 当前版本={} 修改者={} {} 操作={}）",
         reason.path,
         reason.reason,
         short_digest(&reason.bound_hash),
@@ -466,16 +532,36 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
     )
 }
 
+fn claim_status(status: ClaimStatus) -> &'static str {
+    if !crate::i18n::chinese() {
+        return status.as_str();
+    }
+    match status {
+        ClaimStatus::Fresh => "有效",
+        ClaimStatus::Stale => "已过期",
+    }
+}
+
+fn coverage_note(note: &str) -> &str {
+    if crate::i18n::chinese() && note == epochfs_core::readset::COVERAGE_NOTE {
+        "仅覆盖本会话通过 EpochFS 读取的受控文件。挂载点外的文件、旁路路径（含 .git 和忽略规则匹配项）与未登记的推理不在跟踪范围内。"
+    } else {
+        note
+    }
+}
+
 pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
     if entries.is_empty() {
-        println!("no readset entries found");
+        localized!(println, "no readset entries found", "暂无读取依赖");
         return;
     }
     for entry in entries {
-        println!(
-            "{} [{:?}] branch={} session={} read={} curr={} first_seq={} last_read_ns={}",
+        localized!(
+            println,
+            "{} [{}] branch={} session={} read={} curr={} first_seq={} last_read_ns={}",
+            "{} [{}] 分支={} 会话={} 读取版本={} 当前版本={} 首次序号={} 最后读取时间（纳秒）={}",
             entry.rel_path,
-            entry.status,
+            claim_status(entry.status),
             entry.branch_id,
             entry.session_id,
             short_digest(&entry.content_hash),
@@ -488,10 +574,12 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
 
 pub fn print_claim_record(rec: &ClaimRecord) {
     let actor = rec.actor_id.as_ref().map_or("(none)", ActorId::as_str);
-    println!(
-        "claim_id: {}\nstatus: {:?}\nkind: {:?}\nbranch: {}\nsession: {}\nactor: {}\ncreated_seq: {}\ncreated_ns: {}\nsummary: {}\ndependencies: {}",
+    localized!(
+        println,
+        "claim_id: {}\nstatus: {}\nkind: {:?}\nbranch: {}\nsession: {}\nactor: {}\ncreated_seq: {}\ncreated_ns: {}\nsummary: {}\ndependencies: {}",
+        "结论编号：{}\n适用状态：{}\n类别：{:?}\n分支：{}\n会话：{}\n操作者：{}\n创建序号：{}\n创建时间（纳秒）：{}\n摘要：{}\n依赖数：{}",
         rec.display_id,
-        rec.status,
+        claim_status(rec.status),
         rec.kind,
         rec.branch_id,
         rec.session_id,
@@ -502,35 +590,44 @@ pub fn print_claim_record(rec: &ClaimRecord) {
         rec.dependencies.len(),
     );
     for dep in &rec.dependencies {
-        println!(
+        localized!(
+            println,
             "  - {} bound={} bound_seq={}",
+            "  - {} 绑定版本={} 绑定序号={}",
             dep.rel_path,
             short_digest(&dep.bound_hash),
             dep.bound_seq
         );
     }
     if let Some(stale_seq) = rec.stale_seq {
-        println!("stale_seq: {stale_seq}");
+        localized!(println, "stale_seq: {stale_seq}", "过期序号：{stale_seq}");
     }
     for reason in &rec.stale_reasons {
-        println!("  stale: {}", format_stale_reason(reason));
+        localized!(
+            println,
+            "  stale: {}",
+            "  已过期：{}",
+            format_stale_reason(reason)
+        );
     }
 }
 
 pub fn print_claims_list(claims: &[ClaimRecord]) {
     if claims.is_empty() {
-        println!("no claims found");
+        localized!(println, "no claims found", "暂无已登记结论");
         return;
     }
     for rec in claims {
         let actor = rec.actor_id.as_ref().map_or("-", ActorId::as_str);
-        let stale_note = rec
-            .stale_seq
-            .map_or_else(String::new, |s| format!(" stale_seq={s}"));
-        println!(
-            "{} [{:?}] kind={:?} branch={} session={} actor={} deps={} seq={}{} summary={:?}",
+        let stale_note = rec.stale_seq.map_or_else(String::new, |s| {
+            localized!(format, " stale_seq={s}", " 过期序号={s}")
+        });
+        localized!(
+            println,
+            "{} [{}] kind={:?} branch={} session={} actor={} deps={} seq={}{} summary={:?}",
+            "{} [{}] 类别={:?} 分支={} 会话={} 操作者={} 依赖数={} 序号={}{} 摘要={:?}",
             rec.display_id,
-            rec.status,
+            claim_status(rec.status),
             rec.kind,
             rec.branch_id,
             rec.session_id,
@@ -548,18 +645,22 @@ pub fn print_claim_verify_reports(reports: &[ClaimVerifyReport], overall_status:
         .iter()
         .filter(|r| r.status == ClaimStatus::Stale)
         .count();
-    println!(
-        "claims: {:?} (verified={}, stale={})",
-        overall_status,
+    localized!(
+        println,
+        "claims: {} (verified={}, stale={})",
+        "结论核验：{}（共核验 {} 项，已过期 {} 项）",
+        claim_status(overall_status),
         reports.len(),
         stale_count,
     );
     for rep in reports {
-        println!(
-            "  {} [{:?}] (stored={:?}) kind={:?} branch={} session={} deps={} summary={:?}",
+        localized!(
+            println,
+            "  {} [{}] (stored={}) kind={:?} branch={} session={} deps={} summary={:?}",
+            "  {} [{}]（记录状态={}）类别={:?} 分支={} 会话={} 依赖数={} 摘要={:?}",
             rep.display_id,
-            rep.status,
-            rep.stored_status,
+            claim_status(rep.status),
+            claim_status(rep.stored_status),
             rep.kind,
             rep.branch_id,
             rep.session_id,
@@ -567,11 +668,21 @@ pub fn print_claim_verify_reports(reports: &[ClaimVerifyReport], overall_status:
             rep.summary,
         );
         for reason in &rep.stale_reasons {
-            println!("    stale: {}", format_stale_reason(reason));
+            localized!(
+                println,
+                "    stale: {}",
+                "    已过期：{}",
+                format_stale_reason(reason)
+            );
         }
     }
     if let Some(first) = reports.first() {
-        println!("coverage_note: {}", first.coverage_note);
+        localized!(
+            println,
+            "coverage_note: {}",
+            "覆盖范围说明：{}",
+            coverage_note(&first.coverage_note)
+        );
     }
 }
 
@@ -581,8 +692,10 @@ pub fn print_handoff_export_summary(out_path: &Path, bundle: &HandoffBundle) {
         .iter()
         .map(|id| format!("clm-{id}"))
         .collect();
-    println!(
+    localized!(
+        println,
         "out: {}\nformat: {}\nworkspace_id: {}\nbranch: {}\nsession: {}\nexported_seq: {}\ntree_root: {}\nbundle_digest: {}\nclaims: {}\nreadset: {}\nexcluded_stale_claims: {}",
+        "交接包：{}\n格式：{}\n工作区：{}\n分支：{}\n会话：{}\n导出序号：{}\n文件树根哈希：{}\n交接包摘要：{}\n结论数：{}\n读取依赖数：{}\n排除的过期结论：{}",
         out_path.display(),
         bundle.format,
         bundle.workspace_id,
@@ -600,23 +713,34 @@ pub fn print_handoff_export_summary(out_path: &Path, bundle: &HandoffBundle) {
         },
     );
     if let Some(cp) = &bundle.checkpoint {
-        println!(
+        localized!(
+            println,
             "checkpoint: {} (seq={}, root={})",
+            "检查点：{}（序号={}，根哈希={}）",
             cp.name,
             cp.seq,
             short_digest(&cp.tree_root)
         );
     }
     for warn in &bundle.export_warnings {
-        println!("warning: {warn}");
+        localized!(println, "warning: {warn}", "警告：{warn}");
     }
 }
 
 pub fn print_handoff_verify_report(report: &HandoffVerifyReport) {
-    println!(
-        "verdict: {:?}\nstatus: {:?}\nintegrity_ok: {}\nworkspace_match: {}\nbranch: {}\ntree_root_match: {} (bundle={}, current={})\ncheckpoint_present: {}\ncovered_dependencies_count: {}\nclaims: {}\nreadset_changes: {}",
+    if crate::i18n::chinese() && report.verdict == epochfs_core::readset::HandoffVerdict::Reject {
+        if report.integrity_ok && report.workspace_match && report.status == ClaimStatus::Stale {
+            println!("核验未通过：任务交接包所依赖的文件版本已过期（退出状态码: 3）");
+        } else {
+            println!("核验未通过：已拒收任务交接包（退出状态码: 3）");
+        }
+    }
+    localized!(
+        println,
+        "verdict: {:?}\nstatus: {}\nintegrity_ok: {}\nworkspace_match: {}\nbranch: {}\ntree_root_match: {} (bundle={}, current={})\ncheckpoint_present: {}\ncovered_dependencies_count: {}\nclaims: {}\nreadset_changes: {}",
+        "核验结果：{:?}\n适用状态：{}\n完整性通过：{}\n工作区匹配：{}\n分支：{}\n文件树根哈希匹配：{}（交接包={}，当前={}）\n存在检查点：{}\n已覆盖依赖数：{}\n结论数：{}\n读取依赖变化数：{}",
         report.verdict,
-        report.status,
+        claim_status(report.status),
         report.integrity_ok,
         report.workspace_match,
         report.branch_id,
@@ -631,25 +755,42 @@ pub fn print_handoff_verify_report(report: &HandoffVerifyReport) {
         report.readset_changes.len(),
     );
     for claim in &report.claims {
-        println!(
-            "  claim {} [{:?}] kind={:?} deps={} summary={:?}",
+        localized!(
+            println,
+            "  claim {} [{}] kind={:?} deps={} summary={:?}",
+            "  结论 {} [{}] 类别={:?} 依赖数={} 摘要={:?}",
             claim.display_id,
-            claim.status,
+            claim_status(claim.status),
             claim.kind,
             claim.covered_dependencies_count,
             claim.summary,
         );
         for reason in &claim.stale_reasons {
-            println!("    stale: {}", format_stale_reason(reason));
+            localized!(
+                println,
+                "    stale: {}",
+                "    已过期：{}",
+                format_stale_reason(reason)
+            );
         }
     }
     for change in &report.readset_changes {
-        println!("  readset_stale: {}", format_stale_reason(change));
+        localized!(
+            println,
+            "  readset_stale: {}",
+            "  读取依赖已过期：{}",
+            format_stale_reason(change)
+        );
     }
     for reason in &report.reject_reasons {
-        println!("reject_reason: {reason}");
+        localized!(println, "reject_reason: {reason}", "拒收原因：{reason}");
     }
-    println!("coverage_note: {}", report.coverage_note);
+    localized!(
+        println,
+        "coverage_note: {}",
+        "覆盖范围说明：{}",
+        coverage_note(&report.coverage_note)
+    );
 }
 
 #[cfg(test)]

@@ -9,15 +9,16 @@ Shared Data Contract
   Never use `/mnt/c` for Linux benches.
 - `perf_raw.csv`:
   `run_id,experiment,workload,config,iteration,warmup,metric,value,unit,notes`.
-  `config` in `{Baseline-0, Control-Passthrough, EpochFS-Default,
-  EpochFS-NoBypass}`. `warmup` in `{0,1}`; warmup rows are kept but excluded
+  `config` in `VALID_PERF_CONFIGS`. `warmup` in `{0,1}`; warmup rows are kept but excluded
   from stats.
 - `storage_metrics.csv`:
   `run_id,workload,config,iteration,metric,value,unit`. Metrics:
-  `v_naive_bytes`, `v_cas_apparent_bytes`, `v_cas_disk_bytes`,
+  `seed_logical_bytes`, `cas_after_init_bytes`, `write_naive_bytes` (also retained
+  as `v_naive_bytes`), `v_cas_apparent_bytes`, `v_cas_disk_bytes`,
   `v_wal_sqlite_bytes`, `v_head_bytes`, `raw_write_syscalls`,
   `recorded_version_events`, `cas_before_gc_bytes`, `cas_after_gc_bytes`.
-  Derived values (`dedup_saving_pct`, `dedup_factor`, `coalescing_ratio`,
+  Iteration 0 is warmup. Derived values (`dedup_saving_total_pct`,
+  `dedup_saving_delta_pct`, `dedup_saving_pct`, `dedup_factor`, `coalescing_ratio`,
   `storage_amp`, `gc_reclaim_pct`) may also be written, but `calc_stats`
   recomputes them.
 - `scaling_raw.csv`:
@@ -57,6 +58,8 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -106,7 +109,8 @@ SCALING_RAW_COLUMNS: tuple[str, ...] = (
 )
 
 VALID_PERF_CONFIGS: frozenset[str] = frozenset(
-    {"Baseline-0", "Control-Passthrough", "EpochFS-Default", "EpochFS-NoBypass"}
+    {"Baseline-0", "Control-Passthrough", "EpochFS-Default", "EpochFS-NoBypass",
+     "EpochFS-Coalesce-0", "EpochFS-Coalesce-200", "SQLite-4KiB-OFF", "SQLite-4KiB-FULL"}
 )
 VALID_SCALING_DIMENSIONS: frozenset[str] = frozenset({"files", "views", "history"})
 VALID_SCENARIOS: frozenset[str] = frozenset({"isolated_views", "shared_mount_boundary"})
@@ -119,6 +123,40 @@ _ALLOWED_EXT4_STAT_TYPES: frozenset[str] = frozenset({"ext2/ext3", "ext4"})
 # ---------------------------------------------------------------------------
 # Run & scratch directory layout
 # ---------------------------------------------------------------------------
+
+
+@contextmanager
+def isolated_epochfs_env() -> Iterator[None]:
+    """Share a private registry and runtime across one benchmark and its subprocesses.
+
+    Enter before starting worker threads and exit after all mounts have closed.
+    Only these two process-wide environment variables are changed.
+    """
+    def terminate(signum: int, _frame: Any) -> None:
+        # Translate the default SIGTERM action so context managers can reap children.
+        raise SystemExit(128 + signum)
+
+    handle_term = (threading.current_thread() is threading.main_thread()
+                   and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+    CACHE_EVAL_ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="session-", dir=CACHE_EVAL_ROOT) as temp:
+        paths = {"XDG_STATE_HOME": Path(temp) / "state", "EPOCHFS_RUNTIME_DIR": Path(temp) / "run"}
+        previous = {key: os.environ.get(key) for key in paths}
+        try:
+            if handle_term:
+                signal.signal(signal.SIGTERM, terminate)
+            for key, path in paths.items():
+                path.mkdir(mode=0o700)
+                os.environ[key] = str(path)
+            yield
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            if handle_term:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def ensure_run_dir(run_id: str) -> Path:
@@ -445,10 +483,14 @@ def collect_env_manifest(
     bin_path: Path | None = None,
     run_dir: Path | None = None,
     repo_root: Path | None = None,
+    *,
+    include_epochfs: bool = True,
 ) -> dict[str, Any]:
     """Collect hardware, OS, filesystem, toolchain, and binary fingerprint metadata."""
     effective_repo = Path(repo_root) if repo_root is not None else REPO_ROOT
-    if bin_path is not None:
+    if not include_epochfs:
+        epochfs_bin = mcp_bin = None
+    elif bin_path is not None:
         epochfs_bin = Path(bin_path)
         sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
         mcp_bin = (
@@ -490,10 +532,10 @@ def collect_env_manifest(
         "git_branch": _cmd_stdout(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=effective_repo),
         "git_dirty": git_dirty,
         "git_dirty_paths": git_dirty_paths,
-        "epochfs_bin": str(epochfs_bin),
-        "epochfs_sha256": _sha256_file(epochfs_bin) if epochfs_bin.is_file() else "",
-        "epochfs_mcp_bin": str(mcp_bin),
-        "epochfs_mcp_sha256": _sha256_file(mcp_bin) if mcp_bin.is_file() else "",
+        "epochfs_bin": str(epochfs_bin) if epochfs_bin else "",
+        "epochfs_sha256": _sha256_file(epochfs_bin) if epochfs_bin and epochfs_bin.is_file() else "",
+        "epochfs_mcp_bin": str(mcp_bin) if mcp_bin else "",
+        "epochfs_mcp_sha256": _sha256_file(mcp_bin) if mcp_bin and mcp_bin.is_file() else "",
         "blake3_backend": blake3_backend(),
         "limits_disclosed": [
             "No sudo available; Linux kernel page cache is not dropped between iterations."
@@ -509,6 +551,8 @@ def write_env_manifest(
     workspace_dirs: Sequence[Path] | None = None,
     bin_path: Path | None = None,
     repo_root: Path | None = None,
+    *,
+    include_epochfs: bool = True,
 ) -> Path:
     """Validate ext4 on workspace dirs and write/merge `env_manifest.json` in `run_dir`."""
     run_dir = Path(run_dir)
@@ -529,6 +573,7 @@ def write_env_manifest(
         bin_path=bin_path,
         run_dir=run_dir,
         repo_root=repo_root,
+        include_epochfs=include_epochfs,
     )
 
     ws_dirs_resolved = [
@@ -610,13 +655,18 @@ def write_bench_params(
 # ---------------------------------------------------------------------------
 
 
+def _mount_path(value: str) -> str:
+    """Decode the kernel's octal path escapes once, preserving literal backslashes."""
+    return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), value)
+
+
 def is_mounted(mountpoint: Path) -> bool:
     """Return True if `mountpoint` is currently an active entry in `/proc/self/mountinfo`."""
     target = os.path.realpath(mountpoint)
     with open("/proc/self/mountinfo", "r", encoding="utf-8") as fh:
         for line in fh:
             parts = line.split()
-            if len(parts) >= 5 and parts[4] == target:
+            if len(parts) >= 5 and _mount_path(parts[4]) == target:
                 return True
     return False
 
@@ -630,7 +680,7 @@ def list_active_fuse_mounts(prefix: Path | None = None) -> list[str]:
             parts = line.split()
             if len(parts) < 3:
                 continue
-            mp = parts[1]
+            mp = _mount_path(parts[1])
             fstype = parts[2]
             if "fuse" not in fstype:
                 continue
@@ -942,19 +992,20 @@ def spawn_mount(
 
     stdout_log = rf.parent / f".{mp.name}.stdout.log"
     stderr_log = rf.parent / f".{mp.name}.stderr.log"
-    with (
-        open(stdout_log, "w", encoding="utf-8") as out_fh,
-        open(stderr_log, "w", encoding="utf-8") as err_fh,
-    ):
-        proc = subprocess.Popen(
-            cmd,
-            env=merged_env,
-            stdout=out_fh,
-            stderr=err_fh,
-            text=True,
-        )
-    deadline = time.monotonic() + timeout_s
+    proc = None
     try:
+        with (
+            open(stdout_log, "w", encoding="utf-8") as out_fh,
+            open(stderr_log, "w", encoding="utf-8") as err_fh,
+        ):
+            proc = subprocess.Popen(
+                cmd,
+                env=merged_env,
+                stdout=out_fh,
+                stderr=err_fh,
+                text=True,
+            )
+        deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if rf.exists() and rf.stat().st_size > 0 and is_mounted(mp):
                 return MountHandle(
@@ -986,7 +1037,10 @@ def spawn_mount(
                 )
             time.sleep(0.02)
         raise TimeoutError(f"timed out waiting for ready file {rf} and mount {mp}")
-    except Exception:
+    except BaseException:
+        # Interrupts during startup arrive before a MountHandle owns this process.
+        if proc is None:
+            raise
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
             try:

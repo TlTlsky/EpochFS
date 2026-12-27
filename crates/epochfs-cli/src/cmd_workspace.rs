@@ -260,6 +260,7 @@ fn init_workspace_in(
         journal.ensure_baseline_seeded(canon_lower, &cas, &router, &BranchId::new("main"))?;
 
     if !already_initialized {
+        crate::cmd_stats::record_baseline(state_dir, journal.db())?;
         write_workspace_json(state_dir, &final_ws_id, canon_lower)?;
     }
 
@@ -267,9 +268,12 @@ fn init_workspace_in(
     register_workspace_in(base_dir, &final_ws_id, canon_lower, state_dir, &aliases)?;
 
     if report.replayed_txs > 0 || report.torn_tail_repaired {
-        eprintln!(
+        localized!(
+            eprintln,
             "epochfs init: replayed {} wal tx(s), torn_tail_repaired={}",
-            report.replayed_txs, report.torn_tail_repaired
+            "初始化工作区：已重放 {} 条 WAL 事务，已修复破损尾部={}",
+            report.replayed_txs,
+            report.torn_tail_repaired
         );
     }
     Ok((final_ws_id, seeded))
@@ -303,8 +307,10 @@ fn run_init_in(
 pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
     let base_dir = state_base_dir()?;
     let (final_ws_id, state_dir, seeded) = run_init_in(&base_dir, lower, state_dir, name)?;
-    println!(
+    localized!(
+        println,
         "ws_id: {final_ws_id}\nstate_dir: {}\nseeded_entries: {seeded}",
+        "已初始化工作区：{final_ws_id}\n状态目录：{}\n初始条目数：{seeded}",
         state_dir.display()
     );
     Ok(())
@@ -909,8 +915,10 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        println!(
+        localized!(
+            println,
             "ws_id: {ws_id}\nlower: {lower_str}\nstate_dir: {}\nlocked: {}\nschema_version: {}\nwal_frames: {} (valid_len={}, file_len={}, tail={})\ntxs: committed={}, unmaterialized={}, incomplete={}, invalid={}\nevents: {} (max_seq={:?})\nmounts: {}",
+            "工作区：{ws_id}\n底层目录：{lower_str}\n状态目录：{}\n锁定状态：{}\n数据库版本：{}\nWAL 帧数：{}（有效长度={}，文件长度={}，尾部状态={}）\n事务：已提交={}，未写入数据库={}，未完成={}，无效={}\n事件：{}（最大序号={:?}）\n挂载点：{}",
             state_dir.display(),
             status.locked,
             status.schema_version.as_deref().unwrap_or("(none)"),
@@ -931,15 +939,19 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
             }
         );
         if active_views.is_empty() {
-            println!("views: (none)");
+            localized!(println, "views: (none)", "视图：无");
         } else {
-            println!(
+            localized!(
+                println,
                 "views: {} (isolated={isolated_views_count})",
+                "视图：共 {} 个（隔离视图 {isolated_views_count} 个）",
                 active_views.len()
             );
             for v in &active_views {
-                println!(
+                localized!(
+                    println,
                     "  - {} [primary={}, mode={}] actor={} session={} trust={:?} mountpoint={}",
+                    "  - {} [主视图={}，模式={}] 操作者={} 会话={} 可信度={:?} 挂载点={}",
                     v.view_id,
                     v.is_primary,
                     view_mode_label(v),
@@ -950,8 +962,10 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
                 );
             }
         }
-        println!(
-            "attribution_boundary: isolated_views={isolated_views_count}; {SHARED_MOUNT_PID_NOTE}"
+        localized!(
+            println,
+            "attribution_boundary: isolated_views={isolated_views_count}; {SHARED_MOUNT_PID_NOTE}",
+            "归因范围：隔离视图共 {isolated_views_count} 个。使用 `epochfs view create` 可按会话提供 L3 归因。多个会话共用挂载点和守护进程时，仅能归因到进程或工具，无法区分会话。"
         );
     }
     Ok(())

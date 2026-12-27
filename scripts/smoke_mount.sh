@@ -6,6 +6,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 cd "$REPO_ROOT"
+source "$SCRIPT_DIR/mount_paths.sh"
 
 cargo build --workspace --locked
 mkdir -p "$REPO_ROOT/target/bin"
@@ -45,7 +46,7 @@ REC_PID=""
 
 is_mounted() {
     local target="$1"
-    awk -v m="$target" '$2 == m { found=1 } END { exit !found }' /proc/mounts
+    mountpoint -q -- "$target"
 }
 
 wait_for_ready() {
@@ -1071,7 +1072,7 @@ for mp in \
     fi
 done
 
-if grep -Fq "$WORKDIR" /proc/mounts; then
+if [[ -n "$(epochfs_mounts_under "$WORKDIR")" ]]; then
     echo "error: leftover mount under $WORKDIR in /proc/mounts" >&2
     exit 1
 fi
@@ -1148,7 +1149,7 @@ assert (lf_dir / "lower" / "a.txt").read_bytes() == b"rec-dirty-uncommitted\n"
 assert any(ev["op"] == "RecoverySync" for ev in hist), hist
 PYEOF
 
-if grep -Fq "$WORKDIR" /proc/mounts; then
+if [[ -n "$(epochfs_mounts_under "$WORKDIR")" ]]; then
     echo "error: leftover mount under $WORKDIR in /proc/mounts" >&2
     exit 1
 fi

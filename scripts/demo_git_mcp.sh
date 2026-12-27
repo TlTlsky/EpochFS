@@ -38,7 +38,7 @@ MOUNT_PID=""
 
 is_mounted() {
     local target="$1"
-    awk -v m="$target" '$2 == m { found=1 } END { exit !found }' /proc/mounts 2>/dev/null
+    mountpoint -q -- "$target"
 }
 
 wait_for_ready() {

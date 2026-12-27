@@ -23,7 +23,8 @@ use epochfs_core::wal_meta::{Journal, MetaDb};
 use epochfs_linux::fuse_fs::InterceptConfig;
 use epochfs_linux::mount::{
     DaemonRequest, DaemonResponse, build_multiview_probe, daemon_socket_path,
-    parse_epochfs_mountinfo, query_daemon_views, run_mount_multiview, send_daemon_request, unmount,
+    parse_epochfs_mountinfo, query_daemon_views, run_mount_multiview_with_cache,
+    send_daemon_request, unmount,
 };
 use epochfs_linux::proc_probe::{
     LaunchOptions, LinuxAttributionProbe, LinuxSessionLauncher, parse_proc_stat,
@@ -106,6 +107,15 @@ struct MultiviewTestEnv {
 
 impl MultiviewTestEnv {
     fn start(ws_id: &str, coalesce_window: Duration, seed_files: &[(&str, &[u8])]) -> Self {
+        Self::start_with_ttl(ws_id, coalesce_window, seed_files, Duration::ZERO)
+    }
+
+    fn start_with_ttl(
+        ws_id: &str,
+        coalesce_window: Duration,
+        seed_files: &[(&str, &[u8])],
+        ttl: Duration,
+    ) -> Self {
         let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("create tempdir on ext4");
         let lower = root.path().join("lower");
         let mnt_main = root.path().join("mnt_main");
@@ -145,7 +155,7 @@ impl MultiviewTestEnv {
         let probe_bg = Arc::clone(&probe);
 
         let handle = thread::spawn(move || {
-            run_mount_multiview(
+            run_mount_multiview_with_cache(
                 &lower_bg,
                 &mnt_bg,
                 &ws_id_owned,
@@ -159,6 +169,9 @@ impl MultiviewTestEnv {
                 },
                 probe_bg,
                 callbacks,
+                epochfs_core::model::ConflictMode::Sidecar,
+                true,
+                ttl,
             )
         });
 
@@ -1353,4 +1366,135 @@ fn test7_cross_view_unlink_and_atomic_rename_never_resurrect_or_overwrite_with_o
         !atomic_events.iter().any(|e| e.op == OpKind::Chmod),
         "orphaned RO handle fchmod must not record a Chmod event on atomic.txt: {atomic_events:?}"
     );
+}
+
+#[test]
+fn warm_sibling_metadata_is_invalidated_before_ttl_expiry() {
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("FUSE unavailable");
+        return;
+    }
+    let mut env = MultiviewTestEnv::start_with_ttl(
+        "mv-cache",
+        Duration::ZERO,
+        &[("limit.conf", b"100"), ("other", b"other")],
+        Duration::from_secs(60),
+    );
+    let a = env.create_isolated_view("a", "入口 A", "agent:a", "sess-a");
+    let b = env.create_isolated_view("b", "入口 B", "agent:b", "sess-b");
+    let x = a.join("limit.conf");
+    let y = b.join("limit.conf");
+    let main = env.mnt_main.join("limit.conf");
+    assert_eq!(fs::metadata(&main).unwrap().len(), 3);
+    assert_eq!(fs::metadata(&x).unwrap().len(), 3);
+    let cp = send_daemon_request(
+        &env.state_dir,
+        &DaemonRequest::CheckpointCreate {
+            name: "old".into(),
+            note: None,
+            actor_id: None,
+            session_id: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(cp, DaemonResponse::CheckpointCreated { .. }),
+        "{cp:?}"
+    );
+    let mut first_stat = Vec::new();
+    let mut delays = Vec::new();
+    for len in 4..36 {
+        let data = vec![b'a'; len];
+        fs::write(&y, &data).unwrap();
+        let begin = Instant::now();
+        assert_eq!(fs::metadata(&x).unwrap().len(), len as u64);
+        first_stat.push(begin.elapsed());
+        assert_eq!(fs::metadata(&main).unwrap().len(), len as u64);
+        assert_eq!(fs::read(&x).unwrap(), data);
+        delays.push(begin.elapsed());
+    }
+    eprintln!(
+        "first sibling stat after close: n={}, max={:?}, under 5 ms={}",
+        first_stat.len(),
+        first_stat.iter().max().unwrap(),
+        first_stat
+            .iter()
+            .filter(|d| **d < Duration::from_millis(5))
+            .count()
+    );
+    eprintln!(
+        "immediate cross-view stat + read, n={}, max={:?}, under 5 ms={}",
+        delays.len(),
+        delays.iter().max().unwrap(),
+        delays
+            .iter()
+            .filter(|d| **d < Duration::from_millis(5))
+            .count()
+    );
+    fs::set_permissions(&y, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        fs::metadata(&x).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::metadata(a.join("other")).unwrap().len(), 5);
+    fs::rename(b.join("other"), &y).unwrap();
+    assert!(!a.join("other").exists());
+    assert_eq!(fs::metadata(&x).unwrap().len(), 5);
+    assert_eq!(fs::read(&x).unwrap(), b"other");
+    fs::remove_file(&main).unwrap();
+    assert!(!x.exists());
+    assert!(!y.exists());
+    fs::write(&y, b"recreated").unwrap();
+    assert_eq!(fs::metadata(&x).unwrap().len(), 9);
+    fs::create_dir(b.join("new")).unwrap();
+    assert!(a.join("new").is_dir());
+    fs::remove_dir(b.join("new")).unwrap();
+    assert!(!a.join("new").exists());
+    let restored = send_daemon_request(
+        &env.state_dir,
+        &DaemonRequest::Restore {
+            rev: "old".into(),
+            paths: vec![],
+            force: false,
+            is_rollback: false,
+            actor_id: None,
+            session_id: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(restored, DaemonResponse::Restored { .. }),
+        "{restored:?}"
+    );
+    for path in [&x, &y, &main] {
+        assert_eq!(fs::metadata(path).unwrap().len(), 3);
+        assert_eq!(fs::read(path).unwrap(), b"100");
+    }
+    assert_eq!(fs::read(b.join("other")).unwrap(), b"other");
+    // Linkers rename the staged file while it is still open. The zero-size
+    // lower entry from LOOKUP must not survive the seal on the writer's mount.
+    let tmp = b.join("program.tmp");
+    let exe = b.join("program");
+    let mut output = File::create(&tmp).unwrap();
+    output.write_all(b"complete").unwrap();
+    fs::rename(&tmp, &exe).unwrap();
+    drop(output);
+    assert_eq!(fs::metadata(&exe).unwrap().len(), 8);
+    assert_eq!(fs::read(a.join("program")).unwrap(), b"complete");
+    fs::create_dir(b.join("target")).unwrap();
+    let bypass = a.join("target/out");
+    let mut writer = File::create(b.join("target/out")).unwrap();
+    assert_eq!(fs::metadata(&bypass).unwrap().len(), 0);
+    writer.write_all(b"12345678").unwrap();
+    assert_eq!(fs::metadata(&bypass).unwrap().len(), 8);
+    drop(writer);
+    std::os::unix::fs::symlink("limit.conf", b.join("alias")).unwrap();
+    assert_eq!(
+        fs::read_link(a.join("alias")).unwrap(),
+        Path::new("limit.conf")
+    );
+    fs::remove_file(b.join("alias")).unwrap();
+    assert!(fs::symlink_metadata(a.join("alias")).is_err());
+    env.shutdown();
 }

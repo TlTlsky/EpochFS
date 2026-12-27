@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 REPORT_PATH="${FAULT_INJECTION_REPORT:-$REPO_ROOT/fault_injection_report.json}"
 ROUNDS="${FAULT_INJECTION_ROUNDS:-1}"
 BIN="${EPOCHFS_BIN:-}"
-WORKDIR="${FAULT_INJECTION_WORKDIR:-$HOME/.cache/epochfs-eval/fault_injection_$$}"
+WORKDIR="${FAULT_INJECTION_WORKDIR:-$HOME/.cache/epochfs-eval}"
 
 usage() {
     cat <<'EOF'
@@ -23,7 +23,7 @@ FI-4 (restore_mid_apply), and FI-5 (SIGKILL).
 Options:
   --rounds <N>        Number of independent repetitions per injection point (default: 1)
   --output <path>     Output JSON report path (default: $FAULT_INJECTION_REPORT or ./fault_injection_report.json)
-  --workdir <dir>     Scratch directory on native ext4 (default: ~/.cache/epochfs-eval/fault_injection_$$)
+  --workdir <dir>     Scratch parent on native ext4 (default: ~/.cache/epochfs-eval)
   --bin <path>        Path to epochfs binary (default: $EPOCHFS_BIN or cargo build)
   -h, --help          Show this help message and exit
 EOF
@@ -71,6 +71,10 @@ while [[ $# -gt 0 ]]; do
             fi
             WORKDIR="$(resolve_caller_path "$2")"
             shift 2
+            ;;
+        --workdir=)
+            echo "error: --workdir requires a directory path" >&2
+            exit 2
             ;;
         --workdir=*)
             WORKDIR="$(resolve_caller_path "${1#--workdir=}")"
@@ -163,10 +167,12 @@ check_output_fs() {
 
 check_native_ext4 "repo_root" "$REPO_ROOT"
 check_native_ext4 "home" "$HOME"
+WORKDIR="$(resolve_caller_path "$WORKDIR")"
 check_native_ext4 "workdir" "$WORKDIR"
 check_output_fs "output" "$(dirname "$REPORT_PATH")"
 
 cd "$REPO_ROOT"
+source "$SCRIPT_DIR/mount_paths.sh"
 
 if [[ -z "$BIN" ]]; then
     if [[ "${EPOCHFS_PROFILE:-debug}" == "release" ]]; then
@@ -183,31 +189,22 @@ if [[ ! -x "$BIN" ]]; then
     exit 1
 fi
 
-mkdir -p "$WORKDIR"
-WORKDIR="$(realpath -e -- "$WORKDIR")"
+mkdir -p -- "$WORKDIR"
+WORK_PARENT="$(realpath -e -- "$WORKDIR")"
+WORKDIR="$(mktemp -d -- "$WORK_PARENT/fi.XXXXXXXX")"
 
 cleanup() {
     local rc=$?
     set +e
-    if [[ -n "${WORKDIR:-}" && -d "$WORKDIR" ]]; then
-        while IFS= read -r mp; do
-            [[ -n "$mp" ]] && fusermount3 -uz "$mp" 2>/dev/null || true
-        done < <(awk -v prefix="$WORKDIR" '$2 == prefix || index($2, prefix "/") == 1 { print $2 }' /proc/mounts 2>/dev/null | sort -r)
-        rm -rf "$WORKDIR"
-    fi
-    if [[ -n "${WORKDIR:-}" ]]; then
-        local leaked
-        leaked="$(awk -v prefix="$WORKDIR" '($2 == prefix || index($2, prefix "/") == 1) && index($3, "fuse") > 0 { print $2 }' /proc/mounts 2>/dev/null || true)"
-        if [[ -n "$leaked" ]]; then
-            echo "error: leftover FUSE mounts under $WORKDIR in /proc/mounts: $leaked" >&2
-            if [[ "$rc" -eq 0 ]]; then
-                rc=1
-            fi
-        fi
+    if ! epochfs_cleanup_mounts "$WORKDIR" || ! rm -rf --one-file-system -- "$WORKDIR"; then
+        echo "error: scratch cleanup failed, inspect $WORKDIR" >&2
+        if [[ "$rc" == 0 ]]; then rc=1; fi
     fi
     exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 python3 - "$BIN" "$WORKDIR" "$REPORT_PATH" "$ROUNDS" <<'PYEOF'
 import datetime
@@ -279,14 +276,7 @@ def run_git(cwd: pathlib.Path, args):
     return proc
 
 
-def is_mounted(mnt: pathlib.Path) -> bool:
-    target = os.path.realpath(mnt)
-    with open("/proc/self/mountinfo", "r", encoding="utf-8") as fh:
-        for line in fh:
-            parts = line.split()
-            if len(parts) >= 5 and parts[4] == target:
-                return True
-    return False
+is_mounted = eval_lib.is_mounted
 
 
 def force_unmount(mnt: pathlib.Path):

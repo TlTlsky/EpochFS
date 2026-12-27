@@ -33,7 +33,7 @@ use epochfs_core::wal_meta::{Journal, MetaDb};
 use epochfs_linux::fuse_fs::InterceptConfig;
 use epochfs_linux::mount::{
     DaemonRequest, DaemonResponse, build_multiview_probe, daemon_socket_for_branch,
-    parse_epochfs_mountinfo, run_mount_multiview_with_conflict_mode, send_branch_daemon_request,
+    parse_epochfs_mountinfo, run_mount_multiview_with_cache, send_branch_daemon_request,
     send_daemon_request, unmount,
 };
 use tempfile::TempDir;
@@ -120,7 +120,7 @@ impl MountedBranchDaemon {
         let ready_bg = ready_file.clone();
         let ws_bg = ws_id.to_string();
         let handle = thread::spawn(move || {
-            run_mount_multiview_with_conflict_mode(
+            run_mount_multiview_with_cache(
                 &lower_bg,
                 &mnt_bg,
                 &ws_bg,
@@ -135,6 +135,12 @@ impl MountedBranchDaemon {
                 probe,
                 callbacks,
                 conflict_mode,
+                true,
+                Duration::from_millis(
+                    std::env::var("EPOCHFS_TEST_ATTR_TTL_MS")
+                        .map(|v| v.parse().expect("invalid test TTL"))
+                        .unwrap_or(0),
+                ),
             )
         });
 

@@ -1203,6 +1203,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    with eval_lib.isolated_epochfs_env():
+        return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
     runs = args.runs if args.runs is not None else (2 if args.quick else 3)
     ops_per_run = args.ops if args.ops is not None else (30 if args.quick else 300)
     boundary_ops_per_run = max(10, ops_per_run // 6) if not args.quick else 12

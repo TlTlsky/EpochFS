@@ -1,5 +1,6 @@
 //! Linux platform adapter for EpochFS (pure-Rust `fuser` VFS bridge and `/proc` attribution).
 
+mod cache;
 pub mod fuse_fs;
 pub mod mount;
 pub mod proc_probe;

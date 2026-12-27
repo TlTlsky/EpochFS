@@ -1,6 +1,7 @@
 //! Thin Linux `fuser::Filesystem` protocol adapter delegating VFS handle/staging state and write
 //! interception to [`epochfs_core::intercept::ViewSessionCore`].
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use nix::sys::statvfs::statvfs;
 pub use crate::LinuxBackingIo;
 use crate::proc_probe::probe_caller;
 
-const TTL: Duration = Duration::ZERO;
+use crate::cache::{Change, LinuxFuseCacheInvalidator};
 const _: () = assert!(open_flags::VFS_FOPEN_DIRECT_IO == fuser::consts::FOPEN_DIRECT_IO);
 
 /// Returns the standard mount options for an EpochFS workspace view.
@@ -60,6 +61,8 @@ impl AttributionProbe for DefaultProcProbe {
 #[derive(Debug)]
 pub struct EpochFuseFs {
     core: ViewSessionCore,
+    cache: Option<Arc<LinuxFuseCacheInvalidator>>,
+    writers: HashSet<u64>,
 }
 
 impl EpochFuseFs {
@@ -67,6 +70,8 @@ impl EpochFuseFs {
     #[must_use]
     pub fn new(lower_dir: PathBuf) -> Self {
         Self {
+            cache: None,
+            writers: HashSet::new(),
             core: ViewSessionCore::new(lower_dir),
         }
     }
@@ -78,6 +83,8 @@ impl EpochFuseFs {
         view_id: impl Into<String>,
     ) -> Self {
         Self {
+            cache: None,
+            writers: HashSet::new(),
             core: ViewSessionCore::with_shared_runtime(shared, view_id),
         }
     }
@@ -98,6 +105,54 @@ impl EpochFuseFs {
             Arc::new(LinuxBackingIo::default()),
         )?;
         Ok(Self::with_shared_runtime(shared, "primary"))
+    }
+
+    pub(crate) fn with_cache(mut self, cache: Option<Arc<LinuxFuseCacheInvalidator>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    fn epoch(&self) -> u64 {
+        self.cache.as_ref().map_or(0, |c| c.epoch())
+    }
+
+    fn publish(&self, before: u64, reply: impl FnOnce(Duration)) {
+        // A linker may rename its open output before sealing it. LOOKUP sees
+        // the lower file (often still empty), and its TTL would survive the
+        // rename on this mount. Keep both LOOKUP and GETATTR uncached here.
+        if let Some(cache) = &self.cache
+            && self.writers.is_empty()
+        {
+            cache.publish(before, reply);
+        } else {
+            reply(Duration::ZERO);
+        }
+    }
+
+    fn remember(&self, ino: u64, parent: u64, name: &OsStr) {
+        if let Some(cache) = &self.cache {
+            cache.remember(self.view_id(), ino, parent, name);
+        }
+    }
+
+    fn child(&self, parent: u64, name: &OsStr) -> Option<u64> {
+        self.cache.as_ref()?;
+        let rel = self.core.inodes.get_live_rel(parent)?;
+        self.core.inodes.get_ino(&rel.join(name))
+    }
+
+    fn changed_entry(&self, parent: u64, name: &OsStr, old: Option<u64>) {
+        if let Some(cache) = &self.cache {
+            let mut changes = vec![Change::Entry(parent, name.into()), Change::Inode(parent)];
+            changes.extend(old.map(Change::Inode));
+            cache.siblings(self.view_id(), changes);
+        }
+    }
+
+    fn changed_inode(&self, ino: u64) {
+        if let Some(cache) = &self.cache {
+            cache.siblings(self.view_id(), vec![Change::Inode(ino)]);
+        }
     }
 
     /// Returns this view's identifier (`"primary"` by default).
@@ -166,6 +221,10 @@ impl Filesystem for EpochFuseFs {
     ) -> std::result::Result<(), libc::c_int> {
         let _ = config.add_capabilities(fuser::consts::FUSE_ATOMIC_O_TRUNC);
         let _ = config.add_capabilities(fuser::consts::FUSE_FILE_OPS);
+        if self.cache.is_some() {
+            let _ = config.add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS);
+            let _ = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS);
+        }
         Ok(())
     }
 
@@ -174,19 +233,34 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let epoch = self.epoch();
         match self.core.lookup_op(parent, name) {
-            Ok(attr) => reply.entry(&TTL, &to_fuse_attr(attr), 0),
+            Ok(attr) => {
+                self.remember(attr.ino, parent, name);
+                self.publish(epoch, |ttl| reply.entry(&ttl, &to_fuse_attr(attr), 0));
+            }
             Err(err) => reply.error(err),
         }
     }
 
     fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        if let Some(cache) = &self.cache {
+            cache.forget(self.view_id(), ino, nlookup);
+        }
         self.core.forget_op(ino, nlookup);
     }
 
     fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let epoch = self.epoch();
         match self.core.getattr_op(req.pid(), ino, fh) {
-            Ok(attr) => reply.attr(&TTL, &to_fuse_attr(attr)),
+            Ok(attr) => {
+                // Per-handle staged metadata must not leak into shared kernel attributes.
+                if fh.is_some() {
+                    reply.attr(&Duration::ZERO, &to_fuse_attr(attr));
+                } else {
+                    self.publish(epoch, |ttl| reply.attr(&ttl, &to_fuse_attr(attr)));
+                }
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -219,7 +293,10 @@ impl Filesystem for EpochFuseFs {
             fh,
         };
         match self.core.setattr_op(req.pid(), req.uid(), ino, spec) {
-            Ok(attr) => reply.attr(&TTL, &to_fuse_attr(attr)),
+            Ok(attr) => {
+                self.changed_inode(ino);
+                reply.attr(&Duration::ZERO, &to_fuse_attr(attr));
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -244,27 +321,39 @@ impl Filesystem for EpochFuseFs {
             .core
             .mkdir_op(req.pid(), req.uid(), parent, name, mode, umask)
         {
-            Ok(attr) => reply.entry(&TTL, &to_fuse_attr(attr), 0),
+            Ok(attr) => {
+                self.remember(attr.ino, parent, name);
+                self.changed_entry(parent, name, None);
+                reply.entry(&Duration::ZERO, &to_fuse_attr(attr), 0);
+            }
             Err(err) => reply.error(err),
         }
     }
 
     fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let old = self.child(parent, name);
         match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, false)
         {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                self.changed_entry(parent, name, old);
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
 
     fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let old = self.child(parent, name);
         match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, true)
         {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                self.changed_entry(parent, name, old);
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -281,7 +370,11 @@ impl Filesystem for EpochFuseFs {
             .core
             .symlink_op(req.pid(), req.uid(), parent, link_name, target)
         {
-            Ok(attr) => reply.entry(&TTL, &to_fuse_attr(attr), 0),
+            Ok(attr) => {
+                self.remember(attr.ino, parent, link_name);
+                self.changed_entry(parent, link_name, None);
+                reply.entry(&Duration::ZERO, &to_fuse_attr(attr), 0);
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -296,6 +389,8 @@ impl Filesystem for EpochFuseFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        let src = self.child(parent, name);
+        let dst = self.child(newparent, newname);
         match self.core.rename_op(
             req.pid(),
             req.uid(),
@@ -305,7 +400,27 @@ impl Filesystem for EpochFuseFs {
             newname,
             flags,
         ) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if let Some(cache) = &self.cache {
+                    if let Some(ino) = src {
+                        cache.moved(ino, newparent, newname);
+                    }
+                    if flags & libc::RENAME_EXCHANGE != 0
+                        && let Some(ino) = dst
+                    {
+                        cache.moved(ino, parent, name);
+                    }
+                    let mut changes = vec![
+                        Change::Entry(parent, name.into()),
+                        Change::Entry(newparent, newname.into()),
+                        Change::Inode(parent),
+                        Change::Inode(newparent),
+                    ];
+                    changes.extend(src.into_iter().chain(dst).map(Change::Inode));
+                    cache.siblings(self.view_id(), changes);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -316,7 +431,17 @@ impl Filesystem for EpochFuseFs {
 
     fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
-            Ok((fh, reply_flags)) => reply.opened(fh, reply_flags),
+            Ok((fh, reply_flags)) => {
+                if self.cache.is_some()
+                    && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0)
+                {
+                    self.writers.insert(fh);
+                    if flags & libc::O_TRUNC != 0 {
+                        self.changed_inode(ino);
+                    }
+                }
+                reply.opened(fh, reply_flags);
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -336,7 +461,12 @@ impl Filesystem for EpochFuseFs {
             .create_file(req.pid(), req.uid(), parent, name, mode, umask, flags)
         {
             Ok((attr, fh, reply_flags)) => {
-                reply.created(&TTL, &to_fuse_attr(attr), 0, fh, reply_flags);
+                self.remember(attr.ino, parent, name);
+                if self.cache.is_some() {
+                    self.writers.insert(fh);
+                }
+                self.changed_entry(parent, name, None);
+                reply.created(&Duration::ZERO, &to_fuse_attr(attr), 0, fh, reply_flags);
             }
             Err(err) => reply.error(err),
         }
@@ -362,7 +492,7 @@ impl Filesystem for EpochFuseFs {
     fn write(
         &mut self,
         req: &Request<'_>,
-        _: u64,
+        ino: u64,
         fh: u64,
         offset: i64,
         data: &[u8],
@@ -372,14 +502,26 @@ impl Filesystem for EpochFuseFs {
         reply: ReplyWrite,
     ) {
         match self.core.write_handle(req.pid(), fh, offset, data) {
-            Ok(written) => reply.written(written),
+            Ok(written) => {
+                // Bypass writes and implicit sibling seals can be visible before close.
+                if written != 0 {
+                    self.changed_inode(ino);
+                }
+                reply.written(written);
+            }
             Err(err) => reply.error(err),
         }
     }
 
-    fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
+    fn flush(&mut self, req: &Request<'_>, ino: u64, fh: u64, _: u64, reply: ReplyEmpty) {
+        let was_writer = self.writers.contains(&fh);
         match self.core.flush_handle(req.pid(), req.uid(), fh) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if was_writer {
+                    self.changed_inode(ino);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -387,22 +529,34 @@ impl Filesystem for EpochFuseFs {
     fn release(
         &mut self,
         req: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         fh: u64,
         _flags: i32,
         _lock_owner: Option<u64>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let was_writer = self.writers.remove(&fh);
         match self.core.release_handle(req.pid(), req.uid(), fh) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if was_writer {
+                    self.changed_inode(ino);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
 
-    fn fsync(&mut self, req: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+    fn fsync(&mut self, req: &Request<'_>, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        let was_writer = self.writers.contains(&fh);
         match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if was_writer {
+                    self.changed_inode(ino);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }

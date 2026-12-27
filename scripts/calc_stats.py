@@ -51,7 +51,7 @@ T_CRIT_975: dict[int, float] = {
     29: 2.0452,
     30: 2.0423,
 }
-Z_CRIT_975: float = 1.96
+Z_CRIT_975: float = 1.959963984540054
 
 PERF_CONFIG_ORDER: dict[str, int] = {
     "Baseline-0": 0,
@@ -73,12 +73,17 @@ SCENARIO_ORDER: dict[str, int] = {
 
 
 def t_critical_95(df: int) -> float:
-    """Return exact two-sided t_{0.975, df} for df in 1..30, and 1.96 beyond 30."""
+    """Return t_{0.975, df} from a table or the large-df Cornish-Fisher expansion."""
     if df <= 0:
         raise ValueError(f"degrees of freedom must be >= 1, got {df}")
     if df <= 30:
         return T_CRIT_975[df]
-    return Z_CRIT_975
+    z = Z_CRIT_975
+    return (
+        z + (z**3 + z) / (4 * df)
+        + (5*z**5 + 16*z**3 + 3*z) / (96 * df**2)
+        + (3*z**7 + 19*z**5 + 17*z**3 - 15*z) / (384 * df**3)
+    )
 
 
 def compute_sample_stats(values: Sequence[float]) -> dict[str, Any]:
@@ -241,6 +246,8 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
 
 
 _STORAGE_DERIVED_UNITS: dict[str, str] = {
+    "dedup_saving_total_pct": "pct",
+    "dedup_saving_delta_pct": "pct",
     "dedup_saving_pct": "pct",
     "dedup_factor": "x",
     "coalescing_ratio": "x",
@@ -255,7 +262,11 @@ _STORAGE_DERIVED_UNITS: dict[str, str] = {
 def compute_storage_derived(raw_metrics: dict[str, float]) -> dict[str, float]:
     """Compute E4 derived formulas for one `(workload, config, iteration)`."""
     derived: dict[str, float] = {}
-    v_naive = raw_metrics.get("v_naive_bytes")
+    writes = raw_metrics.get("write_naive_bytes", raw_metrics.get("v_naive_bytes"))
+    seed = raw_metrics.get("seed_logical_bytes")
+    initial_cas = raw_metrics.get("cas_after_init_bytes")
+    # Legacy CSVs only support the original unqualified ratios.
+    v_naive = (seed or 0) + writes if writes is not None else None
     v_cas_app = raw_metrics.get("v_cas_apparent_bytes")
     v_cas_disk = raw_metrics.get("v_cas_disk_bytes")
     v_cas = v_cas_app if v_cas_app is not None else v_cas_disk
@@ -266,6 +277,11 @@ def compute_storage_derived(raw_metrics: dict[str, float]) -> dict[str, float]:
     gc_before = raw_metrics.get("cas_before_gc_bytes")
     gc_after = raw_metrics.get("cas_after_gc_bytes")
 
+    if seed is not None and v_naive and v_cas_app is not None:
+        derived["dedup_saving_total_pct"] = (1.0 - v_cas_app / v_naive) * 100.0
+    if initial_cas is not None and writes and v_cas_app is not None:
+        delta = max(0.0, v_cas_app - initial_cas)
+        derived["dedup_saving_delta_pct"] = (1.0 - delta / writes) * 100.0
     if v_naive is not None and v_naive > 0.0 and v_cas is not None:
         derived["dedup_saving_pct"] = (1.0 - (v_cas / v_naive)) * 100.0
     if v_cas is not None and v_cas > 0.0 and v_naive is not None:
@@ -306,6 +322,8 @@ def analyze_storage(csv_path: Path) -> dict[str, Any]:
         workload = (row.get("workload") or "").strip()
         config = (row.get("config") or "").strip()
         iteration = (row.get("iteration") or "").strip()
+        if iteration == "0" or row.get("warmup") == "1":
+            continue
         metric = (row.get("metric") or "").strip()
         unit = (row.get("unit") or "").strip()
         val_str = (row.get("value") or "").strip()
@@ -873,6 +891,26 @@ def _fmt_ci(stats: dict[str, Any], digits: int = 3) -> str:
     return f"{mean:.{digits}f} ± {sd:.{digits}f} [{ci_low:.{digits}f}, {ci_high:.{digits}f}]"
 
 
+def analyze_recovery(path: Path) -> dict[str, dict[str, int]]:
+    """Keep checkpoint accuracy separate from ordinary timed save results."""
+    if not path.is_file():
+        return {}
+    groups = {}
+    for row in _read_jsonl_rows(path):
+        if not row.get("recovery") or row.get("warmup"):
+            continue
+        counts = groups.setdefault(row["config"], dict(attempts=0, verified=0, errors=0))
+        counts["attempts"] += 1
+        counts["errors"] += int("error" in row)
+        counts["verified"] += int(
+            "error" not in row and row.get("verified") is True
+            and row.get("matched_bytes") == row.get("restored_bytes") == row.get("expected_bytes") == 4096
+            and bool(row.get("expected_sha256"))
+            and row["expected_sha256"] == row.get("restored_sha256")
+        )
+    return groups
+
+
 def build_summary(input_dir: Path) -> dict[str, Any]:
     input_dir = Path(input_dir)
     env_manifest = _read_json_optional(input_dir / "env_manifest.json")
@@ -897,6 +935,7 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
         ),
         "e2_readset_probes": analyze_readset_probes(input_dir / "readset_probes.jsonl"),
         "e3_perf": analyze_perf(input_dir / "perf_raw.csv"),
+        "cp_50_recovery": analyze_recovery(input_dir / "save_100.jsonl"),
         "e4_storage": analyze_storage(input_dir / "storage_metrics.csv"),
         "e6_scaling": analyze_scaling(input_dir / "scaling_raw.csv"),
     }
@@ -1019,10 +1058,10 @@ def render_markdown(summary: dict[str, Any]) -> str:
         lines.append(f"- Warmup rows excluded from stats: `{e3['warmup_rows_excluded']}`")
         lines.append("")
         lines.append(
-            "| Experiment | Workload | Metric (Unit) | Config | n | Mean ± SD [95% CI] | Ratio vs Baseline | Retention % |"
+            "| Experiment | Workload | Metric (Unit) | Config | n | Median | Mean ± SD [95% CI] | Ratio vs Baseline | Retention % |"
         )
         lines.append(
-            "| :--- | :--- | :--- | :--- | ---: | :--- | ---: | ---: |"
+            "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: |"
         )
         for grp in e3["groups"]:
             for cfg, st in grp["configs"].items():
@@ -1038,8 +1077,16 @@ def render_markdown(summary: dict[str, Any]) -> str:
                 )
                 lines.append(
                     f"| `{grp['experiment']}` | `{grp['workload']}` | `{grp['metric']}` ({grp['unit']}) | "
-                    f"`{cfg}` | {st['n']} | {_fmt_ci(st)} | {ratio_s} | {ret_s} |"
+                    f"`{cfg}` | {st['n']} | {_fmt_num(st['median'])} | {_fmt_ci(st)} | {ratio_s} | {ret_s} |"
                 )
+    lines.append("")
+
+    for config, counts in sorted(summary.get("cp_50_recovery", {}).items()):
+        lines.append(
+            f"- Independent cp-50 recovery, `{config}`: "
+            f"{counts['verified']}/{counts['attempts']} matched all 4096 bytes, "
+            f"{counts['errors']} errors."
+        )
     lines.append("")
 
     # E4 Storage
@@ -1050,17 +1097,21 @@ def render_markdown(summary: dict[str, Any]) -> str:
     elif not e4.get("entries"):
         lines.append("- `storage_metrics.csv`: empty")
     else:
+        lines.append("Seed-inclusive total and incremental savings use CAS file lengths. "
+                     "Allocated disk bytes include block rounding. Missing baselines or zero "
+                     "denominators omit the corresponding rate. Unqualified ratios in legacy "
+                     "CSVs without seed data use writes alone.")
         for entry in e4["entries"]:
             lines.append(f"### Workload: `{entry['workload']}` (`{entry['config']}`)")
-            lines.append("| Category | Metric (Unit) | n | Mean ± SD [95% CI] |")
-            lines.append("| :--- | :--- | ---: | :--- |")
+            lines.append("| Category | Metric (Unit) | n | Median | Mean ± SD [95% CI] |")
+            lines.append("| :--- | :--- | ---: | ---: | :--- |")
             for m_name, st in entry["raw_metrics"].items():
                 lines.append(
-                    f"| raw | `{m_name}` ({st['unit']}) | {st['n']} | {_fmt_ci(st)} |"
+                    f"| raw | `{m_name}` ({st['unit']}) | {st['n']} | {_fmt_num(st['median'])} | {_fmt_ci(st)} |"
                 )
             for m_name, st in entry["derived_metrics"].items():
                 lines.append(
-                    f"| derived | `{m_name}` ({st['unit']}) | {st['n']} | {_fmt_ci(st)} |"
+                    f"| derived | `{m_name}` ({st['unit']}) | {st['n']} | {_fmt_num(st['median'])} | {_fmt_ci(st)} |"
                 )
             lines.append("")
 
