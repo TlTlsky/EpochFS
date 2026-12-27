@@ -51,6 +51,7 @@ pub struct TrackedWritableState {
     pub pending_atime: PendingFileTime,
     pub pending_mtime: PendingFileTime,
     pub pending_parent_fsync: bool,
+    pub explicit_fsynced: bool,
     pub unlinked: bool,
     pub wrote_after_unlink: bool,
     pub owner_pid: u32,

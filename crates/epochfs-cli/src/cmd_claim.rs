@@ -107,8 +107,8 @@ fn run_claim_add(mut args: ClaimAddArgs) -> Result<u8> {
 
     let ws = resolve_workspace(&args.locator)?;
     let target_branch = ws.target_branch(args.branch)?;
-    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
     try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
+    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
 
     let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
     let rec = register_claim(

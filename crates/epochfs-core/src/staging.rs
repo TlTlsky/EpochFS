@@ -7,11 +7,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cas::{CasStore, PutOutcome};
-use crate::model::{BranchId, ContentHash, EpochError, Result};
+use crate::model::{BranchId, ContentHash, EpochError, RelPath, Result};
 use crate::runtime::validate_ws_id;
 use crate::{ensure_private_dir, fsutil};
 
@@ -133,9 +134,121 @@ pub(crate) fn system_time_from_unix(secs: i64, nsecs: i64) -> SystemTime {
 #[derive(Debug)]
 pub struct StagingManager {
     staging_dir: PathBuf,
+    deferred_dir: PathBuf,
     promote_seq: AtomicU64,
+    deferred_seq: AtomicU64,
     next_fh: AtomicU64,
     inject_parent_fsync_eio: AtomicU64,
+}
+
+#[derive(Debug)]
+struct DeferredCasInner {
+    pending_path: PathBuf,
+    expected_hash: ContentHash,
+    expected_size: u64,
+    solidified: AtomicBool,
+}
+
+impl Drop for DeferredCasInner {
+    fn drop(&mut self) {
+        if !self.solidified.load(Ordering::Acquire) && !self.pending_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.pending_path);
+        }
+    }
+}
+
+/// Lightweight hardlink snapshot at `<state_dir>/staging/deferred/<branch>/<safe_key>.pending`
+/// deferring `cas/` write and `fsync` until coalesce window expiry or a solidification barrier.
+#[derive(Debug, Clone)]
+pub struct DeferredCasBlob {
+    inner: Arc<DeferredCasInner>,
+}
+
+/// Alias for [`DeferredCasBlob`] used by write-coalescer deferred solidification flows.
+pub type DeferredCasSource = DeferredCasBlob;
+
+impl DeferredCasBlob {
+    /// Wraps an existing `.pending` file path with its pre-computed BLAKE3 digest and byte size.
+    #[must_use]
+    pub fn from_existing(
+        pending_path: PathBuf,
+        expected_hash: ContentHash,
+        expected_size: u64,
+    ) -> Self {
+        Self {
+            inner: Arc::new(DeferredCasInner {
+                pending_path,
+                expected_hash,
+                expected_size,
+                solidified: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Returns the `<state_dir>/staging/deferred/<branch>/<safe_key>.pending` file path.
+    #[must_use]
+    pub fn pending_path(&self) -> &Path {
+        &self.inner.pending_path
+    }
+
+    /// Returns the BLAKE3 digest computed when the staged handle was closed.
+    #[must_use]
+    pub fn expected_hash(&self) -> ContentHash {
+        self.inner.expected_hash
+    }
+
+    /// Returns the byte length of the deferred snapshot.
+    #[must_use]
+    pub fn expected_size(&self) -> u64 {
+        self.inner.expected_size
+    }
+
+    /// Returns `true` if this deferred snapshot has already been solidified or discarded.
+    #[must_use]
+    pub fn is_solidified(&self) -> bool {
+        self.inner.solidified.load(Ordering::Acquire)
+    }
+
+    /// Discards and unlinks the `.pending` snapshot without writing to `cas/` (when superseded).
+    pub fn discard_pending(&self) {
+        if !self.inner.solidified.swap(true, Ordering::AcqRel)
+            && !self.inner.pending_path.as_os_str().is_empty()
+        {
+            let _ = fsutil::remove_if_exists(&self.inner.pending_path);
+        }
+    }
+
+    /// Atomically ingests `.pending` into `cas` via [`CasStore::put_file`] (with `fsync`) and
+    /// removes `.pending`.
+    pub fn solidify(&self, cas: &CasStore) -> Result<PutOutcome> {
+        if self.inner.solidified.load(Ordering::Acquire) {
+            let stored = self.inner.expected_size <= cas.config().large_file_threshold;
+            return Ok(PutOutcome {
+                hash: self.inner.expected_hash,
+                size: self.inner.expected_size,
+                deduped: true,
+                stored,
+            });
+        }
+        let outcome = if self.inner.expected_size == 0 {
+            cas.put_bytes(b"")?
+        } else {
+            cas.put_file(&self.inner.pending_path)?
+        };
+        if outcome.hash != self.inner.expected_hash || outcome.size != self.inner.expected_size {
+            return Err(EpochError::Storage(format!(
+                "deferred CAS snapshot '{}' drifted: expected ({}, {}B), got ({}, {}B)",
+                self.inner.pending_path.display(),
+                self.inner.expected_hash,
+                self.inner.expected_size,
+                outcome.hash,
+                outcome.size,
+            )));
+        }
+        let _ = fsutil::remove_if_exists(&self.inner.pending_path);
+        self.inner.solidified.store(true, Ordering::Release);
+        Ok(outcome)
+    }
 }
 
 /// Post-`rename` directory-sync status returned once `lower_path` has already been replaced.
@@ -150,10 +263,17 @@ impl StagingManager {
     pub fn open(state_dir: &Path) -> Result<Self> {
         let staging_dir = state_dir.join("staging");
         ensure_private_dir(&staging_dir, 0o700)?;
+        let deferred_root = staging_dir.join("deferred");
+        ensure_private_dir(&deferred_root, 0o700)?;
+        let deferred_dir = deferred_root.join("main");
+        ensure_private_dir(&deferred_dir, 0o700)?;
         clean_leftover_stage_files(&staging_dir)?;
+        clean_leftover_deferred_files(&deferred_dir)?;
         Ok(Self {
             staging_dir,
+            deferred_dir,
             promote_seq: AtomicU64::new(1),
+            deferred_seq: AtomicU64::new(1),
             next_fh: AtomicU64::new(1),
             inject_parent_fsync_eio: AtomicU64::new(0),
         })
@@ -167,10 +287,17 @@ impl StagingManager {
         ensure_private_dir(&base_dir, 0o700)?;
         let staging_dir = base_dir.join(branch_id.as_str());
         ensure_private_dir(&staging_dir, 0o700)?;
+        let deferred_root = base_dir.join("deferred");
+        ensure_private_dir(&deferred_root, 0o700)?;
+        let deferred_dir = deferred_root.join(branch_id.as_str());
+        ensure_private_dir(&deferred_dir, 0o700)?;
         clean_leftover_stage_files(&staging_dir)?;
+        clean_leftover_deferred_files(&deferred_dir)?;
         Ok(Self {
             staging_dir,
+            deferred_dir,
             promote_seq: AtomicU64::new(1),
+            deferred_seq: AtomicU64::new(1),
             next_fh: AtomicU64::new(1),
             inject_parent_fsync_eio: AtomicU64::new(0),
         })
@@ -215,6 +342,61 @@ impl StagingManager {
         &self.staging_dir
     }
 
+    /// Returns the `<state_dir>/staging/deferred/<branch>` directory path.
+    #[must_use]
+    pub fn deferred_dir(&self) -> &Path {
+        &self.deferred_dir
+    }
+
+    /// Retains a lightweight hardlink snapshot of `staged` at
+    /// `<state_dir>/staging/deferred/<branch>/<safe_key>.pending` with zero byte copy and zero `fsync`.
+    pub fn create_deferred_snapshot(
+        &self,
+        staged: &mut StagedFile,
+        rel_path: &RelPath,
+        expected_hash: ContentHash,
+        expected_size: u64,
+    ) -> io::Result<DeferredCasBlob> {
+        let seq = self.deferred_seq.fetch_add(1, Ordering::Relaxed);
+        let safe_key = format_deferred_safe_key(rel_path, seq);
+        let pending_path = self.deferred_dir.join(format!("{safe_key}.pending"));
+        let _ = fsutil::remove_if_exists(&pending_path);
+        match fs::hard_link(&staged.path, &pending_path) {
+            Ok(()) => {
+                staged.shared_with_deferred = true;
+            }
+            Err(_) => {
+                let mut dst = open_new_nofollow(&pending_path, false, true, 0o600)?;
+                let mut buf = [0u8; STAGE_COPY_BUF];
+                let mut offset = 0u64;
+                loop {
+                    match file_read_at(&staged.file, &mut buf, offset) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Err(werr) = dst.write_all(&buf[..n]) {
+                                drop(dst);
+                                let _ = fs::remove_file(&pending_path);
+                                return Err(werr);
+                            }
+                            offset += n as u64;
+                        }
+                        Err(rerr) if rerr.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(rerr) => {
+                            drop(dst);
+                            let _ = fs::remove_file(&pending_path);
+                            return Err(rerr);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(DeferredCasBlob::from_existing(
+            pending_path,
+            expected_hash,
+            expected_size,
+        ))
+    }
+
     fn stage_path(&self, fh: u64) -> PathBuf {
         self.staging_dir.join(format!("{fh}.stage"))
     }
@@ -234,6 +416,7 @@ impl StagingManager {
             staged_len: 0,
             append_mode,
             mode: mode & 0o7777,
+            shared_with_deferred: false,
         })
     }
 
@@ -278,6 +461,7 @@ impl StagingManager {
             staged_len: offset,
             append_mode,
             mode,
+            shared_with_deferred: false,
         })
     }
 
@@ -351,6 +535,7 @@ impl StagingManager {
                 staged_len: total_len,
                 append_mode: true,
                 mode: mode & 0o7777,
+                shared_with_deferred: false,
             },
             base_len,
         ))
@@ -497,9 +682,65 @@ pub struct StagedFile {
     staged_len: u64,
     append_mode: bool,
     mode: u32,
+    shared_with_deferred: bool,
 }
 
 impl StagedFile {
+    /// Breaks any hardlink shared with a deferred `.pending` snapshot before mutating `<fh>.stage`.
+    pub fn ensure_exclusive(&mut self) -> io::Result<()> {
+        if !self.shared_with_deferred {
+            return Ok(());
+        }
+        static STAGE_COW_SEQ: AtomicU64 = AtomicU64::new(1);
+        let cow_id = STAGE_COW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let parent = self.path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "stage path missing parent")
+        })?;
+        let stem = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("fh.stage");
+        let tmp_cow = parent.join(format!(".cow-{cow_id}-{stem}"));
+        let mut new_file = open_new_nofollow(&tmp_cow, true, true, 0o600)?;
+        let mut buf = [0u8; STAGE_COPY_BUF];
+        let mut offset = 0u64;
+        while offset < self.staged_len {
+            let want = ((self.staged_len - offset) as usize).min(STAGE_COPY_BUF);
+            match file_read_at(&self.file, &mut buf[..want], offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(err) = new_file.write_all(&buf[..n]) {
+                        drop(new_file);
+                        let _ = fs::remove_file(&tmp_cow);
+                        return Err(err);
+                    }
+                    offset += n as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    drop(new_file);
+                    let _ = fs::remove_file(&tmp_cow);
+                    return Err(err);
+                }
+            }
+        }
+        if offset < self.staged_len
+            && let Err(err) = new_file.set_len(self.staged_len)
+        {
+            drop(new_file);
+            let _ = fs::remove_file(&tmp_cow);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_cow, &self.path) {
+            drop(new_file);
+            let _ = fs::remove_file(&tmp_cow);
+            return Err(err);
+        }
+        self.file = new_file;
+        self.shared_with_deferred = false;
+        Ok(())
+    }
     /// Returns the underlying stage file descriptor.
     #[must_use]
     pub fn file(&self) -> &File {
@@ -559,6 +800,7 @@ impl StagedFile {
 
     /// Writes `data` at `offset` (or at `staged_len` when `append_mode` is `true`).
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        self.ensure_exclusive()?;
         let write_offset = if self.append_mode {
             self.staged_len
         } else {
@@ -587,6 +829,7 @@ impl StagedFile {
 
     /// Truncates or extends `<fh>.stage` to `new_len` bytes.
     pub fn set_len(&mut self, new_len: u64) -> io::Result<()> {
+        self.ensure_exclusive()?;
         self.file.set_len(new_len)?;
         self.staged_len = new_len;
         Ok(())
@@ -846,6 +1089,43 @@ fn clean_leftover_stage_files(staging_dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn clean_leftover_deferred_files(deferred_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(deferred_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pending")
+            && entry.file_type()?.is_file()
+        {
+            fsutil::remove_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn format_deferred_safe_key(rel_path: &RelPath, seq: u64) -> String {
+    let mut stem = String::with_capacity(48);
+    for ch in rel_path.as_str().chars() {
+        if stem.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            stem.push(ch);
+        } else if ch == '/' {
+            stem.push_str("__");
+        } else {
+            stem.push('_');
+        }
+    }
+    while stem.starts_with('.') {
+        stem.remove(0);
+    }
+    if stem.is_empty() {
+        stem.push_str("file");
+    }
+    let path_tag = &ContentHash::of(rel_path.as_str().as_bytes()).to_hex()[..12];
+    format!("{stem}-{path_tag}-{seq}")
 }
 
 #[cfg(test)]

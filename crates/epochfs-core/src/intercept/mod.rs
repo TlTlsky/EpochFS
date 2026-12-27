@@ -22,12 +22,12 @@ use crate::concurrency::{
 use crate::git_bridge::{GitHeadTracker, build_git_transition_event};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
-    EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport, Result as CoreResult,
-    SessionId, WorkspaceEvent,
+    ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport,
+    Result as CoreResult, SessionId, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo, KernelCacheInvalidator};
 use crate::runtime::{EngineState, ROOT_INODE_ID, SharedInodeTable};
-use crate::staging::StagingManager;
+use crate::staging::{DeferredCasBlob, StagingManager};
 use crate::version::{
     CheckpointOptions, HistoryFilterExt, RestoreOptions, create_checkpoint_with_journal,
     restore_with_journal,
@@ -126,7 +126,8 @@ impl SharedInterceptRuntime {
         )?);
         let router = RwLock::new(PathRouter::load(&lower_dir)?);
         let git_tracker = Mutex::new(GitHeadTracker::new(&lower_dir));
-        let (engine, flusher) = EngineState::spawn(journal, cfg.coalesce_window)?;
+        let (engine, flusher) =
+            EngineState::spawn_with_cas(journal, cas.clone(), cfg.coalesce_window)?;
 
         Ok(Arc::new(Self {
             inodes: Arc::new(SharedInodeTable::new()),
@@ -286,6 +287,32 @@ impl SharedInterceptRuntime {
     /// Drains and commits all buffered write-coalescer events into the WAL/SQLite journal.
     pub fn flush_coalescer(&self) -> CoreResult<()> {
         self.engine.flush_all()
+    }
+
+    /// Immediately solidifies any buffered deferred CAS write (and commits its WAL/SQLite event)
+    /// on `rel_path` for this runtime's branch.
+    pub fn solidify_deferred_for_path(&self, rel_path: &RelPath) -> CoreResult<bool> {
+        self.engine
+            .solidify_deferred_for_path(&self.branch_id, rel_path)
+    }
+
+    pub(crate) fn open_cas_or_solidify(
+        &self,
+        rel_path: Option<&RelPath>,
+        hash: &ContentHash,
+    ) -> CoreResult<std::fs::File> {
+        match self.cas.open_object(hash) {
+            Ok(f) => Ok(f),
+            Err(EpochError::NotFound(_)) => {
+                if let Some(rp) = rel_path {
+                    let _ = self.solidify_deferred_for_path(rp)?;
+                } else {
+                    self.flush_coalescer()?;
+                }
+                self.cas.open_object(hash)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Captures a snapshot of currently active, non-detached `TrackedWritable` handles across all
@@ -592,6 +619,18 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_write_with_create_flag(draft, absorb_create_unit)
+            .map_err(|_| errno::EIO)
+    }
+
+    /// Submits a write draft carrying an optional [`DeferredCasBlob`] snapshot to the coalescer.
+    pub fn submit_write_deferred_errno(
+        &self,
+        draft: DraftEvent,
+        deferred_cas: Option<DeferredCasBlob>,
+        absorb_create_unit: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.engine
+            .submit_write_deferred(draft, deferred_cas, absorb_create_unit)
             .map_err(|_| errno::EIO)
     }
 

@@ -1611,3 +1611,779 @@ fn inode_table_btree_prefix_collect_handles_hyphenated_siblings() {
     assert!(inodes.is_live(hyphen_ino));
     assert!(inodes.is_live(under_ino));
 }
+
+mod wht02_deferred_cas_tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use epochfs_core::cas::{CasConfig, CasStore};
+    use epochfs_core::coalesce::PathRouter;
+    use epochfs_core::intercept::{
+        InterceptConfig, SetattrSpec, SharedInterceptRuntime, ViewSessionCore, open_flags,
+    };
+    use epochfs_core::model::{
+        ActorId, BranchId, ConflictMode, ConflictStatusFilter, ContentHash, EvidenceSource, OpKind,
+        RelPath, Result as CoreResult, SessionId, ToolContext, TrustLevel,
+    };
+    use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
+    use epochfs_core::runtime::ROOT_INODE_ID;
+    use epochfs_core::version::{HistoryFilterExt, RestoreOptions};
+    use epochfs_core::wal_meta::Journal;
+    use epochfs_core::wal_meta::recovery::{FsckMode, RecoveryOptions, recover_branch};
+    use tempfile::tempdir;
+
+    struct ViewMappedProbe;
+
+    impl AttributionProbe for ViewMappedProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let (actor, session) = match view_id {
+                "sess-b" => ("agent:claude", "sess-b"),
+                _ => ("agent:antigravity", "sess-a"),
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(actor),
+                session_id: SessionId::new(session),
+                tool: ToolContext {
+                    tool_name: format!("writer-{pid}"),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "writer".into(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    fn generate_4kib_blocks(count: usize, seed: u64) -> Vec<Vec<u8>> {
+        let mut state = seed;
+        (0..count)
+            .map(|idx| {
+                let mut block = vec![0u8; 4096];
+                // Embed block index header + SplitMix64 stream so all 100 blocks are unique.
+                block[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                for chunk in block[8..].as_chunks_mut::<8>().0 {
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    *chunk = z.to_le_bytes();
+                }
+                block
+            })
+            .collect()
+    }
+
+    fn count_cas_blobs(cas_dir: &Path) -> usize {
+        if !cas_dir.exists() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for entry in fs::read_dir(cas_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == "tmp" || name_str.len() != 2 {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                total += fs::read_dir(p)
+                    .unwrap()
+                    .filter(|e| e.as_ref().unwrap().path().is_file())
+                    .count();
+            }
+        }
+        total
+    }
+
+    fn count_pending_files(deferred_dir: &Path) -> usize {
+        if !deferred_dir.exists() {
+            return 0;
+        }
+        fs::read_dir(deferred_dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    == Some("pending")
+            })
+            .count()
+    }
+
+    fn setup_intercept(
+        root: &Path,
+        coalesce_window: Duration,
+        seed_files: &[(&str, &[u8])],
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        CasStore,
+        Arc<SharedInterceptRuntime>,
+    ) {
+        let lower_dir = root.join("lower");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&lower_dir).unwrap();
+        for (rel, bytes) in seed_files {
+            let abs = lower_dir.join(rel);
+            if let Some(p) = abs.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(&abs, bytes).unwrap();
+        }
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch = BranchId::new("main");
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+            .unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas.clone(),
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: branch,
+                coalesce_window,
+            },
+            Arc::new(ViewMappedProbe),
+        )
+        .unwrap();
+        (lower_dir, state_dir, cas, shared)
+    }
+
+    fn overwrite_file_once(
+        view: &mut ViewSessionCore,
+        pid: u32,
+        ino: u64,
+        payload: &[u8],
+        do_fsync: bool,
+    ) {
+        let (fh, _) = view
+            .open_existing(pid, 1000, ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .unwrap();
+        let written = view.write_handle(pid, fh, 0, payload).unwrap();
+        assert_eq!(written as usize, payload.len());
+        if do_fsync {
+            view.fsync_handle(pid, 1000, fh, false).unwrap();
+        }
+        view.flush_handle(pid, 1000, fh).unwrap();
+        view.release_handle(pid, 1000, fh).unwrap();
+    }
+
+    #[test]
+    fn deferred_cas_100x4kib_20ms_coalescing_vs_zero_window_and_cp50_restore() {
+        let blocks = generate_4kib_blocks(100, 2026_1226);
+        let initial_seed = vec![0xAAu8; 4096];
+
+        // 1. Control group (`--coalesce-ms 0`): every close writes immediately to CAS + WAL.
+        let tmp_zero = tempdir().unwrap();
+        let (lower_zero, state_zero, cas_zero, shared_zero) = setup_intercept(
+            tmp_zero.path(),
+            Duration::ZERO,
+            &[("burst.bin", &initial_seed)],
+        );
+        {
+            let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_zero), "sess-a");
+            let attr = view
+                .lookup_op(ROOT_INODE_ID, OsStr::new("burst.bin"))
+                .unwrap();
+            for (idx, block) in blocks.iter().enumerate() {
+                overwrite_file_once(&mut view, 101, attr.ino, block, idx + 1 == blocks.len());
+            }
+        }
+        shared_zero.shutdown();
+        let zero_cas_count = count_cas_blobs(cas_zero.cas_dir());
+        assert_eq!(
+            zero_cas_count, 101,
+            "0ms control should persist seed + 100 distinct CAS objects"
+        );
+        assert_eq!(
+            fs::read(lower_zero.join("burst.bin")).unwrap(),
+            blocks[99],
+            "0ms control final bytes"
+        );
+        let _ = state_zero;
+
+        // 2. Experimental group (`--coalesce-ms 200`): 100 x 4KiB saves at 20ms intervals, final fsync.
+        let tmp_coal = tempdir().unwrap();
+        let (lower_coal, state_coal, cas_coal, shared_coal) = setup_intercept(
+            tmp_coal.path(),
+            Duration::from_millis(200),
+            &[("burst.bin", &initial_seed)],
+        );
+        let deferred_dir = shared_coal.staging().deferred_dir().to_path_buf();
+        {
+            let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_coal), "sess-a");
+            let attr = view
+                .lookup_op(ROOT_INODE_ID, OsStr::new("burst.bin"))
+                .unwrap();
+            for (idx, block) in blocks.iter().enumerate() {
+                let is_last = idx + 1 == blocks.len();
+                overwrite_file_once(&mut view, 101, attr.ino, block, is_last);
+                // `lower_dir` must reflect the new 4KiB payload immediately after every non-fsync close.
+                assert_eq!(
+                    fs::read(lower_coal.join("burst.bin")).unwrap(),
+                    *block,
+                    "lower_dir must immediately expose save #{}",
+                    idx + 1
+                );
+                if idx == 0 {
+                    // Right after save #1 (non-fsync), its hash is NOT in CAS yet and 1 .pending snapshot exists.
+                    assert!(
+                        !cas_coal.contains(&ContentHash::of(block)),
+                        "save #1 must remain deferred out of CAS immediately after non-fsync close"
+                    );
+                    assert_eq!(count_pending_files(&deferred_dir), 1);
+                } else if idx == 1 {
+                    // Save #2 superseded save #1 within 20ms: save #1 was NEVER written to CAS!
+                    assert!(
+                        !cas_coal.contains(&ContentHash::of(&blocks[0])),
+                        "superseded save #1 must NEVER be written to CAS"
+                    );
+                    assert_eq!(count_pending_files(&deferred_dir), 1);
+                }
+                if !is_last {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+
+        assert_eq!(
+            count_pending_files(&deferred_dir),
+            0,
+            "final fsync must solidify and remove all .pending files"
+        );
+        let coal_cas_count = count_cas_blobs(cas_coal.cas_dir());
+        assert!(
+            coal_cas_count <= 8 && coal_cas_count < zero_cas_count / 10,
+            "200ms deferred CAS should write far fewer CAS objects than 0ms ({coal_cas_count} vs {zero_cas_count})"
+        );
+        assert!(
+            !cas_coal.contains(&ContentHash::of(&blocks[0])),
+            "superseded intermediate save #1 must still be absent from CAS after completion"
+        );
+        assert!(
+            cas_coal.contains(&ContentHash::of(&blocks[99])),
+            "final fsynced save #100 must be persisted in CAS"
+        );
+
+        let events = shared_coal
+            .engine()
+            .with_journal_mut(false, |j| {
+                j.db().query_history_ext(&HistoryFilterExt {
+                    branch: Some("main".into()),
+                    op: Some(OpKind::Write),
+                    limit: 200,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let total_coalesced: u32 = events.iter().map(|e| e.meta.coalesced_count).sum();
+        assert_eq!(
+            total_coalesced, 100,
+            "coalesced_count across folded events must sum to 100 saves"
+        );
+        shared_coal.shutdown();
+        drop(shared_coal);
+
+        // Offline fsck with content verification proves zero dangling CAS references.
+        {
+            let branch = BranchId::new("main");
+            let router = PathRouter::load(&lower_coal).unwrap();
+            let (mut j, open_rep) = Journal::open_for_branch(&state_coal, &branch).unwrap();
+            let rep = recover_branch(
+                &mut j,
+                &open_rep,
+                &state_coal,
+                &lower_coal,
+                &branch,
+                &cas_coal,
+                &router,
+                &RecoveryOptions {
+                    mode: FsckMode::OfflineRepair,
+                    verify_content: true,
+                },
+            )
+            .unwrap();
+            assert!(rep.ok, "fsck errors: {:?}", rep.errors);
+            assert_eq!(rep.dangling_refs, 0);
+        }
+
+        // 3. Checkpoint `cp-50` after save #50, continue saves #51..#100, restore `cp-50` -> exact 4096B match!
+        let tmp_cp = tempdir().unwrap();
+        let (lower_cp, state_cp, cas_cp, shared_cp) = setup_intercept(
+            tmp_cp.path(),
+            Duration::from_millis(200),
+            &[("burst.bin", &initial_seed)],
+        );
+        {
+            let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cp), "sess-a");
+            let attr = view
+                .lookup_op(ROOT_INODE_ID, OsStr::new("burst.bin"))
+                .unwrap();
+            for (idx, block) in blocks.iter().enumerate() {
+                let save_no = idx + 1;
+                overwrite_file_once(&mut view, 101, attr.ino, block, save_no == 100);
+                if save_no == 50 {
+                    let cp = shared_cp
+                        .create_checkpoint_live(
+                            "cp-50",
+                            Some("after save 50".into()),
+                            Some((ActorId::new("agent:antigravity"), SessionId::new("sess-a"))),
+                        )
+                        .unwrap();
+                    assert_eq!(cp.name, "cp-50");
+                    assert!(
+                        cas_cp.contains(&ContentHash::of(&blocks[49])),
+                        "checkpoint cp-50 barrier must immediately solidify save #50 into CAS"
+                    );
+                } else if save_no < 100 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert_eq!(fs::read(lower_cp.join("burst.bin")).unwrap(), blocks[99]);
+
+            let restore_rep = shared_cp
+                .restore_live(RestoreOptions {
+                    rev: "cp-50".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(restore_rep.target_rev, "cp-50");
+            assert_eq!(
+                fs::read(lower_cp.join("burst.bin")).unwrap(),
+                blocks[49],
+                "restoring cp-50 must match save #50 byte-for-byte (4096/4096)"
+            );
+        }
+        shared_cp.shutdown();
+        drop(shared_cp);
+        {
+            let branch = BranchId::new("main");
+            let router = PathRouter::load(&lower_cp).unwrap();
+            let (mut j, open_rep) = Journal::open_for_branch(&state_cp, &branch).unwrap();
+            let rep = recover_branch(
+                &mut j,
+                &open_rep,
+                &state_cp,
+                &lower_cp,
+                &branch,
+                &cas_cp,
+                &router,
+                &RecoveryOptions {
+                    mode: FsckMode::OfflineRepair,
+                    verify_content: true,
+                },
+            )
+            .unwrap();
+            assert!(rep.ok, "cp-50 restore fsck errors: {:?}", rep.errors);
+            assert_eq!(rep.dangling_refs, 0);
+        }
+    }
+
+    #[test]
+    fn deferred_cas_solidification_triggers_expiry_fsync_fsyncdir_cross_read_conflict_and_structural_ops()
+     {
+        // A. Background flusher window expiry solidifies `.pending` into CAS + WAL and removes `.pending`.
+        {
+            let tmp = tempdir().unwrap();
+            let (_lower, _state, cas, shared) = setup_intercept(
+                tmp.path(),
+                Duration::from_millis(70),
+                &[("exp.txt", b"seed")],
+            );
+            let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+            let attr = view
+                .lookup_op(ROOT_INODE_ID, OsStr::new("exp.txt"))
+                .unwrap();
+            let payload = b"expired-by-bg-flusher";
+            let hash = ContentHash::of(payload);
+            overwrite_file_once(&mut view, 101, attr.ino, payload, false);
+            assert!(!cas.contains(&hash));
+            assert_eq!(count_pending_files(shared.staging().deferred_dir()), 1);
+
+            thread::sleep(Duration::from_millis(160));
+            assert!(
+                cas.contains(&hash),
+                "background flusher must solidify deferred snapshot upon window expiry"
+            );
+            assert_eq!(count_pending_files(shared.staging().deferred_dir()), 0);
+            drop(view);
+            shared.shutdown();
+        }
+
+        // B. Long window (5s) deterministic barrier triggers:
+        //    1) Cross-session read solidifies immediately and backs ReadSet by CAS + WAL;
+        //    2) Explicit `fsync` (`explicit_fsynced == true`, including post-fsync write before close) and `fsyncdir_op`;
+        //    3) Cross-session concurrent write conflict (`Sidecar` and `Reject`);
+        //    4) Structural mutations (`unlink`, `rename`, path `setattr`/`truncate`) + post-flush `StagedFile` hardlink CoW.
+        let tmp = tempdir().unwrap();
+        let (lower_dir, state_dir, cas, shared) = setup_intercept(
+            tmp.path(),
+            Duration::from_secs(5),
+            &[
+                ("read_cross.txt", b"r0"),
+                ("fsync_sticky.txt", b"f0"),
+                ("dir_sync/item.txt", b"d0"),
+                ("conflict_sc.txt", b"base-100"),
+                ("conflict_rej.txt", b"base-rej"),
+                ("to_unlink.txt", b"u0"),
+                ("to_rename.txt", b"m0"),
+                ("to_trunc.txt", b"0123456789"),
+                ("dup_cow.txt", b"c0"),
+            ],
+        );
+        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+        let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+
+        // B1. Cross-session read mid-window solidifies Session A's deferred write before Session B records ReadSet.
+        {
+            let attr_a = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("read_cross.txt"))
+                .unwrap();
+            let v_a = b"written-by-session-a-unfsynced";
+            let h_a = ContentHash::of(v_a);
+            overwrite_file_once(&mut view_a, 101, attr_a.ino, v_a, false);
+            assert!(
+                !cas.contains(&h_a),
+                "must be deferred before cross-session read"
+            );
+            assert!(shared.engine().has_deferred_cas(
+                &BranchId::new("main"),
+                &RelPath::new("read_cross.txt").unwrap()
+            ));
+
+            let attr_b = view_b
+                .lookup_op(ROOT_INODE_ID, OsStr::new("read_cross.txt"))
+                .unwrap();
+            let (r_fh, _) = view_b
+                .open_existing(202, 1000, attr_b.ino, open_flags::O_RDONLY)
+                .unwrap();
+            assert!(
+                cas.contains(&h_a),
+                "cross-session open_existing(O_RDONLY) must immediately solidify deferred CAS blob"
+            );
+            let read_bytes = view_b.read_handle(r_fh, 0, 128).unwrap();
+            assert_eq!(read_bytes, v_a);
+            view_b.release_handle(202, 1000, r_fh).unwrap();
+
+            let rs = shared
+                .engine()
+                .with_journal_mut(false, |j| {
+                    j.db().list_readset(
+                        Some(&SessionId::new("sess-b")),
+                        Some(&BranchId::new("main")),
+                    )
+                })
+                .unwrap();
+            assert_eq!(rs.len(), 1);
+            assert_eq!(rs[0].content_hash, h_a);
+            assert!(
+                rs[0].first_seq >= 1,
+                "ReadSet must bind to persisted WAL seq"
+            );
+        }
+
+        // B2. `explicit_fsynced == true` on open handle + `fsyncdir_op` on directory.
+        {
+            let attr = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("fsync_sticky.txt"))
+                .unwrap();
+            let (fh, _) = view_a
+                .open_existing(
+                    101,
+                    1000,
+                    attr.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+            view_a.write_handle(101, fh, 0, b"part1").unwrap();
+            view_a.fsync_handle(101, 1000, fh, false).unwrap();
+            assert!(cas.contains(&ContentHash::of(b"part1")));
+            // Write more on the same handle (`explicit_fsynced` already true) and close without a second fsync:
+            view_a.write_handle(101, fh, 5, b"-part2").unwrap();
+            view_a.flush_handle(101, 1000, fh).unwrap();
+            view_a.release_handle(101, 1000, fh).unwrap();
+            assert!(
+                cas.contains(&ContentHash::of(b"part1-part2")),
+                "handle with explicit_fsynced==true must solidify immediately on close"
+            );
+
+            let dir_attr = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("dir_sync"))
+                .unwrap();
+            let item_attr = view_a
+                .lookup_op(dir_attr.ino, OsStr::new("item.txt"))
+                .unwrap();
+            let dir_payload = b"deferred-inside-subdir";
+            let dir_hash = ContentHash::of(dir_payload);
+            overwrite_file_once(&mut view_a, 101, item_attr.ino, dir_payload, false);
+            assert!(!cas.contains(&dir_hash));
+            let dir_fh = view_a.opendir_op(dir_attr.ino).unwrap();
+            view_a.fsyncdir_op(dir_attr.ino, dir_fh, false).unwrap();
+            view_a.releasedir_op(dir_fh);
+            assert!(
+                cas.contains(&dir_hash),
+                "fsyncdir_op must immediately solidify deferred writes under that directory"
+            );
+        }
+
+        // B3. Cross-session concurrent write / conflict (`Sidecar` AND `Reject`) mid-window.
+        {
+            let attr_a = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("conflict_sc.txt"))
+                .unwrap();
+            let attr_b = view_b
+                .lookup_op(ROOT_INODE_ID, OsStr::new("conflict_sc.txt"))
+                .unwrap();
+            // Both open at baseline "base-100".
+            let (fh_a, _) = view_a
+                .open_existing(
+                    101,
+                    1000,
+                    attr_a.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+            let (fh_b, _) = view_b
+                .open_existing(
+                    202,
+                    1000,
+                    attr_b.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+
+            // Session A writes "alpha-150" and closes WITHOUT fsync -> deferred!
+            view_a.write_handle(101, fh_a, 0, b"alpha-150").unwrap();
+            view_a.flush_handle(101, 1000, fh_a).unwrap();
+            view_a.release_handle(101, 1000, fh_a).unwrap();
+            let h_150 = ContentHash::of(b"alpha-150");
+            assert!(
+                !cas.contains(&h_150),
+                "Session A write should be deferred before Session B conflicts"
+            );
+
+            // Session B writes "beta-200" and closes WITHOUT fsync -> solidifies Session A's "alpha-150"
+            // into CAS + WAL first, materializes sidecar, and commits conflict immediately!
+            view_b.write_handle(202, fh_b, 0, b"beta-200").unwrap();
+            view_b.flush_handle(202, 1000, fh_b).unwrap();
+            view_b.release_handle(202, 1000, fh_b).unwrap();
+            let h_200 = ContentHash::of(b"beta-200");
+            assert!(
+                cas.contains(&h_150) && cas.contains(&h_200),
+                "cross-session conflict must solidify both prev_hash and curr_hash into CAS"
+            );
+            let conflicts = shared
+                .engine()
+                .with_journal_mut(false, |j| {
+                    j.db().list_conflicts(
+                        Some(&BranchId::new("main")),
+                        ConflictStatusFilter::Open,
+                        None,
+                    )
+                })
+                .unwrap();
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].prev_hash, Some(h_150));
+            assert_eq!(conflicts[0].curr_hash, Some(h_200));
+            let sc_rel = conflicts[0].sidecar_path.as_ref().unwrap();
+            assert_eq!(
+                fs::read(lower_dir.join(sc_rel.as_str())).unwrap(),
+                b"alpha-150"
+            );
+
+            // Now verify `ConflictMode::Reject` mid-window also solidifies Session A's deferred write first!
+            shared.set_conflict_mode(ConflictMode::Reject);
+            let rej_a = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("conflict_rej.txt"))
+                .unwrap();
+            let rej_b = view_b
+                .lookup_op(ROOT_INODE_ID, OsStr::new("conflict_rej.txt"))
+                .unwrap();
+            let (rfh_a, _) = view_a
+                .open_existing(
+                    101,
+                    1000,
+                    rej_a.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+            let (rfh_b, _) = view_b
+                .open_existing(
+                    202,
+                    1000,
+                    rej_b.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+            view_a.write_handle(101, rfh_a, 0, b"rej-winner-a").unwrap();
+            view_a.flush_handle(101, 1000, rfh_a).unwrap();
+            view_a.release_handle(101, 1000, rfh_a).unwrap();
+            let h_rej_a = ContentHash::of(b"rej-winner-a");
+            assert!(!cas.contains(&h_rej_a));
+
+            view_b.write_handle(202, rfh_b, 0, b"rej-loser-b").unwrap();
+            #[cfg(unix)]
+            let expected_eagain = libc::EAGAIN;
+            #[cfg(not(unix))]
+            let expected_eagain = 11;
+            assert_eq!(
+                view_b.flush_handle(202, 1000, rfh_b).unwrap_err(),
+                expected_eagain
+            );
+            view_b.release_handle(202, 1000, rfh_b).unwrap();
+            assert!(
+                cas.contains(&h_rej_a),
+                "Reject conflict detection must solidify prior session's deferred write into CAS"
+            );
+            shared.set_conflict_mode(ConflictMode::Sidecar);
+        }
+
+        // B4. Structural mutations (`unlink`, `rename`, path `setattr`/`truncate`) + post-flush `StagedFile` CoW.
+        {
+            let u_attr = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("to_unlink.txt"))
+                .unwrap();
+            let h_u = ContentHash::of(b"deferred-before-unlink");
+            overwrite_file_once(
+                &mut view_a,
+                101,
+                u_attr.ino,
+                b"deferred-before-unlink",
+                false,
+            );
+            assert!(!cas.contains(&h_u));
+            view_a
+                .remove_entry_op(101, 1000, ROOT_INODE_ID, OsStr::new("to_unlink.txt"), false)
+                .unwrap();
+            assert!(
+                cas.contains(&h_u),
+                "unlink must solidify deferred write first so Unlink before_state exists in CAS"
+            );
+
+            let m_attr = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("to_rename.txt"))
+                .unwrap();
+            let h_m = ContentHash::of(b"deferred-before-rename");
+            overwrite_file_once(
+                &mut view_a,
+                101,
+                m_attr.ino,
+                b"deferred-before-rename",
+                false,
+            );
+            assert!(!cas.contains(&h_m));
+            view_a
+                .rename_op(
+                    101,
+                    1000,
+                    ROOT_INODE_ID,
+                    OsStr::new("to_rename.txt"),
+                    ROOT_INODE_ID,
+                    OsStr::new("renamed_done.txt"),
+                    0,
+                )
+                .unwrap();
+            assert!(
+                cas.contains(&h_m),
+                "rename must solidify deferred write first"
+            );
+
+            let t_attr = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("to_trunc.txt"))
+                .unwrap();
+            let h_t = ContentHash::of(b"deferred-before-truncate");
+            overwrite_file_once(
+                &mut view_a,
+                101,
+                t_attr.ino,
+                b"deferred-before-truncate",
+                false,
+            );
+            assert!(!cas.contains(&h_t));
+            view_a
+                .setattr_op(
+                    101,
+                    1000,
+                    t_attr.ino,
+                    SetattrSpec {
+                        size: Some(8),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                cas.contains(&h_t) && cas.contains(&ContentHash::of(b"deferred")),
+                "path truncate must solidify deferred write before truncating"
+            );
+
+            // Post-flush write on an open dup'd handle must break hardlink with `.pending`!
+            let c_attr = view_a
+                .lookup_op(ROOT_INODE_ID, OsStr::new("dup_cow.txt"))
+                .unwrap();
+            let (cfh, _) = view_a
+                .open_existing(
+                    101,
+                    1000,
+                    c_attr.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+            view_a.write_handle(101, cfh, 0, b"flush-1").unwrap();
+            view_a.flush_handle(101, 1000, cfh).unwrap();
+            // While `cfh` is still open (simulating `dup()`), write again and trigger external solidification
+            // BEFORE sealing the second write, proving `.pending` from `flush-1` was NOT corrupted!
+            view_a.write_handle(101, cfh, 0, b"flush-2-longer").unwrap();
+            assert!(
+                shared
+                    .solidify_deferred_for_path(&RelPath::new("dup_cow.txt").unwrap())
+                    .unwrap()
+            );
+            assert!(cas.contains(&ContentHash::of(b"flush-1")));
+            view_a.flush_handle(101, 1000, cfh).unwrap();
+            view_a.release_handle(101, 1000, cfh).unwrap();
+        }
+
+        drop(view_a);
+        drop(view_b);
+        shared.shutdown();
+        drop(shared);
+
+        let branch = BranchId::new("main");
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let (mut j, open_rep) = Journal::open_for_branch(&state_dir, &branch).unwrap();
+        let rep = recover_branch(
+            &mut j,
+            &open_rep,
+            &state_dir,
+            &lower_dir,
+            &branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+            },
+        )
+        .unwrap();
+        assert!(rep.ok, "final fsck errors: {:?}", rep.errors);
+        assert_eq!(rep.dangling_refs, 0);
+        assert_eq!(
+            count_pending_files(state_dir.join("staging/deferred/main").as_path()),
+            0
+        );
+    }
+}

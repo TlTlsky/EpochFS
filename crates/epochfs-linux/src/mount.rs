@@ -684,14 +684,9 @@ impl DaemonControlState {
                 session_id,
             } => self.handle_create_view(view_id, mountpoint, actor_id, session_id),
             DaemonRequest::RemoveView { target } => self.handle_remove_view(&target),
-            DaemonRequest::Flush => self
+            DaemonRequest::Flush | DaemonRequest::FlushReadSets => self
                 .shared
                 .flush_coalescer()
-                .map(|()| DaemonResponse::Flushed)
-                .map_err(|e| e.to_string()),
-            DaemonRequest::FlushReadSets => self
-                .shared
-                .flush_pending_readsets_sync()
                 .map(|()| DaemonResponse::Flushed)
                 .map_err(|e| e.to_string()),
             DaemonRequest::CheckpointCreate {

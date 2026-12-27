@@ -924,8 +924,24 @@ fn capture_state_inner(
                 let outcome = cas.put_bytes(b"").map_err(epoch_error_to_io)?;
                 (outcome.size, Some(outcome.hash))
             } else {
-                match cas.put_file(abs) {
-                    Ok(outcome) => (outcome.size, Some(outcome.hash)),
+                let pending_hash = tree_lookup
+                    .and_then(|(engine, branch_id, rel_path)| {
+                        engine.peek_pending_write_state(branch_id, rel_path)
+                    })
+                    .filter(|st| st.kind == Some(FileKind::File) && st.size == meta.len())
+                    .and_then(|st| st.content_hash);
+                match fsutil::hash_path_blake3(abs) {
+                    Ok((hash, size)) => {
+                        if pending_hash == Some(hash)
+                            || size > cas.config().large_file_threshold
+                            || cas.contains(&hash)
+                        {
+                            (size, Some(hash))
+                        } else {
+                            let outcome = cas.put_file(abs).map_err(epoch_error_to_io)?;
+                            (outcome.size, Some(outcome.hash))
+                        }
+                    }
                     Err(EpochError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
                         let hash = tree_lookup.and_then(|(engine, branch_id, rel_path)| {
                             engine.lookup_tree_hash(branch_id, rel_path, meta.len())

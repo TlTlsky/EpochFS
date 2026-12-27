@@ -9,7 +9,8 @@ use epochfs_core::wal_meta::{
 };
 
 use crate::cmd_workspace::{
-    BranchDaemonCall, WorkspaceLocator, resolve_workspace, try_send_branch_daemon_request,
+    BranchDaemonCall, WorkspaceLocator, resolve_workspace, try_flush_all_reachable_daemons,
+    try_send_branch_daemon_request,
 };
 use crate::output::print_fsck_report;
 
@@ -70,6 +71,7 @@ fn execute_fsck(
     );
 
     if daemon_alive {
+        try_flush_all_reachable_daemons(state_dir)?;
         let report = verify_online(
             state_dir,
             work_dir,

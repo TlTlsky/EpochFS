@@ -50,8 +50,8 @@ fn run_readset_show(
     let session_id = resolve_optional_session(session)?;
     let ws = resolve_workspace(&locator)?;
     let target_branch = ws.target_branch(branch)?;
-    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
     try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
+    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
 
     let branch_id = BranchId::new(&target_branch);
     let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;

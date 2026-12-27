@@ -29,9 +29,10 @@ pub fn run_gc(
     };
 
     if dry_run {
-        try_flush_all_reachable_readsets(&ws.state_dir)?;
         try_flush_all_reachable_daemons(&ws.state_dir)?;
+        try_flush_all_reachable_readsets(&ws.state_dir)?;
     } else {
+        try_flush_all_reachable_daemons(&ws.state_dir)?;
         try_flush_all_reachable_readsets(&ws.state_dir)?;
         ensure_no_live_daemon(&ws.state_dir)?;
     }
