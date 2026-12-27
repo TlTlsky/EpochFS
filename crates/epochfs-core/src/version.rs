@@ -1915,7 +1915,21 @@ pub fn fork_branch(
     };
     let source_head_entries = journal.db().list_tree_entries(&cow_source_branch)?;
 
-    let router = PathRouter::load(lower_dir)?;
+    let snapshot_ignore_bytes = entries
+        .iter()
+        .find(|e| e.rel_path.as_str() == ".epochfsignore" && e.kind == FileKind::File)
+        .and_then(|e| e.content_hash.as_ref())
+        .map(|h| cas.get(h))
+        .transpose()?;
+    let snapshot_ignore_text = snapshot_ignore_bytes
+        .as_deref()
+        .map(|b| {
+            std::str::from_utf8(b).map_err(|e| {
+                EpochError::Storage(format!("invalid UTF-8 in snapshot .epochfsignore: {e}"))
+            })
+        })
+        .transpose()?;
+    let router = PathRouter::load_from_ignore_text(snapshot_ignore_text, true);
     fsutil::ensure_private_dir(&forks_dir, 0o700)?;
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_fork_dir = forks_dir.join(format!("{FORK_TMP_PREFIX}{}-{seq_id}", std::process::id()));
@@ -2644,7 +2658,7 @@ where
         }
     }
 
-    match (cow.hard_link_fn)(&src_file, dst_abs) {
+    let linked = match (cow.hard_link_fn)(&src_file, dst_abs) {
         Ok(()) => true,
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2663,6 +2677,15 @@ where
             }
         }
         Err(_) => false,
+    };
+    if !linked {
+        return false;
+    }
+    if fsutil::hash_path_blake3(dst_abs).is_ok_and(|(actual, _)| actual == *expected_hash) {
+        true
+    } else {
+        let _ = fs::remove_file(dst_abs);
+        false
     }
 }
 

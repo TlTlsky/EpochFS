@@ -684,9 +684,14 @@ impl DaemonControlState {
                 session_id,
             } => self.handle_create_view(view_id, mountpoint, actor_id, session_id),
             DaemonRequest::RemoveView { target } => self.handle_remove_view(&target),
-            DaemonRequest::Flush | DaemonRequest::FlushReadSets => self
+            DaemonRequest::Flush => self
                 .shared
                 .flush_coalescer()
+                .map(|()| DaemonResponse::Flushed)
+                .map_err(|e| e.to_string()),
+            DaemonRequest::FlushReadSets => self
+                .shared
+                .flush_pending_readsets_sync()
                 .map(|()| DaemonResponse::Flushed)
                 .map_err(|e| e.to_string()),
             DaemonRequest::CheckpointCreate {
@@ -3203,6 +3208,95 @@ mod tests {
         }
         assert!(!bad_view_in_state.exists());
 
+        shared.shutdown();
+    }
+
+    #[test]
+    fn flush_readsets_daemon_request_does_not_flush_pending_write_coalescer() {
+        use std::ffi::OsStr;
+        use crate::fuse_fs::DefaultProcProbe;
+        use epochfs_core::cas::CasConfig;
+        use epochfs_core::coalesce::PathRouter;
+        use epochfs_core::intercept::{ViewSessionCore, open_flags};
+        use epochfs_core::model::BranchId;
+        use epochfs_core::runtime::ROOT_INODE_ID;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let lower = dir.path().join("lower");
+        let state = dir.path().join("state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("doc.txt"), b"v0\n").unwrap();
+        let canon_lower = fs::canonicalize(&lower).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let canon_state = fs::canonicalize(&state).unwrap();
+
+        let cas = CasStore::open(&canon_state, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&canon_lower).unwrap();
+        let branch_id = BranchId::new("main");
+        let (mut journal, _) = Journal::open_for_branch(&canon_state, &branch_id).unwrap();
+        journal
+            .ensure_baseline_seeded(&canon_lower, &cas, &router, &branch_id)
+            .unwrap();
+
+        let shared = SharedInterceptRuntime::new(
+            canon_lower.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: canon_state.clone(),
+                branch_id,
+                coalesce_window: Duration::from_secs(5),
+            },
+            Arc::new(DefaultProcProbe),
+        )
+        .unwrap();
+        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let attr = view.lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt")).unwrap();
+        let uid = nix::unistd::Uid::current().as_raw();
+        let pid = std::process::id();
+
+        // Record a pending ReadSet entry AND an unfsynced write inside the 5s coalesce window.
+        let (fh_r, _) = view
+            .open_existing(pid, uid, attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let _ = view.read_handle(fh_r, 0, 8).unwrap();
+        view.release_handle(pid, uid, fh_r).unwrap();
+
+        let (fh_w, _) = view
+            .open_existing(pid, uid, attr.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .unwrap();
+        view.write_handle(pid, fh_w, 0, b"v1\n").unwrap();
+        view.release_handle(pid, uid, fh_w).unwrap();
+
+        let control = DaemonControlState {
+            ws_id: "ws-flush-rs".to_string(),
+            canon_lower,
+            state_dir: canon_state.clone(),
+            branch: "main".to_string(),
+            shared: Arc::clone(&shared),
+            callbacks: MultiViewCallbacks::default(),
+            views: Mutex::new(Vec::new()),
+        };
+
+        assert_eq!(
+            control.handle_request(DaemonRequest::FlushReadSets),
+            DaemonResponse::Flushed
+        );
+
+        let db = epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
+        assert_eq!(
+            db.list_readset(None, Some(&BranchId::new("main"))).unwrap().len(),
+            1,
+            "FlushReadSets must persist pending ReadSet entries"
+        );
+        assert_eq!(
+            db.max_seq_for_branch(&BranchId::new("main")).unwrap(),
+            None,
+            "FlushReadSets must NOT prematurely flush pending WriteCoalescer events"
+        );
+
+        drop(view);
         shared.shutdown();
     }
 }

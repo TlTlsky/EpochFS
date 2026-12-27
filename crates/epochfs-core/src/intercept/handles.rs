@@ -203,6 +203,7 @@ impl TrackedWritableState {
 pub enum HandleKind {
     Passthrough {
         file: File,
+        dirty: bool,
     },
     Bypassed {
         file: File,
@@ -252,7 +253,7 @@ impl OpenHandle {
     #[must_use]
     pub fn raw_lower_file(&self) -> Option<&File> {
         match &self.kind {
-            HandleKind::Passthrough { file }
+            HandleKind::Passthrough { file, .. }
             | HandleKind::Bypassed { file, .. }
             | HandleKind::TrackedReadOnly { file, .. } => Some(file),
             HandleKind::TrackedWritable(tw) => tw.lower_file.as_ref(),
@@ -1092,7 +1093,7 @@ impl ViewSessionCore {
         handle: &OpenHandle,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
         match &handle.kind {
-            HandleKind::Passthrough { file }
+            HandleKind::Passthrough { file, .. }
             | HandleKind::Bypassed { file, .. }
             | HandleKind::TrackedReadOnly { file, .. } => {
                 let meta = file.metadata().map_err(|e| io_errno(&e))?;

@@ -3337,3 +3337,162 @@ fn test_wave1_cross_feature_deferred_cas_readset_v2_hardlink_cow_and_lock_free_i
     drop(view_b);
     shared.shutdown();
 }
+
+#[test]
+fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, Weak};
+
+    use epochfs_core::platform::KernelCacheInvalidator;
+    use epochfs_core::wal_meta::Journal;
+
+    struct DualSessionProbe;
+    impl AttributionProbe for DualSessionProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let (actor, session) = match view_id {
+                "sess-b" => ("agent:claude", "sess-b"),
+                _ => ("agent:antigravity", "sess-a"),
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(actor),
+                session_id: SessionId::new(session),
+                tool: ToolContext {
+                    tool_name: "git".to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "git".to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    struct RecordingInvalidator {
+        runtime: Mutex<Weak<SharedInterceptRuntime>>,
+        inodes: Mutex<Vec<(Option<String>, u64)>>,
+        entries: Mutex<Vec<(Option<String>, u64, OsString)>>,
+    }
+
+    impl KernelCacheInvalidator for RecordingInvalidator {
+        fn invalidate_inode(&self, exclude_view: Option<&str>, ino: u64) {
+            if let Some(rt) = self.runtime.lock().unwrap().upgrade() {
+                assert!(!rt.any_core_lock_held());
+            }
+            self.inodes
+                .lock()
+                .unwrap()
+                .push((exclude_view.map(str::to_owned), ino));
+        }
+
+        fn invalidate_entry(&self, exclude_view: Option<&str>, parent_ino: u64, name: &OsStr) {
+            if let Some(rt) = self.runtime.lock().unwrap().upgrade() {
+                assert!(!rt.any_core_lock_held());
+            }
+            self.entries.lock().unwrap().push((
+                exclude_view.map(str::to_owned),
+                parent_ino,
+                OsString::from(name),
+            ));
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(lower_dir.join(".git/logs")).unwrap();
+    fs::create_dir_all(lower_dir.join("sub")).unwrap();
+    fs::write(lower_dir.join(".git/logs/HEAD"), b"reflog-0\n").unwrap();
+    fs::write(lower_dir.join("sub/item.txt"), b"100\n").unwrap();
+
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    let (mut journal, _) = Journal::open_for_branch(&state_dir, &branch).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    let inv = Arc::new(RecordingInvalidator {
+        runtime: Mutex::new(Weak::new()),
+        inodes: Mutex::new(Vec::new()),
+        entries: Mutex::new(Vec::new()),
+    });
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch,
+            coalesce_window: Duration::ZERO,
+        },
+        Arc::new(DualSessionProbe),
+    )
+    .unwrap();
+    *inv.runtime.lock().unwrap() = Arc::downgrade(&shared);
+    shared.set_cache_invalidator(Arc::clone(&inv) as Arc<dyn KernelCacheInvalidator>);
+
+    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+
+    // 1. In-place append on `.git/logs/HEAD` (non-HEAD git file) must invalidate its inode on close.
+    let git_dir = view_b.lookup_op(ROOT_INODE_ID, OsStr::new(".git")).unwrap();
+    let logs_dir = view_b.lookup_op(git_dir.ino, OsStr::new("logs")).unwrap();
+    let reflog = view_b.lookup_op(logs_dir.ino, OsStr::new("HEAD")).unwrap();
+    inv.inodes.lock().unwrap().clear();
+    let (fh_git, _) = view_b
+        .open_existing(202, 1000, reflog.ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .unwrap();
+    view_b.write_handle(202, fh_git, 9, b"reflog-1\n").unwrap();
+    view_b.release_handle(202, 1000, fh_git).unwrap();
+    assert!(
+        inv.inodes
+            .lock()
+            .unwrap()
+            .contains(&(Some("sess-b".to_string()), reflog.ino)),
+        "expected inode invalidation for dirty .git/logs/HEAD, got {:?}",
+        *inv.inodes.lock().unwrap()
+    );
+
+    // 2. Concurrent write conflict creating `sub/item.txt.epochfs-conflict.*` must invalidate `sub` parent entry & inode.
+    let sub_a = view_a.lookup_op(ROOT_INODE_ID, OsStr::new("sub")).unwrap();
+    let item_a = view_a.lookup_op(sub_a.ino, OsStr::new("item.txt")).unwrap();
+    let sub_b = view_b.lookup_op(ROOT_INODE_ID, OsStr::new("sub")).unwrap();
+    let item_b = view_b.lookup_op(sub_b.ino, OsStr::new("item.txt")).unwrap();
+
+    let (fh_a, _) = view_a
+        .open_existing(101, 1000, item_a.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .unwrap();
+    let (fh_b, _) = view_b
+        .open_existing(202, 1000, item_b.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .unwrap();
+    view_a.write_handle(101, fh_a, 0, b"150\n").unwrap();
+    view_a.release_handle(101, 1000, fh_a).unwrap();
+
+    inv.inodes.lock().unwrap().clear();
+    inv.entries.lock().unwrap().clear();
+    view_b.write_handle(202, fh_b, 0, b"200\n").unwrap();
+    view_b.release_handle(202, 1000, fh_b).unwrap();
+
+    let entries = inv.entries.lock().unwrap().clone();
+    let inodes = inv.inodes.lock().unwrap().clone();
+    assert!(
+        entries.iter().any(|(excl, p_ino, name)| {
+            excl.is_none()
+                && *p_ino == sub_b.ino
+                && name
+                    .to_string_lossy()
+                    .starts_with("item.txt.epochfs-conflict.sess-a.")
+        }),
+        "expected broadcast parent entry invalidation for conflict sidecar, got {entries:?}"
+    );
+    assert!(
+        inodes.contains(&(None, sub_b.ino)),
+        "expected broadcast parent inode invalidation for conflict sidecar, got {inodes:?}"
+    );
+
+    drop(view_a);
+    drop(view_b);
+    shared.shutdown();
+}

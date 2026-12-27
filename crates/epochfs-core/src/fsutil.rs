@@ -507,6 +507,8 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
         std::process::id()
     ));
 
+    let _dir_guard = TempWritableDirGuard::acquire(parent)?;
+
     let mut write_opts = OpenOptions::new();
     write_opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -532,6 +534,72 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
         let _ = fs::remove_file(&tmp_path);
     }
     res.map(|()| true)
+}
+
+/// RAII guard that temporarily enables owner `rwx` (`0o700`) on a read-only parent directory
+/// during internal copy-on-write temp-file creation + atomic rename, restoring original directory
+/// timestamps and mode on drop.
+pub(crate) struct TempWritableDirGuard {
+    restore: Option<(
+        std::path::PathBuf,
+        u32,
+        crate::staging::PendingFileTime,
+        crate::staging::PendingFileTime,
+    )>,
+}
+
+impl TempWritableDirGuard {
+    pub(crate) fn acquire(dir: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Ok(Self { restore: None });
+        }
+        let mode = crate::staging::metadata_mode(&meta) & 0o7777;
+        if (mode & 0o700) == 0o700 {
+            return Ok(Self { restore: None });
+        }
+        #[cfg(unix)]
+        let (atime, mtime) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                crate::staging::PendingFileTime::Exact {
+                    secs: meta.atime(),
+                    nsecs: meta.atime_nsec(),
+                },
+                crate::staging::PendingFileTime::Exact {
+                    secs: meta.mtime(),
+                    nsecs: meta.mtime_nsec(),
+                },
+            )
+        };
+        #[cfg(not(unix))]
+        let (atime, mtime) = (
+            crate::staging::PendingFileTime::Omit,
+            crate::staging::PendingFileTime::Omit,
+        );
+        set_path_mode(dir, mode | 0o700).map_err(crate::staging::epoch_error_to_io)?;
+        Ok(Self {
+            restore: Some((dir.to_path_buf(), mode, atime, mtime)),
+        })
+    }
+}
+
+impl Drop for TempWritableDirGuard {
+    fn drop(&mut self) {
+        if let Some((dir, orig_mode, atime, mtime)) = self.restore.take() {
+            #[cfg(unix)]
+            if let Ok(dir_fd) = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&dir)
+            } {
+                let _ = crate::staging::apply_file_times(&dir_fd, atime, mtime);
+            }
+            let _ = set_path_mode(&dir, orig_mode);
+        }
+    }
 }
 
 #[cfg(test)]

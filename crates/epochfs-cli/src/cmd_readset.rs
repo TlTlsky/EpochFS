@@ -6,7 +6,6 @@ use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
     WorkspaceLocator, resolve_optional_session, resolve_workspace, try_flush_branch_daemon,
-    try_flush_branch_readsets,
 };
 use crate::output::print_readset_status;
 
@@ -51,7 +50,6 @@ fn run_readset_show(
     let ws = resolve_workspace(&locator)?;
     let target_branch = ws.target_branch(branch)?;
     try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
-    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
 
     let branch_id = BranchId::new(&target_branch);
     let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;

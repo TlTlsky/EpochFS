@@ -366,12 +366,13 @@ impl ViewSessionCore {
         flags: i32,
     ) -> std::result::Result<u64, VfsErrno> {
         let file = open_with_raw_flags(abs, flags, None, 0).map_err(|e| io_errno(&e))?;
+        let dirty = (flags & open_flags::O_TRUNC) != 0;
         let fh = self.alloc_fh();
         self.insert_handle(
             fh,
             OpenHandle {
                 ino,
-                kind: HandleKind::Passthrough { file },
+                kind: HandleKind::Passthrough { file, dirty },
             },
         );
         Ok(fh)
@@ -386,6 +387,7 @@ impl ViewSessionCore {
     ) -> std::result::Result<(VfsAttr, u64, bool), VfsErrno> {
         let (file, meta, did_create) =
             open_or_create_untracked(abs, flags, eff_mode).map_err(|e| io_errno(&e))?;
+        let dirty = did_create || (flags & open_flags::O_TRUNC) != 0;
         let ino = self.inodes.get_or_alloc(rel);
         self.bump_nlookup(ino);
         let fh = self.alloc_fh();
@@ -393,7 +395,7 @@ impl ViewSessionCore {
             fh,
             OpenHandle {
                 ino,
-                kind: HandleKind::Passthrough { file },
+                kind: HandleKind::Passthrough { file, dirty },
             },
         );
         Ok((metadata_to_vfs_attr(ino, &meta), fh, did_create))
@@ -766,14 +768,18 @@ impl ViewSessionCore {
         let ino = handle.ino;
 
         let action = match &mut handle.kind {
-            HandleKind::Passthrough { file } => {
+            HandleKind::Passthrough { file, dirty } => {
                 if fsync_requested {
                     file.sync_all().map_err(|e| io_errno(&e))?;
                 }
+                let was_dirty = std::mem::take(dirty);
                 if let Some(open_identity) = shared.take_dirty_git_passthrough(fh) {
                     inval.push_inode(Some(&ctx.view_id), ino);
                     SealAction::GitObserve { open_identity }
                 } else {
+                    if was_dirty {
+                        inval.push_inode(Some(&ctx.view_id), ino);
+                    }
                     SealAction::None
                 }
             }
@@ -1596,17 +1602,21 @@ impl ViewSessionCore {
             match route {
                 PathRoute::GitProtected => {
                     let fh = self.open_passthrough_handle(ino, &abs, flags)?;
-                    if let Some(ctx) = self.intercept.as_ref()
-                        && is_relevant_git_file(&rel_path)
-                        && ((flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY
-                            || (flags & open_flags::O_TRUNC) != 0)
-                    {
-                        let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
-                        ctx.shared.register_git_passthrough(
-                            fh,
-                            (flags & open_flags::O_TRUNC) != 0,
-                            open_identity,
-                        );
+                    let truncated = (flags & open_flags::O_TRUNC) != 0;
+                    if let Some(ctx) = self.intercept.as_ref() {
+                        if truncated {
+                            ctx.shared
+                                .cache_invalidator()
+                                .invalidate_inode(Some(&self.view_id), ino);
+                        }
+                        if is_relevant_git_file(&rel_path)
+                            && ((flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY
+                                || truncated)
+                        {
+                            let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
+                            ctx.shared
+                                .register_git_passthrough(fh, truncated, open_identity);
+                        }
                     }
                     return Ok((fh, 0));
                 }
@@ -1617,6 +1627,11 @@ impl ViewSessionCore {
                     let file =
                         open_with_raw_flags(&abs, flags, None, 0).map_err(|e| io_errno(&e))?;
                     let dirty = (flags & open_flags::O_TRUNC) != 0;
+                    if dirty && let Some(ctx) = self.intercept.as_ref() {
+                        ctx.shared
+                            .cache_invalidator()
+                            .invalidate_inode(Some(&self.view_id), ino);
+                    }
                     let open_identity =
                         if (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || dirty {
                             Some(
@@ -2050,7 +2065,7 @@ impl ViewSessionCore {
                 let (bytes, pending) = self.read_tracked_writable_inner(tw, offset as u64, size)?;
                 self.finish_tracked_writable_read(bytes, pending)
             }
-            HandleKind::Passthrough { file } | HandleKind::Bypassed { file, .. } => {
+            HandleKind::Passthrough { file, .. } | HandleKind::Bypassed { file, .. } => {
                 read_up_to_at(file, offset as u64, size)
             }
             HandleKind::TrackedReadOnly {
@@ -2236,8 +2251,11 @@ impl ViewSessionCore {
                 return Err(errno::EBADF);
             };
             match &mut handle.kind {
-                HandleKind::Passthrough { file } => {
+                HandleKind::Passthrough { file, dirty } => {
                     let written = write_all_at(file, offset as u64, data)?;
+                    if written > 0 {
+                        *dirty = true;
+                    }
                     if let Some(ref shared) = barrier {
                         shared.mark_git_passthrough_dirty(fh);
                     }
@@ -2575,7 +2593,7 @@ impl ViewSessionCore {
             if let (Some(id), Some(abs)) = (fh, broke_handle_path) {
                 self.handles.check_in();
                 if let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(id)
-                    && let HandleKind::Passthrough { file } = &mut handle.kind
+                    && let HandleKind::Passthrough { file, .. } = &mut handle.kind
                     && let Some(reopened) = reopen_broken_link_fd(&abs, file)
                 {
                     *file = reopened;
@@ -3058,7 +3076,7 @@ impl ViewSessionCore {
                 return Err(errno::EBADF);
             };
             match &mut handle.kind {
-                HandleKind::Passthrough { file } => {
+                HandleKind::Passthrough { file, .. } => {
                     let will_mutate = mode.is_some() || size.is_some() || has_any_time;
                     if will_mutate
                         && file
@@ -3637,10 +3655,12 @@ fn refresh_open_handles_after_path_setattr_shared(
             tw.pending_mtime = mtime;
         }
         if (atime.is_some() || mtime.is_some())
-            && let Some(st) = tw.staged.as_ref()
-            && let Err(e) = apply_fd_utimens(st.file(), atime, mtime)
+            && let Some(st) = tw.staged.as_mut()
         {
-            eprintln!("epochfs: failed to update timestamps on staged handle {open_fh}: {e}");
+            let _ = st.ensure_exclusive();
+            if let Err(e) = apply_fd_utimens(st.file(), atime, mtime) {
+                eprintln!("epochfs: failed to update timestamps on staged handle {open_fh}: {e}");
+            }
         }
     }
 }
@@ -3911,8 +3931,9 @@ fn seal_shared_tracked_slot(
                             &mut promoted,
                         );
                         drop(guard);
-                        if let Some((committed, identity)) = promoted {
+                        if let Some((committed, identity, sidecar_rel)) = promoted {
                             inval.push_inode(Some(&ctx.view_id), ino);
+                            push_sidecar_parent_invalidation(inval, inodes, sidecar_rel.as_ref());
                             refresh_sibling_handles_after_seal_shared(
                                 shared,
                                 &abs,
@@ -3987,8 +4008,9 @@ fn seal_shared_tracked_slot(
                 &mut promoted,
             )
         };
-        if let Some((committed, identity)) = promoted {
+        if let Some((committed, identity, sidecar_rel)) = promoted {
             inval.push_inode(Some(&ctx.view_id), ino);
+            push_sidecar_parent_invalidation(inval, inodes, sidecar_rel.as_ref());
             refresh_sibling_handles_after_seal_shared(
                 shared,
                 &abs,
@@ -4167,6 +4189,30 @@ fn resolve_tracked_write_conflict(
     }
 }
 
+fn push_sidecar_parent_invalidation(
+    inval: &mut CacheInvalidationBatch,
+    inodes: &SharedInodeTable,
+    sidecar_rel: Option<&RelPath>,
+) {
+    let Some(sc_rel) = sidecar_rel else {
+        return;
+    };
+    let sc_path = Path::new(sc_rel.as_str());
+    let Some(sc_name) = sc_path.file_name() else {
+        return;
+    };
+    let parent_rel = sc_path.parent().unwrap_or_else(|| Path::new(""));
+    let parent_ino_opt = if parent_rel.as_os_str().is_empty() {
+        Some(ROOT_INODE_ID)
+    } else {
+        inodes.get_ino(parent_rel)
+    };
+    if let Some(parent_ino) = parent_ino_opt {
+        inval.push_entry(None, parent_ino, sc_name);
+        inval.push_inode(None, parent_ino);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seal_live_tracked_route(
     tw: &mut TrackedWritableState,
@@ -4176,7 +4222,7 @@ fn seal_live_tracked_route(
     (fh, ino): (u64, u64),
     (abs, rel_path): (&Path, &RelPath),
     fsync_requested: bool,
-    promoted_for_siblings: &mut Option<(FileState, AttributedIdentity)>,
+    promoted_for_siblings: &mut Option<(FileState, AttributedIdentity, Option<RelPath>)>,
 ) -> std::result::Result<SealAction, VfsErrno> {
     let shared = &ctx.shared;
     let ident = ctx.resolve_with_handle(caller_pid, caller_uid, Some(&tw.open_identity));
@@ -4343,9 +4389,13 @@ fn seal_live_tracked_route(
         tw.opened_rel_path = rel_path.clone();
     }
 
+    let sidecar_rel = conflict_meta
+        .as_ref()
+        .and_then(|m| m.sidecar_path.clone());
+
     // The live `lower_dir` file was replaced (even if a later parent-dir fsync fails):
     // same-session sibling handles across all views on this branch must rebase onto `after_state`.
-    *promoted_for_siblings = Some((after_state.clone(), tw.open_identity.clone()));
+    *promoted_for_siblings = Some((after_state.clone(), tw.open_identity.clone(), sidecar_rel));
     tw.update_committed_baseline(&after_state);
     tw.conflict_rejected = false;
     tw.clear_dirty_flags();
@@ -4528,7 +4578,10 @@ mod tests {
             fh_a,
             OpenHandle {
                 ino: ino_a,
-                kind: HandleKind::Passthrough { file: file_a },
+                kind: HandleKind::Passthrough {
+                    file: file_a,
+                    dirty: false,
+                },
             },
         );
         assert_eq!(core.inodes.pin_count(ino_a), 2);

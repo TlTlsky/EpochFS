@@ -5,8 +5,8 @@ use epochfs_core::version::{ForkOptions, RevisionSpec, RevisionTarget, fork_bran
 use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, resolve_workspace, try_flush_all_reachable_daemons, try_flush_branch_daemon,
-    validate_identity_pair, validate_ws_name,
+    WorkspaceLocator, resolve_workspace, try_flush_all_reachable_daemons, validate_identity_pair,
+    validate_ws_name,
 };
 use crate::output::{print_branch_record, print_branches};
 
@@ -42,13 +42,7 @@ pub fn run_fork(args: ForkArgs) -> Result<()> {
     let source_branch = ws.target_branch(args.branch)?;
     let source_branch_id = BranchId::new(&source_branch);
 
-    let flush_branch = spec
-        .branch
-        .as_ref()
-        .unwrap_or(&source_branch_id)
-        .as_str()
-        .to_owned();
-    try_flush_branch_daemon(&ws.state_dir, &flush_branch)?;
+    try_flush_all_reachable_daemons(&ws.state_dir)?;
 
     let (actor_id, session_id) = match identity {
         Some((a, s)) => (Some(a), Some(s)),

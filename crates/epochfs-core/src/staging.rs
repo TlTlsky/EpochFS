@@ -617,6 +617,7 @@ impl StagingManager {
         } else {
             target_mode
         };
+        let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent)?;
         let seq = self.next_promote_seq();
         let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
         let mut tmp_guard = PromoteTmpGuard {

@@ -167,17 +167,54 @@ impl PathRouter {
         self.bypass_enabled
     }
 
-    /// Reloads default bypass rules, default sensitive rules, and `<lower_dir>/.epochfsignore`,
-    /// preserving `self.bypass_enabled`.
-    pub fn reload(&mut self, lower_dir: &Path) -> Result<()> {
+    /// Builds a [`PathRouter`] directly from optional `.epochfsignore` text content (e.g. from a target snapshot).
+    #[must_use]
+    pub fn load_from_ignore_text(ignore_text: Option<&str>, bypass_enabled: bool) -> Self {
+        let mut router = Self {
+            rules: Vec::new(),
+            compiled_rules: Vec::new(),
+            sensitive_rules: Vec::new(),
+            bypass_enabled,
+        };
+        router.apply_ignore_text(ignore_text);
+        router
+    }
+
+    fn apply_ignore_text(&mut self, ignore_text: Option<&str>) {
         let mut rules = if self.bypass_enabled {
             default_rules()
         } else {
             internal_sidecar_rules()
         };
         let mut sensitive_rules = default_sensitive_rules();
+        if let Some(raw) = ignore_text {
+            for line in raw.lines() {
+                match parse_ignore_line(line) {
+                    Some(IgnoreLine::Sensitive(pat))
+                        if !sensitive_rules.iter().any(|existing| existing == pat) =>
+                    {
+                        sensitive_rules.push(pat.to_owned());
+                    }
+                    Some(IgnoreLine::Bypass(pat))
+                        if self.bypass_enabled
+                            && !rules.iter().any(|existing| existing == pat) =>
+                    {
+                        rules.push(pat.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.compiled_rules = rules.iter().map(|r| CompiledRule::compile(r)).collect();
+        self.rules = rules;
+        self.sensitive_rules = sensitive_rules;
+    }
+
+    /// Reloads default bypass rules, default sensitive rules, and `<lower_dir>/.epochfsignore`,
+    /// preserving `self.bypass_enabled`.
+    pub fn reload(&mut self, lower_dir: &Path) -> Result<()> {
         let ignore_path = lower_dir.join(".epochfsignore");
-        match fs::symlink_metadata(&ignore_path) {
+        let raw_opt = match fs::symlink_metadata(&ignore_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(EpochError::Storage(format!(
@@ -191,29 +228,12 @@ impl PathRouter {
                 let mut file = opts.open(&ignore_path)?;
                 let mut raw = String::new();
                 file.read_to_string(&mut raw)?;
-                for line in raw.lines() {
-                    match parse_ignore_line(line) {
-                        Some(IgnoreLine::Sensitive(pat))
-                            if !sensitive_rules.iter().any(|existing| existing == pat) =>
-                        {
-                            sensitive_rules.push(pat.to_owned());
-                        }
-                        Some(IgnoreLine::Bypass(pat))
-                            if self.bypass_enabled
-                                && !rules.iter().any(|existing| existing == pat) =>
-                        {
-                            rules.push(pat.to_owned());
-                        }
-                        _ => {}
-                    }
-                }
+                Some(raw)
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(EpochError::Io(err)),
-        }
-        self.compiled_rules = rules.iter().map(|r| CompiledRule::compile(r)).collect();
-        self.rules = rules;
-        self.sensitive_rules = sensitive_rules;
+        };
+        self.apply_ignore_text(raw_opt.as_deref());
         Ok(())
     }
 

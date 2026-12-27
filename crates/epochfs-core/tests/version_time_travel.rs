@@ -3764,3 +3764,258 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
     )
     .unwrap();
 }
+
+#[test]
+fn fork_branch_rejects_same_size_dirty_hardlink_and_uses_snapshot_ignore_rules() {
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let lower_main = tmp.path().join("lower_main");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower_main).unwrap();
+
+    let limit_v100 = b"# \xe6\x97\xa5\xe5\xbf\x97\xe8\xaf\xbb\xe5\x8f\x96\xe9\x85\x8d\xe7\xbd\xae\nbatch_limit = 100\ntimeout_sec = 5\n";
+    let limit_v200 = b"# \xe6\x97\xa5\xe5\xbf\x97\xe8\xaf\xbb\xe5\x8f\x96\xe9\x85\x8d\xe7\xbd\xae\nbatch_limit = 200\ntimeout_sec = 5\n";
+    assert_eq!(limit_v100.len(), limit_v200.len());
+
+    fs::write(lower_main.join("limit.conf"), limit_v100).unwrap();
+    fs::write(lower_main.join("foo.gen"), b"tracked-in-cp\n").unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_main).unwrap();
+    let main_id = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_main, &cas, &router, &main_id)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_id,
+            &CheckpointOptions {
+                name: "cp-init".into(),
+                note: None,
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+                in_flight_handles: Vec::new(),
+            },
+        )
+        .unwrap();
+    }
+
+    // Simulate a 200ms deferred window / unsolidified same-size edit on `lower_main/limit.conf`
+    // (`meta.db` still records `limit_v100`), plus a later `.epochfsignore` rule `*.gen` on `main`.
+    fs::write(lower_main.join("limit.conf"), limit_v200).unwrap();
+    fs::write(lower_main.join(".epochfsignore"), "*.gen\n").unwrap();
+
+    fork_branch(
+        &state,
+        &lower_main,
+        &main_id,
+        &ForkOptions {
+            new_branch: "b-clean".into(),
+            source_rev: "cp-init".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    let fork_dir = branch_work_dir(&state, &lower_main, &BranchId::new("b-clean"));
+    assert_eq!(
+        fs::read(fork_dir.join("limit.conf")).unwrap(),
+        limit_v100,
+        "fork_branch must verify BLAKE3 content hash before keeping hardlinked file"
+    );
+    assert_eq!(
+        fs::symlink_metadata(fork_dir.join("limit.conf"))
+            .unwrap()
+            .nlink(),
+        1
+    );
+    assert_eq!(
+        fs::read(fork_dir.join("foo.gen")).unwrap(),
+        b"tracked-in-cp\n",
+        "fork_branch must materialize tracked entries using target snapshot's .epochfsignore"
+    );
+}
+
+#[test]
+fn fork_break_link_cow_succeeds_inside_readonly_parent_dir() {
+    use std::ffi::OsStr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use epochfs_core::intercept::{
+        InterceptConfig, SetattrSpec, SharedInterceptRuntime, ViewSessionCore,
+    };
+    use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
+    use epochfs_core::runtime::ROOT_INODE_ID;
+    use epochfs_core::staging::PendingFileTime;
+
+    struct FixedProbe;
+    impl AttributionProbe for FixedProbe {
+        fn resolve(
+            &self,
+            view_id: &str,
+            pid: u32,
+            _uid: u32,
+        ) -> epochfs_core::model::Result<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(format!("sess-{view_id}")),
+                tool: ToolContext {
+                    tool_name: "ro-cow".into(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "ro-cow".into(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let lower_main = tmp.path().join("lower_main");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower_main.join("ro_dir")).unwrap();
+    fs::write(lower_main.join("ro_dir/chmod_me.txt"), b"readonly-parent-1").unwrap();
+    fs::write(lower_main.join("ro_dir/trunc_me.txt"), b"0123456789").unwrap();
+    fs::set_permissions(lower_main.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_main).unwrap();
+    let main_id = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_main, &cas, &router, &main_id)
+            .unwrap();
+    }
+
+    fork_branch(
+        &state,
+        &lower_main,
+        &main_id,
+        &ForkOptions {
+            new_branch: "ro-child".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    let child_id = BranchId::new("ro-child");
+    let lower_child = branch_work_dir(&state, &lower_main, &child_id);
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("ro_dir"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("ro_dir/chmod_me.txt"))
+            .unwrap()
+            .nlink(),
+        2
+    );
+
+    let (j_child, _) = Journal::open_for_branch(&state, &child_id).unwrap();
+    let rt_child = SharedInterceptRuntime::new(
+        lower_child.clone(),
+        j_child,
+        CasStore::open(&state, CasConfig::default()).unwrap(),
+        InterceptConfig {
+            state_dir: state.clone(),
+            branch_id: child_id,
+            coalesce_window: Duration::ZERO,
+        },
+        Arc::new(FixedProbe),
+    )
+    .unwrap();
+    let mut core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "ro-v");
+    let uid = fs::symlink_metadata(&lower_main).unwrap().uid();
+
+    let ro_dir_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("ro_dir"))
+        .unwrap();
+    let chmod_attr = core_child
+        .lookup_op(ro_dir_attr.ino, OsStr::new("chmod_me.txt"))
+        .unwrap();
+    core_child
+        .setattr_op(
+            2001,
+            uid,
+            chmod_attr.ino,
+            SetattrSpec {
+                mode: Some(0o600),
+                mtime: PendingFileTime::Exact {
+                    secs: 1_760_000_000,
+                    nsecs: 0,
+                },
+                ..Default::default()
+            },
+        )
+        .expect("chmod/utimens inside 0o555 dir must break hardlink without EACCES");
+
+    let trunc_attr = core_child
+        .lookup_op(ro_dir_attr.ino, OsStr::new("trunc_me.txt"))
+        .unwrap();
+    core_child
+        .setattr_op(
+            2001,
+            uid,
+            trunc_attr.ino,
+            SetattrSpec {
+                size: Some(4),
+                ..Default::default()
+            },
+        )
+        .expect("truncate inside 0o555 dir must break hardlink without EACCES");
+
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("ro_dir"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_main.join("ro_dir/chmod_me.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::read(lower_main.join("ro_dir/trunc_me.txt")).unwrap(),
+        b"0123456789"
+    );
+    assert_eq!(
+        fs::read(lower_child.join("ro_dir/trunc_me.txt")).unwrap(),
+        b"0123"
+    );
+
+    rt_child.shutdown();
+    fs::set_permissions(lower_main.join("ro_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        lower_child.join("ro_dir"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}
