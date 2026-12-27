@@ -1,0 +1,325 @@
+{
+  "schema": "epochfs.course-design.expected-manifest.v1",
+  "task_card": "WHL-02",
+  "owner": "王洪亮",
+  "generated_on": "2026-12-27",
+  "fixture_dir": "fixtures/course_design_samples",
+  "algorithms": [
+    "sha256",
+    "blake3"
+  ],
+  "encoding_rules": "文本样本统一 UTF-8 无 BOM、LF 行尾、文件末尾保留一个换行；摘要为小写十六进制（SHA-256 64 位十六进制，BLAKE3 默认 256 位输出 64 位十六进制）",
+  "fixtures": {
+    "access_120.log": {
+      "bytes": 15660,
+      "sha256": "7b29f60829a4baf425ee8a1ed190f560acf82353ad896068e653df85a52a5530",
+      "blake3": "9c52ce9db19e3ddc3a8582e69c9389fdaf01b977feadbf96d4c1724c7b9cccb8",
+      "kind": "text",
+      "lines": 120,
+      "line_marker_format": "[NNN/120] ... #end-NNN"
+    },
+    "limit.conf": {
+      "bytes": 55,
+      "sha256": "92ad818661dea3cfb166f57b8d6cc82b42686696e5fcd0a1f59295f7ffbaaf5b",
+      "blake3": "ca08f365005b7120d5ffebd91c6fe8a079561da46b3b37bfcfba09d71b431ef1",
+      "kind": "text",
+      "lines": 3,
+      "content": "# 日志读取配置\nbatch_limit = 100\ntimeout_sec = 5\n"
+    },
+    "notes.md": {
+      "bytes": 8066,
+      "sha256": "462bf4345a7c28991c7926a3a0d231a1c7a16c45f1655f138f8e89f010911151",
+      "blake3": "aa5c4043b77dac54d8799353b532be5b34ad3719b5bbf763f2903cdfecdcb93e",
+      "kind": "text",
+      "lines": 129
+    },
+    "sample_program.c": {
+      "bytes": 7494,
+      "sha256": "e6eed4128f342ede4743e99104f90ffcec3bc70f1a9eb415689aeaa63d0bb531",
+      "blake3": "b34c451b5d41b06741a45b3ba368c46d12989fe1101049d11bd0d4f0c4051089",
+      "kind": "text",
+      "lines": 244
+    },
+    "sample_program.rs": {
+      "bytes": 5850,
+      "sha256": "ec433730553524014bbac104b6c752fe454cf150bdaa73cced4a037dfa0482de",
+      "blake3": "b76620902d49bc1522c32397822bafbaa54688a1057077c838e3d5c3fe110a42",
+      "kind": "text",
+      "lines": 185
+    }
+  },
+  "limit_conf_variants": {
+    "100": {
+      "bytes": 55,
+      "sha256": "92ad818661dea3cfb166f57b8d6cc82b42686696e5fcd0a1f59295f7ffbaaf5b",
+      "blake3": "ca08f365005b7120d5ffebd91c6fe8a079561da46b3b37bfcfba09d71b431ef1",
+      "batch_limit": 100,
+      "timeout_sec": 5,
+      "lines": 3,
+      "content": "# 日志读取配置\nbatch_limit = 100\ntimeout_sec = 5\n"
+    },
+    "150": {
+      "bytes": 55,
+      "sha256": "3bc6e7d122298dafcc846e337ae06b0c34159106d782ac11c2eba32647c8609c",
+      "blake3": "756f313551e75086182e2b56f908a4be43f6dbc3baaa5a15164f2854a5bd692d",
+      "batch_limit": 150,
+      "timeout_sec": 5,
+      "lines": 3,
+      "content": "# 日志读取配置\nbatch_limit = 150\ntimeout_sec = 5\n"
+    },
+    "200": {
+      "bytes": 55,
+      "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+      "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b",
+      "batch_limit": 200,
+      "timeout_sec": 5,
+      "lines": 3,
+      "content": "# 日志读取配置\nbatch_limit = 200\ntimeout_sec = 5\n"
+    }
+  },
+  "access_120_slices": {
+    "first_100_lines": {
+      "lines": 100,
+      "bytes": 13050,
+      "sha256": "e1529388c38acefabe90df7614f1b19a891e0857d9450d4b08d2da9b2150b6de",
+      "blake3": "48d856404f7b8703b8b2cd0e17310fab3864649cf6b34e9399a0898d5c444c03"
+    },
+    "full_120_lines": {
+      "lines": 120,
+      "bytes": 15660,
+      "sha256": "7b29f60829a4baf425ee8a1ed190f560acf82353ad896068e653df85a52a5530",
+      "blake3": "9c52ce9db19e3ddc3a8582e69c9389fdaf01b977feadbf96d4c1724c7b9cccb8"
+    }
+  },
+  "save_blocks": {
+    "count": 100,
+    "bytes_each": 4096,
+    "seed": 20261226,
+    "generator": "python3: rng = random.Random(20261226); blocks = [rng.randbytes(4096) for _ in range(100)]; block_001.bin = blocks[0], ..., block_100.bin = blocks[99]",
+    "block_050": {
+      "file": "save_blocks/block_050.bin",
+      "save_index": 50,
+      "bytes": 4096,
+      "sha256": "f150fa653ff0387f6551280b920bcbd5a52d956a7dc0a742574be87291780382",
+      "blake3": "4f648695868f43d94a6f10f63e9aae9fd1081e7bc0bd891557afa1107ff4ea7f"
+    },
+    "digest_lists": {
+      "sha256sum": "save_blocks/SHA256SUMS.txt",
+      "b3sum": "save_blocks/BLAKE3SUMS.txt"
+    }
+  },
+  "sample_program_expected": {
+    "default_payload": "EpochFS-CourseDesign-Sample-v1\n",
+    "payload_bytes": 31,
+    "fnv1a64": "0x8ecf2b9aeacf94b4",
+    "stdout_inplace": [
+      "EpochFS TC-CD-1 sample program",
+      "mode=inplace",
+      "bytes=31",
+      "fnv1a64=0x8ecf2b9aeacf94b4"
+    ],
+    "stdout_atomic": [
+      "EpochFS TC-CD-1 sample program",
+      "mode=atomic",
+      "bytes=31",
+      "fnv1a64=0x8ecf2b9aeacf94b4"
+    ],
+    "usage": "gcc -std=c11 -O2 -Wall -Wextra -o sample_program sample_program.c; rustc --edition 2021 -O sample_program.rs -o sample_program_rs; ./sample_program --mode inplace|atomic --output <file>",
+    "invariance": "C/Rust 两版在普通目录与挂载目录、inplace / atomic 两种保存方式下，除 mode 行外 stdout 与落盘文件字节完全一致；标准输出不含路径/PID"
+  },
+  "experiments": {
+    "table1_double_process_readset": {
+      "spec_ref": "课程设计方案规划书 §5.1 / 计划书表 1（TC-CD-4）",
+      "sample_files": [
+        "limit.conf",
+        "access_120.log",
+        "notes.md"
+      ],
+      "initial_limit": 100,
+      "beta_writes_limit": 200,
+      "group_1A_standard_alternation": {
+        "alpha_initial_read_batch_limit": 100,
+        "step3_first_batch_lines_read": 100,
+        "step3_first_batch": {
+          "lines": 100,
+          "bytes": 13050,
+          "sha256": "e1529388c38acefabe90df7614f1b19a891e0857d9450d4b08d2da9b2150b6de",
+          "blake3": "48d856404f7b8703b8b2cd0e17310fab3864649cf6b34e9399a0898d5c444c03"
+        },
+        "step3_claim": {
+          "result": "通过",
+          "status": "Stale",
+          "stale_reason_path": "limit.conf",
+          "culprit_session": "sess-beta"
+        },
+        "step4_recheck": {
+          "batch_limit": 200,
+          "first_batch_lines_read": 120,
+          "first_batch": {
+            "lines": 120,
+            "bytes": 15660,
+            "sha256": "7b29f60829a4baf425ee8a1ed190f560acf82353ad896068e653df85a52a5530",
+            "blake3": "9c52ce9db19e3ddc3a8582e69c9389fdaf01b977feadbf96d4c1724c7b9cccb8"
+          },
+          "batch_limit_file": {
+            "bytes": 55,
+            "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+            "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+          },
+          "claim": {
+            "result": "通过",
+            "status": "Fresh"
+          }
+        }
+      },
+      "group_1B_write_then_read": {
+        "batch_limit": 200,
+        "batch_limit_file": {
+          "bytes": 55,
+          "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+          "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+        },
+        "first_batch_lines_read": 120,
+        "first_batch": {
+          "lines": 120,
+          "bytes": 15660,
+          "sha256": "7b29f60829a4baf425ee8a1ed190f560acf82353ad896068e653df85a52a5530",
+          "blake3": "9c52ce9db19e3ddc3a8582e69c9389fdaf01b977feadbf96d4c1724c7b9cccb8"
+        },
+        "claim": {
+          "status": "Fresh"
+        }
+      },
+      "group_1C_aba_and_unrelated_doc": {
+        "steps": [
+          {
+            "action": "alpha_read_limit_100_and_register_claim_clm-1",
+            "claim_status": "Fresh"
+          },
+          {
+            "action": "beta_modifies_notes_md",
+            "claim_status": "Fresh",
+            "note": "无关说明文档修改，零误报"
+          },
+          {
+            "action": "beta_rewrites_limit_conf_100_to_200",
+            "claim_status": "Stale"
+          },
+          {
+            "action": "beta_rewrites_limit_conf_back_200_to_100",
+            "claim_status": "Stale",
+            "note": "改回原值后旧结论仍保持已过期，致失效事件指向第一次 100→200 的修改"
+          }
+        ],
+        "final_limit_conf": {
+          "bytes": 55,
+          "sha256": "92ad818661dea3cfb166f57b8d6cc82b42686696e5fcd0a1f59295f7ffbaaf5b",
+          "blake3": "ca08f365005b7120d5ffebd91c6fe8a079561da46b3b37bfcfba09d71b431ef1"
+        }
+      }
+    },
+    "table2_concurrent_write_conflict": {
+      "spec_ref": "课程设计方案规划书 §5.2 / 计划书表 2（TC-CD-5）",
+      "initial_limit": 100,
+      "alpha_write_limit": 150,
+      "beta_write_limit": 200,
+      "order_1_alpha_commits_first": {
+        "main_content_limit": 200,
+        "main": {
+          "bytes": 55,
+          "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+          "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+        },
+        "conflict_copy_content_limit": 150,
+        "conflict_copy": {
+          "bytes": 55,
+          "sha256": "3bc6e7d122298dafcc846e337ae06b0c34159106d782ac11c2eba32647c8609c",
+          "blake3": "756f313551e75086182e2b56f908a4be43f6dbc3baaa5a15164f2854a5bd692d"
+        },
+        "resolve_keep_prev": {
+          "main_content_limit": 150,
+          "main": {
+            "bytes": 55,
+            "sha256": "3bc6e7d122298dafcc846e337ae06b0c34159106d782ac11c2eba32647c8609c",
+            "blake3": "756f313551e75086182e2b56f908a4be43f6dbc3baaa5a15164f2854a5bd692d"
+          },
+          "conflict_copy_deleted": true,
+          "conflict_status": "Resolved"
+        }
+      },
+      "order_2_beta_commits_first": {
+        "main_content_limit": 150,
+        "main": {
+          "bytes": 55,
+          "sha256": "3bc6e7d122298dafcc846e337ae06b0c34159106d782ac11c2eba32647c8609c",
+          "blake3": "756f313551e75086182e2b56f908a4be43f6dbc3baaa5a15164f2854a5bd692d"
+        },
+        "conflict_copy_content_limit": 200,
+        "conflict_copy": {
+          "bytes": 55,
+          "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+          "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+        }
+      },
+      "order_3_alpha_commits_before_beta_opens": {
+        "main_content_limit": 200,
+        "main": {
+          "bytes": 55,
+          "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+          "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+        },
+        "conflict_copy_count": 0
+      }
+    },
+    "table3_crash_injection": {
+      "spec_ref": "课程设计方案规划书 §5.3 / 计划书表 3（TC-CD-6）",
+      "probe_file": "limit.conf",
+      "content_A": {
+        "expected_limit": 100,
+        "bytes": 55,
+        "sha256": "92ad818661dea3cfb166f57b8d6cc82b42686696e5fcd0a1f59295f7ffbaaf5b",
+        "blake3": "ca08f365005b7120d5ffebd91c6fe8a079561da46b3b37bfcfba09d71b431ef1"
+      },
+      "content_B": {
+        "expected_limit": 200,
+        "bytes": 55,
+        "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+        "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+      },
+      "before_wal_commit": {
+        "expected_workdir_content": "A",
+        "expected_workdir_limit": 100,
+        "expected_workdir": {
+          "bytes": 55,
+          "sha256": "92ad818661dea3cfb166f57b8d6cc82b42686696e5fcd0a1f59295f7ffbaaf5b",
+          "blake3": "ca08f365005b7120d5ffebd91c6fe8a079561da46b3b37bfcfba09d71b431ef1"
+        },
+        "b_must_not_appear_in_history": true,
+        "dirty_b_moved_to_lost_and_found": true
+      },
+      "after_wal_commit_before_sqlite": {
+        "expected_workdir_content": "B",
+        "expected_workdir_limit": 200,
+        "expected_workdir": {
+          "bytes": 55,
+          "sha256": "04a336781d9a3abbd4d55855db2cc351a51b3744596a47b3bea6a9ba34e88b47",
+          "blake3": "93d2ede17c2759586cb6b02535e497e24509c9d29efba47e792f5606cf3e0c5b"
+        },
+        "b_commit_event_count": 1,
+        "second_restart_idempotent": true
+      }
+    },
+    "tc_cd_8_save_100x4k_checkpoint": {
+      "spec_ref": "课程设计方案规划书 §5.4 / 计划书（4）-5（TC-CD-8）",
+      "checkpoint_name": "cp-50",
+      "save_index_1_based": 50,
+      "expected_restored_file": {
+        "file": "save_blocks/block_050.bin",
+        "bytes": 4096,
+        "sha256": "f150fa653ff0387f6551280b920bcbd5a52d956a7dc0a742574be87291780382",
+        "blake3": "4f648695868f43d94a6f10f63e9aae9fd1081e7bc0bd891557afa1107ff4ea7f"
+      },
+      "restore_check": "完成第 51~100 次保存后执行 epochfs restore cp-50，工作区文件须与 save_blocks/block_050.bin 逐字节一致（4096/4096）"
+    }
+  }
+}
