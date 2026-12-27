@@ -122,8 +122,10 @@ fn run_claim_add(mut args: ClaimAddArgs) -> Result<u8> {
     )?;
 
     if rec.status == ClaimStatus::Stale {
-        eprintln!(
+        localized!(
+            eprintln,
             "warning: claim {} is Stale at creation ({} stale dependency/dependencies)",
+            "警告：结论 {} 在登记时已过期（{} 项依赖过期）",
             rec.display_id,
             rec.stale_reasons.len()
         );

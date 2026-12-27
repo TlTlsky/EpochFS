@@ -2681,12 +2681,63 @@ where
     if !linked {
         return false;
     }
-    if fsutil::hash_path_blake3(dst_abs).is_ok_and(|(actual, _)| actual == *expected_hash) {
+    let verified = if entry.size == 0 {
+        fs::symlink_metadata(dst_abs).is_ok_and(|m| m.is_file() && m.len() == 0)
+    } else {
+        match hash_cow_hardlink_noatime(dst_abs) {
+            Ok(actual) => actual == *expected_hash,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && (target_mode & 0o400) == 0 => {
+                !has_any_deferred_snapshots(cas.cas_dir().parent())
+            }
+            Err(_) => false,
+        }
+    };
+    if verified {
         true
     } else {
         let _ = fs::remove_file(dst_abs);
         false
     }
+}
+
+fn hash_cow_hardlink_noatime(path: &Path) -> io::Result<ContentHash> {
+    let open_src = |noatime: bool| -> io::Result<fs::File> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        fsutil::open_nofollow(&mut opts);
+        #[cfg(target_os = "linux")]
+        if noatime {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOATIME);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = noatime;
+        opts.open(path)
+    };
+    let file = match open_src(true) {
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(libc::EPERM) => open_src(false),
+        other => other,
+    }?;
+    let (hash, _) = fsutil::hash_file_blake3(&file)?;
+    Ok(hash)
+}
+
+fn has_any_deferred_snapshots(state_dir: Option<&Path>) -> bool {
+    let Some(sd) = state_dir else {
+        return false;
+    };
+    let Ok(branches) = fs::read_dir(sd.join("staging/deferred")) else {
+        return false;
+    };
+    for branch_entry in branches.flatten() {
+        if let Ok(files) = fs::read_dir(branch_entry.path())
+            && files.flatten().next().is_some()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn promote_cas_file_copy(

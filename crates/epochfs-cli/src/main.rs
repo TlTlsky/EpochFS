@@ -1,5 +1,7 @@
 //! `epochfs` CLI entrypoint.
 
+#[macro_use]
+mod i18n;
 mod cmd_agent;
 mod cmd_checkpoint;
 mod cmd_claim;
@@ -34,6 +36,9 @@ use crate::cmd_workspace::WorkspaceLocator;
     about = "EpochFS: versioned, attributable user-space workspace for coding agents"
 )]
 struct Cli {
+    /// Terminal language. Overrides EPOCHFS_LANG and leaves JSON unchanged.
+    #[arg(long, global = true, value_enum)]
+    lang: Option<i18n::Lang>,
     #[command(subcommand)]
     command: Command,
 }
@@ -210,6 +215,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    i18n::set_language(cli.lang);
     let res = match cli.command {
         Command::Init {
             lower,
@@ -314,7 +320,7 @@ fn main() -> ExitCode {
         } => cmd_purge::run_purge(locator, path, dry_run, json),
     };
     if let Err(err) = res {
-        eprintln!("error: {err:#}");
+        i18n::print_cli_error(&err);
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
@@ -828,6 +834,7 @@ mod tests {
         match default_mount.command {
             Command::Mount(args) => {
                 assert_eq!(args.conflict_mode, ConflictMode::Sidecar);
+                assert_eq!(args.attr_ttl_ms, 0);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -841,11 +848,14 @@ mod tests {
             "/tmp/m",
             "--conflict-mode",
             "reject",
+            "--attr-ttl-ms",
+            "750",
         ])
         .unwrap();
         match reject_mount.command {
             Command::Mount(args) => {
                 assert_eq!(args.conflict_mode, ConflictMode::Reject);
+                assert_eq!(args.attr_ttl_ms, 750);
             }
             other => panic!("unexpected command: {other:?}"),
         }

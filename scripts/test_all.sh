@@ -156,7 +156,7 @@ check_output_fs() {
     fi
 }
 
-WORKDIR="$HOME/.cache/epochfs-eval/test_all_$$"
+WORKDIR="$HOME/.cache/epochfs-eval"
 
 # Preflight native ext4 checks BEFORE creating directories or running builds
 check_native_ext4 "repo_root" "$REPO_ROOT"
@@ -175,8 +175,10 @@ for tool in fusermount3 cargo rustc gcc git python3; do
     fi
 done
 
-mkdir -p "$WORKDIR" "$OUTPUT_DIR"
-WORKDIR="$(realpath -e -- "$WORKDIR")"
+source "$SCRIPT_DIR/mount_paths.sh"
+mkdir -p -- "$WORKDIR" "$OUTPUT_DIR"
+WORK_PARENT="$(realpath -e -- "$WORKDIR")"
+WORKDIR="$(mktemp -d -- "$WORK_PARENT/test_all.XXXXXXXX")"
 OUTPUT_DIR="$(realpath -e -- "$OUTPUT_DIR")"
 
 CLEANED_UP=0
@@ -202,27 +204,10 @@ cleanup() {
         done
     fi
 
-    # Lazy-unmount any residual mounts under $WORKDIR (deepest paths first)
-    if [[ -n "${WORKDIR:-}" && -d "$WORKDIR" ]]; then
-        while IFS= read -r mp; do
-            [[ -n "$mp" ]] && fusermount3 -uz "$mp" 2>/dev/null || true
-        done < <(awk -v prefix="$WORKDIR" '$2 == prefix || index($2, prefix "/") == 1 { print $2 }' /proc/mounts 2>/dev/null | sort -r)
-        rm -rf "$WORKDIR"
+    if ! epochfs_cleanup_mounts "$WORKDIR" || ! rm -rf --one-file-system -- "$WORKDIR"; then
+        echo "error: scratch cleanup failed, inspect $WORKDIR" >&2
+        if [[ "$rc" == 0 ]]; then rc=1; fi
     fi
-
-    # Verify zero residual FUSE mounts remain in /proc/mounts for this run
-    if [[ -n "${WORKDIR:-}" ]]; then
-        local leaked
-        leaked="$(awk -v prefix="$WORKDIR" '($2 == prefix || index($2, prefix "/") == 1) && index($3, "fuse") > 0 { print $2 }' /proc/mounts 2>/dev/null || true)"
-        if [[ -n "$leaked" ]]; then
-            echo "error: leaked FUSE mounts remain in /proc/mounts under $WORKDIR:" >&2
-            echo "$leaked" >&2
-            if [[ "$rc" -eq 0 ]]; then
-                rc=1
-            fi
-        fi
-    fi
-
     exit "$rc"
 }
 trap 'exit 130' INT
@@ -352,7 +337,7 @@ python3 "$REPO_ROOT/scripts/e1_e5_runner.py" e5 \
 echo "=== [Stage 4/4] E5.2 Fault Injection & SIGKILL Recovery (rounds=$ROUNDS) ==="
 EPOCHFS_BIN="$EPOCHFS_BIN" bash "$REPO_ROOT/scripts/fault_injection.sh" \
     --rounds "$ROUNDS" \
-    --workdir "$WORKDIR/fi" \
+    --workdir "$WORK_PARENT" \
     --output "$OUTPUT_DIR/fault_injection_report.json"
 
 echo "=== [Verify] Validating 4 output artifacts under $OUTPUT_DIR ==="

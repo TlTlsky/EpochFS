@@ -72,8 +72,10 @@ fn find_live_daemon_branch(state_dir: &Path) -> Result<Option<String>> {
 }
 
 fn print_gc_report(report: &GcReport) {
-    println!(
+    localized!(
+        println,
         "gc: dry_run={} objects_scanned={} live_objects={} deleted_objects={} deleted_bytes={} skipped_recent={} tombstoned={}",
+        "垃圾回收：试运行={} 扫描对象={} 存活对象={} 删除对象={} 释放字节={} 近期保留={} 墓碑对象={}",
         report.dry_run,
         report.objects_scanned,
         report.live_objects,

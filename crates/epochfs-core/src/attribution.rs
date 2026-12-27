@@ -783,7 +783,9 @@ fn path_leaf(raw: &str) -> &str {
 
 fn strip_ext_case_insensitive<'a>(name: &'a str, exts: &[&str]) -> &'a str {
     for ext in exts {
-        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+        if name.len() > ext.len()
+            && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        {
             return &name[..name.len() - ext.len()];
         }
     }
@@ -3470,5 +3472,18 @@ mod tests {
             resolver.inspector().cmdline_calls.load(Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn classify_agent_process_handles_multibyte_utf8_executable_names() {
+        for exe in ["C 程序", "Rust 程序", "编辑器.EXE", "课设脚本.py"] {
+            let p = PathBuf::from(format!("/tmp/试装 目录/{exe}"));
+            assert_eq!(
+                classify_agent_process(Some(p.as_path()), exe, Some(exe), &[]),
+                None
+            );
+        }
+        assert_eq!(strip_win_exe_ext("编辑器.EXE"), "编辑器");
+        assert_eq!(strip_win_exe_ext("C 程序"), "C 程序");
     }
 }

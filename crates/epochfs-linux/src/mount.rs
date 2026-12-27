@@ -34,6 +34,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 
 pub use crate::LinuxBackingIo;
+use crate::cache::LinuxFuseCacheInvalidator;
 use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 
@@ -591,6 +592,7 @@ struct ManagedView {
 }
 
 struct DaemonControlState {
+    cache: Option<Arc<LinuxFuseCacheInvalidator>>,
     ws_id: String,
     canon_lower: PathBuf,
     state_dir: PathBuf,
@@ -807,6 +809,9 @@ impl DaemonControlState {
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
+        if let Some(cache) = &self.cache {
+            cache.sync_barrier();
+        }
         Ok(DaemonResponse::Restored { report })
     }
 
@@ -823,6 +828,9 @@ impl DaemonControlState {
             .shared
             .resolve_conflict_live(&conflict, strategy, force, actor)
             .map_err(|e| e.to_string())?;
+        if let Some(cache) = &self.cache {
+            cache.sync_barrier();
+        }
         Ok(DaemonResponse::ConflictResolved { report })
     }
 
@@ -910,7 +918,8 @@ impl DaemonControlState {
             (self.callbacks.on_register_view)(&view_info);
 
             let fs_view =
-                EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id);
+                EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id)
+                    .with_cache(self.cache.clone());
             let mut session = Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
                 .map_err(|e| {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
@@ -920,12 +929,17 @@ impl DaemonControlState {
                     canon_view_mnt.display()
                 )
             })?;
+            let registration = self
+                .cache
+                .as_ref()
+                .map(|c| c.register(&resolved_view_id, session.notifier()));
             let mut unmounter = session.unmount_callable();
             #[cfg(test)]
             let exited_mnt = canon_view_mnt;
             let join_handle = std::thread::Builder::new()
                 .name(format!("epochfs-view-{resolved_view_id}"))
                 .spawn(move || {
+                    let _registration = registration;
                     let res = session.run();
                     drop(session);
                     #[cfg(test)]
@@ -1213,11 +1227,43 @@ pub fn run_mount_multiview_with_options(
     ready_file: Option<&Path>,
     journal: Journal,
     cas: CasStore,
+    cfg: InterceptConfig,
+    probe: Arc<dyn AttributionProbe>,
+    callbacks: MultiViewCallbacks,
+    conflict_mode: ConflictMode,
+    bypass_enabled: bool,
+) -> Result<()> {
+    run_mount_multiview_with_cache(
+        lower,
+        mnt,
+        ws_id,
+        ready_file,
+        journal,
+        cas,
+        cfg,
+        probe,
+        callbacks,
+        conflict_mode,
+        bypass_enabled,
+        Duration::ZERO,
+    )
+}
+
+/// Enables branch-local metadata caching without changing the shared core configuration.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mount_multiview_with_cache(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
     mut cfg: InterceptConfig,
     probe: Arc<dyn AttributionProbe>,
     callbacks: MultiViewCallbacks,
     conflict_mode: ConflictMode,
     bypass_enabled: bool,
+    attr_ttl: Duration,
 ) -> Result<()> {
     validate_ws_id(ws_id)?;
     let branch_name = cfg.branch_id.as_str().to_string();
@@ -1281,7 +1327,21 @@ pub fn run_mount_multiview_with_options(
         trust_level: primary_ident.trust_level,
     };
 
-    let primary_fs = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary");
+    let cache = match LinuxFuseCacheInvalidator::start(attr_ttl) {
+        Ok(cache) => cache,
+        Err(err) => {
+            shared.shutdown();
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+            return Err(err.into());
+        }
+    };
+    if let Some(ref c) = cache {
+        shared.set_cache_invalidator(
+            Arc::clone(c) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+    }
+    let primary_fs =
+        EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary").with_cache(cache.clone());
     let mut session = match Session::new(primary_fs, &canon_mnt, &mount_options(ws_id)) {
         Ok(s) => s,
         Err(e) => {
@@ -1294,6 +1354,9 @@ pub fn run_mount_multiview_with_options(
         }
     };
 
+    let _registration = cache
+        .as_ref()
+        .map(|c| c.register("primary", session.notifier()));
     if let Err(err) = remove_stale_socket_if_exists(&sock_path) {
         session.unmount();
         shared.shutdown();
@@ -1313,6 +1376,7 @@ pub fn run_mount_multiview_with_options(
     set_listener_accept_timeout(&listener, DAEMON_ACCEPT_POLL_INTERVAL);
 
     let daemon_state = Arc::new(DaemonControlState {
+        cache,
         ws_id: ws_id.to_string(),
         canon_lower,
         state_dir: state_dir.clone(),
@@ -2649,6 +2713,7 @@ mod tests {
         .unwrap();
 
         let control = DaemonControlState {
+            cache: None,
             ws_id: "ws-ctrl".to_string(),
             canon_lower,
             state_dir: canon_state,
@@ -3101,6 +3166,7 @@ mod tests {
         .unwrap();
 
         let control = DaemonControlState {
+            cache: None,
             ws_id: "ws-fork-ctrl".to_string(),
             canon_lower: fork_lower,
             state_dir: state_dir.clone(),
@@ -3270,6 +3336,7 @@ mod tests {
         view.release_handle(pid, uid, fh_w).unwrap();
 
         let control = DaemonControlState {
+            cache: None,
             ws_id: "ws-flush-rs".to_string(),
             canon_lower,
             state_dir: canon_state.clone(),

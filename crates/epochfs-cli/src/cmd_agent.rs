@@ -222,8 +222,10 @@ pub fn run_agent(cmd: AgentCommand) -> Result<()> {
             match args.out {
                 Some(out_path) => {
                     write_output_file_atomic(&out_path, rendered.as_bytes(), false)?;
-                    eprintln!(
+                    localized!(
+                        eprintln,
                         "wrote {} config to {}",
+                        "已将 {} 配置写入 {}",
                         args.target.info().id,
                         out_path.display()
                     );

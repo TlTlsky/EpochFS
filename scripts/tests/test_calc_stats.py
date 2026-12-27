@@ -22,8 +22,8 @@ class TestStudentTAndCI(unittest.TestCase):
         self.assertAlmostEqual(calc_stats.t_critical_95(2), 4.3027, places=4)
         self.assertAlmostEqual(calc_stats.t_critical_95(4), 2.7764, places=4)
         self.assertAlmostEqual(calc_stats.t_critical_95(30), 2.0423, places=4)
-        self.assertAlmostEqual(calc_stats.t_critical_95(31), 1.96, places=4)
-        self.assertAlmostEqual(calc_stats.t_critical_95(100), 1.96, places=4)
+        self.assertAlmostEqual(calc_stats.t_critical_95(31), 2.0395, places=4)
+        self.assertAlmostEqual(calc_stats.t_critical_95(100), 1.9840, places=4)
         with self.assertRaises(ValueError):
             calc_stats.t_critical_95(0)
 

@@ -133,11 +133,13 @@ fn print_views_output(views: &[ActiveViewInfo], json_out: bool) -> Result<()> {
         let items: Vec<Value> = views.iter().map(view_to_json).collect();
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else if views.is_empty() {
-        println!("no active views");
+        localized!(println, "no active views", "暂无活动视图");
     } else {
         for v in views {
-            println!(
+            localized!(
+                println,
                 "{} is_primary={} mode={} actor={} session={} trust={:?} mountpoint={}",
+                "视图 {} 主视图={} 模式={} 操作者={} 会话={} 可信度={:?} 挂载点={}",
                 v.view_id,
                 v.is_primary,
                 view_mode_label(v),
@@ -184,8 +186,10 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                     if json_out {
                         println!("{}", serde_json::to_string_pretty(&view_to_json(&view))?);
                     } else {
-                        println!(
+                        localized!(
+                            println,
                             "branch: {}\nview_id: {}\nis_primary: {}\nmode: {}\nactor_id: {}\nsession_id: {}\ntrust_level: {:?}\nmountpoint: {}",
+                            "已创建视图，分支：{}\n视图编号：{}\n主视图：{}\n模式：{}\n操作者：{}\n会话：{}\n可信度：{:?}\n挂载点：{}",
                             target_branch,
                             view.view_id,
                             view.is_primary,
@@ -286,8 +290,10 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                         });
                         println!("{}", serde_json::to_string_pretty(&payload)?);
                     } else {
-                        println!(
+                        localized!(
+                            println,
                             "removed view '{}' (mountpoint={})",
+                            "已移除视图“{}”（挂载点={}）",
                             view_id,
                             mountpoint.display()
                         );

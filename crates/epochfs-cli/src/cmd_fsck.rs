@@ -39,8 +39,10 @@ pub fn run_fsck(
     }
 
     if online_mounted {
-        let note = format!(
-            "note: branch '{target_branch}' is currently mounted; running read-only online verification (repair requires unmount)"
+        let note = localized!(
+            format,
+            "note: branch '{target_branch}' is currently mounted; running read-only online verification (repair requires unmount)",
+            "分支“{target_branch}”已挂载，本次仅执行在线只读检查。请先卸载再修复。"
         );
         if json_out {
             eprintln!("{note}");

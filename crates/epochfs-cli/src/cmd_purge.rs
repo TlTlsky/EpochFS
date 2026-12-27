@@ -46,8 +46,10 @@ fn print_purge_report(report: &PurgeReport) {
     } else {
         report.checkpoints_affected.join(", ")
     };
-    println!(
+    localized!(
+        println,
         "purge: path={} dry_run={} purged_objects={} shared_objects_kept={} events_scrubbed={} lost_found_removed={} checkpoints_affected=[{}] purge_event_seq={}",
+        "彻底清除：路径={} 试运行={} 清除对象={} 共享保留对象={} 擦除事件={} 清理隔离区={} 受影响检查点=[{}] 审计事件序号={}",
         report.path,
         report.dry_run,
         report.purged_objects.len(),

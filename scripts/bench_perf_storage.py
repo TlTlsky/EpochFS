@@ -12,6 +12,8 @@ Workloads:
     - MA-1: Git workflow (status -> modify -> diff -> commit) on 2000-file repo
     - MA-2: Toolchain build/test (cargo cold, cargo incremental, pytest) on agent_bugfix_repo
     - MA-3: Agent burst workload (rounds of read 5 -> 4 trial edits -> check)
+    - SAVE-100: 0/200 ms save coalescing and independent cp-50 recovery
+    - SQLITE-4K: offline SQLite chunk storage (no AgentFS or FUSE)
     - OP-1: Time-travel CLI latency (checkpoint, history, diff, restore, fork) at 500/2000 events
   E4:
     - MA-3 (EpochFS-Default)
@@ -22,6 +24,7 @@ Workloads:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -38,14 +41,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import course_storage as course  # noqa: E402
 import eval_lib  # noqa: E402
 
 CONFIG_BASELINE = "Baseline-0"
 CONFIG_PASSTHROUGH = "Control-Passthrough"
 CONFIG_DEFAULT = "EpochFS-Default"
 CONFIG_NOBYPASS = "EpochFS-NoBypass"
-
-WRITE_OP_KINDS = frozenset({"Create", "Write", "Truncate"})
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -68,13 +70,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ma2-runs",
         type=int,
         default=None,
-        help="Measured iterations for MA-2 cargo/pytest benchmark [default: 3; 2 with --quick]",
+        help="Measured iterations for MA-2 cargo/pytest benchmark [default: 5; 2 with --quick]",
     )
     parser.add_argument(
         "--e4-runs",
         type=int,
         default=None,
-        help="Measured iterations for E4 storage metrics [default: 3; 2 with --quick]",
+        help="Measured iterations for E4 storage metrics [default: 5; 2 with --quick]",
     )
     parser.add_argument(
         "--include-passthrough",
@@ -95,7 +97,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--only",
         default="",
-        help="Optional comma-separated subset of workloads to run (e.g. MB-1,MA-2,E4).",
+        help="Optional comma-separated subset of workloads to run (e.g. MB-1,MA-2,E4,SAVE-100,SQLITE-4K).",
     )
     parser.add_argument(
         "--bin",
@@ -110,8 +112,8 @@ def build_workload_params(args: argparse.Namespace) -> dict[str, Any]:
     """Build concrete workload scale parameters for full or --quick mode."""
     quick = bool(args.quick)
     runs = args.runs if args.runs is not None else (2 if quick else 5)
-    ma2_runs = args.ma2_runs if args.ma2_runs is not None else (2 if quick else 3)
-    e4_runs = args.e4_runs if args.e4_runs is not None else (2 if quick else 3)
+    ma2_runs = args.ma2_runs if args.ma2_runs is not None else (2 if quick else 5)
+    e4_runs = args.e4_runs if args.e4_runs is not None else (2 if quick else 5)
     if runs < 1 or ma2_runs < 1 or e4_runs < 1:
         raise ValueError("Iteration counts (--runs, --ma2-runs, --e4-runs) must be >= 1")
 
@@ -123,6 +125,9 @@ def build_workload_params(args: argparse.Namespace) -> dict[str, Any]:
         "include_passthrough": bool(args.include_passthrough),
         "seed": args.seed,
         "coalesce_ms_default": 200,
+        "save_100": {"seed": course.SAVE_SEED, "count": course.SAVE_COUNT,
+                     "bytes": course.BLOCK_SIZE, "sleep_ms": course.GAP_S * 1000,
+                     "coalesce_ms": [0, 200], "fsync_at": 100, "checkpoint_at": 50},
         "mb1_size_bytes": (8 * 1024 * 1024) if quick else (128 * 1024 * 1024),
         "mb1_chunk_bytes": 1024 * 1024,
         "mb2_files": 80 if quick else 1000,
@@ -152,7 +157,8 @@ def build_workload_params(args: argparse.Namespace) -> dict[str, Any]:
             "MA-2 patches the 2 preset fixture bugs (TC-FAIL-1, TC-FAIL-2) in scratch copies so cargo test and pytest exit 0.",
             "E4 CAS directory is <state_dir>/cas (EpochFS implementation path) and WAL/SQLite includes <state_dir>/wal/wal.log + meta.db*.",
             "E4 raw_write_syscalls is counted directly in Python for MA-3/fork-3way and taken from FUSE stats (raw_write_ops, excluding bypass_raw_ops) for external cargo/pytest in MA-2 so coalescing_ratio reflects tracked writes only.",
-            "In MA-2 EpochFS-Default, epochfs init seeds ~148 KB of agent_bugfix_repo baseline files into cas/ at seq=0 without write events while target/ is bypassed; under V_naive = sum(after_state.size over write events), only src/lib.rs (~1 KB) is counted in v_naive_bytes, yielding negative dedup_saving_pct.",
+            "Dedup savings use CAS content bytes, tracked seed logical bytes and all branches' Create/Write/Truncate after sizes.",
+            "SQLite-4KiB is an offline chunk replay, not an AgentFS mount. WAL frame bytes exclude checkpoint writes.",
         ],
     }
 
@@ -1044,31 +1050,21 @@ def _collect_e4_metrics(
     raw_write_syscalls: int | None,
     params: dict[str, Any],
     storage_rows: list[dict[str, Any]],
+    seed: dict[str, int],
 ) -> None:
     """Measure E4 storage metrics on an UNMOUNTED workspace and run epochfs gc."""
     eval_lib.assert_no_stale_mounts(state_dir.parent)
 
-    events = eval_lib.run_cli(
-        ["history", "--state-dir", str(state_dir), "--limit", "1000000", "--json"],
-        bin_path=bin_path,
-        parse_json=True,
-    )
-    stats = eval_lib.run_cli(
-        ["stats", "--state-dir", str(state_dir), "--json"],
-        bin_path=bin_path,
-        parse_json=True,
-    )
-
-    write_events = [ev for ev in events if ev.get("op") in WRITE_OP_KINDS]
-    v_naive_bytes = sum(int(ev.get("after_state", {}).get("size", 0)) for ev in write_events)
-    recorded_version_events = len(write_events)
-
+    _, recorded_version_events, v_naive_bytes = course.event_sizes(state_dir)
     if raw_write_syscalls is None:
         # Exclude bypass_raw_ops so coalescing_ratio reflects tracked writes only (matching epochfs stats).
-        raw_write_syscalls = int(stats.get("raw_write_ops", 0))
+        stats = eval_lib.run_cli(
+            ["stats", "--state-dir", str(state_dir), "--json"],
+            bin_path=bin_path, parse_json=True,
+        )
+        raw_write_syscalls = int(stats["raw_write_ops"])
 
-    cas_dir = state_dir / "cas"
-    v_cas_apparent_bytes, v_cas_disk_bytes = eval_lib.dir_size_bytes(cas_dir)
+    _, v_cas_apparent_bytes, v_cas_disk_bytes = course.cas_size(state_dir)
     v_wal_sqlite_bytes = _sum_wal_sqlite_bytes(state_dir)
     v_head_bytes, _ = eval_lib.dir_size_bytes(lower_dir)
 
@@ -1087,27 +1083,12 @@ def _collect_e4_metrics(
         bin_path=bin_path,
         parse_json=True,
     )
-    cas_after_gc_bytes, _ = eval_lib.dir_size_bytes(cas_dir)
-
-    dedup_saving_pct = (
-        (1.0 - (v_cas_apparent_bytes / v_naive_bytes)) * 100.0 if v_naive_bytes > 0 else 0.0
-    )
-    dedup_factor = (
-        (v_naive_bytes / v_cas_apparent_bytes) if v_cas_apparent_bytes > 0 else 0.0
-    )
-    coalescing_ratio = (
-        (raw_write_syscalls / recorded_version_events) if recorded_version_events > 0 else 1.0
-    )
-    storage_amp = (
-        (v_cas_apparent_bytes + v_wal_sqlite_bytes) / v_head_bytes if v_head_bytes > 0 else 0.0
-    )
-    gc_reclaim_pct = (
-        ((cas_before_gc_bytes - cas_after_gc_bytes) / cas_before_gc_bytes) * 100.0
-        if cas_before_gc_bytes > 0
-        else 0.0
-    )
+    _, cas_after_gc_bytes, _ = course.cas_size(state_dir)
 
     metrics: list[tuple[str, float | int, str]] = [
+        ("seed_logical_bytes", seed["seed_logical_bytes"], "bytes"),
+        ("cas_after_init_bytes", seed["cas_after_init_bytes"], "bytes"),
+        ("write_naive_bytes", v_naive_bytes, "bytes"),
         ("v_naive_bytes", v_naive_bytes, "bytes"),
         ("v_cas_apparent_bytes", v_cas_apparent_bytes, "bytes"),
         ("v_cas_disk_bytes", v_cas_disk_bytes, "bytes"),
@@ -1117,11 +1098,6 @@ def _collect_e4_metrics(
         ("recorded_version_events", recorded_version_events, "count"),
         ("cas_before_gc_bytes", cas_before_gc_bytes, "bytes"),
         ("cas_after_gc_bytes", cas_after_gc_bytes, "bytes"),
-        ("dedup_saving_pct", dedup_saving_pct, "%"),
-        ("dedup_factor", dedup_factor, "x"),
-        ("coalescing_ratio", coalescing_ratio, "x"),
-        ("storage_amp", storage_amp, "x"),
-        ("gc_reclaim_pct", gc_reclaim_pct, "%"),
     ]
     for metric_name, val, unit in metrics:
         storage_rows.append(
@@ -1140,10 +1116,11 @@ def bench_e4(
     e4_runs = int(params["e4_runs"])
 
     # 1. MA-3 on EpochFS-Default
-    for idx in range(1, e4_runs + 1):
+    for idx in range(e4_runs + 1):
         cell_dir = scratch_root / "e4_ma3" / f"iter_{idx}"
         with open_bench_workspace(cell_dir, CONFIG_DEFAULT, bin_path) as (active, lower, state_dir, _):
             assert lower is not None and state_dir is not None
+            seed = course.seed_sizes(state_dir)
             raw_syscalls, _ = _run_ma3_rounds(active, params, 800 + idx)
         _collect_e4_metrics(
             run_id,
@@ -1156,17 +1133,19 @@ def bench_e4(
             raw_syscalls,
             params,
             storage_rows,
+            seed,
         )
         _clean_dir(cell_dir)
 
     # 2. MA-2 on EpochFS-Default vs EpochFS-NoBypass
     for cfg in (CONFIG_DEFAULT, CONFIG_NOBYPASS):
-        for idx in range(1, e4_runs + 1):
+        for idx in range(e4_runs + 1):
             cell_dir = scratch_root / "e4_ma2" / cfg / f"iter_{idx}"
             with open_bench_workspace(
                 cell_dir, cfg, bin_path, seed_fn=_prepare_bugfix_copy
             ) as (active, lower, state_dir, _):
                 assert lower is not None and state_dir is not None
+                seed = course.seed_sizes(state_dir)
                 _run_ma2_workload(active, idx)
             _collect_e4_metrics(
                 run_id,
@@ -1179,6 +1158,7 @@ def bench_e4(
                 None,
                 params,
                 storage_rows,
+                seed,
             )
             _clean_dir(cell_dir)
 
@@ -1190,7 +1170,7 @@ def bench_e4(
     variants = _generate_ma3_payloads(12, file_bytes, params["seed"] + 909)
     half = file_bytes // 2
 
-    for idx in range(1, e4_runs + 1):
+    for idx in range(e4_runs + 1):
         cell_dir = scratch_root / "e4_fork3" / f"iter_{idx}"
         _clean_dir(cell_dir)
         lower = cell_dir / "lower"
@@ -1212,6 +1192,7 @@ def bench_e4(
             auto_init=True,
             bin_path=bin_path,
         ):
+            seed = course.seed_sizes(state_dir)
             for f_i in range(base_files):
                 fp = mount / f"src_{f_i:03d}.py"
                 payload = variants[f_i % 4]
@@ -1292,8 +1273,104 @@ def bench_e4(
             raw_syscalls,
             params,
             storage_rows,
+            seed,
         )
         _clean_dir(cell_dir)
+
+
+def bench_save_100(run_id, run_dir, scratch_root, params, bin_path, perf_rows):
+    """Interleave configurations; keep recovery in separate fresh workspaces."""
+    blocks = course.save_blocks()
+    digest = hashlib.sha256(b"".join(blocks)).hexdigest()
+    audit = run_dir / "save_100.jsonl"
+    eval_lib.write_jsonl(audit, [])
+    for idx in range(params["runs"] + 1):
+        for ms in ((0, 200) if idx % 2 else (200, 0)):
+            cfg = f"EpochFS-Coalesce-{ms}"
+            for recovery in ([False, True] if idx else [False]):
+                cell = scratch_root / f"save_{idx}_{ms}_{int(recovery)}"
+                record = dict(iteration=idx, warmup=idx == 0, config=cfg, recovery=recovery,
+                              sha256=digest, seed=course.SAVE_SEED)
+                try:
+                    with open_bench_workspace(
+                        cell, CONFIG_DEFAULT, bin_path, coalesce_ms=ms,
+                        seed_fn=lambda d: (d / "file").write_bytes(bytes(course.BLOCK_SIZE)),
+                    ) as (active, _, state, _):
+                        wal = state / "wal" / "wal.log"
+                        before = wal.stat().st_size
+                        metrics = course.run_saves(active / "file", blocks, bin_path, recovery)
+                    record.update(metrics)
+                    if recovery:
+                        if not record["verified"]:
+                            raise RuntimeError("cp-50 did not restore the exact 4096-byte sample")
+                    else:
+                        metrics["events"] = course.event_sizes(state)[0]
+                        metrics["wal_delta_bytes"] = wal.stat().st_size - before
+                        for stage in ("before", "after"):
+                            if stage == "after":
+                                eval_lib.run_cli(
+                                    ["gc", "--state-dir", str(state), "--keep-events", "1",
+                                     "--grace-secs", "0", "--json"],
+                                    bin_path=bin_path, parse_json=True,
+                                )
+                            count, size, allocated = course.cas_size(state)
+                            metrics[f"cas_{stage}_gc_objects"] = count
+                            metrics[f"cas_{stage}_gc_bytes"] = size
+                            metrics[f"cas_{stage}_gc_allocated_bytes"] = allocated
+                        record.update(metrics)
+                        for key, value in metrics.items():
+                            unit = "bytes" if key.endswith("_bytes") else (
+                                "ms" if key.endswith("_ms") else "count"
+                            )
+                            perf_rows.append(_perf_row(run_id, "SAVE-100", cfg, idx,
+                                                       int(idx == 0), key, value, unit))
+                        eval_lib.write_csv(run_dir / "perf_raw.csv", eval_lib.PERF_RAW_COLUMNS, perf_rows)
+                except Exception as exc:
+                    record["error"] = str(exc)
+                    raise
+                finally:
+                    eval_lib.append_jsonl(audit, record)
+                _clean_dir(cell)
+
+
+def bench_sqlite(run_id, run_dir, scratch_root, params, perf_rows):
+    """Replay one immutable cargo build snapshot and the same save blocks in both modes."""
+    root = scratch_root / "sqlite"
+    _clean_dir(root)
+    fixture = root / "fixture"
+    _prepare_bugfix_copy(fixture)
+    target = fixture / "target"
+    _run_cmd(["cargo", "build", "--offline", "--target-dir", str(target)], cwd=fixture)
+    build = [(i, str(path.relative_to(target)), path.read_bytes())
+             for i, path in enumerate(sorted(target.rglob("*")), 2) if path.is_file()]
+    if not build:
+        raise RuntimeError("no cargo artifacts available")
+    saves = [(2, "file", block) for block in course.save_blocks()]
+    sources = [("SQLite-Build", build, 0), ("SQLite-Save-100", saves, course.GAP_S)]
+    audit = run_dir / "sqlite_4k.jsonl"
+    eval_lib.write_jsonl(audit, [])
+    for workload, files, gap in sources:
+        digest = hashlib.sha256(b"".join(data for _, _, data in files)).hexdigest()
+        for idx in range(params["runs"] + 1):
+            for mode in (("OFF", "FULL") if idx % 2 else ("FULL", "OFF")):
+                cfg = f"SQLite-4KiB-{mode}"
+                db = root / f"{workload}_{mode}_{idx}.db"
+                record = dict(workload=workload, config=cfg, iteration=idx,
+                              warmup=idx == 0, sha256=digest, transactions=len(files))
+                try:
+                    metrics = course.sqlite_replay(db, mode, files, gap)
+                    record.update(metrics)
+                    for key, value in metrics.items():
+                        unit = "ms" if key.endswith("_ms") else "bytes" if key.endswith("_bytes") else "x"
+                        perf_rows.append(_perf_row(run_id, workload, cfg, idx, int(idx == 0),
+                                                   key, value, unit, "offline SQLite replay"))
+                    eval_lib.write_csv(run_dir / "perf_raw.csv", eval_lib.PERF_RAW_COLUMNS, perf_rows)
+                except Exception as exc:
+                    record["error"] = str(exc)
+                    raise
+                finally:
+                    eval_lib.append_jsonl(audit, record)
+                db.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -1304,15 +1381,14 @@ def bench_e4(
 def main(argv: list[str] | None = None) -> int:
     """Run E3 performance and E4 storage benchmarks."""
     args = parse_args(argv)
+    with eval_lib.isolated_epochfs_env():
+        return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
     params = build_workload_params(args)
 
-    bin_path = (
-        args.bin.resolve() if args.bin is not None else eval_lib.get_epochfs_bin(build_if_missing=True)
-    )
-    run_dir = eval_lib.ensure_run_dir(args.run_id)
-    scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e3_e4")
-
-    all_targets = ["MB-1", "MB-2", "MB-3", "MA-1", "MA-2", "MA-3", "OP-1", "E4"]
+    all_targets = ["MB-1", "MB-2", "MB-3", "MA-1", "MA-2", "MA-3", "OP-1", "E4", "SAVE-100", "SQLITE-4K"]
     if args.only:
         requested = [item.strip() for item in args.only.split(",") if item.strip()]
         unknown = [item for item in requested if item not in all_targets]
@@ -1322,14 +1398,26 @@ def main(argv: list[str] | None = None) -> int:
     else:
         selected = set(all_targets)
 
+    needs_epochfs = selected != {"SQLITE-4K"}
+    bin_path = None
+    if needs_epochfs:
+        bin_path = args.bin.resolve() if args.bin is not None else eval_lib.get_epochfs_bin()
+    run_dir = eval_lib.ensure_run_dir(args.run_id)
+    scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e3_e4")
     params["selected_targets"] = sorted(selected)
-    eval_lib.write_env_manifest(run_dir, workspace_dirs=[scratch_root], bin_path=bin_path)
+    eval_lib.write_env_manifest(
+        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, include_epochfs=needs_epochfs
+    )
     eval_lib.write_bench_params(run_dir, {"e3_e4": params}, merge=True)
 
     perf_rows: list[dict[str, Any]] = []
     storage_rows: list[dict[str, Any]] = []
 
     try:
+        if "SAVE-100" in selected:
+            bench_save_100(args.run_id, run_dir, scratch_root, params, bin_path, perf_rows)
+        if "SQLITE-4K" in selected:
+            bench_sqlite(args.run_id, run_dir, scratch_root, params, perf_rows)
         if "MB-1" in selected:
             bench_mb1(args.run_id, scratch_root, params, bin_path, perf_rows)
         if "MB-2" in selected:

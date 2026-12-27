@@ -2250,11 +2250,13 @@ impl ViewSessionCore {
             let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
                 return Err(errno::EBADF);
             };
+            let handle_ino = handle.ino;
             match &mut handle.kind {
                 HandleKind::Passthrough { file, dirty } => {
                     let written = write_all_at(file, offset as u64, data)?;
                     if written > 0 {
                         *dirty = true;
+                        inval.push_inode(Some(&self.view_id), handle_ino);
                     }
                     if let Some(ref shared) = barrier {
                         shared.mark_git_passthrough_dirty(fh);
@@ -2270,6 +2272,9 @@ impl ViewSessionCore {
                     let written = write_all_at(file, offset as u64, data)?;
                     record_writer_pid(writer_pids, caller_pid);
                     *dirty = true;
+                    if written > 0 {
+                        inval.push_inode(Some(&self.view_id), handle_ino);
+                    }
                     Ok(written)
                 }
                 HandleKind::TrackedReadOnly { .. } => Err(errno::EBADF),

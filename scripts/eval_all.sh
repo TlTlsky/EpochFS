@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 cd "$REPO_ROOT"
+source "$SCRIPT_DIR/mount_paths.sh"
 
 RUN_ID=""
 QUICK=0
@@ -68,29 +69,41 @@ if [[ -z "$RUN_ID" ]]; then
     fi
 fi
 
-SCRATCH_BASE="${HOME}/.cache/epochfs-eval/${RUN_ID}"
+# Validate before registering any trap. Never let a run ID select a parent,
+# another directory via a symlink, or an already-mounted workspace.
+if [[ "$RUN_ID" == "." || "$RUN_ID" == ".." || "$RUN_ID" == -* ||
+      "$RUN_ID" == */* || "$RUN_ID" == *\\* || "$RUN_ID" == *[[:cntrl:]]* ]]; then
+    echo "error: --run-id must be a single directory name" >&2
+    exit 2
+fi
+RUN_ROOT="$HOME/.cache/epochfs-eval"
+mkdir -p "$RUN_ROOT" "$REPO_ROOT/eval/raw_results" "$REPO_ROOT/eval/reports"
+RUN_ROOT="$(realpath -e -- "$RUN_ROOT")"
+for base in "$RUN_ROOT" "$(realpath -e -- "$REPO_ROOT/eval/raw_results")" "$(realpath -e -- "$REPO_ROOT/eval/reports")"; do
+    candidate="$base/$RUN_ID"
+    if [[ -L "$candidate" || "$(realpath -m -- "$candidate")" != "$candidate" ]]; then
+        echo "error: unsafe or symlinked run directory: $candidate" >&2
+        exit 2
+    fi
+done
+SCRATCH_BASE="$RUN_ROOT/$RUN_ID"
+existing="$(epochfs_mounts_under "$SCRATCH_BASE")"
+if [[ -n "$existing" ]]; then
+    echo "error: active mounts already exist under $SCRATCH_BASE" >&2
+    exit 1
+fi
 
 cleanup() {
     local rc=$?
-    set +e
-    if [[ -d "$SCRATCH_BASE" ]]; then
-        while IFS= read -r mp; do
-            [[ -n "$mp" ]] || continue
-            fusermount3 -uz "$mp" 2>/dev/null || true
-        done < <(awk -v base="$SCRATCH_BASE" '$2 == base || index($2, base "/") == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r)
-    fi
-    local leaked
-    leaked="$(awk -v base="$SCRATCH_BASE" '($2 == base || index($2, base "/") == 1) && index($3, "fuse") > 0 {print}' /proc/mounts 2>/dev/null || true)"
-    if [[ -n "$leaked" ]]; then
-        echo "ERROR: leftover FUSE mounts detected in /proc/mounts:" >&2
-        echo "$leaked" >&2
-        if [[ "$rc" -eq 0 ]]; then
-            rc=1
-        fi
+    if ! epochfs_cleanup_mounts "$SCRATCH_BASE"; then
+        echo "error: could not confirm unmounts under $SCRATCH_BASE" >&2
+        if [[ "$rc" == 0 ]]; then rc=1; fi
     fi
     exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 # Environment & quiet-machine checks
 FS_TYPE="$(stat -f -c %T "$HOME")"

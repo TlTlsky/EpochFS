@@ -21,7 +21,7 @@ use epochfs_core::wal_meta::{
 use epochfs_linux::fuse_fs::InterceptConfig;
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
-    build_multiview_probe, run_mount as run_passthrough_mount, run_mount_multiview_with_options,
+    build_multiview_probe, run_mount as run_passthrough_mount, run_mount_multiview_with_cache,
     unmount, validate_lower_dir, validate_mount_paths, validate_state_dir_placement_for_branch,
 };
 
@@ -52,6 +52,9 @@ pub struct MountArgs {
     pub ready_file: Option<PathBuf>,
     #[arg(long, default_value_t = 200)]
     pub coalesce_ms: u64,
+    /// Kernel attribute cache TTL in milliseconds (0 disables caching).
+    #[arg(long, default_value_t = 0)]
+    pub attr_ttl_ms: u64,
     #[arg(long, default_value = "main")]
     pub branch: String,
     #[arg(long, requires = "session")]
@@ -101,6 +104,9 @@ fn resolve_mount_auto(state_dir: Option<PathBuf>) -> Result<(PathBuf, PathBuf, b
 pub fn run_mount(args: MountArgs) -> Result<()> {
     validate_ws_name(&args.branch)?;
     if args.passthrough {
+        if args.attr_ttl_ms != 0 {
+            bail!("--passthrough requires --attr-ttl-ms 0");
+        }
         if args.branch != "main" {
             bail!("--passthrough only supports the default 'main' branch");
         }
@@ -130,8 +136,10 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
             _ => bail!("specify at most one of --lower or --workspace"),
         };
         let (canon_lower, canon_mnt) = validate_mount_paths(&canon_lower, &args.mountpoint)?;
-        eprintln!(
+        localized!(
+            eprintln,
             "epochfs: mode=passthrough lower={} mountpoint={} ws_id={}",
+            "透传挂载：底层目录={} 挂载点={} 工作区={}",
             canon_lower.display(),
             canon_mnt.display(),
             ws_id
@@ -219,8 +227,10 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
             verify_content: false,
         },
     )?;
-    eprintln!(
+    localized!(
+        eprintln,
         "epochfs: recovery branch={} ok={} aborted_txs={} cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} dangling_refs={} lower_reverted={} lower_quarantined={}",
+        "挂载前恢复：分支={} 成功={} 中止事务={} 清理临时 CAS 对象={} 隔离暂存文件={} 隔离替换文件={} 清理临时状态文件={} 悬空引用={} 还原路径={} 隔离路径={}",
         recovery_report.branch,
         recovery_report.ok,
         recovery_report.wal.aborted_txs,
@@ -233,8 +243,10 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         recovery_report.lower_sync.quarantined_paths,
     );
     if !recovery_report.errors.is_empty() {
-        eprintln!(
+        localized!(
+            eprintln,
             "epochfs: recovery errors: {}",
+            "恢复出错：{}",
             recovery_report.errors.join("; ")
         );
     }
@@ -251,8 +263,10 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
 
     let (probe, callbacks) = build_multiview_probe(&canon_mnt, None, primary_isolated)?;
 
-    eprintln!(
+    localized!(
+        eprintln,
         "epochfs: wal frames={}, valid_len={}, replayed_txs={}, torn_tail_repaired={}, incomplete_txs={}, invalid_txs={}, seeded_entries={}, coalesce_ms={}, branch={}, conflict_mode={}, bypass={}",
+        "正在挂载：WAL 帧数={} 有效长度={} 已重放事务={} 已修复破损尾部={} 未完成事务={} 无效事务={} 初始条目数={} 写合并窗口（毫秒）={} 分支={} 冲突模式={} 旁路={}",
         report.wal_frames,
         report.wal_valid_len,
         report.replayed_txs,
@@ -271,7 +285,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         branch_id: branch_id.clone(),
         coalesce_window: Duration::from_millis(args.coalesce_ms),
     };
-    run_mount_multiview_with_options(
+    run_mount_multiview_with_cache(
         &canon_branch_lower,
         &canon_mnt,
         &ws_id,
@@ -283,6 +297,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         callbacks,
         args.conflict_mode,
         bypass_enabled,
+        Duration::from_millis(args.attr_ttl_ms),
     )?;
     clear_mounted(&state_dir, &branch_id)?;
     Ok(())
@@ -297,6 +312,9 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub fn run_unmount(mountpoint: PathBuf) -> Result<()> {
     unmount(&mountpoint)?;
+    if crate::i18n::chinese() {
+        println!("已卸载挂载点 {}", mountpoint.display());
+    }
     Ok(())
 }
 

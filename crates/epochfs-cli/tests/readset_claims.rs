@@ -508,6 +508,39 @@ fn t1_demo_readset_claim_handoff_stale_and_culprit() {
         handoff_str.contains("src/lib.rs") && handoff_str.contains("agy-s2"),
         "expected handoff verify report to name src/lib.rs and agy-s2: {handoff_reject}"
     );
+    let (rejected_zh, _) = ws.run_expect_code(
+        &[
+            "--lang",
+            "zh",
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_str,
+            &bundle_str,
+        ],
+        3,
+    );
+    assert!(
+        rejected_zh.contains("文件版本已过期（退出状态码: 3）"),
+        "{rejected_zh}"
+    );
+    let views = ws.run_ok(&["view", "list", "--mount", &mnt_str, "--lang", "zh"]);
+    assert!(
+        views.contains("视图") && views.contains("agy-s1"),
+        "{views}"
+    );
+
+    let stats = ws.run_json(&["stats", "--mount", &mnt_str, "--json", "--lang", "zh"]);
+    let writes = (lib_v1.len() + util_v1.len() + lib_v2.len()) as u64;
+    assert_eq!(stats["write_naive_bytes"], writes, "{stats}");
+    assert_eq!(stats["seed_logical_bytes"], 0);
+    let expected = (1.0 - stats["cas_physical_bytes"].as_f64().unwrap() / writes as f64) * 100.0;
+    for key in ["dedup_saving_total_pct", "dedup_saving_delta_pct"] {
+        assert!(
+            (stats[key].as_f64().unwrap() - expected).abs() < 1e-9,
+            "{stats}"
+        );
+    }
 }
 
 #[test]
@@ -755,7 +788,21 @@ fn t4_checkpoint_edit_and_restore_marks_claim_stale() {
     assert_eq!(claim["status"], "Fresh", "claim: {claim}");
 
     // Restore back to cp_v1; claim bound to v2 must become Stale.
+    let mut active = OpenOptions::new()
+        .write(true)
+        .open(ws.view_b.join("src/lib.rs"))
+        .unwrap();
+    let (_, busy) = ws.run_expect_code(
+        &["--lang", "zh", "restore", "--mount", &mnt_str, "cp_v1"],
+        1,
+    );
+    assert!(
+        busy.contains("EBUSY, errno=16") && busy.contains("--force"),
+        "{busy}"
+    );
     ws.run_ok(&["restore", "--mount", &mnt_str, "cp_v1", "--force", "--json"]);
+    assert_eq!(active.write(b"x").unwrap_err().raw_os_error(), Some(116));
+    drop(active);
 
     let (verify, _) = ws.run_json_expect_code(
         &[
