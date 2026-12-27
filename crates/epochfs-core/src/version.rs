@@ -1,6 +1,6 @@
 //! Logical tree snapshots, baseline seeding, history queries, and workspace stats.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read};
@@ -1899,6 +1899,19 @@ pub fn fork_branch(
     });
     verify_cas_for_entries(&cas, &entries)?;
 
+    let (cow_source_branch, cow_source_dir) = if parent_branch.as_str() == "main"
+        && current_branch.as_str() != "main"
+        && lower_dir == state_dir.join("forks").join(current_branch.as_str())
+    {
+        (current_branch.clone(), lower_dir.to_path_buf())
+    } else {
+        (
+            parent_branch.clone(),
+            branch_work_dir(state_dir, lower_dir, &parent_branch),
+        )
+    };
+    let source_head_entries = journal.db().list_tree_entries(&cow_source_branch)?;
+
     let router = PathRouter::load(lower_dir)?;
     fsutil::ensure_private_dir(&forks_dir, 0o700)?;
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1906,7 +1919,14 @@ pub fn fork_branch(
     fsutil::ensure_private_dir(&tmp_fork_dir, 0o755)?;
     let mut guard = ForkTempDirGuard::new(tmp_fork_dir.clone());
 
-    materialize_tree_for_recovery(&tmp_fork_dir, &cas, &router, &entries, &HashSet::new())?;
+    materialize_tree_cow_hardlink(
+        &tmp_fork_dir,
+        &cas,
+        &router,
+        &entries,
+        &cow_source_dir,
+        &source_head_entries,
+    )?;
 
     let fork_ev = WorkspaceEvent {
         seq: 0,
@@ -2007,7 +2027,7 @@ fn materialize_tree(
     paths_filter: &[RelPath],
     skip_paths: &HashSet<RelPath>,
 ) -> Result<MaterializeOutcome> {
-    materialize_tree_inner(
+    materialize_tree_inner::<fn(&Path, &Path) -> io::Result<()>>(
         work_dir,
         cas,
         router,
@@ -2015,6 +2035,7 @@ fn materialize_tree(
         paths_filter,
         skip_paths,
         true,
+        None,
     )
 }
 
@@ -2025,7 +2046,7 @@ pub(crate) fn materialize_tree_for_recovery(
     target_entries: &[TreeEntry],
     skip_paths: &HashSet<RelPath>,
 ) -> Result<MaterializeOutcome> {
-    materialize_tree_inner(
+    materialize_tree_inner::<fn(&Path, &Path) -> io::Result<()>>(
         work_dir,
         cas,
         router,
@@ -2033,10 +2054,75 @@ pub(crate) fn materialize_tree_for_recovery(
         &[],
         skip_paths,
         false,
+        None,
     )
 }
 
-fn materialize_tree_inner(
+struct CowHardlinkSource<'a, F> {
+    source_dir: &'a Path,
+    head_entries: BTreeMap<RelPath, &'a TreeEntry>,
+    hard_link_fn: F,
+}
+
+/// Materializes `target_entries` into `work_dir`, hardlinking unchanged regular files from
+/// `source_lower_dir` when `source_head_entries` and on-disk metadata match, and transparently
+/// falling back to physical CAS byte copies on divergence or `hard_link` failure (`EXDEV`,
+/// `EMLINK`, etc.). Never hardlinks files inside `cas/`.
+pub fn materialize_tree_cow_hardlink(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    source_lower_dir: &Path,
+    source_head_entries: &[TreeEntry],
+) -> Result<()> {
+    materialize_tree_cow_hardlink_with(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        source_lower_dir,
+        source_head_entries,
+        |src, dst| fs::hard_link(src, dst),
+    )
+}
+
+fn materialize_tree_cow_hardlink_with<F>(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    source_lower_dir: &Path,
+    source_head_entries: &[TreeEntry],
+    hard_link_fn: F,
+) -> Result<()>
+where
+    F: Fn(&Path, &Path) -> io::Result<()>,
+{
+    let mut head_map = BTreeMap::new();
+    for entry in source_head_entries {
+        head_map.insert(entry.rel_path.clone(), entry);
+    }
+    let cow = CowHardlinkSource {
+        source_dir: source_lower_dir,
+        head_entries: head_map,
+        hard_link_fn,
+    };
+    materialize_tree_inner(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        &[],
+        &HashSet::new(),
+        false,
+        Some(&cow),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_tree_inner<F>(
     work_dir: &Path,
     cas: &CasStore,
     router: &PathRouter,
@@ -2044,7 +2130,11 @@ fn materialize_tree_inner(
     paths_filter: &[RelPath],
     skip_paths: &HashSet<RelPath>,
     allow_failpoint: bool,
-) -> Result<MaterializeOutcome> {
+    cow_source: Option<&CowHardlinkSource<'_, F>>,
+) -> Result<MaterializeOutcome>
+where
+    F: Fn(&Path, &Path) -> io::Result<()>,
+{
     let mut target_map: BTreeMap<RelPath, &TreeEntry> = BTreeMap::new();
     for entry in target_entries {
         if skip_paths.contains(&entry.rel_path) {
@@ -2144,7 +2234,15 @@ fn materialize_tree_inner(
     let trigger_after = (planned_file_ops / 2).max(1);
     let mut applied_file_ops = 0usize;
 
-    // 3. Materialize Files and Symlinks atomically via temp file/symlink + fsync + rename.
+    let cow_root_valid = cow_source.is_some_and(|cow| {
+        cow.source_dir != work_dir
+            && !cow.source_dir.starts_with(cas.cas_dir())
+            && fsutil::is_real_dir(cow.source_dir).unwrap_or(false)
+    });
+    let mut verified_cow_dirs: HashMap<PathBuf, bool> = HashMap::new();
+    let mut hardlinked_parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    // 3. Materialize Files and Symlinks atomically via hardlink CoW or temp file/symlink + fsync + rename.
     for entry in target_map.values() {
         let mut mutated = false;
         match entry.kind {
@@ -2157,7 +2255,26 @@ fn materialize_tree_inner(
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
 
-                if file_matches_target(&abs, entry, &hash)? {
+                let hardlinked = if let Some(cow) = cow_source
+                    && cow_root_valid
+                {
+                    try_cow_hardlink_entry(
+                        cow,
+                        cas,
+                        entry,
+                        &hash,
+                        parent,
+                        &abs,
+                        &mut verified_cow_dirs,
+                    )
+                } else {
+                    false
+                };
+
+                if hardlinked {
+                    hardlinked_parent_dirs.insert(parent.to_path_buf());
+                    mutated = true;
+                } else if file_matches_target(&abs, entry, &hash)? {
                     if let Ok(meta) = fs::symlink_metadata(&abs)
                         && metadata_mode(&meta) != (entry.mode & 0o7777)
                     {
@@ -2189,6 +2306,10 @@ fn materialize_tree_inner(
                 failpoint::hit(failpoint::RESTORE_MID_APPLY);
             }
         }
+    }
+
+    for dir_path in &hardlinked_parent_dirs {
+        fsutil::fsync_dir(dir_path)?;
     }
 
     // 4. Restore directory permissions bottom-up (deepest paths first).
@@ -2461,6 +2582,87 @@ fn symlink_matches_target(abs: &Path, expected_bytes: &[u8]) -> Result<bool> {
     Ok(current.as_os_str().as_encoded_bytes() == expected_bytes)
 }
 
+fn try_cow_hardlink_entry<F>(
+    cow: &CowHardlinkSource<'_, F>,
+    cas: &CasStore,
+    entry: &TreeEntry,
+    expected_hash: &ContentHash,
+    dst_parent: &Path,
+    dst_abs: &Path,
+    verified_cow_dirs: &mut HashMap<PathBuf, bool>,
+) -> bool
+where
+    F: Fn(&Path, &Path) -> io::Result<()>,
+{
+    let Some(head_entry) = cow.head_entries.get(&entry.rel_path) else {
+        return false;
+    };
+    let target_mode = entry.mode & 0o7777;
+    if head_entry.kind != FileKind::File
+        || head_entry.content_hash.as_ref() != Some(expected_hash)
+        || (head_entry.mode & 0o7777) != target_mode
+        || head_entry.size != entry.size
+    {
+        return false;
+    }
+
+    for anc in ancestor_rel_paths(&entry.rel_path) {
+        let anc_abs = cow.source_dir.join(anc.as_str());
+        let is_real = *verified_cow_dirs
+            .entry(anc_abs.clone())
+            .or_insert_with(|| fsutil::is_real_dir(&anc_abs).unwrap_or(false));
+        if !is_real {
+            return false;
+        }
+    }
+
+    let src_file = cow.source_dir.join(entry.rel_path.as_str());
+    if src_file.starts_with(cas.cas_dir()) {
+        return false;
+    }
+    let Ok(src_meta) = fs::symlink_metadata(&src_file) else {
+        return false;
+    };
+    if src_meta.file_type().is_symlink()
+        || !src_meta.is_file()
+        || src_meta.len() != entry.size
+        || metadata_mode(&src_meta) != target_mode
+    {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(cas_meta) = fs::symlink_metadata(cas.object_path(expected_hash))
+            && (src_meta.dev(), src_meta.ino()) == (cas_meta.dev(), cas_meta.ino())
+        {
+            return false;
+        }
+    }
+
+    match (cow.hard_link_fn)(&src_file, dst_abs) {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path =
+                dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
+            if (cow.hard_link_fn)(&src_file, &tmp_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                return false;
+            }
+            match fs::rename(&tmp_path, dst_abs) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    false
+                }
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 fn promote_cas_file_copy(
     cas: &CasStore,
     hash: &ContentHash,
@@ -2588,5 +2790,134 @@ mod tests {
             ),
             "\"a/ctrl_\\000_\\001_\\a_\\b_\\t_\\n_\\v_\\f_\\r_\\037_\\177.txt\""
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_tree_cow_hardlink_falls_back_on_exdev_emlink_and_refuses_cas_inodes() {
+        use super::*;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let lower = dir.path().join("lower");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("first.txt"), b"first-bytes\n").unwrap();
+        fs::set_permissions(lower.join("first.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(lower.join("second.txt"), b"second-bytes\n").unwrap();
+        fs::set_permissions(lower.join("second.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        let main = BranchId::new("main");
+        let entries = super::seed_workspace_baseline(&lower, &cas, &router, &main).unwrap();
+
+        // 1. Injected EXDEV on all hard_link calls -> transparent fallback to physical CAS copy.
+        let dst_exdev = dir.path().join("fork_exdev");
+        fs::create_dir_all(&dst_exdev).unwrap();
+        super::materialize_tree_cow_hardlink_with(
+            &dst_exdev,
+            &cas,
+            &router,
+            &entries,
+            &lower,
+            &entries,
+            |_src, _dst| Err(io::Error::from_raw_os_error(libc::EXDEV)),
+        )
+        .unwrap();
+
+        for (name, expected_bytes, expected_mode) in [
+            ("first.txt", &b"first-bytes\n"[..], 0o644u32),
+            ("second.txt", &b"second-bytes\n"[..], 0o755u32),
+        ] {
+            let src_meta = fs::symlink_metadata(lower.join(name)).unwrap();
+            let dst_meta = fs::symlink_metadata(dst_exdev.join(name)).unwrap();
+            let cas_meta =
+                fs::symlink_metadata(cas.object_path(&ContentHash::of(expected_bytes))).unwrap();
+            assert_ne!(src_meta.ino(), dst_meta.ino());
+            assert_ne!(cas_meta.ino(), dst_meta.ino());
+            assert_eq!(src_meta.nlink(), 1);
+            assert_eq!(dst_meta.nlink(), 1);
+            assert_eq!(cas_meta.nlink(), 1);
+            assert_eq!(dst_meta.permissions().mode() & 0o7777, expected_mode);
+            assert_eq!(fs::read(dst_exdev.join(name)).unwrap(), expected_bytes);
+        }
+
+        // 2. Partial failure: first hard_link succeeds, second fails with EMLINK -> mixed CoW + copy.
+        let dst_emlink = dir.path().join("fork_emlink");
+        fs::create_dir_all(&dst_emlink).unwrap();
+        let calls = AtomicUsize::new(0);
+        super::materialize_tree_cow_hardlink_with(
+            &dst_emlink,
+            &cas,
+            &router,
+            &entries,
+            &lower,
+            &entries,
+            |src, dst| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    fs::hard_link(src, dst)
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EMLINK))
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(lower.join("first.txt")).unwrap().ino(),
+            fs::symlink_metadata(dst_emlink.join("first.txt"))
+                .unwrap()
+                .ino()
+        );
+        assert_ne!(
+            fs::symlink_metadata(lower.join("second.txt"))
+                .unwrap()
+                .ino(),
+            fs::symlink_metadata(dst_emlink.join("second.txt"))
+                .unwrap()
+                .ino()
+        );
+        assert_eq!(
+            fs::read(dst_emlink.join("second.txt")).unwrap(),
+            b"second-bytes\n"
+        );
+
+        // 3. Defense-in-depth invariant: even if a source file somehow shared an inode with `cas/`,
+        // `materialize_tree_cow_hardlink` refuses to hardlink it and copies from CAS instead.
+        let rogue_lower = dir.path().join("rogue_lower");
+        fs::create_dir_all(&rogue_lower).unwrap();
+        let h_rogue = cas.put_bytes(b"cas-protected").unwrap().hash;
+        let cas_obj = cas.object_path(&h_rogue);
+        fs::hard_link(&cas_obj, rogue_lower.join("rogue.txt")).unwrap();
+        assert_eq!(fs::symlink_metadata(&cas_obj).unwrap().nlink(), 2);
+
+        let rogue_entries = vec![super::TreeEntry {
+            branch_id: main,
+            rel_path: RelPath::new("rogue.txt").unwrap(),
+            kind: FileKind::File,
+            mode: 0o400,
+            size: 13,
+            content_hash: Some(h_rogue),
+            updated_seq: 0,
+        }];
+        let dst_safe = dir.path().join("fork_safe");
+        fs::create_dir_all(&dst_safe).unwrap();
+        super::materialize_tree_cow_hardlink(
+            &dst_safe,
+            &cas,
+            &router,
+            &rogue_entries,
+            &rogue_lower,
+            &rogue_entries,
+        )
+        .unwrap();
+
+        let cas_meta = fs::symlink_metadata(&cas_obj).unwrap();
+        let safe_meta = fs::symlink_metadata(dst_safe.join("rogue.txt")).unwrap();
+        assert_ne!(cas_meta.ino(), safe_meta.ino());
+        assert_eq!(cas_meta.nlink(), 2); // did NOT increment to 3
+        assert_eq!(safe_meta.nlink(), 1);
     }
 }

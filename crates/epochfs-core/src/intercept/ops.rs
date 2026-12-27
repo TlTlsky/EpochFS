@@ -2260,23 +2260,53 @@ impl ViewSessionCore {
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
 
         if self.intercept.is_none() {
+            let will_mutate = mode.is_some() || size.is_some() || has_any_time;
+            let handle_abs = if fh.is_some() && will_mutate {
+                self.resolve_abs(ino).ok().map(|(_, p)| p)
+            } else {
+                None
+            };
             let target = self.resolve_setattr_target(ino, fh)?;
+            let mut broke_handle_path: Option<PathBuf> = None;
             let meta = match &target {
                 SetattrTarget::Handle(file) => {
                     let cur = file.metadata().map_err(|e| io_errno(&e))?;
                     let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
                     check_chown_noop(cur_uid, cur_gid, uid, gid)?;
-                    apply_handle_setattr(file, mode, size, atime, mtime)?;
-                    file.metadata().map_err(|e| io_errno(&e))?
+                    if will_mutate
+                        && crate::fsutil::metadata_nlink(&cur) > 1
+                        && let Some(abs) = handle_abs
+                    {
+                        crate::fsutil::break_hardlink_if_shared(&abs).map_err(|e| io_errno(&e))?;
+                        apply_path_setattr(&abs, mode, size, atime, mtime, None)?;
+                        let updated = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                        broke_handle_path = Some(abs);
+                        updated
+                    } else {
+                        apply_handle_setattr(file, mode, size, atime, mtime)?;
+                        file.metadata().map_err(|e| io_errno(&e))?
+                    }
                 }
                 SetattrTarget::Path(abs) => {
                     let cur = fs::symlink_metadata(abs).map_err(|e| io_errno(&e))?;
                     let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
                     check_chown_noop(cur_uid, cur_gid, uid, gid)?;
+                    if will_mutate {
+                        crate::fsutil::break_hardlink_if_shared(abs).map_err(|e| io_errno(&e))?;
+                    }
                     apply_path_setattr(abs, mode, size, atime, mtime, None)?;
                     fs::symlink_metadata(abs).map_err(|e| io_errno(&e))?
                 }
             };
+            if let (Some(id), Some(abs)) = (fh, broke_handle_path) {
+                self.handles.check_in();
+                if let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(id)
+                    && let HandleKind::Passthrough { file } = &mut handle.kind
+                    && let Some(reopened) = reopen_broken_link_fd(&abs, file)
+                {
+                    *file = reopened;
+                }
+            }
             return Ok(metadata_to_vfs_attr(ino, &meta));
         }
 
@@ -2396,6 +2426,7 @@ impl ViewSessionCore {
                             }
                         }
                     }
+                    let mut broke_link = false;
                     let updated_after_state = if mode.is_some() || size.is_some() {
                         let (before_state, after_state, branch_id) = {
                             shared.flush_path_or_prefix_errno(&rel_path)?;
@@ -2417,6 +2448,12 @@ impl ViewSessionCore {
                                     .map_err(|e| io_errno(&e))?;
                                 (Some(outcome), target_mode)
                             } else if let Some(m) = mode {
+                                broke_link = break_tracked_hardlink_if_shared(
+                                    &abs,
+                                    &rel_path,
+                                    &shared,
+                                    before_state.content_hash,
+                                )?;
                                 shared
                                     .backing
                                     .set_mode(&abs, m)
@@ -2462,6 +2499,10 @@ impl ViewSessionCore {
                         }
                         Some(after_state)
                     } else {
+                        if has_any_time {
+                            broke_link =
+                                break_tracked_hardlink_if_shared(&abs, &rel_path, &shared, None)?;
+                        }
                         apply_path_utimens(&abs, atime, mtime)?;
                         None
                     };
@@ -2476,6 +2517,7 @@ impl ViewSessionCore {
                             atime,
                             mtime,
                             updated_after_state.as_ref(),
+                            broke_link,
                         );
                     }
                     let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
@@ -2487,6 +2529,10 @@ impl ViewSessionCore {
                         let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
                         let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
                         check_chown_noop(cur_uid, cur_gid, uid, gid)?;
+                        if mode.is_some() || size.is_some() || has_any_time {
+                            crate::fsutil::break_hardlink_if_shared(&abs)
+                                .map_err(|e| io_errno(&e))?;
+                        }
                         let backing = self
                             .intercept
                             .as_ref()
@@ -2598,8 +2644,69 @@ impl ViewSessionCore {
             FileState,
             BranchId,
         )> = None;
+        let mut stat_by_path_after_break = false;
         if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(id) {
             let slot = Arc::clone(slot);
+            let mut broke_utimens_on_path = false;
+            if mode.is_none() && size.is_none() && has_any_time {
+                let needs_break = slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .is_some_and(|tw| {
+                        tw.staged.is_none()
+                            && tw
+                                .lower_file
+                                .as_ref()
+                                .and_then(|lf| lf.metadata().ok())
+                                .is_some_and(|m| crate::fsutil::metadata_nlink(&m) > 1)
+                    });
+                if needs_break {
+                    for _attempt in 0..MAX_CREATE_RETRIES {
+                        let Some(rel) = self.inodes.get_live_rel(ino) else {
+                            break;
+                        };
+                        let Ok(rel_path) = path_to_relpath(&rel) else {
+                            break;
+                        };
+                        let _conc_lock = shared
+                            .concurrency
+                            .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                        let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                            break;
+                        };
+                        if live_rel != rel {
+                            drop(_conc_lock);
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        let abs = self.lower_dir.join(&rel);
+                        if break_tracked_hardlink_if_shared(&abs, &rel_path, &shared, None)? {
+                            apply_path_utimens(&abs, atime, mtime)?;
+                            let reopened = open_with_raw_flags(
+                                &abs,
+                                open_flags::O_RDONLY,
+                                None,
+                                open_flags::O_NOFOLLOW,
+                            )
+                            .ok();
+                            if let Some(tw) = slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_deref_mut()
+                                && tw.staged.is_none()
+                            {
+                                if reopened.is_none() {
+                                    stat_by_path_after_break = true;
+                                }
+                                tw.lower_file = reopened;
+                            }
+                            broke_utimens_on_path = true;
+                        }
+                        break;
+                    }
+                }
+            }
             let ino_is_live = self.inodes.is_live(ino);
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
@@ -2643,8 +2750,16 @@ impl ViewSessionCore {
                 }
                 if let Some(st) = tw.staged.as_ref() {
                     apply_fd_utimens(st.file(), atime, mtime)?;
-                } else if let Some(lf) = tw.lower_file.as_ref() {
-                    apply_fd_utimens(lf, atime, mtime)?;
+                } else if !broke_utimens_on_path {
+                    if tw.is_unlinked() || !ino_is_live {
+                        tw.ensure_staged(&shared.staging, id, false)
+                            .map_err(|e| io_errno(&e))?;
+                        if let Some(st) = tw.staged.as_ref() {
+                            apply_fd_utimens(st.file(), atime, mtime)?;
+                        }
+                    } else if let Some(lf) = tw.lower_file.as_ref() {
+                        apply_fd_utimens(lf, atime, mtime)?;
+                    }
                 }
             }
             if mode.is_some() || size.is_some() || has_any_time {
@@ -2658,7 +2773,32 @@ impl ViewSessionCore {
             };
             match &mut handle.kind {
                 HandleKind::Passthrough { file } => {
-                    apply_handle_setattr(file, mode, size, atime, mtime)?;
+                    let will_mutate = mode.is_some() || size.is_some() || has_any_time;
+                    if will_mutate
+                        && file
+                            .metadata()
+                            .map(|m| crate::fsutil::metadata_nlink(&m) > 1)
+                            .unwrap_or(false)
+                        && let Some(rel) = inodes.get_live_rel(ino)
+                    {
+                        let abs = lower_dir.join(&rel);
+                        crate::fsutil::break_hardlink_if_shared(&abs).map_err(|e| io_errno(&e))?;
+                        apply_path_setattr(
+                            &abs,
+                            mode,
+                            size,
+                            atime,
+                            mtime,
+                            Some(shared.backing.as_ref()),
+                        )?;
+                        if let Some(reopened) = reopen_broken_link_fd(&abs, file) {
+                            *file = reopened;
+                        } else {
+                            stat_by_path_after_break = true;
+                        }
+                    } else {
+                        apply_handle_setattr(file, mode, size, atime, mtime)?;
+                    }
                     if size.is_some() {
                         shared.mark_git_passthrough_dirty(id);
                     }
@@ -2671,7 +2811,32 @@ impl ViewSessionCore {
                     open_identity,
                     ..
                 } => {
-                    apply_handle_setattr(file, mode, size, atime, mtime)?;
+                    let will_mutate = mode.is_some() || size.is_some() || has_any_time;
+                    if will_mutate
+                        && file
+                            .metadata()
+                            .map(|m| crate::fsutil::metadata_nlink(&m) > 1)
+                            .unwrap_or(false)
+                        && let Some(rel) = inodes.get_live_rel(ino)
+                    {
+                        let abs = lower_dir.join(&rel);
+                        crate::fsutil::break_hardlink_if_shared(&abs).map_err(|e| io_errno(&e))?;
+                        apply_path_setattr(
+                            &abs,
+                            mode,
+                            size,
+                            atime,
+                            mtime,
+                            Some(shared.backing.as_ref()),
+                        )?;
+                        if let Some(reopened) = reopen_broken_link_fd(&abs, file) {
+                            *file = reopened;
+                        } else {
+                            stat_by_path_after_break = true;
+                        }
+                    } else {
+                        apply_handle_setattr(file, mode, size, atime, mtime)?;
+                    }
                     if mode.is_some() || size.is_some() || has_any_time {
                         record_writer_pid(writer_pids, caller_pid);
                     }
@@ -2717,7 +2882,46 @@ impl ViewSessionCore {
                                     let before_state =
                                         capture_runtime_tracked_state(&abs, &rel_path, &shared)
                                             .map_err(|e| io_errno(&e))?;
-                                    apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    if break_tracked_hardlink_if_shared(
+                                        &abs,
+                                        &rel_path,
+                                        &shared,
+                                        before_state.content_hash,
+                                    )? {
+                                        if let Ok(reopened) = open_with_raw_flags(
+                                            &abs,
+                                            open_flags::O_RDONLY,
+                                            None,
+                                            open_flags::O_NOFOLLOW,
+                                        ) {
+                                            *file = reopened;
+                                            apply_handle_setattr(
+                                                file,
+                                                Some(m),
+                                                None,
+                                                atime,
+                                                mtime,
+                                            )?;
+                                        } else {
+                                            shared
+                                                .backing
+                                                .set_mode(&abs, m)
+                                                .map_err(|e| epoch_err_errno(&e))?;
+                                            apply_path_utimens(&abs, atime, mtime)?;
+                                            if let Ok(reopened) = open_with_raw_flags(
+                                                &abs,
+                                                open_flags::O_RDONLY,
+                                                None,
+                                                open_flags::O_NOFOLLOW,
+                                            ) {
+                                                *file = reopened;
+                                            } else {
+                                                stat_by_path_after_break = true;
+                                            }
+                                        }
+                                    } else {
+                                        apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    }
                                     if before_state.exists {
                                         let after_state =
                                             capture_runtime_tracked_state(&abs, &rel_path, &shared)
@@ -2737,15 +2941,65 @@ impl ViewSessionCore {
                                     matched_rule,
                                     group_prefix,
                                 } => {
-                                    drop(_conc_lock);
-                                    apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    let abs = lower_dir.join(&rel);
+                                    if crate::fsutil::break_hardlink_if_shared(&abs)
+                                        .map_err(|e| io_errno(&e))?
+                                    {
+                                        apply_path_setattr(
+                                            &abs,
+                                            Some(m),
+                                            None,
+                                            atime,
+                                            mtime,
+                                            Some(shared.backing.as_ref()),
+                                        )?;
+                                        if let Ok(reopened) = open_with_raw_flags(
+                                            &abs,
+                                            open_flags::O_RDONLY,
+                                            None,
+                                            open_flags::O_NOFOLLOW,
+                                        ) {
+                                            *file = reopened;
+                                        } else {
+                                            stat_by_path_after_break = true;
+                                        }
+                                        drop(_conc_lock);
+                                    } else {
+                                        drop(_conc_lock);
+                                        apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    }
                                     bypass_record = Some((matched_rule, group_prefix, None));
                                     completed = true;
                                     break;
                                 }
                                 PathRoute::GitProtected => {
-                                    drop(_conc_lock);
-                                    apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    let abs = lower_dir.join(&rel);
+                                    if crate::fsutil::break_hardlink_if_shared(&abs)
+                                        .map_err(|e| io_errno(&e))?
+                                    {
+                                        apply_path_setattr(
+                                            &abs,
+                                            Some(m),
+                                            None,
+                                            atime,
+                                            mtime,
+                                            Some(shared.backing.as_ref()),
+                                        )?;
+                                        if let Ok(reopened) = open_with_raw_flags(
+                                            &abs,
+                                            open_flags::O_RDONLY,
+                                            None,
+                                            open_flags::O_NOFOLLOW,
+                                        ) {
+                                            *file = reopened;
+                                        } else {
+                                            stat_by_path_after_break = true;
+                                        }
+                                        drop(_conc_lock);
+                                    } else {
+                                        drop(_conc_lock);
+                                        apply_handle_setattr(file, Some(m), None, atime, mtime)?;
+                                    }
                                     completed = true;
                                     break;
                                 }
@@ -2753,6 +3007,51 @@ impl ViewSessionCore {
                         }
                         if !completed {
                             return Err(EAGAIN_ERRNO);
+                        }
+                    } else if has_any_time
+                        && file
+                            .metadata()
+                            .map(|m| crate::fsutil::metadata_nlink(&m) > 1)
+                            .unwrap_or(false)
+                    {
+                        let mut broke = false;
+                        for _attempt in 0..MAX_CREATE_RETRIES {
+                            let Some(rel) = inodes.get_live_rel(ino) else {
+                                break;
+                            };
+                            let Ok(rel_path) = path_to_relpath(&rel) else {
+                                break;
+                            };
+                            let _conc_lock = shared
+                                .concurrency
+                                .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                            let Some(live_rel) = inodes.get_live_rel(ino) else {
+                                break;
+                            };
+                            if live_rel != rel {
+                                drop(_conc_lock);
+                                std::thread::yield_now();
+                                continue;
+                            }
+                            let abs = lower_dir.join(&rel);
+                            if break_tracked_hardlink_if_shared(&abs, &rel_path, &shared, None)? {
+                                apply_path_utimens(&abs, atime, mtime)?;
+                                if let Ok(reopened) = open_with_raw_flags(
+                                    &abs,
+                                    open_flags::O_RDONLY,
+                                    None,
+                                    open_flags::O_NOFOLLOW,
+                                ) {
+                                    *file = reopened;
+                                } else {
+                                    stat_by_path_after_break = true;
+                                }
+                                broke = true;
+                            }
+                            break;
+                        }
+                        if !broke {
+                            apply_fd_utimens(file, atime, mtime)?;
                         }
                     } else {
                         apply_fd_utimens(file, atime, mtime)?;
@@ -2786,7 +3085,11 @@ impl ViewSessionCore {
                 &matched_rule,
             )?;
         }
-        self.stat_ino_or_fh(ino, Some(id))
+        if stat_by_path_after_break {
+            self.stat_ino_or_fh(ino, None)
+        } else {
+            self.stat_ino_or_fh(ino, Some(id))
+        }
     }
 
     /// Enumerates `.`, `..`, and non-internal children of directory `ino` without inserting unpinned inodes.
@@ -2872,6 +3175,57 @@ impl ViewSessionCore {
     }
 }
 
+fn break_tracked_hardlink_if_shared(
+    abs: &Path,
+    rel_path: &RelPath,
+    shared: &SharedInterceptRuntime,
+    known_hash: Option<ContentHash>,
+) -> std::result::Result<bool, VfsErrno> {
+    let cb = || -> io::Result<fs::File> {
+        let hash = match known_hash {
+            Some(h) => Some(h),
+            None => capture_runtime_tracked_state(abs, rel_path, shared)?.content_hash,
+        };
+        let Some(h) = hash else {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        };
+        shared
+            .cas
+            .open_object(&h)
+            .map_err(crate::staging::epoch_error_to_io)
+    };
+    crate::fsutil::break_hardlink_if_shared_with_fallback(abs, Some(&cb)).map_err(|e| io_errno(&e))
+}
+
+fn reopen_broken_link_fd(abs: &Path, existing: &fs::File) -> Option<fs::File> {
+    #[cfg(unix)]
+    let desired_flags = {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `existing.as_raw_fd()` is a valid open file descriptor.
+        let fl = unsafe { libc::fcntl(existing.as_raw_fd(), libc::F_GETFL) };
+        if fl >= 0 {
+            Some(fl & (libc::O_ACCMODE | libc::O_APPEND))
+        } else {
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let desired_flags: Option<i32> = {
+        let _ = existing;
+        None
+    };
+
+    if let Some(flags) = desired_flags
+        && let Ok(f) = open_with_raw_flags(abs, flags, None, open_flags::O_NOFOLLOW)
+    {
+        return Some(f);
+    }
+    open_with_raw_flags(abs, open_flags::O_RDWR, None, open_flags::O_NOFOLLOW)
+        .or_else(|_| open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW))
+        .or_else(|_| open_with_raw_flags(abs, open_flags::O_WRONLY, None, open_flags::O_NOFOLLOW))
+        .ok()
+}
+
 fn rematerialize_unreadable_truncated_stage(
     shared: &SharedInterceptRuntime,
     open_fh: u64,
@@ -2926,6 +3280,7 @@ fn refresh_open_handles_after_path_setattr_shared(
     atime: PendingFileTime,
     mtime: PendingFileTime,
     updated_after_state: Option<&FileState>,
+    broke_link: bool,
 ) {
     let entries: Vec<_> = shared
         .active_handles
@@ -2983,6 +3338,12 @@ fn refresh_open_handles_after_path_setattr_shared(
             if mtime.is_omit() {
                 tw.pending_mtime = PendingFileTime::Omit;
             }
+        } else if broke_link
+            && tw.staged.is_none()
+            && let Ok(reopened) =
+                open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW)
+        {
+            tw.lower_file = Some(reopened);
         }
         if atime.is_some() {
             tw.pending_atime = atime;

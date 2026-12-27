@@ -395,3 +395,203 @@ pub(crate) fn open_nofollow(opts: &mut OpenOptions) {
     #[cfg(not(unix))]
     let _ = opts;
 }
+
+/// Returns the hardlink count (`st_nlink`) of `meta` on Unix, or `1` on non-Unix.
+#[must_use]
+pub(crate) fn metadata_nlink(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        1
+    }
+}
+
+/// Breaks a shared hardlink (`nlink > 1`) on a regular non-symlink file at `path` by copying
+/// its payload, mode, and timestamps into a private sibling temporary file and atomically
+/// renaming it over `path`.
+///
+/// Returns `Ok(true)` when `path` was a shared regular-file hardlink (`nlink > 1`) and has been
+/// replaced with a private (`nlink == 1`) inode, or `Ok(false)` when `path` is not a regular file
+/// or already has `nlink <= 1`.
+pub fn break_hardlink_if_shared(path: &Path) -> io::Result<bool> {
+    break_hardlink_if_shared_with_fallback(path, None)
+}
+
+/// Like [`break_hardlink_if_shared`], with an optional `fallback_reader` invoked when `path` is a
+/// non-empty shared regular file whose current permissions deny `O_RDONLY` (e.g. `0o200` / `0o000`).
+pub(crate) fn break_hardlink_if_shared_with_fallback(
+    path: &Path,
+    fallback_reader: Option<&dyn Fn() -> io::Result<File>>,
+) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    if metadata_nlink(&meta) <= 1 {
+        return Ok(false);
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let cur_mode = crate::staging::metadata_mode(&meta) & 0o7777;
+
+    #[cfg(unix)]
+    let (orig_atime, orig_mtime) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            crate::staging::PendingFileTime::Exact {
+                secs: meta.atime(),
+                nsecs: meta.atime_nsec(),
+            },
+            crate::staging::PendingFileTime::Exact {
+                secs: meta.mtime(),
+                nsecs: meta.mtime_nsec(),
+            },
+        )
+    };
+    #[cfg(not(unix))]
+    let (orig_atime, orig_mtime) = (
+        meta.accessed()
+            .map(crate::staging::PendingFileTime::from_system_time)
+            .unwrap_or(crate::staging::PendingFileTime::Omit),
+        meta.modified()
+            .map(crate::staging::PendingFileTime::from_system_time)
+            .unwrap_or(crate::staging::PendingFileTime::Omit),
+    );
+
+    let src_file = if meta.len() > 0 {
+        let open_src = |noatime: bool| -> io::Result<File> {
+            let mut read_opts = OpenOptions::new();
+            read_opts.read(true);
+            open_nofollow(&mut read_opts);
+            #[cfg(target_os = "linux")]
+            if noatime {
+                use std::os::unix::fs::OpenOptionsExt;
+                read_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOATIME);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = noatime;
+            read_opts.open(path)
+        };
+        let opened = match open_src(true) {
+            #[cfg(target_os = "linux")]
+            Err(err) if err.raw_os_error() == Some(libc::EPERM) => open_src(false),
+            other => other,
+        };
+        match opened {
+            Ok(f) => Some(f),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                if let Some(open_fb) = fallback_reader {
+                    Some(open_fb()?)
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        "{}cow.{}.{seq}",
+        crate::staging::PROMOTE_PREFIX,
+        std::process::id()
+    ));
+
+    let mut write_opts = OpenOptions::new();
+    write_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        write_opts.mode(0o600);
+    }
+    open_nofollow(&mut write_opts);
+    let mut tmp_file = write_opts.open(&tmp_path)?;
+
+    let res = (|| -> io::Result<()> {
+        if let Some(mut reader) = src_file {
+            io::copy(&mut reader, &mut tmp_file)?;
+        }
+        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
+        crate::staging::apply_file_times(&tmp_file, orig_atime, orig_mtime)?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res.map(|()| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn break_hardlink_if_shared_detaches_inode_preserving_bytes_mode_and_times() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let sym = dir.path().join("sym");
+
+        fs::write(&a, b"shared-payload\n").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o750)).unwrap();
+        let f = OpenOptions::new().write(true).open(&a).unwrap();
+        crate::staging::apply_file_times(
+            &f,
+            crate::staging::PendingFileTime::Exact {
+                secs: 1_700_123_456,
+                nsecs: 789_012_345,
+            },
+            crate::staging::PendingFileTime::Exact {
+                secs: 1_700_234_567,
+                nsecs: 123_456_789,
+            },
+        )
+        .unwrap();
+        drop(f);
+
+        // Single-link file returns Ok(false) without changing inode.
+        let ino_before = fs::symlink_metadata(&a).unwrap().ino();
+        assert!(!break_hardlink_if_shared(&a).unwrap());
+        assert_eq!(fs::symlink_metadata(&a).unwrap().ino(), ino_before);
+
+        // Symlink and directory return Ok(false).
+        symlink(&a, &sym).unwrap();
+        assert!(!break_hardlink_if_shared(&sym).unwrap());
+        assert!(!break_hardlink_if_shared(dir.path()).unwrap());
+
+        // Hardlink b -> a (`nlink == 2`), then break link on b.
+        fs::hard_link(&a, &b).unwrap();
+        assert_eq!(fs::symlink_metadata(&a).unwrap().nlink(), 2);
+        assert_eq!(fs::symlink_metadata(&b).unwrap().ino(), ino_before);
+
+        assert!(break_hardlink_if_shared(&b).unwrap());
+
+        let meta_a = fs::symlink_metadata(&a).unwrap();
+        let meta_b = fs::symlink_metadata(&b).unwrap();
+        assert_ne!(meta_a.ino(), meta_b.ino());
+        assert_eq!(meta_a.nlink(), 1);
+        assert_eq!(meta_b.nlink(), 1);
+        assert_eq!(meta_b.permissions().mode() & 0o7777, 0o750);
+        assert_eq!(meta_b.atime(), 1_700_123_456);
+        assert_eq!(meta_b.atime_nsec(), 789_012_345);
+        assert_eq!(meta_b.mtime(), 1_700_234_567);
+        assert_eq!(meta_b.mtime_nsec(), 123_456_789);
+        assert_eq!(fs::read(&b).unwrap(), b"shared-payload\n");
+    }
+}

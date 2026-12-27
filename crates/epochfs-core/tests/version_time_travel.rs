@@ -2895,3 +2895,872 @@ fn diff_special_and_tab_paths_quote_headers_and_apply_cleanly_with_git_apply() {
         b"backslash-ok\n"
     );
 }
+
+#[test]
+fn fork_branch_hardlink_cow_cas_isolation_checkpoint_divergence_and_cross_fs_fallback() {
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("ro_dir")).unwrap();
+
+    fs::write(lower.join("unchanged.txt"), b"unchanged-v1\n").unwrap();
+    fs::set_permissions(
+        lower.join("unchanged.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::write(lower.join("mod_diff_len.txt"), b"short\n").unwrap();
+    fs::set_permissions(
+        lower.join("mod_diff_len.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::write(lower.join("mod_same_len.txt"), b"AAAA1111\n").unwrap();
+    fs::set_permissions(
+        lower.join("mod_same_len.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::write(lower.join("mod_mode_only.sh"), b"#!/bin/sh\necho v1\n").unwrap();
+    fs::set_permissions(
+        lower.join("mod_mode_only.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    fs::write(lower.join("deleted_after_cp.txt"), b"ephemeral-v1\n").unwrap();
+    fs::set_permissions(
+        lower.join("deleted_after_cp.txt"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    fs::write(lower.join("ro_dir/nested.txt"), b"inside-0555\n").unwrap();
+    fs::set_permissions(
+        lower.join("ro_dir/nested.txt"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    symlink("unchanged.txt", lower.join("sym_ref")).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main,
+            &CheckpointOptions {
+                name: "cp0".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Fork `fast-head` from `@head` on the same filesystem:
+    //    every regular file must share Unix `ino` with `lower` (`nlink == 2`),
+    //    while every corresponding `cas/` object MUST have a distinct `ino` and `nlink == 1`!
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "fast-head".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let fork_head_dir = branch_work_dir(&state, &lower, &BranchId::new("fast-head"));
+
+    for (rel, payload) in [
+        ("unchanged.txt", &b"unchanged-v1\n"[..]),
+        ("mod_diff_len.txt", &b"short\n"[..]),
+        ("mod_same_len.txt", &b"AAAA1111\n"[..]),
+        ("mod_mode_only.sh", &b"#!/bin/sh\necho v1\n"[..]),
+        ("deleted_after_cp.txt", &b"ephemeral-v1\n"[..]),
+        ("ro_dir/nested.txt", &b"inside-0555\n"[..]),
+    ] {
+        let src_meta = fs::symlink_metadata(lower.join(rel)).unwrap();
+        let fork_meta = fs::symlink_metadata(fork_head_dir.join(rel)).unwrap();
+        let cas_meta = fs::symlink_metadata(cas.object_path(&ContentHash::of(payload))).unwrap();
+
+        assert_eq!(
+            src_meta.ino(),
+            fork_meta.ino(),
+            "expected same-FS CoW hardlink for {rel}"
+        );
+        assert_eq!(src_meta.nlink(), 2, "expected nlink == 2 for {rel}");
+        assert_eq!(fork_meta.nlink(), 2, "expected nlink == 2 for {rel}");
+        assert_ne!(
+            cas_meta.ino(),
+            src_meta.ino(),
+            "CAS object must NEVER share inode with lower/fork for {rel}"
+        );
+        assert_eq!(
+            cas_meta.nlink(),
+            1,
+            "CAS object must strictly maintain nlink == 1 for {rel}"
+        );
+        assert_eq!(cas_meta.permissions().mode() & 0o777, 0o400);
+    }
+
+    // `ro_dir` keeps `0o555` in the fork, and symlink is materialized as a distinct symlink inode.
+    assert_eq!(
+        fs::symlink_metadata(fork_head_dir.join("ro_dir"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o555
+    );
+    let src_sym = fs::symlink_metadata(lower.join("sym_ref")).unwrap();
+    let fork_sym = fs::symlink_metadata(fork_head_dir.join("sym_ref")).unwrap();
+    assert!(fork_sym.file_type().is_symlink());
+    assert_ne!(src_sym.ino(), fork_sym.ino());
+
+    // 2. Forking a child branch `fast-child` from `fast-head@head` hardlinks from `forks/fast-head`
+    //    (`nlink == 3` across `lower`, `fast-head`, and `fast-child`; CAS remains `nlink == 1`).
+    fork_branch(
+        &state,
+        &lower,
+        &BranchId::new("fast-head"),
+        &ForkOptions {
+            new_branch: "fast-child".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let fork_child_dir = branch_work_dir(&state, &lower, &BranchId::new("fast-child"));
+    assert_eq!(
+        fs::symlink_metadata(lower.join("unchanged.txt"))
+            .unwrap()
+            .ino(),
+        fs::symlink_metadata(fork_child_dir.join("unchanged.txt"))
+            .unwrap()
+            .ino()
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower.join("unchanged.txt"))
+            .unwrap()
+            .nlink(),
+        3
+    );
+    assert_eq!(
+        fs::symlink_metadata(cas.object_path(&ContentHash::of(b"unchanged-v1\n")))
+            .unwrap()
+            .nlink(),
+        1
+    );
+
+    // 3. Now advance `main` past `cp0`:
+    //    - `mod_diff_len.txt` -> different size & hash
+    //    - `mod_same_len.txt` -> exact same 9-byte size, different hash
+    //    - `mod_mode_only.sh` -> exact same bytes/hash, mode changed 0644 -> 0755
+    //    - `deleted_after_cp.txt` -> unlinked on main
+    //    - `added_after_cp.txt` -> newly created on main
+    //    Note: replace files in `lower` atomically via temp+rename (like staging promotion) so we don't
+    //    clobber `fast-head`/`fast-child` while simulating committed writes on `main`.
+    let write_atomic = |target: &Path, bytes: &[u8], mode: u32| {
+        let tmp_p = target.with_extension("main-promote-tmp");
+        fs::write(&tmp_p, bytes).unwrap();
+        fs::set_permissions(&tmp_p, fs::Permissions::from_mode(mode)).unwrap();
+        fs::rename(&tmp_p, target).unwrap();
+    };
+    write_atomic(&lower.join("mod_diff_len.txt"), b"much-longer-v2\n", 0o644);
+    write_atomic(&lower.join("mod_same_len.txt"), b"BBBB2222\n", 0o644);
+    write_atomic(
+        &lower.join("mod_mode_only.sh"),
+        b"#!/bin/sh\necho v1\n",
+        0o755,
+    );
+    fs::remove_file(lower.join("deleted_after_cp.txt")).unwrap();
+    write_atomic(&lower.join("added_after_cp.txt"), b"post-cp0\n", 0o644);
+
+    cas.put_bytes(b"much-longer-v2\n").unwrap();
+    cas.put_bytes(b"BBBB2222\n").unwrap();
+    cas.put_bytes(b"post-cp0\n").unwrap();
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "mod_diff_len.txt",
+                    None,
+                    file_state(b"short\n", 0o644),
+                    file_state(b"much-longer-v2\n", 0o644),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "mod_same_len.txt",
+                    None,
+                    file_state(b"AAAA1111\n", 0o644),
+                    file_state(b"BBBB2222\n", 0o644),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "mod_mode_only.sh",
+                    None,
+                    file_state(b"#!/bin/sh\necho v1\n", 0o644),
+                    file_state(b"#!/bin/sh\necho v1\n", 0o755),
+                ),
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "deleted_after_cp.txt",
+                    None,
+                    file_state(b"ephemeral-v1\n", 0o600),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "added_after_cp.txt",
+                    None,
+                    FileState::default(),
+                    file_state(b"post-cp0\n", 0o644),
+                ),
+            ])
+            .unwrap();
+    }
+
+    // Fork `from-cp0` from historical `@cp:cp0`:
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "from-cp0".into(),
+            source_rev: "@cp:cp0".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let fork_cp0_dir = branch_work_dir(&state, &lower, &BranchId::new("from-cp0"));
+
+    // Unchanged files MUST still be hardlinked (`ino` matches `lower`, `nlink == 4`).
+    for rel in ["unchanged.txt", "ro_dir/nested.txt"] {
+        assert_eq!(
+            fs::symlink_metadata(lower.join(rel)).unwrap().ino(),
+            fs::symlink_metadata(fork_cp0_dir.join(rel)).unwrap().ino(),
+            "unchanged file {rel} should be hardlinked when forking @cp:cp0"
+        );
+        assert_eq!(fs::symlink_metadata(lower.join(rel)).unwrap().nlink(), 4);
+    }
+
+    // Diverged files MUST fall back to CAS (`nlink == 1`, distinct `ino` from `lower` and `cas/`).
+    for (rel, expected_bytes, expected_mode) in [
+        ("mod_diff_len.txt", &b"short\n"[..], 0o644u32),
+        ("mod_same_len.txt", &b"AAAA1111\n"[..], 0o644u32),
+        ("mod_mode_only.sh", &b"#!/bin/sh\necho v1\n"[..], 0o644u32),
+        ("deleted_after_cp.txt", &b"ephemeral-v1\n"[..], 0o600u32),
+    ] {
+        let cp0_meta = fs::symlink_metadata(fork_cp0_dir.join(rel)).unwrap();
+        let cas_meta =
+            fs::symlink_metadata(cas.object_path(&ContentHash::of(expected_bytes))).unwrap();
+        assert_eq!(cp0_meta.nlink(), 1, "diverged {rel} must be private copy");
+        assert_ne!(cp0_meta.ino(), cas_meta.ino());
+        assert_eq!(cas_meta.nlink(), 1);
+        if let Ok(main_meta) = fs::symlink_metadata(lower.join(rel)) {
+            assert_ne!(cp0_meta.ino(), main_meta.ino());
+        }
+        assert_eq!(cp0_meta.permissions().mode() & 0o7777, expected_mode);
+        assert_eq!(fs::read(fork_cp0_dir.join(rel)).unwrap(), expected_bytes);
+    }
+    assert!(!fork_cp0_dir.join("added_after_cp.txt").exists());
+    // And `main`'s 0755 mode on `mod_mode_only.sh` was NOT reverted by forking `cp0`!
+    assert_eq!(
+        fs::symlink_metadata(lower.join("mod_mode_only.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+
+    // Make `ro_dir` writable before tempdir cleanup.
+    for d in [&lower, &fork_head_dir, &fork_child_dir, &fork_cp0_dir] {
+        let _ = fs::set_permissions(d.join("ro_dir"), fs::Permissions::from_mode(0o755));
+    }
+
+    // 4. Real OS cross-filesystem (`EXDEV`) fallback test when `/dev/shm` is a distinct mount.
+    let target_dev = fs::metadata(tmp.path()).unwrap().dev();
+    if let Ok(shm_tmp) = tempfile::TempDir::new_in("/dev/shm")
+        && fs::metadata(shm_tmp.path()).unwrap().dev() != target_dev
+    {
+        let xdev_lower = shm_tmp.path().join("lower_shm");
+        let xdev_state = tmp.path().join("state_ext4");
+        fs::create_dir_all(&xdev_lower).unwrap();
+        fs::write(xdev_lower.join("cross.txt"), b"cross-device-payload\n").unwrap();
+        fs::set_permissions(
+            xdev_lower.join("cross.txt"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+
+        let xdev_cas = CasStore::open(&xdev_state, CasConfig::default()).unwrap();
+        let xdev_router = PathRouter::load(&xdev_lower).unwrap();
+        {
+            let (mut j, _) = Journal::open(&xdev_state).unwrap();
+            j.ensure_baseline_seeded(&xdev_lower, &xdev_cas, &xdev_router, &main)
+                .unwrap();
+        }
+        // Confirm raw `hard_link` across these two directories genuinely fails with `EXDEV`.
+        let probe_dst = xdev_state.join("probe_exdev");
+        let raw_err = fs::hard_link(xdev_lower.join("cross.txt"), &probe_dst).unwrap_err();
+        assert_eq!(raw_err.raw_os_error(), Some(libc::EXDEV));
+
+        fork_branch(
+            &xdev_state,
+            &xdev_lower,
+            &main,
+            &ForkOptions {
+                new_branch: "xdev-fork".into(),
+                source_rev: "@head".into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+
+        let xdev_fork_file = xdev_state.join("forks/xdev-fork/cross.txt");
+        let xdev_meta = fs::symlink_metadata(&xdev_fork_file).unwrap();
+        assert_eq!(xdev_meta.nlink(), 1);
+        assert_eq!(xdev_meta.permissions().mode() & 0o7777, 0o750);
+        assert_eq!(
+            fs::read(&xdev_fork_file).unwrap(),
+            b"cross-device-payload\n"
+        );
+    }
+}
+
+#[test]
+fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakage() {
+    use std::ffi::OsStr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use epochfs_core::intercept::{
+        InterceptConfig, SetattrSpec, SharedInterceptRuntime, ViewSessionCore, open_flags,
+    };
+    use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
+    use epochfs_core::runtime::ROOT_INODE_ID;
+    use epochfs_core::staging::PendingFileTime;
+
+    struct FixedProbe;
+    impl AttributionProbe for FixedProbe {
+        fn resolve(
+            &self,
+            view_id: &str,
+            pid: u32,
+            _uid: u32,
+        ) -> epochfs_core::model::Result<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(format!("sess-{view_id}")),
+                tool: ToolContext {
+                    tool_name: "cow-test".into(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "cow-test".into(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let lower_main = tmp.path().join("lower_main");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower_main.join("target")).unwrap();
+
+    let files: &[(&str, &[u8], u32)] = &[
+        ("chmod_child.txt", b"child-chmod-payload\n", 0o644),
+        ("chmod_parent.txt", b"parent-chmod-payload\n", 0o644),
+        ("chmod_mode200.bin", b"0123456789", 0o200),
+        ("utimens_child.txt", b"child-utimens-payload\n", 0o644),
+        ("truncate_child.txt", b"0123456789abcdef", 0o644),
+        ("write_child.txt", b"original-content\n", 0o644),
+        ("fchmod_ro.txt", b"handle-fchmod-ro\n", 0o644),
+        ("futimens_ro.txt", b"handle-futimens-ro\n", 0o644),
+        ("futimens_rw.txt", b"handle-futimens-rw\n", 0o644),
+    ];
+
+    let base_secs = 1_700_500_000i64;
+    for &(name, data, _mode) in files {
+        let p = lower_main.join(name);
+        fs::write(&p, data).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_main).unwrap();
+    let main_id = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_main, &cas, &router, &main_id)
+            .unwrap();
+        for &(name, _, _) in files {
+            let p = lower_main.join(name);
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            let t = std::time::UNIX_EPOCH + Duration::from_secs(base_secs as u64);
+            let ft = fs::FileTimes::new().set_accessed(t).set_modified(t);
+            f.set_times(ft).unwrap();
+        }
+        fs::set_permissions(
+            lower_main.join("chmod_mode200.bin"),
+            fs::Permissions::from_mode(0o200),
+        )
+        .unwrap();
+        journal
+            .commit(vec![make_event(
+                OpKind::Chmod,
+                "main",
+                "chmod_mode200.bin",
+                None,
+                file_state(b"0123456789", 0o644),
+                file_state(b"0123456789", 0o200),
+            )])
+            .unwrap();
+    }
+
+    fork_branch(
+        &state,
+        &lower_main,
+        &main_id,
+        &ForkOptions {
+            new_branch: "child".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let lower_child = branch_work_dir(&state, &lower_main, &BranchId::new("child"));
+
+    // Also create a hardlinked file inside `target/` (PathRoute::Bypassed) and a non-intercepted pair
+    // to verify Break-Link CoW on bypassed and raw passthrough setattr paths too.
+    fs::write(lower_main.join("target/bypass.bin"), b"bypass-shared-bytes").unwrap();
+    fs::set_permissions(
+        lower_main.join("target/bypass.bin"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::create_dir_all(lower_child.join("target")).unwrap();
+    fs::hard_link(
+        lower_main.join("target/bypass.bin"),
+        lower_child.join("target/bypass.bin"),
+    )
+    .unwrap();
+
+    // Confirm every tracked file initially shares Unix `ino` (`nlink == 2`) while CAS has `nlink == 1`.
+    for &(name, data, _) in files {
+        let m_meta = fs::symlink_metadata(lower_main.join(name)).unwrap();
+        let c_meta = fs::symlink_metadata(lower_child.join(name)).unwrap();
+        let cas_meta = fs::symlink_metadata(cas.object_path(&ContentHash::of(data))).unwrap();
+        assert_eq!(m_meta.ino(), c_meta.ino(), "expected hardlink on {name}");
+        assert_eq!(m_meta.nlink(), 2);
+        assert_ne!(m_meta.ino(), cas_meta.ino());
+        assert_eq!(cas_meta.nlink(), 1);
+    }
+
+    // Boot intercepted ViewSessionCore runtimes on both `main` and `child` simultaneously.
+    let (j_main, _) = Journal::open_for_branch(&state, &main_id).unwrap();
+    let rt_main = SharedInterceptRuntime::new(
+        lower_main.clone(),
+        j_main,
+        CasStore::open(&state, CasConfig::default()).unwrap(),
+        InterceptConfig {
+            state_dir: state.clone(),
+            branch_id: main_id.clone(),
+            coalesce_window: Duration::ZERO,
+        },
+        Arc::new(FixedProbe),
+    )
+    .unwrap();
+    let mut core_main = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_main), "main-v");
+
+    let child_id = BranchId::new("child");
+    let (j_child, _) = Journal::open_for_branch(&state, &child_id).unwrap();
+    let rt_child = SharedInterceptRuntime::new(
+        lower_child.clone(),
+        j_child,
+        CasStore::open(&state, CasConfig::default()).unwrap(),
+        InterceptConfig {
+            state_dir: state.clone(),
+            branch_id: child_id.clone(),
+            coalesce_window: Duration::ZERO,
+        },
+        Arc::new(FixedProbe),
+    )
+    .unwrap();
+    let mut core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "child-v");
+
+    let uid = fs::symlink_metadata(&lower_main).unwrap().uid();
+
+    // (a) Child path-based `chmod` (`0o644 -> 0o755`): breaks link, parent stays `0o644` & `mtime == base_secs`.
+    let orig_ino = fs::symlink_metadata(lower_main.join("chmod_child.txt"))
+        .unwrap()
+        .ino();
+    let child_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("chmod_child.txt"))
+        .unwrap();
+    assert_eq!(child_attr.nlink, 2);
+    let updated_attr = core_child
+        .setattr_op(
+            2001,
+            uid,
+            child_attr.ino,
+            SetattrSpec {
+                mode: Some(0o755),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated_attr.perm, 0o755);
+    assert_eq!(updated_attr.nlink, 1);
+
+    let m_meta = fs::symlink_metadata(lower_main.join("chmod_child.txt")).unwrap();
+    let c_meta = fs::symlink_metadata(lower_child.join("chmod_child.txt")).unwrap();
+    assert_eq!(m_meta.ino(), orig_ino);
+    assert_ne!(m_meta.ino(), c_meta.ino());
+    assert_eq!(m_meta.nlink(), 1);
+    assert_eq!(c_meta.nlink(), 1);
+    assert_eq!(m_meta.permissions().mode() & 0o7777, 0o644);
+    assert_eq!(c_meta.permissions().mode() & 0o7777, 0o755);
+    assert_eq!(m_meta.mtime(), base_secs);
+    assert_eq!(c_meta.mtime(), base_secs);
+
+    // (b) Vice-versa: parent path-based `chmod` (`0o644 -> 0o600`) leaves child `0o644` untouched!
+    let parent_attr = core_main
+        .lookup_op(ROOT_INODE_ID, OsStr::new("chmod_parent.txt"))
+        .unwrap();
+    core_main
+        .setattr_op(
+            1001,
+            uid,
+            parent_attr.ino,
+            SetattrSpec {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m_meta = fs::symlink_metadata(lower_main.join("chmod_parent.txt")).unwrap();
+    let c_meta = fs::symlink_metadata(lower_child.join("chmod_parent.txt")).unwrap();
+    assert_ne!(m_meta.ino(), c_meta.ino());
+    assert_eq!(m_meta.nlink(), 1);
+    assert_eq!(c_meta.nlink(), 1);
+    assert_eq!(m_meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(c_meta.permissions().mode() & 0o7777, 0o644);
+
+    // (c) Unreadable `0o200` hardlinked file `chmod` (`0o200 -> 0o644`) uses CAS fallback cleanly!
+    let mode200_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("chmod_mode200.bin"))
+        .unwrap();
+    core_child
+        .setattr_op(
+            2001,
+            uid,
+            mode200_attr.ino,
+            SetattrSpec {
+                mode: Some(0o644),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m_meta = fs::symlink_metadata(lower_main.join("chmod_mode200.bin")).unwrap();
+    let c_meta = fs::symlink_metadata(lower_child.join("chmod_mode200.bin")).unwrap();
+    assert_ne!(m_meta.ino(), c_meta.ino());
+    assert_eq!(m_meta.nlink(), 1);
+    assert_eq!(c_meta.nlink(), 1);
+    assert_eq!(m_meta.permissions().mode() & 0o7777, 0o200);
+    assert_eq!(c_meta.permissions().mode() & 0o7777, 0o644);
+    assert_eq!(
+        fs::read(lower_child.join("chmod_mode200.bin")).unwrap(),
+        b"0123456789"
+    );
+
+    // (d) Child path-based `utimens`: breaks link, parent keeps `base_secs`.
+    let new_mtime = 1_750_000_999i64;
+    let ut_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("utimens_child.txt"))
+        .unwrap();
+    core_child
+        .setattr_op(
+            2001,
+            uid,
+            ut_attr.ino,
+            SetattrSpec {
+                mtime: PendingFileTime::Exact {
+                    secs: new_mtime,
+                    nsecs: 123_000_000,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m_meta = fs::symlink_metadata(lower_main.join("utimens_child.txt")).unwrap();
+    let c_meta = fs::symlink_metadata(lower_child.join("utimens_child.txt")).unwrap();
+    assert_ne!(m_meta.ino(), c_meta.ino());
+    assert_eq!(m_meta.nlink(), 1);
+    assert_eq!(c_meta.nlink(), 1);
+    assert_eq!(m_meta.mtime(), base_secs);
+    assert_eq!(m_meta.atime(), base_secs); // O_NOATIME kept parent's atime untouched!
+    assert_eq!(c_meta.mtime(), new_mtime);
+    assert_eq!(c_meta.atime(), base_secs); // omitted atime preserved across break-link!
+
+    // (e) Child path-based `truncate` (`size: Some(4)`): breaks link, parent keeps all 16 bytes.
+    let tr_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("truncate_child.txt"))
+        .unwrap();
+    core_child
+        .setattr_op(
+            2001,
+            uid,
+            tr_attr.ino,
+            SetattrSpec {
+                size: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m_meta = fs::symlink_metadata(lower_main.join("truncate_child.txt")).unwrap();
+    let c_meta = fs::symlink_metadata(lower_child.join("truncate_child.txt")).unwrap();
+    assert_ne!(m_meta.ino(), c_meta.ino());
+    assert_eq!(m_meta.nlink(), 1);
+    assert_eq!(c_meta.nlink(), 1);
+    assert_eq!(
+        fs::read(lower_main.join("truncate_child.txt")).unwrap(),
+        b"0123456789abcdef"
+    );
+    assert_eq!(
+        fs::read(lower_child.join("truncate_child.txt")).unwrap(),
+        b"0123"
+    );
+
+    // (f) Child content overwrite (`open_existing` -> `write_handle` -> `release_handle`): breaks link.
+    let wr_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("write_child.txt"))
+        .unwrap();
+    let (fh_w, _) = core_child
+        .open_existing(2001, uid, wr_attr.ino, open_flags::O_RDWR)
+        .unwrap();
+    core_child
+        .write_handle(2001, fh_w, 0, b"mutated-in-child\n")
+        .unwrap();
+    core_child.flush_handle(2001, uid, fh_w).unwrap();
+    core_child.release_handle(2001, uid, fh_w).unwrap();
+    let m_meta = fs::symlink_metadata(lower_main.join("write_child.txt")).unwrap();
+    let c_meta = fs::symlink_metadata(lower_child.join("write_child.txt")).unwrap();
+    assert_ne!(m_meta.ino(), c_meta.ino());
+    assert_eq!(m_meta.nlink(), 1);
+    assert_eq!(c_meta.nlink(), 1);
+    assert_eq!(
+        fs::read(lower_main.join("write_child.txt")).unwrap(),
+        b"original-content\n"
+    );
+    assert_eq!(
+        fs::read(lower_child.join("write_child.txt")).unwrap(),
+        b"mutated-in-child\n"
+    );
+
+    // (g) Handle-based `fchmod` & `futimens` (`fh: Some(fd)`) on `TrackedReadOnly` & unstaged `SharedWritable`!
+    let ro_chmod_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("fchmod_ro.txt"))
+        .unwrap();
+    let (fh_ro1, _) = core_child
+        .open_existing(2001, uid, ro_chmod_attr.ino, open_flags::O_RDONLY)
+        .unwrap();
+    let attr_after_fchmod = core_child
+        .setattr_op(
+            2001,
+            uid,
+            ro_chmod_attr.ino,
+            SetattrSpec {
+                mode: Some(0o700),
+                fh: Some(fh_ro1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core_child.release_handle(2001, uid, fh_ro1).unwrap();
+    assert_eq!(attr_after_fchmod.perm, 0o700);
+    assert_eq!(attr_after_fchmod.nlink, 1);
+    assert_eq!(
+        fs::symlink_metadata(lower_main.join("fchmod_ro.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("fchmod_ro.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+
+    let ro_ut_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("futimens_ro.txt"))
+        .unwrap();
+    let (fh_ro2, _) = core_child
+        .open_existing(2001, uid, ro_ut_attr.ino, open_flags::O_RDONLY)
+        .unwrap();
+    let attr_after_ro_ut = core_child
+        .setattr_op(
+            2001,
+            uid,
+            ro_ut_attr.ino,
+            SetattrSpec {
+                mtime: PendingFileTime::Exact {
+                    secs: new_mtime,
+                    nsecs: 0,
+                },
+                fh: Some(fh_ro2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core_child.release_handle(2001, uid, fh_ro2).unwrap();
+    assert_eq!(attr_after_ro_ut.nlink, 1);
+    assert_eq!(
+        fs::symlink_metadata(lower_main.join("futimens_ro.txt"))
+            .unwrap()
+            .mtime(),
+        base_secs
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("futimens_ro.txt"))
+            .unwrap()
+            .mtime(),
+        new_mtime
+    );
+
+    let rw_ut_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("futimens_rw.txt"))
+        .unwrap();
+    let (fh_rw, _) = core_child
+        .open_existing(2001, uid, rw_ut_attr.ino, open_flags::O_RDWR)
+        .unwrap();
+    let attr_after_rw_ut = core_child
+        .setattr_op(
+            2001,
+            uid,
+            rw_ut_attr.ino,
+            SetattrSpec {
+                mtime: PendingFileTime::Exact {
+                    secs: new_mtime,
+                    nsecs: 0,
+                },
+                fh: Some(fh_rw),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core_child.release_handle(2001, uid, fh_rw).unwrap();
+    assert_eq!(attr_after_rw_ut.nlink, 1);
+    assert_eq!(
+        fs::symlink_metadata(lower_main.join("futimens_rw.txt"))
+            .unwrap()
+            .mtime(),
+        base_secs
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("futimens_rw.txt"))
+            .unwrap()
+            .mtime(),
+        new_mtime
+    );
+
+    // (h) Bypassed in-place `truncate` (`target/bypass.bin`) breaks hardlink without mutating `main`.
+    let target_dir_attr = core_child
+        .lookup_op(ROOT_INODE_ID, OsStr::new("target"))
+        .unwrap();
+    let bypass_attr = core_child
+        .lookup_op(target_dir_attr.ino, OsStr::new("bypass.bin"))
+        .unwrap();
+    core_child
+        .setattr_op(
+            2001,
+            uid,
+            bypass_attr.ino,
+            SetattrSpec {
+                size: Some(6),
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(lower_main.join("target/bypass.bin")).unwrap(),
+        b"bypass-shared-bytes"
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_main.join("target/bypass.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::read(lower_child.join("target/bypass.bin")).unwrap(),
+        b"bypass"
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower_child.join("target/bypass.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+
+    // Restore permissions on `chmod_mode200.bin` in `lower_main` so tempdir cleanup succeeds cleanly.
+    fs::set_permissions(
+        lower_main.join("chmod_mode200.bin"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+}
