@@ -78,7 +78,7 @@ rustc --edition 2021 -O sample_program.rs -o sample_program_rs
 
 - 可选参数：`-m/--mode`、`-o/--output`、`-t/--text`（均支持 `--option=value` 写法）、`-h/--help`；默认输出文件 `sample_output.txt`，默认内容 `EpochFS-CourseDesign-Sample-v1\n`（31 字节）。
 - 默认内容的 FNV-1a 64 摘要、两种模式的标准输出见 `expected_manifest.json` 的 `sample_program_expected`。
-- 在 EpochFS 中，`inplace` 应记为一次 `Write`；`atomic` 应记为临时文件 `Create` + 目标文件 `Rename`（临时文件不残留）。
+- 在 EpochFS 中，对**已存在受控文件**执行 `inplace` 记为一次 `Write`（若目标文件事先不存在、首次新建则记为 `Create`）；`atomic` 记为临时文件 `Create` + 目标文件 `Rename`（临时文件不残留）。
 
 ## 3. 与受控实验的对应关系（预期摘要以 `expected_manifest.json` 为准）
 

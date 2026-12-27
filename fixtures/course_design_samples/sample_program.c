@@ -6,7 +6,8 @@
  *   对比两侧标准输出与编译产物是否一致；同时模拟编辑器的两种保存方式：
  *     - inplace : 原地覆写（open O_WRONLY|O_CREAT|O_TRUNC -> write -> close）
  *     - atomic  : 先写临时文件 <output>.tmp.<pid> 并 fsync，再 rename 替换目标文件
- *   EpochFS 历史中前者应记为 Write，后者应记为 Create + Rename。
+ *   EpochFS 历史中对已存在文件执行 inplace 记为 Write（首次新建记为 Create），
+ *   atomic 记为临时文件 Create + 目标文件 Rename。
  *
  * 编译：
  *   gcc -std=c11 -O2 -Wall -Wextra -o sample_program sample_program.c
@@ -45,7 +46,7 @@ static void print_usage(FILE *stream) {
             "Options:\n"
             "  -m, --mode <mode>     Save mode: inplace (default) or atomic (temp file + rename)\n"
             "  -o, --output <path>   Output file (default: " DEFAULT_OUTPUT ")\n"
-            "  -t, --text <text>     Payload text (default: \"" DEFAULT_TEXT "\" without extra quotes)\n"
+            "  -t, --text <text>     Payload text (default: EpochFS-CourseDesign-Sample-v1 followed by a newline)\n"
             "  -h, --help            Show this help message\n"
             "\n"
             "Long options also accept the --option=value form.\n",

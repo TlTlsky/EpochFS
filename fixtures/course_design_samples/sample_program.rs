@@ -113,6 +113,25 @@ fn fnv1a64(data: &[u8]) -> u64 {
     hash
 }
 
+fn close_checked(file: fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::IntoRawFd;
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        let fd = file.into_raw_fd();
+        if unsafe { close(fd) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 fn save_inplace(path: &str, payload: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -120,8 +139,7 @@ fn save_inplace(path: &str, payload: &[u8]) -> io::Result<()> {
         .truncate(true)
         .open(path)?;
     file.write_all(payload)?;
-    file.flush()?;
-    Ok(())
+    close_checked(file)
 }
 
 fn save_atomic(path: &str, payload: &[u8]) -> io::Result<()> {
@@ -134,7 +152,7 @@ fn save_atomic(path: &str, payload: &[u8]) -> io::Result<()> {
             .open(&tmp)?;
         file.write_all(payload)?;
         file.sync_all()?;
-        drop(file);
+        close_checked(file)?;
         fs::rename(&tmp, path)?;
         Ok(())
     })();

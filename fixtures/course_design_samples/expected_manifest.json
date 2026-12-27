@@ -27,25 +27,25 @@
       "content": "# 日志读取配置\nbatch_limit = 100\ntimeout_sec = 5\n"
     },
     "notes.md": {
-      "bytes": 8066,
-      "sha256": "462bf4345a7c28991c7926a3a0d231a1c7a16c45f1655f138f8e89f010911151",
-      "blake3": "aa5c4043b77dac54d8799353b532be5b34ad3719b5bbf763f2903cdfecdcb93e",
+      "bytes": 8164,
+      "sha256": "b8c52272ec39f94447163fb58723b8a27292c123c46694933e00e33af85c0b24",
+      "blake3": "72926591a1adb3fd2cec96a169a5be737ef005a9f6f6ce27d685da6096b6960a",
       "kind": "text",
       "lines": 129
     },
     "sample_program.c": {
-      "bytes": 7494,
-      "sha256": "e6eed4128f342ede4743e99104f90ffcec3bc70f1a9eb415689aeaa63d0bb531",
-      "blake3": "b34c451b5d41b06741a45b3ba368c46d12989fe1101049d11bd0d4f0c4051089",
+      "bytes": 7589,
+      "sha256": "f0ee5e0c501f2c0862ff7cb9e225a1fdb5f1f7fdcca9eef9f972d7d62f2dcb67",
+      "blake3": "3c6e2deeb606121b08f79813725b733297829b75ad98c7c35507acfc49896357",
       "kind": "text",
-      "lines": 244
+      "lines": 245
     },
     "sample_program.rs": {
-      "bytes": 5850,
-      "sha256": "ec433730553524014bbac104b6c752fe454cf150bdaa73cced4a037dfa0482de",
-      "blake3": "b76620902d49bc1522c32397822bafbaa54688a1057077c838e3d5c3fe110a42",
+      "bytes": 6259,
+      "sha256": "133e5e42a12fa04e0772d1e072cc9808a4a49c25596900308f9923a88e6f77b1",
+      "blake3": "053cb26713be0730048a378ba7be482f3174e507fb13fb14041ee2f45232a4c9",
       "kind": "text",
-      "lines": 185
+      "lines": 203
     }
   },
   "limit_conf_variants": {
