@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="EpochFS 中文图形工作台：工作区概览、时间线与并排差异、测试结论与过期溯源、并发冲突裁决、检查点与一致性自检">
+  <!-- 本地静态资源：styles.css 与 epochfs ui 内嵌资源一致，无任何外网字体/CDN 依赖 -->
+  <title>EpochFS 中文工作台</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+
+<div class="sticky-region">
+  <!-- ======================================================================
+       断线重连黄色告警横幅（视图 1 / WHL-01）
+       默认 [hidden]；/api/overview 请求失败或服务停止时由脚本移除 hidden，
+       并把「上次成功刷新时间：HH:MM:SS」冻结在最后一次成功值上。
+       ====================================================================== -->
+  <div id="disconnect-banner" class="banner" role="alert" aria-live="assertive" hidden>
+    <span class="banner__icon" aria-hidden="true">⚠</span>
+    <p class="banner__text">
+      <strong>查询服务连接已中断</strong>（上次成功刷新时间：<time id="banner-last-refresh">10:42:18</time>），
+      正在尝试重连，请检查服务进程（<code>epochfs ui</code> / 挂载守护进程）并点击
+      <button type="button" class="btn btn--reconnect" id="btn-reconnect">重新连接</button>
+    </p>
+    <p class="banner__hint">提示：断线期间页面保留最后一次成功获取的只读数据，恢复连接后自动刷新概览与计数。</p>
+  </div>
+
+  <!-- ======================================================================
+       视图 1：工作区概览与连接状态监控栏（GET /api/overview）
+       ====================================================================== -->
+  <header class="topbar" id="view-overview" aria-label="工作区概览与连接状态">
+    <div class="topbar__row topbar__row--primary">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">EF</span>
+        <span class="brand__name">EpochFS 中文工作台</span>
+      </div>
+
+      <div class="topbar__field">
+        <span class="topbar__label">工作区</span>
+        <strong class="topbar__value" id="ov-workspace">demo</strong>
+      </div>
+
+      <label class="topbar__field" for="ov-branch">
+        <span class="topbar__label">当前分支</span>
+        <select id="ov-branch" class="select select--compact" aria-label="选择分支">
+          <option value="main" selected>main</option>
+          <option value="feature/wht-01">feature/wht-01</option>
+        </select>
+      </label>
+
+      <div class="topbar__field">
+        <span class="topbar__label">状态</span>
+        <span class="status status--online" id="ov-daemon-status" aria-live="polite">
+          <span class="status__dot" aria-hidden="true"></span>在线挂载（2 个活跃会话视图）
+        </span>
+      </div>
+    </div>
+
+    <div class="topbar__row topbar__row--secondary">
+      <div class="mounts" id="ov-views">
+        <span class="mounts__label">挂载入口：</span>
+        <span class="chip">~/ws（主）</span>
+        <span class="chip chip--l3">~/ws_a（会话甲 / L3）</span>
+        <span class="chip chip--l3">~/ws_b（会话乙 / L3）</span>
+      </div>
+      <div class="refresh">
+        <span class="refresh__text">上次刷新：<time id="ov-last-refresh" datetime="">10:42:18</time></span>
+        <button type="button" class="btn btn--ghost btn--sm" id="btn-refresh">立即刷新</button>
+      </div>
+    </div>
+
+    <div class="metrics" id="ov-metrics" aria-label="工作区关键指标">
+      <article class="metric-card">
+        <p class="metric-card__label">事件总数</p>
+        <p class="metric-card__value" id="m-total-events">128</p>
+        <p class="metric-card__hint">branch=main 全部提交事件</p>
+      </article>
+      <article class="metric-card metric-card--good">
+        <p class="metric-card__label">CAS 对象去重节省</p>
+        <p class="metric-card__value" id="m-dedup-saving"><span id="m-dedup-value">94.2</span><span class="metric-card__unit">%</span></p>
+        <p class="metric-card__hint">全生命周期口径（含初始种子）</p>
+      </article>
+      <article class="metric-card">
+        <p class="metric-card__label">锁等待均值 / 峰值</p>
+        <p class="metric-card__value" id="m-lock-wait">0.04 / 0.31<span class="metric-card__unit">ms</span></p>
+        <p class="metric-card__hint">Journal 提交锁微秒级计时</p>
+      </article>
+      <article class="metric-card metric-card--warn">
+        <p class="metric-card__label">未决冲突</p>
+        <p class="metric-card__value" id="m-open-conflicts">1</p>
+        <p class="metric-card__hint">待在线裁决的并发写冲突</p>
+      </article>
+      <article class="metric-card metric-card--danger">
+        <p class="metric-card__label">已过期结论</p>
+        <p class="metric-card__value" id="m-stale-claims">1</p>
+        <p class="metric-card__hint">测试结论所依赖文件已被改写</p>
+      </article>
+      <article class="metric-card">
+        <p class="metric-card__label">活跃会话视图</p>
+        <p class="metric-card__value" id="m-active-views">2<span class="metric-card__unit">个</span></p>
+        <p class="metric-card__hint">主视图 + 会话甲 / 乙（L3）</p>
+      </article>
+    </div>
+  </header>
+</div>
+
+<div class="page">
+  <!-- 四个主功能页签（视图 2~5），与顶部常驻概览栏（视图 1）共同组成五大中文视图 -->
+  <nav class="tabs" role="tablist" aria-label="工作台功能视图">
+    <button type="button" class="tab" role="tab" id="tab-timeline" aria-controls="panel-timeline"
+            aria-selected="true" data-view="timeline">1. 修改时间线与并排差异</button>
+    <button type="button" class="tab" role="tab" id="tab-claims" aria-controls="panel-claims"
+            aria-selected="false" tabindex="-1" data-view="claims">2. 测试结果与过期溯源
+      <span class="tab__count tab__count--danger" aria-label="1 条已过期">1</span>
+    </button>
+    <button type="button" class="tab" role="tab" id="tab-conflicts" aria-controls="panel-conflicts"
+            aria-selected="false" tabindex="-1" data-view="conflicts">3. 并发冲突与裁决
+      <span class="tab__count tab__count--warn" aria-label="1 个未决冲突">1</span>
+    </button>
+    <button type="button" class="tab" role="tab" id="tab-checkpoints" aria-controls="panel-checkpoints"
+            aria-selected="false" tabindex="-1" data-view="checkpoints">4. 检查点与自检</button>
+  </nav>
+
+  <main id="main">
+    <!-- ====================================================================
+         视图 2：修改时间线与并排差异（GET /api/history + GET /api/diff）
+         ==================================================================== -->
+    <section class="panel" id="panel-timeline" data-view="timeline" role="tabpanel" aria-labelledby="tab-timeline">
+      <div class="panel__header">
+        <div>
+          <h2 class="panel__title">修改时间线与并排差异</h2>
+          <p class="panel__subtitle">左侧按事件编号 <code>seq</code> 降序排列；选中任一事件查看 6 要素归因与左右并排差异。</p>
+        </div>
+        <button type="button" class="btn btn--ghost btn--sm no-print">导出当前事件 JSON</button>
+      </div>
+
+      <div class="panel__toolbar" role="search" aria-label="时间线筛选">
+        <div class="field field--grow">
+          <label for="flt-path">路径筛选</label>
+          <input class="input" id="flt-path" type="search" placeholder="按路径子串筛选，例如 limit.conf" value="limit.conf">
+        </div>
+        <div class="field">
+          <label for="flt-op">操作类型</label>
+          <select class="select" id="flt-op">
+            <option selected>全部</option>
+            <option>创建</option>
+            <option>改写</option>
+            <option>冲突改写</option>
+            <option>创建检查点</option>
+            <option>重命名</option>
+            <option>删除</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="flt-session">会话</label>
+          <select class="select" id="flt-session">
+            <option selected>全部</option>
+            <option value="sess-alpha">会话甲 sess-alpha（L3）</option>
+            <option value="sess-beta">会话乙 sess-beta（L3）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="flt-actor">操作主体</label>
+          <select class="select" id="flt-actor">
+            <option selected>全部</option>
+            <option>agent:antigravity</option>
+            <option>user:main</option>
+            <option>system:epochfs</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn--danger btn--sm no-print" id="btn-reset-filters">重置筛选</button>
+      </div>
+
+      <div class="split">
+        <div class="split__side">
+          <h3 class="section-title">事件列表 <span class="hint">共 128 条 · 最近 4 条</span></h3>
+          <ol class="event-list" id="event-list" aria-label="最近事件">
+            <li class="event-card" data-seq="32" tabindex="0">
+              <div class="event-card__top">
+                <span class="event-card__seq">#32</span>
+                <span class="tag tag--create">创建</span>
+                <span class="event-card__path">sample_program.c</span>
+              </div>
+              <span class="event-card__meta">会话 agy-s2 · PID 48210（L3）· 工具 gcc</span>
+            </li>
+            <li class="event-card is-selected" data-seq="31" tabindex="0" aria-current="true">
+              <div class="event-card__top">
+                <span class="event-card__seq">#31</span>
+                <span class="tag tag--write">改写</span>
+                <span class="event-card__path">limit.conf</span>
+              </div>
+              <span class="event-card__meta">会话 agy-s2 · PID 48210（L3 视图 ~/ws_b）· 工具 python3</span>
+              <span class="event-card__stale-hint">导致 1 条测试结论过期（clm-1）</span>
+            </li>
+            <li class="event-card" data-seq="30" tabindex="0">
+              <div class="event-card__top">
+                <span class="event-card__seq">#30</span>
+                <span class="tag tag--checkpoint">检查点</span>
+                <span class="event-card__path">cp-before-edit</span>
+              </div>
+              <span class="event-card__meta">会话 user-main · 系统快照</span>
+            </li>
+            <li class="event-card" data-seq="29" tabindex="0">
+              <div class="event-card__top">
+                <span class="event-card__seq">#29</span>
+                <span class="tag tag--conflict">冲突改写</span>
+                <span class="event-card__path">limit.conf</span>
+                <span class="badge badge--plain badge--conflict">含副本</span>
+              </div>
+              <span class="event-card__meta">会话 agy-s2（覆盖 agy-s1 产生冲突副本）· PID 48210（L3）</span>
+            </li>
+            <li class="event-card" data-seq="28" tabindex="0">
+              <div class="event-card__top">
+                <span class="event-card__seq">#28</span>
+                <span class="tag tag--create">创建</span>
+                <span class="event-card__path">access_120.log</span>
+              </div>
+              <span class="event-card__meta">会话 agy-s1 · PID 48102（L3 视图 ~/ws_a）· 工具 python3</span>
+            </li>
+          </ol>
+        </div>
+
+        <div class="split__main">
+          <article class="card" id="timeline-detail" aria-label="事件 #31 详情">
+            <header class="panel__header" style="margin-bottom:8px">
+              <div>
+                <h3 class="card__title">事件 #31 · 修改文件 <code>limit.conf</code></h3>
+                <p class="panel__subtitle">摘要 <span class="hash">ca1bff11…</span> → <span class="hash">e2702bb4…</span> · 合并次数 1 次</p>
+              </div>
+              <span class="badge badge--conflict badge--plain">冲突待裁决关联</span>
+            </header>
+
+            <!-- 6 要素归因卡片：操作主体 / 会话 / 工具 / PID / 归因证据 / 可信等级 -->
+            <dl class="attr-grid" aria-label="操作归因六要素">
+              <div><dt>操作主体</dt><dd>agent:antigravity</dd></div>
+              <div><dt>所属会话</dt><dd>agy-s2</dd></div>
+              <div><dt>调用工具</dt><dd>python3</dd></div>
+              <div><dt>进程 PID</dt><dd class="mono">48210（L3 视图）</dd></div>
+              <div><dt>归因证据</dt><dd>L3 独立挂载视图 <code>~/ws_b</code></dd></div>
+              <div><dt>可信等级</dt><dd>L3（视图绑定会话）</dd></div>
+            </dl>
+
+            <div class="diff" role="group" aria-label="limit.conf 修改前后并排差异">
+              <div class="diff__head">
+                <span>修改前（ca1bff11…）</span>
+                <span>修改后（e2702bb4…）</span>
+              </div>
+              <div class="diff__grid">
+                <div class="diff-row diff-row--equal">
+                  <span class="diff-line-no" aria-hidden="true">1</span>
+                  <span class="diff-cell"># 日志读取配置</span>
+                  <span class="diff-line-no" aria-hidden="true">1</span>
+                  <span class="diff-cell"># 日志读取配置</span>
+                </div>
+                <div class="diff-row diff-row--modify">
+                  <span class="diff-line-no" aria-hidden="true">2</span>
+                  <span class="diff-cell diff-cell--del"><mark>batch_limit = 100</mark></span>
+                  <span class="diff-line-no" aria-hidden="true">2</span>
+                  <span class="diff-cell diff-cell--ins"><mark>batch_limit = 200</mark></span>
+                </div>
+                <div class="diff-row diff-row--equal">
+                  <span class="diff-line-no" aria-hidden="true">3</span>
+                  <span class="diff-cell">timeout_sec = 5</span>
+                  <span class="diff-line-no" aria-hidden="true">3</span>
+                  <span class="diff-cell">timeout_sec = 5</span>
+                </div>
+              </div>
+            </div>
+            <div class="diff-legend" aria-hidden="true">
+              <span><i class="legend-swatch legend-swatch--del"></i>修改前（删除行，浅红底）</span>
+              <span><i class="legend-swatch legend-swatch--ins"></i>修改后（新增行，浅绿底）</span>
+              <span>左右行号对齐，等宽字体折行显示</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         视图 3：测试结果（Claim）与过期溯源（GET /api/claims + /api/readsets）
+         ==================================================================== -->
+    <section class="panel" id="panel-claims" data-view="claims" role="tabpanel" aria-labelledby="tab-claims" hidden>
+      <div class="panel__header">
+        <div>
+          <h2 class="panel__title">测试结果与过期溯源</h2>
+          <p class="panel__subtitle">“执行结果”与“适用状态”分列展示；展开已过期结论可定位致失效修改事件并查看会话 ReadSet 明细。</p>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="claims-table" aria-label="测试结论列表">
+          <caption>查询前已执行 ReadSet 同步刷盘屏障，保证内存中登记的读取依赖全部落库后参与核验。</caption>
+          <thead>
+            <tr>
+              <th scope="col">结论编号</th>
+              <th scope="col">所属会话</th>
+              <th scope="col">执行结果</th>
+              <th scope="col">适用状态</th>
+              <th scope="col" class="num">绑定依赖文件数</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr data-claim="clm-2">
+              <td data-label="结论编号"><code>clm-2</code></td>
+              <td data-label="所属会话">agy-s2</td>
+              <td data-label="执行结果">通过（复测首批读出 120 行）</td>
+              <td data-label="适用状态"><span class="badge badge--fresh">有效</span></td>
+              <td data-label="绑定依赖文件数" class="num">1</td>
+            </tr>
+            <tr data-claim="clm-1" class="is-selected">
+              <td data-label="结论编号"><code>clm-1</code></td>
+              <td data-label="所属会话">agy-s1</td>
+              <td data-label="执行结果">通过（首批读出 100 行）</td>
+              <td data-label="适用状态"><span class="badge badge--stale">已过期</span></td>
+              <td data-label="绑定依赖文件数" class="num">1</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <article class="card" id="claim-detail" style="margin-top:12px" aria-label="结论 clm-1 过期详情">
+        <header class="panel__header" style="margin-bottom:6px">
+          <div>
+            <h3 class="card__title">结论 <code>clm-1</code> · 已过期（Stale）</h3>
+            <p class="panel__subtitle">甲会话（agy-s1）依据旧版 <code>limit.conf</code>（<code>batch_limit = 100</code>）登记了“测试通过”结论。</p>
+          </div>
+          <span class="badge badge--stale">已过期</span>
+        </header>
+
+        <div class="callout callout--danger" role="status">
+          <strong>过期原因：</strong>依赖文件 <code>limit.conf</code> 已于事件 <strong>#31</strong> 被会话 <code>agy-s2</code> 通过 <code>python3</code> 改写
+          （<code>H_100 → H_200</code>，内容 <code>batch_limit = 100 → 200</code>）。
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn--primary" id="btn-jump-stale-diff">查看致失效修改差异</button>
+          <button type="button" class="btn btn--ghost">查看完整核验 JSON</button>
+        </div>
+
+        <h4 class="section-title" style="margin-top:14px">该会话读取依赖集（ReadSet）明细 <span class="hint">含三级归因列</span></h4>
+        <div class="table-wrap">
+          <table class="data-table data-table--compact" aria-label="clm-1 对应会话 ReadSet 明细">
+            <thead>
+              <tr>
+                <th scope="col">文件路径</th>
+                <th scope="col">内容摘要（BLAKE3）</th>
+                <th scope="col">主体 / 工具 / 可信等级</th>
+                <th scope="col">当前是否一致</th>
+                <th scope="col">首次读取事件</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-label="文件路径"><code>limit.conf</code></td>
+                <td data-label="内容摘要（BLAKE3）"><span class="hash">ca1bff11…（H_100）</span></td>
+                <td data-label="主体 / 工具 / 可信等级">agent:antigravity / python3 / L3</td>
+                <td data-label="当前是否一致"><span class="badge badge--stale">已不一致</span></td>
+                <td data-label="首次读取事件">#12</td>
+              </tr>
+              <tr>
+                <td data-label="文件路径"><code>access_120.log</code></td>
+                <td data-label="内容摘要（BLAKE3）"><span class="hash">9c52ce9d…（全文）</span></td>
+                <td data-label="主体 / 工具 / 可信等级">agent:antigravity / python3 / L3</td>
+                <td data-label="当前是否一致"><span class="badge badge--fresh">一致</span></td>
+                <td data-label="首次读取事件">#13</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- ====================================================================
+         视图 4：并发冲突副本与在线裁决（GET /api/conflicts + POST /api/conflicts/resolve）
+         ==================================================================== -->
+    <section class="panel" id="panel-conflicts" data-view="conflicts" role="tabpanel" aria-labelledby="tab-conflicts" hidden>
+      <div class="panel__header">
+        <div>
+          <h2 class="panel__title">并发冲突副本与在线裁决</h2>
+          <p class="panel__subtitle">两个会话基于同一旧基线改写同一文件时，后提交一方自动保留旁路冲突副本；在此选择保留版本并自动清理副本。</p>
+        </div>
+      </div>
+
+      <div class="split">
+        <div class="split__side">
+          <h3 class="section-title">冲突列表 <span class="hint">1 条待裁决</span></h3>
+          <ul class="conflict-list">
+            <li class="conflict-item is-selected" id="conflict-item-1">
+              <div class="event-card__top">
+                <span class="event-card__seq">cfl-1</span>
+                <span class="badge badge--conflict">待裁决冲突</span>
+              </div>
+              <div class="event-card__path"><code>limit.conf</code></div>
+              <div class="conflict-item__meta">
+                被覆盖副本：前版 150（甲 agy-s1）<br>
+                主文件当前：200（乙 agy-s2）<br>
+                打开基线：100（<code>H_100</code>）· 事件 #29
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <div class="split__main">
+          <article class="card" aria-label="冲突 cfl-1 并排对比">
+            <h3 class="card__title">冲突 <code>cfl-1</code> · <code>limit.conf</code> 内容对比</h3>
+
+            <div class="conflict-grid">
+              <div class="conflict-pane">
+                <div class="conflict-pane__head conflict-pane__head--prev">
+                  <span>被覆盖保护的冲突副本（前版 prev）</span>
+                  <span>归属：会话甲 agy-s1</span>
+                </div>
+                <pre class="conflict-pane__body"># 日志读取配置
+batch_limit = 150
+timeout_sec = 5</pre>
+              </div>
+              <div class="conflict-pane">
+                <div class="conflict-pane__head conflict-pane__head--curr">
+                  <span>主文件当前内容（当前版 curr）</span>
+                  <span>归属：会话乙 agy-s2</span>
+                </div>
+                <pre class="conflict-pane__body"># 日志读取配置
+batch_limit = 200
+timeout_sec = 5</pre>
+              </div>
+            </div>
+
+            <p class="hint" style="margin-top:8px">
+              旁路副本文件：<code>.epochfs-conflict.agy-s1.&lt;时间戳&gt;</code>（与主文件同目录）；共同基线内容为 <code>batch_limit = 100</code>。
+            </p>
+
+            <div class="btn-row no-print">
+              <button type="button" class="btn btn--primary" data-resolve-keep="prev">保留被覆盖副本（前版）</button>
+              <button type="button" class="btn" data-resolve-keep="curr">保留主文件当前版</button>
+              <button type="button" class="btn btn--ghost" data-resolve-keep="base">回退至共同基线</button>
+            </div>
+
+            <div class="callout callout--ok" id="conflict-resolve-note" role="status" hidden></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         视图 5：检查点与一致性自检（GET/POST /api/checkpoints、POST /api/restore、POST /api/fsck）
+         ==================================================================== -->
+    <section class="panel" id="panel-checkpoints" data-view="checkpoints" role="tabpanel" aria-labelledby="tab-checkpoints" hidden>
+      <div class="panel__header">
+        <div>
+          <h2 class="panel__title">检查点差异预览与一致性自检</h2>
+          <p class="panel__subtitle">支持创建命名检查点、恢复前核对受影响文件、增量自检（水位线）与全量内容哈希自检。</p>
+        </div>
+      </div>
+
+      <form class="inline-form card" id="checkpoint-form" aria-label="创建命名检查点">
+        <div class="field">
+          <label for="cp-name">检查点名称</label>
+          <input class="input" id="cp-name" name="cp-name" type="text" placeholder="例如 cp-before-batch-edit" required>
+        </div>
+        <div class="field field--grow">
+          <label for="cp-note">中文备注（可选）</label>
+          <input class="input" id="cp-note" name="cp-note" type="text" placeholder="例如 批量改写 limit.conf 之前">
+        </div>
+        <button type="submit" class="btn btn--primary">创建检查点</button>
+      </form>
+
+      <div class="table-wrap">
+        <table class="data-table" aria-label="检查点列表">
+          <thead>
+            <tr>
+              <th scope="col">检查点名称</th>
+              <th scope="col" class="num">事件号</th>
+              <th scope="col">分支</th>
+              <th scope="col">中文备注</th>
+              <th scope="col">创建时间</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="is-selected">
+              <td data-label="检查点名称"><code>cp-before-edit</code></td>
+              <td data-label="事件号" class="num">#30</td>
+              <td data-label="分支">main</td>
+              <td data-label="中文备注">改写 limit.conf 之前的基线</td>
+              <td data-label="创建时间">10:41:52</td>
+              <td data-label="操作"><button type="button" class="btn btn--ghost btn--sm no-print">恢复前核对差异</button></td>
+            </tr>
+            <tr>
+              <td data-label="检查点名称"><code>cp-50</code></td>
+              <td data-label="事件号" class="num">#88</td>
+              <td data-label="分支">main</td>
+              <td data-label="中文备注">100×4KiB 连续保存第 50 次</td>
+              <td data-label="创建时间">10:39:07</td>
+              <td data-label="操作"><button type="button" class="btn btn--ghost btn--sm no-print">恢复前核对差异</button></td>
+            </tr>
+            <tr>
+              <td data-label="检查点名称"><code>cp-init</code></td>
+              <td data-label="事件号" class="num">#3</td>
+              <td data-label="分支">main</td>
+              <td data-label="中文备注">初始化基线</td>
+              <td data-label="创建时间">10:11:03</td>
+              <td data-label="操作"><button type="button" class="btn btn--ghost btn--sm no-print">恢复前核对差异</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <article class="card" style="margin-top:12px" aria-label="恢复前差异预览">
+        <h3 class="card__title">恢复前受影响文件预览 <span class="hint">目标检查点：<code>cp-before-edit</code>（#30）</span></h3>
+        <div class="table-wrap">
+          <table class="data-table data-table--compact" aria-label="相对当前工作树的受影响文件">
+            <thead>
+              <tr>
+                <th scope="col">文件路径</th>
+                <th scope="col">变更类型</th>
+                <th scope="col" class="num">检查点大小</th>
+                <th scope="col" class="num">当前大小</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-label="文件路径"><code>limit.conf</code></td>
+                <td data-label="变更类型"><span class="badge badge--conflict">将被覆盖为旧版</span></td>
+                <td data-label="检查点大小" class="num">55 B</td>
+                <td data-label="当前大小" class="num">55 B</td>
+              </tr>
+              <tr>
+                <td data-label="文件路径"><code>sample_program.c</code></td>
+                <td data-label="变更类型"><span class="badge badge--stale">将被删除（检查点后新增）</span></td>
+                <td data-label="检查点大小" class="num">—</td>
+                <td data-label="当前大小" class="num">7498 B</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="btn-row no-print">
+          <button type="button" class="btn btn--danger" id="btn-restore-cp">确认恢复到 cp-before-edit</button>
+          <span class="hint">恢复会追加一条 <code>system:epochfs</code> 的审计事件，恢复前的误改历史仍完整可查。</span>
+        </div>
+        <div class="callout callout--info" id="restore-note" role="status" hidden></div>
+      </article>
+
+      <article class="card" style="margin-top:12px" aria-label="一致性自检">
+        <div class="panel__header" style="margin-bottom:4px">
+          <div>
+            <h3 class="card__title">一致性自检（fsck）</h3>
+            <p class="panel__subtitle">快速增量自检依据上次校验水位线 <code>fsck_watermark.json</code> 只扫描新增帧；全量自检重算全部对象哈希。</p>
+          </div>
+          <div class="btn-row no-print" style="margin-top:0">
+            <button type="button" class="btn btn--primary btn--sm" id="btn-fsck-incremental">快速增量自检（--incremental）</button>
+            <button type="button" class="btn btn--sm" id="btn-fsck-full">全量内容哈希自检</button>
+          </div>
+        </div>
+
+        <div class="fsck-grid" id="fsck-result" aria-live="polite">
+          <div class="fsck-stat"><div class="fsck-stat__label">自检模式</div><div class="fsck-stat__value" id="fsck-mode">—</div></div>
+          <div class="fsck-stat"><div class="fsck-stat__label">扫描 WAL 帧数</div><div class="fsck-stat__value" id="fsck-frames">—</div></div>
+          <div class="fsck-stat"><div class="fsck-stat__label">校验 CAS 对象数</div><div class="fsck-stat__value" id="fsck-objects">—</div></div>
+          <div class="fsck-stat"><div class="fsck-stat__label">悬空引用</div><div class="fsck-stat__value" id="fsck-dangling">—</div></div>
+          <div class="fsck-stat"><div class="fsck-stat__label">耗时</div><div class="fsck-stat__value" id="fsck-elapsed">—</div></div>
+        </div>
+        <p class="hint" id="fsck-note" style="margin-top:6px">尚未运行自检。</p>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>EpochFS 中文工作台原型（任务卡 WHL-01 顶部状态栏 / 断线告警横幅 / 响应式表格样式）·
+      页面静态资源全部来自本地目录，不发起任何外部网络请求。</p>
+    <div class="demo-bar no-print" aria-label="原型演示控制">
+      <span class="demo-bar__label"><span class="prototype-note">原型演示</span> 当前为静态样例数据，后端 <code>epochfs ui</code> 联调后由 <code>app.js</code> 替换：</span>
+      <button type="button" class="btn btn--warn btn--sm" id="btn-sim-offline">模拟查询服务中断</button>
+      <button type="button" class="btn btn--sm" id="btn-sim-online">恢复连接</button>
+    </div>
+  </footer>
+</div>
+
+<noscript>
+  <div class="page">
+    <div class="callout callout--warn">当前浏览器禁用了脚本：页签切换与断线告警示例需要启用 JavaScript 才能交互；静态内容与表格仍可正常阅读。</div>
+  </div>
+</noscript>
+
+<!-- ============================================================================
+     原型内联演示脚本（仅用于无后端的离线样式联调；正式版由 app.js 对接
+     /api/overview、/api/history、/api/diff、/api/claims、/api/conflicts、/api/checkpoints、/api/fsck）。
+     所有交互均为本地模拟，不发送任何网络请求。
+     ============================================================================ -->
+<script>
+(function () {
+  'use strict';
+
+  function $(selector, root) { return (root || document).querySelector(selector); }
+  function $$(selector, root) { return Array.prototype.slice.call((root || document).querySelectorAll(selector)); }
+
+  /* ---------- 1. 页签切换 ---------- */
+  var tabs = $$('.tab');
+  var panels = $$('.panel');
+
+  function activateTab(view) {
+    tabs.forEach(function (tab) {
+      var on = tab.getAttribute('data-view') === view;
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.tabIndex = on ? 0 : -1;
+    });
+    panels.forEach(function (panel) {
+      panel.hidden = panel.getAttribute('data-view') !== view;
+    });
+    if (window.history && window.history.replaceState) {
+      try { window.history.replaceState(null, '', '#' + view); } catch (e) { /* file:// 下忽略 */ }
+    }
+  }
+
+  tabs.forEach(function (tab, index) {
+    tab.addEventListener('click', function () { activateTab(tab.getAttribute('data-view')); });
+    tab.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft' && ev.key !== 'Home' && ev.key !== 'End') { return; }
+      ev.preventDefault();
+      var next = index;
+      if (ev.key === 'ArrowRight') { next = (index + 1) % tabs.length; }
+      if (ev.key === 'ArrowLeft') { next = (index - 1 + tabs.length) % tabs.length; }
+      if (ev.key === 'Home') { next = 0; }
+      if (ev.key === 'End') { next = tabs.length - 1; }
+      tabs[next].focus();
+      activateTab(tabs[next].getAttribute('data-view'));
+    });
+  });
+
+  /* 支持通过 #claims / #conflicts / #checkpoints / #timeline 直接定位视图（截图与书签用） */
+  (function restoreInitialView() {
+    var initial = (window.location.hash || '').replace(/^#/, '');
+    if (!initial) { return; }
+    var hit = tabs.some(function (tab) { return tab.getAttribute('data-view') === initial; });
+    if (hit) { activateTab(initial); }
+  })();
+
+  /* ---------- 2. 顶部“上次刷新”时钟与断线告警横幅 ---------- */
+  var banner = $('#disconnect-banner');
+  var bannerTime = $('#banner-last-refresh');
+  var lastRefreshEl = $('#ov-last-refresh');
+  var statusEl = $('#ov-daemon-status');
+  var online = true;
+  var lastRefresh = new Date();
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtTime(date) { return pad2(date.getHours()) + ':' + pad2(date.getMinutes()) + ':' + pad2(date.getSeconds()); }
+
+  function renderOnlineStatus() {
+    lastRefreshEl.textContent = fmtTime(lastRefresh);
+    lastRefreshEl.setAttribute('datetime', lastRefresh.toISOString());
+  }
+
+  function setOnline(flag) {
+    online = flag;
+    document.body.classList.toggle('is-offline', !flag);
+    if (flag) {
+      lastRefresh = new Date();
+      renderOnlineStatus();
+      banner.hidden = true;
+      statusEl.className = 'status status--online';
+      statusEl.innerHTML = '<span class="status__dot" aria-hidden="true"></span>在线挂载（2 个活跃会话视图）';
+    } else {
+      /* 冻结“上次成功刷新时间”：不再走秒，并同步到黄色横幅 */
+      bannerTime.textContent = fmtTime(lastRefresh);
+      banner.hidden = false;
+      statusEl.className = 'status status--offline';
+      statusEl.innerHTML = '<span class="status__dot" aria-hidden="true"></span>离线审阅模式（服务未连接）';
+    }
+  }
+
+  /* 每 1 秒模拟一次成功拉取；断线时冻结 */
+  window.setInterval(function () {
+    if (!online) { return; }
+    lastRefresh = new Date();
+    renderOnlineStatus();
+  }, 1000);
+
+  renderOnlineStatus();
+
+  $('#btn-refresh').addEventListener('click', function () {
+    if (!online) { return; }
+    lastRefresh = new Date();
+    renderOnlineStatus();
+  });
+  $('#btn-sim-offline').addEventListener('click', function () { setOnline(false); });
+  $('#btn-sim-online').addEventListener('click', function () { setOnline(true); });
+  $('#btn-reconnect').addEventListener('click', function () { setOnline(true); });
+
+  /* 浏览器本身断网时同样进入中断态（原型环境：浏览器 offline 事件） */
+  window.addEventListener('offline', function () { setOnline(false); });
+  window.addEventListener('online', function () { if (!online) { setOnline(true); } });
+
+  /* ---------- 3. 时间线事件选择 ---------- */
+  var eventCards = $$('.event-card');
+  eventCards.forEach(function (card) {
+    function select() {
+      eventCards.forEach(function (item) {
+        var on = item === card;
+        item.classList.toggle('is-selected', on);
+        if (on) { item.setAttribute('aria-current', 'true'); } else { item.removeAttribute('aria-current'); }
+      });
+    }
+    card.addEventListener('click', select);
+    card.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select(); }
+    });
+  });
+
+  var resetBtn = $('#btn-reset-filters');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', function () {
+      $('#flt-path').value = '';
+      $('#flt-op').selectedIndex = 0;
+      $('#flt-session').selectedIndex = 0;
+      $('#flt-actor').selectedIndex = 0;
+    });
+  }
+
+  /* ---------- 4. 过期结论 → “查看致失效修改差异”跳转 ---------- */
+  var jumpBtn = $('#btn-jump-stale-diff');
+  if (jumpBtn) {
+    jumpBtn.addEventListener('click', function () {
+      activateTab('timeline');
+      var target = $('.event-card[data-seq="31"]');
+      if (target) {
+        eventCards.forEach(function (item) {
+          var on = item === target;
+          item.classList.toggle('is-selected', on);
+          if (on) { item.setAttribute('aria-current', 'true'); } else { item.removeAttribute('aria-current'); }
+        });
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'center' });
+      }
+      var detail = $('#timeline-detail');
+      if (detail) { detail.scrollIntoView({ block: 'start' }); }
+    });
+  }
+
+  /* ---------- 5. 冲突裁决（原型模拟） ---------- */
+  var resolveNote = $('#conflict-resolve-note');
+  var conflictStatusBadge = $('#conflict-item-1 .badge');
+  $$('[data-resolve-keep]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var keep = btn.getAttribute('data-resolve-keep');
+      var text = '';
+      if (keep === 'prev') {
+        text = '已裁决：保留被覆盖副本（前版 150）为主文件；旁路冲突副本已自动清理，冲突状态变为“已裁决（Resolved）”。';
+      } else if (keep === 'curr') {
+        text = '已裁决：保留主文件当前版（200）；旁路冲突副本已自动清理，冲突状态变为“已裁决（Resolved）”。';
+      } else {
+        text = '已裁决：回退至共同基线（100）；主文件与旁路冲突副本处理完毕，冲突状态变为“已裁决（Resolved）”。';
+      }
+      resolveNote.textContent = text;
+      resolveNote.hidden = false;
+      if (conflictStatusBadge) {
+        conflictStatusBadge.className = 'badge badge--resolved';
+        conflictStatusBadge.textContent = '已裁决';
+      }
+    });
+  });
+
+  /* ---------- 6. 检查点创建 / 恢复 / 自检（原型模拟） ---------- */
+  var form = $('#checkpoint-form');
+  if (form) {
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var name = ($('#cp-name').value || '').trim();
+      if (!name) { $('#cp-name').focus(); return; }
+      var note = ($('#cp-note').value || '').trim() || '（未填写备注）';
+      var tbody = $('#panel-checkpoints .table-wrap tbody');
+      var tr = document.createElement('tr');
+      var cells = [
+        { label: '检查点名称', html: '<code>' + name.replace(/[<>&]/g, '') + '</code>' },
+        { label: '事件号', cls: 'num', text: '#129' },
+        { label: '分支', text: 'main' },
+        { label: '中文备注', text: note },
+        { label: '创建时间', text: fmtTime(new Date()) },
+        { label: '操作', html: '<button type="button" class="btn btn--ghost btn--sm no-print">恢复前核对差异</button>' }
+      ];
+      cells.forEach(function (cell) {
+        var td = document.createElement('td');
+        td.setAttribute('data-label', cell.label);
+        if (cell.cls) { td.className = cell.cls; }
+        if (cell.html) { td.innerHTML = cell.html; } else { td.textContent = cell.text; }
+        tr.appendChild(td);
+      });
+      tbody.insertBefore(tr, tbody.firstChild);
+      form.reset();
+    });
+  }
+
+  var restoreBtn = $('#btn-restore-cp');
+  if (restoreBtn) {
+    restoreBtn.addEventListener('click', function () {
+      var note = $('#restore-note');
+      note.textContent = '已从检查点 cp-before-edit 恢复：还原 2 个受影响文件，并追加一条 system:epochfs 审计事件（恢复前误改历史仍可查）。';
+      note.hidden = false;
+    });
+  }
+
+  function runFsck(incremental) {
+    $('#fsck-mode').textContent = incremental ? '增量（--incremental）' : '全量内容哈希';
+    $('#fsck-frames').textContent = incremental ? '12' : '128';
+    $('#fsck-objects').textContent = incremental ? '18' : '96';
+    $('#fsck-dangling').textContent = '0';
+    $('#fsck-elapsed').textContent = incremental ? '3.2 ms' : '41.6 ms';
+    $('#fsck-note').textContent = incremental
+      ? '增量自检完成：水位线推进至最新事件，无悬空引用（DanglingRef = 0）。'
+      : '全量自检完成：所有 WAL 帧与 CAS 对象哈希一致，无悬空引用。';
+  }
+  var incBtn = $('#btn-fsck-incremental');
+  var fullBtn = $('#btn-fsck-full');
+  if (incBtn) { incBtn.addEventListener('click', function () { runFsck(true); }); }
+  if (fullBtn) { fullBtn.addEventListener('click', function () { runFsck(false); }); }
+
+  /* ---------- 7. 打印前展开全部页签内容 ---------- */
+  window.addEventListener('beforeprint', function () {
+    panels.forEach(function (panel) { panel.setAttribute('data-print-hidden', panel.hidden ? '1' : '0'); panel.hidden = false; });
+  });
+  window.addEventListener('afterprint', function () {
+    panels.forEach(function (panel) {
+      if (panel.getAttribute('data-print-hidden') === '1') { panel.hidden = true; }
+      panel.removeAttribute('data-print-hidden');
+    });
+  });
+})();
+</script>
+</body>
+</html>
