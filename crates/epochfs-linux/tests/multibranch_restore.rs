@@ -969,3 +969,203 @@ fn live_restore_on_mounted_forked_branch_preserves_control_socket_and_skips_git_
     assert!(!is_fuse_mounted(&mnt_p));
     assert!(fs::symlink_metadata(&fork_sock).is_err());
 }
+
+#[test]
+fn live_fuse_hardlink_cow_fork_isolates_chmod_utimens_truncate_and_writes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping live FUSE hardlink CoW test: FUSE unavailable");
+        return;
+    }
+
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir on native ext4");
+    let lower_main = root.path().join("lower_main");
+    let mnt_main = root.path().join("mnt_main");
+    let mnt_fork = root.path().join("mnt_fork");
+    let state_dir = root.path().join("state");
+
+    fs::create_dir_all(&lower_main).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let base_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_600_000);
+    for (name, bytes) in [
+        ("perm.txt", &b"perm-shared\n"[..]),
+        ("time.txt", &b"time-shared\n"[..]),
+        ("trunc.txt", &b"0123456789\n"[..]),
+        ("edit.txt", &b"edit-shared\n"[..]),
+    ] {
+        let p = lower_main.join(name);
+        fs::write(&p, bytes).unwrap();
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(
+            fs::FileTimes::new()
+                .set_accessed(base_time)
+                .set_modified(base_time),
+        )
+        .unwrap();
+        drop(f);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    {
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let router = PathRouter::load(&lower_main).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_main, &cas, &router, &BranchId::new("main"))
+            .unwrap();
+    }
+
+    fork_branch(
+        &state_dir,
+        &lower_main,
+        &BranchId::new("main"),
+        &ForkOptions {
+            new_branch: "cow-fork".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let lower_fork = state_dir.join("forks/cow-fork");
+
+    // Verify initial CoW hardlinks between `lower_main` and `lower_fork` (`nlink == 2`),
+    // and strictly private `cas/` objects (`nlink == 1`, distinct `ino`).
+    for (name, bytes) in [
+        ("perm.txt", &b"perm-shared\n"[..]),
+        ("time.txt", &b"time-shared\n"[..]),
+        ("trunc.txt", &b"0123456789\n"[..]),
+        ("edit.txt", &b"edit-shared\n"[..]),
+    ] {
+        let m_meta = fs::symlink_metadata(lower_main.join(name)).unwrap();
+        let f_meta = fs::symlink_metadata(lower_fork.join(name)).unwrap();
+        let c_meta =
+            fs::symlink_metadata(cas.object_path(&epochfs_core::model::ContentHash::of(bytes)))
+                .unwrap();
+        assert_eq!(m_meta.ino(), f_meta.ino());
+        assert_eq!(m_meta.nlink(), 2);
+        assert_ne!(m_meta.ino(), c_meta.ino());
+        assert_eq!(c_meta.nlink(), 1);
+    }
+
+    let mut daemon_main = MountedBranchDaemon::start(
+        &lower_main,
+        &mnt_main,
+        &state_dir,
+        "cow-main",
+        "main",
+        Duration::from_millis(20),
+    );
+    let canon_state = fs::canonicalize(&state_dir).unwrap();
+    let mut daemon_fork = MountedBranchDaemon::start(
+        &lower_fork,
+        &mnt_fork,
+        &canon_state,
+        "cow-fork-ws",
+        "cow-fork",
+        Duration::from_millis(20),
+    );
+
+    // Mutate `perm.txt` (chmod), `time.txt` (utimens), `trunc.txt` (truncate), and `edit.txt` (overwrite)
+    // through the live mounted `cow-fork` FUSE filesystem!
+    fs::set_permissions(
+        daemon_fork.mnt.join("perm.txt"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let new_time = std::time::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+    {
+        let f_ro = fs::File::open(daemon_fork.mnt.join("time.txt")).unwrap();
+        f_ro.set_times(fs::FileTimes::new().set_modified(new_time))
+            .unwrap();
+    }
+
+    {
+        // Trigger path-based FUSE `setattr(size = 4)` via `libc::truncate`.
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_trunc =
+            CString::new(daemon_fork.mnt.join("trunc.txt").as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::truncate(c_trunc.as_ptr(), 4) };
+        assert_eq!(rc, 0, "truncate failed: {:?}", io::Error::last_os_error());
+    }
+
+    fs::write(daemon_fork.mnt.join("edit.txt"), b"edited-in-fork\n").unwrap();
+
+    for branch in ["main", "cow-fork"] {
+        assert_eq!(
+            send_branch_daemon_request(&canon_state, branch, &DaemonRequest::Flush).unwrap(),
+            DaemonResponse::Flushed
+        );
+    }
+
+    // Verify all 4 files broke their hardlinks (`ino` diverged, `nlink == 1` on both lower dirs)
+    // and ZERO permission, timestamp, or content mutations leaked to `main`!
+    for name in ["perm.txt", "time.txt", "trunc.txt", "edit.txt"] {
+        let m_meta = fs::symlink_metadata(lower_main.join(name)).unwrap();
+        let f_meta = fs::symlink_metadata(lower_fork.join(name)).unwrap();
+        assert_ne!(m_meta.ino(), f_meta.ino(), "expected broken link on {name}");
+        assert_eq!(m_meta.nlink(), 1);
+        assert_eq!(f_meta.nlink(), 1);
+    }
+
+    assert_eq!(
+        fs::metadata(daemon_main.mnt.join("perm.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(daemon_fork.mnt.join("perm.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+
+    assert_eq!(
+        fs::metadata(daemon_main.mnt.join("time.txt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        base_time
+    );
+    assert_eq!(
+        fs::metadata(daemon_fork.mnt.join("time.txt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        new_time
+    );
+
+    assert_eq!(
+        fs::read(daemon_main.mnt.join("trunc.txt")).unwrap(),
+        b"0123456789\n"
+    );
+    assert_eq!(
+        fs::read(daemon_fork.mnt.join("trunc.txt")).unwrap(),
+        b"0123"
+    );
+
+    assert_eq!(
+        fs::read(daemon_main.mnt.join("edit.txt")).unwrap(),
+        b"edit-shared\n"
+    );
+    assert_eq!(
+        fs::read(daemon_fork.mnt.join("edit.txt")).unwrap(),
+        b"edited-in-fork\n"
+    );
+
+    daemon_fork.shutdown();
+    daemon_main.shutdown();
+}

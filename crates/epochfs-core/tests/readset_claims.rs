@@ -3019,3 +3019,321 @@ fn test_kernel_cache_invalidator_fires_outside_locks_across_all_six_mutation_cla
         "resolve_events: {resolve_events:?}"
     );
 }
+
+#[test]
+fn test_wave1_cross_feature_deferred_cas_readset_v2_hardlink_cow_and_lock_free_invalidation() {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, Weak};
+
+    use epochfs_core::intercept::SetattrSpec;
+    use epochfs_core::platform::KernelCacheInvalidator;
+    use epochfs_core::security_gc::gc::{GcOptions, run_gc};
+    use epochfs_core::staging::PendingFileTime;
+    use epochfs_core::version::{ForkOptions, fork_branch};
+    use epochfs_core::wal_meta::Journal;
+    use epochfs_core::wal_meta::recovery::{FsckMode, RecoveryOptions, verify_online};
+
+    struct CrossFeatureProbe;
+    impl AttributionProbe for CrossFeatureProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let (actor, session, tool) = match view_id {
+                "sess-b" => ("agent:claude", "sess-b", "pytest-runner"),
+                _ => ("agent:antigravity", "sess-a", "editor-save"),
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(actor),
+                session_id: SessionId::new(session),
+                tool: ToolContext {
+                    tool_name: tool.to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: tool.to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    struct LockCheckingInvalidator {
+        runtime: Mutex<Weak<SharedInterceptRuntime>>,
+        inodes: Mutex<Vec<(Option<String>, u64)>>,
+    }
+
+    impl KernelCacheInvalidator for LockCheckingInvalidator {
+        fn invalidate_inode(&self, exclude_view: Option<&str>, ino: u64) {
+            if let Some(rt) = self.runtime.lock().unwrap().upgrade() {
+                assert!(
+                    !rt.any_core_lock_held(),
+                    "invalidate_inode({exclude_view:?}, {ino}) invoked while internal locks held"
+                );
+            }
+            self.inodes
+                .lock()
+                .unwrap()
+                .push((exclude_view.map(str::to_owned), ino));
+        }
+
+        fn invalidate_entry(&self, exclude_view: Option<&str>, parent_ino: u64, name: &OsStr) {
+            if let Some(rt) = self.runtime.lock().unwrap().upgrade() {
+                assert!(
+                    !rt.any_core_lock_held(),
+                    "invalidate_entry({exclude_view:?}, {parent_ino}, {}) invoked while internal locks held",
+                    OsString::from(name).to_string_lossy()
+                );
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    fs::write(lower_dir.join("limit.conf"), b"100\n").unwrap();
+    fs::write(lower_dir.join("config.toml"), b"v1\n").unwrap();
+
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    let (mut journal, _) = Journal::open_for_branch(&state_dir, &branch).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas.clone(),
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_secs(10),
+        },
+        Arc::new(CrossFeatureProbe),
+    )
+    .unwrap();
+    let inv = Arc::new(LockCheckingInvalidator {
+        runtime: Mutex::new(Arc::downgrade(&shared)),
+        inodes: Mutex::new(Vec::new()),
+    });
+    shared.set_cache_invalidator(Arc::clone(&inv) as Arc<dyn KernelCacheInvalidator>);
+
+    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+
+    // 1. Session B retains an open O_RDONLY handle `fd_b_initial` on "100\n".
+    let limit_b = view_b
+        .lookup_op(ROOT_INODE_ID, OsStr::new("limit.conf"))
+        .unwrap();
+    let (fd_b_initial, _) = view_b
+        .open_existing(202, 1000, limit_b.ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(view_b.read_handle(fd_b_initial, 0, 32).unwrap(), b"100\n");
+
+    // 2. Session A writes "200\n" without fsync -> deferred CAS snapshot, lock-free cache invalidation!
+    let limit_a = view_a
+        .lookup_op(ROOT_INODE_ID, OsStr::new("limit.conf"))
+        .unwrap();
+    let write_unfsynced = |v: &mut ViewSessionCore, ino: u64, data: &[u8]| {
+        let (wfh, _) = v
+            .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .unwrap();
+        v.write_handle(101, wfh, 0, data).unwrap();
+        v.flush_handle(101, 1000, wfh).unwrap();
+        v.release_handle(101, 1000, wfh).unwrap();
+    };
+    let h_100 = ContentHash::of(b"100\n");
+    let h_200 = ContentHash::of(b"200\n");
+    inv.inodes.lock().unwrap().clear();
+    write_unfsynced(&mut view_a, limit_a.ino, b"200\n");
+    assert!(
+        !cas.contains(&h_200),
+        "non-fsync close must stay deferred before cross-session read"
+    );
+    assert!(
+        inv.inodes
+            .lock()
+            .unwrap()
+            .contains(&(Some("sess-a".to_string()), limit_a.ino)),
+        "deferred write seal must still fire lock-free invalidate_inode"
+    );
+
+    // 3. Session B opens and reads "limit.conf" -> solidifies Session A's deferred write to CAS+WAL FIRST
+    //    and records h_200 + 3-column attribution into PendingReadSetBuffer!
+    let (fd_b_new, _) = view_b
+        .open_existing(202, 1000, limit_b.ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert!(
+        cas.contains(&h_200),
+        "cross-session open must solidify deferred CAS write immediately"
+    );
+    assert_eq!(view_b.read_handle(fd_b_new, 0, 32).unwrap(), b"200\n");
+    view_b.release_handle(202, 1000, fd_b_new).unwrap();
+    assert_eq!(shared.engine().pending_readset_len(), 2);
+
+    // 4. Session A reverts "limit.conf" to "100\n" WITHOUT fsync (deferred!) and Session B re-reads
+    //    retained `fd_b_initial` (`A -> B -> A` dynamic rebinding on unsolidified revert!).
+    write_unfsynced(&mut view_a, limit_a.ino, b"100\n");
+    assert!(
+        shared
+            .engine()
+            .has_pending_write(&branch, &RelPath::new("limit.conf").unwrap())
+    );
+    assert_eq!(view_b.read_handle(fd_b_initial, 0, 32).unwrap(), b"100\n");
+    view_b.release_handle(202, 1000, fd_b_initial).unwrap();
+    assert!(
+        !shared
+            .engine()
+            .has_pending_write(&branch, &RelPath::new("limit.conf").unwrap()),
+        "retained O_RDONLY dynamic rebinding must solidify cross-session pending write first"
+    );
+
+    let mut db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+    let rs_b = readset_status(&db, Some(&SessionId::new("sess-b")), &branch, false).unwrap();
+    assert_eq!(rs_b.len(), 1);
+    assert_eq!(rs_b[0].content_hash, h_100);
+    assert_eq!(rs_b[0].status, ClaimStatus::Fresh);
+    assert_eq!(rs_b[0].actor_id.as_str(), "agent:claude");
+    assert_eq!(rs_b[0].last_tool_name, "pytest-runner");
+    assert_eq!(rs_b[0].trust_level, TrustLevel::L3);
+
+    // 5. Same-session deferred write + same-session read + barriers (`claim`, `fork`, `fsck`, `gc`)
+    //    + `setattr_op` Break-Link CoW with lock-free cache invalidation!
+    let cfg_a = view_a
+        .lookup_op(ROOT_INODE_ID, OsStr::new("config.toml"))
+        .unwrap();
+    let h_cfg_v2 = ContentHash::of(b"v2-deferred\n");
+    write_unfsynced(&mut view_a, cfg_a.ino, b"v2-deferred\n");
+    assert!(!cas.contains(&h_cfg_v2));
+
+    let (cfg_rfh, _) = view_a
+        .open_existing(101, 1000, cfg_a.ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(
+        view_a.read_handle(cfg_rfh, 0, 64).unwrap(),
+        b"v2-deferred\n"
+    );
+    view_a.release_handle(101, 1000, cfg_rfh).unwrap();
+
+    // `register_claim` barrier flushes deferred CAS write BEFORE `PendingReadSetBuffer`,
+    // so the same-session claim on `config.toml` is immediately `Fresh` and backed by CAS!
+    let clm_a = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: SessionId::new("sess-a"),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::TestResult,
+            summary: "Same-session deferred write + read claim".to_string(),
+            paths: Some(vec![RelPath::new("config.toml").unwrap()]),
+        },
+    )
+    .unwrap();
+    assert!(cas.contains(&h_cfg_v2));
+    assert_eq!(clm_a.status, ClaimStatus::Fresh);
+    assert_eq!(clm_a.dependencies[0].bound_hash, h_cfg_v2);
+
+    // Fork branch `feat-cow` after another unfsynced deferred write on `config.toml`:
+    // `fork_branch` barrier flushes deferred CAS write + pending ReadSets first, then hardlinks!
+    let h_cfg_v3 = ContentHash::of(b"v3-before-fork\n");
+    write_unfsynced(&mut view_a, cfg_a.ino, b"v3-before-fork\n");
+    assert!(!cas.contains(&h_cfg_v3));
+
+    fork_branch(
+        &state_dir,
+        &lower_dir,
+        &branch,
+        &ForkOptions {
+            new_branch: "feat-cow".to_string(),
+            source_rev: "@head".to_string(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    assert!(cas.contains(&h_cfg_v3));
+
+    let fork_cfg_path = state_dir.join("forks/feat-cow/config.toml");
+    let src_cfg_path = lower_dir.join("config.toml");
+    #[cfg(unix)]
+    {
+        let src_meta = fs::symlink_metadata(&src_cfg_path).unwrap();
+        let fork_meta = fs::symlink_metadata(&fork_cfg_path).unwrap();
+        let cas_meta = fs::symlink_metadata(cas.object_path(&h_cfg_v3)).unwrap();
+        assert_eq!(src_meta.ino(), fork_meta.ino());
+        assert_eq!(src_meta.nlink(), 2);
+        assert_ne!(src_meta.ino(), cas_meta.ino());
+        assert_eq!(cas_meta.nlink(), 1);
+    }
+
+    // `setattr_op` (`chmod` + `utimens`) breaks the hardlink (`nlink -> 1`) without mutating fork,
+    // and fires `KernelCacheInvalidator` outside all internal locks!
+    inv.inodes.lock().unwrap().clear();
+    view_a
+        .setattr_op(
+            101,
+            1000,
+            cfg_a.ino,
+            SetattrSpec {
+                mode: Some(0o600),
+                mtime: PendingFileTime::Exact {
+                    secs: 1_700_000_123,
+                    nsecs: 0,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        inv.inodes
+            .lock()
+            .unwrap()
+            .contains(&(Some("sess-a".to_string()), cfg_a.ino))
+    );
+    #[cfg(unix)]
+    {
+        let src_meta = fs::symlink_metadata(&src_cfg_path).unwrap();
+        let fork_meta = fs::symlink_metadata(&fork_cfg_path).unwrap();
+        assert_ne!(src_meta.ino(), fork_meta.ino());
+        assert_eq!(src_meta.nlink(), 1);
+        assert_eq!(fork_meta.nlink(), 1);
+        assert_eq!(src_meta.mode() & 0o777, 0o600);
+        assert_eq!(fork_meta.mode() & 0o777, 0o644);
+    }
+
+    // Online `fsck` (`verify_online`) and `run_gc` dry-run barriers both succeed with zero dangling refs.
+    write_unfsynced(&mut view_a, limit_a.ino, b"300\n");
+    let fsck_rep = verify_online(
+        &state_dir,
+        &lower_dir,
+        &branch,
+        &RecoveryOptions {
+            mode: FsckMode::OnlineVerify,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+    assert!(fsck_rep.ok, "online fsck errors: {:?}", fsck_rep.errors);
+    assert_eq!(fsck_rep.dangling_refs, 0);
+
+    let gc_rep = run_gc(
+        &state_dir,
+        &GcOptions {
+            branch: None,
+            dry_run: true,
+            grace_secs: 0,
+            keep_events: None,
+        },
+    )
+    .unwrap();
+    assert!(gc_rep.live_objects >= 4);
+
+    drop(view_a);
+    drop(view_b);
+    shared.shutdown();
+}
