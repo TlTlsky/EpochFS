@@ -720,9 +720,30 @@ fn fi5_sigkill_in_coalesce_window_preserves_committed_and_quarantines_uncommitte
     assert_eq!(fsck["ok"], Value::Bool(true), "fsck: {fsck}");
     assert_eq!(fsck["dangling_refs"], Value::from(0), "fsck: {fsck}");
     assert_eq!(
+        fsck["temp"]["residue_remaining"],
+        Value::from(0),
+        "expected staging/deferred residue cleaned, got {fsck}"
+    );
+    assert_eq!(
         fsck["lower_sync"]["triggered"],
         Value::Bool(true),
         "expected lower_sync triggered by .mounted marker, got {fsck}"
+    );
+
+    let state_dir = PathBuf::from(fsck["state_dir"].as_str().expect("state_dir in fsck"));
+    assert_eq!(
+        read_dir_count(&state_dir.join("staging/deferred/main")),
+        0,
+        "staging/deferred/main must have 0 leftover .pending files after fsck"
+    );
+    let uncommitted_hex = ContentHash::of(uncommitted_dirty).to_hex();
+    assert!(
+        !state_dir
+            .join("cas")
+            .join(&uncommitted_hex[..2])
+            .join(&uncommitted_hex)
+            .exists(),
+        "un-fsynced write in deferred window must not have been written to cas/"
     );
 
     // Committed write survives; uncommitted write is reverted and quarantined.
@@ -793,4 +814,275 @@ fn fi6_offline_fsck_check_only_preserves_three_byte_torn_wal_without_mutation() 
         db_before,
         "fsck --check-only must not mutate meta.db"
     );
+}
+
+#[test]
+fn table3_pos1_before_wal_commit_recovers_cp_a_quarantines_b_is_idempotent_and_writes_c() {
+    if !fuse_available() {
+        eprintln!("skipping table3_pos1_before_wal_commit: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let content_a = "table3-pos1-checkpoint-A\n";
+    let content_b = b"table3-pos1-uncommitted-B\n";
+    let content_c = b"table3-pos1-post-recovery-C\n";
+    let hash_b = ContentHash::of(content_b).to_hex();
+
+    let mut ws = TestWorkspace::new("table3-pos1");
+    ws.init_git_and_epochfs("t3-pos1-ws", &[("data.txt", content_a)]);
+
+    // 1. Save checkpoint `cp-A` with content `A`.
+    let idx0 = ws.spawn_mount(200, None);
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+    let lower_str = ws.lower.to_str().unwrap().to_string();
+    ws.run_ok(&[
+        "checkpoint",
+        "create",
+        "--mount",
+        &mnt_str,
+        "cp-A",
+        "--json",
+    ]);
+    ws.unmount_clean(idx0);
+
+    // 2. Write `B` crashing at `before_wal_commit` (Position 1 of Course Design Plan Table 3).
+    let idx1 = ws.spawn_mount(200, Some("before_wal_commit"));
+    let _ = write_and_fsync(&ws.mnt.join("data.txt"), content_b);
+    ws.wait_daemon_crash(idx1);
+
+    // 3. First restart / recovery recovers `A` and moves dirty `B` to `lost+found/`.
+    let fsck1 = ws.fsck_offline_json();
+    assert_eq!(fsck1["ok"], Value::Bool(true), "fsck1: {fsck1}");
+    assert_eq!(fsck1["dangling_refs"], Value::from(0), "fsck1: {fsck1}");
+    assert!(
+        fsck1["wal"]["aborted_txs"].as_u64().unwrap_or(0) >= 1,
+        "expected incomplete WAL tx aborted: {fsck1}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.lower.join("data.txt")).expect("read data.txt after recovery"),
+        content_a
+    );
+
+    let lf_dir = PathBuf::from(
+        fsck1["lower_sync"]["lost_found_dir"]
+            .as_str()
+            .expect("lost_found_dir"),
+    );
+    assert_eq!(
+        fs::read(lf_dir.join("lower/data.txt")).expect("read quarantined B"),
+        content_b
+    );
+
+    let hist1 = ws.run_json(&["history", "--lower", &lower_str, "--limit", "100", "--json"]);
+    let evs1 = hist1.as_array().expect("history array");
+    assert!(
+        !evs1.iter().any(|ev| {
+            ev.pointer("/after_state/content_hash")
+                .and_then(Value::as_str)
+                == Some(hash_b.as_str())
+        }),
+        "uncommitted B must not appear in committed history: {hist1}"
+    );
+
+    // 4. Second restart (offline fsck + remount/unmount) is 100% idempotent.
+    let fsck2 = ws.fsck_offline_json();
+    assert_eq!(fsck2["ok"], Value::Bool(true), "fsck2: {fsck2}");
+    assert_eq!(
+        fsck2["wal"]["aborted_txs"],
+        Value::from(0),
+        "fsck2: {fsck2}"
+    );
+    assert_eq!(
+        fsck2["lower_sync"]["triggered"],
+        Value::Bool(false),
+        "second restart must be a no-op: {fsck2}"
+    );
+    assert_eq!(
+        fsck2["lower_sync"]["reverted_paths"],
+        Value::from(0),
+        "fsck2: {fsck2}"
+    );
+
+    let idx2 = ws.spawn_mount(200, None);
+    assert_eq!(
+        fs::read_to_string(ws.mnt.join("data.txt")).expect("read mounted data.txt"),
+        content_a
+    );
+    ws.unmount_clean(idx2);
+
+    let hist2 = ws.run_json(&["history", "--lower", &lower_str, "--limit", "100", "--json"]);
+    assert_eq!(
+        hist1, hist2,
+        "second restart must not duplicate or alter history events"
+    );
+
+    // 5. Subsequent write `C` works cleanly.
+    let idx3 = ws.spawn_mount(200, None);
+    write_and_fsync(&ws.mnt.join("c.txt"), content_c).expect("write c.txt");
+    ws.run_ok(&[
+        "checkpoint",
+        "create",
+        "--mount",
+        &mnt_str,
+        "cp-C",
+        "--json",
+    ]);
+    assert_eq!(
+        fs::read(ws.mnt.join("c.txt")).expect("read c.txt"),
+        content_c
+    );
+    ws.unmount_clean(idx3);
+
+    let fsck_final = ws.run_json(&["fsck", "--lower", &lower_str, "--verify-content", "--json"]);
+    assert_eq!(
+        fsck_final["ok"],
+        Value::Bool(true),
+        "fsck_final: {fsck_final}"
+    );
+    assert_eq!(fsck_final["dangling_refs"], Value::from(0));
+}
+
+#[test]
+fn table3_pos2_after_wal_commit_before_sqlite_replays_b_strictly_once_and_writes_c() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping table3_pos2_after_wal_commit_before_sqlite: /dev/fuse or fusermount3 unavailable"
+        );
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let content_a = "table3-pos2-checkpoint-A\n";
+    let content_b = b"table3-pos2-committed-in-wal-B\n";
+    let content_c = b"table3-pos2-post-recovery-C\n";
+    let hash_b = ContentHash::of(content_b).to_hex();
+
+    let mut ws = TestWorkspace::new("table3-pos2");
+    ws.init_git_and_epochfs("t3-pos2-ws", &[("data.txt", content_a)]);
+
+    // 1. Save checkpoint `cp-A` with content `A`.
+    let idx0 = ws.spawn_mount(200, None);
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+    let lower_str = ws.lower.to_str().unwrap().to_string();
+    ws.run_ok(&[
+        "checkpoint",
+        "create",
+        "--mount",
+        &mnt_str,
+        "cp-A",
+        "--json",
+    ]);
+    ws.unmount_clean(idx0);
+
+    // 2. Write `B` crashing at `after_wal_commit_before_sqlite` (Position 2 of Table 3):
+    //    `wal.log` Commit frame is written and fsynced, SQLite `meta.db` has NOT materialized `B` yet.
+    let idx1 = ws.spawn_mount(200, Some("after_wal_commit_before_sqlite"));
+    let _ = write_and_fsync(&ws.mnt.join("data.txt"), content_b);
+    ws.wait_daemon_crash(idx1);
+
+    // Read-only status confirms WAL has committed tx(s) pending materialization into SQLite.
+    let pre_status = ws.run_json(&["status", "--lower", &lower_str, "--json"]);
+    assert!(
+        pre_status["unmaterialized_txs"].as_u64().unwrap_or(0) >= 1,
+        "expected unmaterialized_txs >= 1 right after after_wal_commit_before_sqlite crash: {pre_status}"
+    );
+    let state_dir = PathBuf::from(pre_status["state_dir"].as_str().expect("state_dir"));
+    let cas_b_path = state_dir.join("cas").join(&hash_b[..2]).join(&hash_b);
+    assert_eq!(
+        fs::read(&cas_b_path).expect("read B directly from CAS"),
+        content_b,
+        "full bytes of B must be durable and readable in CAS"
+    );
+
+    // 3. First restart / recovery replays `wal.log` into SQLite recovering `B` strictly once.
+    let fsck1 = ws.run_json(&["fsck", "--lower", &lower_str, "--verify-content", "--json"]);
+    assert_eq!(fsck1["ok"], Value::Bool(true), "fsck1: {fsck1}");
+    assert_eq!(fsck1["dangling_refs"], Value::from(0), "fsck1: {fsck1}");
+    assert!(
+        fsck1["wal"]["replayed_txs"].as_u64().unwrap_or(0) >= 1,
+        "expected WAL replay to materialize B into SQLite: {fsck1}"
+    );
+    assert_eq!(
+        fsck1["cas"]["hash_mismatches"],
+        Value::from(0),
+        "CAS content hash verification must pass: {fsck1}"
+    );
+    assert_eq!(
+        fs::read(ws.lower.join("data.txt")).expect("read recovered data.txt"),
+        content_b
+    );
+
+    let hist1 = ws.run_json(&["history", "--lower", &lower_str, "--limit", "100", "--json"]);
+    let evs1 = hist1.as_array().expect("history array");
+    let b_commits_1 = evs1
+        .iter()
+        .filter(|ev| {
+            ev.get("rel_path").and_then(Value::as_str) == Some("data.txt")
+                && ev
+                    .pointer("/after_state/content_hash")
+                    .and_then(Value::as_str)
+                    == Some(hash_b.as_str())
+        })
+        .count();
+    assert_eq!(
+        b_commits_1, 1,
+        "B's commit must appear strictly once after WAL replay: {hist1}"
+    );
+
+    // 4. Second restart (fsck + remount/unmount) does NOT duplicate B's commit.
+    let fsck2 = ws.run_json(&["fsck", "--lower", &lower_str, "--verify-content", "--json"]);
+    assert_eq!(fsck2["ok"], Value::Bool(true), "fsck2: {fsck2}");
+    assert_eq!(
+        fsck2["wal"]["replayed_txs"],
+        Value::from(0),
+        "second restart must replay 0 transactions: {fsck2}"
+    );
+    assert_eq!(
+        fsck2["lower_sync"]["triggered"],
+        Value::Bool(false),
+        "second restart must not trigger lower_sync: {fsck2}"
+    );
+
+    let idx2 = ws.spawn_mount(200, None);
+    assert_eq!(
+        fs::read(ws.mnt.join("data.txt")).expect("read mounted B"),
+        content_b
+    );
+    ws.unmount_clean(idx2);
+
+    let hist2 = ws.run_json(&["history", "--lower", &lower_str, "--limit", "100", "--json"]);
+    assert_eq!(
+        hist1, hist2,
+        "second restart must be 100% idempotent without duplicating records"
+    );
+
+    // 5. Subsequent write `C` works cleanly.
+    let idx3 = ws.spawn_mount(200, None);
+    write_and_fsync(&ws.mnt.join("c.txt"), content_c).expect("write c.txt");
+    ws.run_ok(&[
+        "checkpoint",
+        "create",
+        "--mount",
+        &mnt_str,
+        "cp-C",
+        "--json",
+    ]);
+    assert_eq!(
+        fs::read(ws.mnt.join("c.txt")).expect("read c.txt"),
+        content_c
+    );
+    assert_eq!(
+        fs::read(ws.mnt.join("data.txt")).expect("read data.txt"),
+        content_b
+    );
+    ws.unmount_clean(idx3);
+
+    let fsck_final = ws.run_json(&["fsck", "--lower", &lower_str, "--verify-content", "--json"]);
+    assert_eq!(
+        fsck_final["ok"],
+        Value::Bool(true),
+        "fsck_final: {fsck_final}"
+    );
+    assert_eq!(fsck_final["dangling_refs"], Value::from(0));
 }

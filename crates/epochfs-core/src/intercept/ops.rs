@@ -523,6 +523,17 @@ impl ViewSessionCore {
             (before_state.mode, false)
         };
 
+        let opened_rel_path = self
+            .inodes
+            .get_live_rel(ino)
+            .and_then(|rel| path_to_relpath(&rel).ok())
+            .or_else(|| {
+                abs.strip_prefix(&self.lower_dir)
+                    .ok()
+                    .and_then(|rel| path_to_relpath(rel).ok())
+            })
+            .unwrap_or_else(RelPath::root);
+
         let (lower_file, staged, had_trunc, dirty, pending_mode) = match open_mode {
             TrackedOpenMode::CreatedEmpty => {
                 let lower_file =
@@ -559,7 +570,10 @@ impl ViewSessionCore {
                                 .map_err(|e| io_errno(&e))?;
                             (None, Some(st), had_trunc, had_trunc, mode)
                         } else if let Some(hash) = before_state.content_hash
-                            && let Ok(cas_f) = shared.cas.open_object(&hash)
+                            && let Ok(cas_f) = shared.open_cas_or_solidify(
+                                (!opened_rel_path.is_root()).then_some(&opened_rel_path),
+                                &hash,
+                            )
                         {
                             let mut st = shared
                                 .staging
@@ -575,22 +589,15 @@ impl ViewSessionCore {
                 }
             }
         };
-
-        let opened_rel_path = self
-            .inodes
-            .get_live_rel(ino)
-            .and_then(|rel| path_to_relpath(&rel).ok())
-            .or_else(|| {
-                abs.strip_prefix(&self.lower_dir)
-                    .ok()
-                    .and_then(|rel| path_to_relpath(rel).ok())
-            })
-            .unwrap_or_else(RelPath::root);
         let base_hash = before_state.content_hash;
         let base_exists = before_state.exists;
         let base_mode = before_state.exists.then_some(before_state.mode);
         let base_size = before_state.exists.then_some(before_state.size);
         let staged_base_len = staged.as_ref().map_or(0, crate::staging::StagedFile::len);
+        #[cfg(unix)]
+        let explicit_fsynced = (flags & (libc::O_SYNC | libc::O_DSYNC)) != 0;
+        #[cfg(not(unix))]
+        let explicit_fsynced = false;
 
         self.insert_handle(
             fh,
@@ -620,6 +627,7 @@ impl ViewSessionCore {
                     pending_atime: PendingFileTime::Omit,
                     pending_mtime: PendingFileTime::Omit,
                     pending_parent_fsync: matches!(open_mode, TrackedOpenMode::CreatedEmpty),
+                    explicit_fsynced,
                     unlinked: false,
                     wrote_after_unlink: false,
                     owner_pid,
@@ -722,6 +730,18 @@ impl ViewSessionCore {
                     if let Some(rel) = inodes.get_live_rel(ino)
                         && let Ok(rel_path) = path_to_relpath(&rel)
                     {
+                        let live_abs = shared.lower_dir.join(&rel);
+                        if let Ok(live_f) = open_with_raw_flags(
+                            &live_abs,
+                            open_flags::O_RDONLY,
+                            None,
+                            open_flags::O_NOFOLLOW,
+                        ) {
+                            let _ = live_f.sync_all();
+                        }
+                        if let Some(parent) = live_abs.parent() {
+                            let _ = crate::fsutil::fsync_dir(parent);
+                        }
                         SealAction::SyncLowerAndFlushTracked(rel_path)
                     } else {
                         SealAction::None
@@ -1223,10 +1243,10 @@ impl ViewSessionCore {
         let old_ino = self.inodes.get_ino(&old_rel).unwrap_or(0);
 
         let (old_before, new_before) = {
-            if matches!(old_route, PathRoute::Tracked) {
+            if !matches!(old_route, PathRoute::GitProtected) {
                 shared.flush_path_or_prefix_errno(&old_rel_path)?;
             }
-            if matches!(new_route, PathRoute::Tracked) {
+            if !matches!(new_route, PathRoute::GitProtected) {
                 shared.flush_path_or_prefix_errno(&new_rel_path)?;
             }
             let ob = if matches!(old_route, PathRoute::Tracked) {
@@ -2221,6 +2241,14 @@ impl ViewSessionCore {
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
         if self.intercept.is_some() {
+            if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(fh)
+                && let Some(tw) = slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref_mut()
+            {
+                tw.explicit_fsynced = true;
+            }
             self.seal_dirty_sibling_writers(fh);
             return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false);
         }
@@ -2235,6 +2263,20 @@ impl ViewSessionCore {
         } else {
             file.sync_all().map_err(|e| io_errno(&e))
         }
+    }
+
+    /// Flushes and solidifies all buffered/deferred writes under directory `ino` and `fsync`s the backing directory.
+    pub fn fsyncdir_op(&mut self, ino: u64, _datasync: bool) -> std::result::Result<(), VfsErrno> {
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let (rel, abs) = self.resolve_abs(ino)?;
+        if let Some(ref shared) = barrier {
+            let rel_path = path_to_relpath(&rel)?;
+            if !matches!(shared.route(&rel_path), PathRoute::GitProtected) {
+                shared.flush_path_or_prefix_errno(&rel_path)?;
+            }
+        }
+        crate::fsutil::fsync_dir(&abs).map_err(|e| epoch_err_errno(&e))
     }
 
     /// Applies `setattr` (`chmod`, `truncate`, `utimens`, no-op `chown` check) against `ino` or `spec.fh`.
@@ -2280,26 +2322,7 @@ impl ViewSessionCore {
             return Ok(metadata_to_vfs_attr(ino, &meta));
         }
 
-        let effective_fh = if fh.is_some() {
-            fh
-        } else {
-            let path_exists = match self.resolve_abs(ino) {
-                Ok((_, abs)) => match fs::symlink_metadata(&abs) {
-                    Ok(_) => true,
-                    Err(e) if io_errno(&e) == errno::ENOENT => false,
-                    Err(e) => return Err(io_errno(&e)),
-                },
-                Err(e) if e == errno::ENOENT => false,
-                Err(err) => return Err(err),
-            };
-            if path_exists {
-                None
-            } else {
-                Some(self.find_open_handle_id(ino).ok_or(errno::ENOENT)?)
-            }
-        };
-
-        if let Some(id) = effective_fh {
+        if let Some(id) = fh {
             return self.setattr_by_handle_id(caller_pid, caller_uid, ino, id, spec);
         }
 
@@ -2641,7 +2664,8 @@ impl ViewSessionCore {
                 if mtime.is_some() {
                     tw.pending_mtime = mtime;
                 }
-                if let Some(st) = tw.staged.as_ref() {
+                if let Some(st) = tw.staged.as_mut() {
+                    st.ensure_exclusive().map_err(|e| io_errno(&e))?;
                     apply_fd_utimens(st.file(), atime, mtime)?;
                 } else if let Some(lf) = tw.lower_file.as_ref() {
                     apply_fd_utimens(lf, atime, mtime)?;
@@ -2893,7 +2917,7 @@ fn rematerialize_unreadable_truncated_stage(
             }
         }
     } else if let Some(hash) = new_after.content_hash
-        && let Ok(cas_f) = shared.cas.open_object(&hash)
+        && let Ok(cas_f) = shared.open_cas_or_solidify(None, &hash)
     {
         match shared
             .staging
@@ -3165,6 +3189,7 @@ fn seal_clean_tracked_handle(
     fsync_requested: bool,
 ) -> std::result::Result<SealAction, VfsErrno> {
     if fsync_requested {
+        tw.explicit_fsynced = true;
         if let Some(ref lf) = tw.lower_file {
             lf.sync_all().map_err(|e| io_errno(&e))?;
         }
@@ -3604,6 +3629,10 @@ fn seal_live_tracked_route(
         }
     }
 
+    if fsync_requested {
+        tw.explicit_fsynced = true;
+    }
+
     let (curr_hash, curr_mode, curr_size) = {
         let st = tw.staged.as_ref().ok_or(errno::EIO)?;
         let (h, _) = hash_file_blake3(st.file()).map_err(|e| io_errno(&e))?;
@@ -3620,21 +3649,47 @@ fn seal_live_tracked_route(
         (curr_hash, curr_mode, curr_size),
     )?;
 
-    let outcome = tw
-        .staged
-        .as_ref()
-        .ok_or(errno::EIO)?
-        .store_in_cas(&shared.cas)
-        .map_err(|_| errno::EIO)?;
+    let was_moved = !tw.opened_rel_path.is_root() && tw.opened_rel_path != *rel_path;
+    let can_defer_cas = !fsync_requested
+        && !tw.explicit_fsynced
+        && !shared.engine.coalesce_window().is_zero()
+        && conflict_meta.is_none()
+        && !was_moved;
+
+    let (after_hash, after_size, deferred_cas) = if can_defer_cas {
+        let deferred = if curr_size == 0 || curr_size > shared.cas.config().large_file_threshold {
+            if curr_size == 0 {
+                shared.cas.put_bytes(b"").map_err(|_| errno::EIO)?;
+            }
+            None
+        } else {
+            let st = tw.staged.as_mut().ok_or(errno::EIO)?;
+            Some(
+                shared
+                    .staging
+                    .create_deferred_snapshot(st, rel_path, curr_hash, curr_size)
+                    .map_err(|e| io_errno(&e))?,
+            )
+        };
+        (curr_hash, curr_size, deferred)
+    } else {
+        let outcome = tw
+            .staged
+            .as_ref()
+            .ok_or(errno::EIO)?
+            .store_in_cas(&shared.cas)
+            .map_err(|_| errno::EIO)?;
+        (outcome.hash, outcome.size, None)
+    };
     let dir_sync_res =
         tw.promote_staged_and_refresh_lower(&shared.staging, abs, fsync_requested)?;
 
     let after_state = FileState {
         exists: true,
         kind: Some(FileKind::File),
-        size: outcome.size,
+        size: after_size,
         mode: curr_mode,
-        content_hash: Some(outcome.hash),
+        content_hash: Some(after_hash),
     };
     let op = if tw.is_new_file && !prev_state.exists {
         OpKind::Create
@@ -3646,7 +3701,6 @@ fn seal_live_tracked_route(
     let coalesced_count = tw.write_ops.max(1);
     let absorb_create_unit = tw.create_count_pending && conflict_meta.is_none();
 
-    let was_moved = !tw.opened_rel_path.is_root() && tw.opened_rel_path != *rel_path;
     let mut concurrency_meta = None;
     let mut audit_reason = conflict_reason;
     if was_moved {
@@ -3692,8 +3746,8 @@ fn seal_live_tracked_route(
         shared.flush_path_or_prefix_errno(rel_path)?;
         shared.commit_events_errno(vec![draft.into_workspace_event()])?;
     } else {
-        shared.submit_write_with_create_flag_errno(draft, absorb_create_unit)?;
-        if fsync_requested {
+        shared.submit_write_deferred_errno(draft, deferred_cas, absorb_create_unit)?;
+        if fsync_requested || tw.explicit_fsynced {
             shared.flush_path_or_prefix_errno(rel_path)?;
         }
     }

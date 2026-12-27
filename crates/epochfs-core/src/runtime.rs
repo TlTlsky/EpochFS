@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::coalesce::{DraftEvent, WriteCoalescer};
+use crate::cas::CasStore;
+use crate::coalesce::{CoalescedCommit, DraftEvent, WriteCoalescer};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
-    EpochError, EvidenceSource, InFlightHandleInfo, RelPath, RestoreReport, Result, SessionId,
-    ToolContext, TrustLevel, WorkspaceEvent,
+    EpochError, EvidenceSource, FileState, InFlightHandleInfo, RelPath, RestoreReport, Result,
+    SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::AttributedIdentity;
+use crate::staging::DeferredCasBlob;
 use crate::wal_meta::{Journal, MetaDb};
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
@@ -338,6 +340,7 @@ impl SharedInodeTable {
 
 struct EngineInner {
     journal: Journal,
+    cas: Option<CasStore>,
     coalescer: WriteCoalescer,
     stop: bool,
     last_error: Option<String>,
@@ -351,6 +354,33 @@ impl EngineInner {
             )));
         }
         Ok(())
+    }
+
+    fn commit_coalesced(&mut self, commits: Vec<CoalescedCommit>) -> Result<()> {
+        self.check_healthy()?;
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let mut events = Vec::with_capacity(commits.len());
+        for item in commits {
+            if let Some(deferred) = item.deferred_cas {
+                let Some(ref cas) = self.cas else {
+                    let msg =
+                        "deferred CAS solidification requested on EngineState without CasStore"
+                            .to_string();
+                    self.last_error = Some(msg.clone());
+                    return Err(EpochError::Storage(msg));
+                };
+                if let Err(err) = deferred.solidify(cas) {
+                    let msg = err.to_string();
+                    eprintln!("epochfs: deferred CAS solidification error: {msg}");
+                    self.last_error = Some(msg);
+                    return Err(err);
+                }
+            }
+            events.push(item.event);
+        }
+        self.commit_checked(events)
     }
 
     fn commit_checked(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<()> {
@@ -380,6 +410,7 @@ impl EngineInner {
 
 /// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`] and [`Journal`] commits.
 pub struct EngineState {
+    coalesce_window: Duration,
     inner: Mutex<EngineInner>,
     cv: Condvar,
 }
@@ -394,9 +425,21 @@ impl EngineState {
     /// Constructs a shared [`EngineState`] without spawning a background flusher thread.
     #[must_use]
     pub fn new(journal: Journal, coalesce_window: Duration) -> Arc<Self> {
+        Self::new_inner(journal, None, coalesce_window)
+    }
+
+    /// Constructs a shared [`EngineState`] wired to `cas` for deferred CAS solidification.
+    #[must_use]
+    pub fn new_with_cas(journal: Journal, cas: CasStore, coalesce_window: Duration) -> Arc<Self> {
+        Self::new_inner(journal, Some(cas), coalesce_window)
+    }
+
+    fn new_inner(journal: Journal, cas: Option<CasStore>, coalesce_window: Duration) -> Arc<Self> {
         Arc::new(Self {
+            coalesce_window,
             inner: Mutex::new(EngineInner {
                 journal,
+                cas,
                 coalescer: WriteCoalescer::new(coalesce_window),
                 stop: false,
                 last_error: None,
@@ -410,13 +453,31 @@ impl EngineState {
         journal: Journal,
         coalesce_window: Duration,
     ) -> Result<(Arc<Self>, JoinHandle<()>)> {
-        let engine = Self::new(journal, coalesce_window);
+        Self::spawn_inner(Self::new(journal, coalesce_window))
+    }
+
+    /// Constructs a shared [`EngineState`] wired to `cas` and spawns the `"epochfs-coalesce"` background flusher thread.
+    pub fn spawn_with_cas(
+        journal: Journal,
+        cas: CasStore,
+        coalesce_window: Duration,
+    ) -> Result<(Arc<Self>, JoinHandle<()>)> {
+        Self::spawn_inner(Self::new_with_cas(journal, cas, coalesce_window))
+    }
+
+    fn spawn_inner(engine: Arc<Self>) -> Result<(Arc<Self>, JoinHandle<()>)> {
         let bg_engine = Arc::clone(&engine);
         let flusher = thread::Builder::new()
             .name("epochfs-coalesce".to_string())
             .spawn(move || flusher_loop(bg_engine))
             .map_err(|e| EpochError::Platform(format!("failed to spawn coalescer thread: {e}")))?;
         Ok((engine, flusher))
+    }
+
+    /// Returns the configured post-close write coalescing window duration.
+    #[must_use]
+    pub const fn coalesce_window(&self) -> Duration {
+        self.coalesce_window
     }
 
     /// Returns `true` if a prior WAL/SQLite commit failed and tripped the circuit breaker.
@@ -441,7 +502,7 @@ impl EngineState {
 
     /// Submits a tracked write event to the coalescer (folding same-session bursts within window).
     pub fn submit_write(&self, draft: DraftEvent) -> Result<()> {
-        self.submit_write_with_create_flag(draft, false)
+        self.submit_write_deferred(draft, None, false)
     }
 
     /// Submits a tracked write event, optionally absorbing the initial unit when folding into `Create`.
@@ -450,15 +511,24 @@ impl EngineState {
         draft: DraftEvent,
         absorb_create_unit: bool,
     ) -> Result<()> {
+        self.submit_write_deferred(draft, None, absorb_create_unit)
+    }
+
+    /// Submits a tracked write event carrying an optional [`DeferredCasBlob`] snapshot.
+    pub fn submit_write_deferred(
+        &self,
+        draft: DraftEvent,
+        deferred_cas: Option<DeferredCasBlob>,
+        absorb_create_unit: bool,
+    ) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_healthy()?;
         let now = Instant::now();
-        let immediate = if absorb_create_unit {
-            guard.coalescer.submit_write_after_create(draft, now)
-        } else {
-            guard.coalescer.submit_write(draft, now)
-        };
-        guard.commit_checked(immediate)?;
+        let immediate =
+            guard
+                .coalescer
+                .submit_write_deferred(draft, deferred_cas, absorb_create_unit, now);
+        guard.commit_coalesced(immediate)?;
         self.cv.notify_one();
         Ok(())
     }
@@ -496,9 +566,12 @@ impl EngineState {
     pub fn record_git_transition_event(&self, event: WorkspaceEvent) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_healthy()?;
-        let mut events = guard.coalescer.drain_all();
-        events.push(event);
-        guard.commit_checked(events)?;
+        let mut commits = guard.coalescer.drain_all_commits();
+        commits.push(CoalescedCommit {
+            event,
+            deferred_cas: None,
+        });
+        guard.commit_coalesced(commits)?;
         self.cv.notify_one();
         Ok(())
     }
@@ -508,6 +581,44 @@ impl EngineState {
     pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.coalescer.has_pending_write(branch_id, rel_path)
+    }
+
+    /// Returns `true` if an unsolidified deferred CAS snapshot is buffered for `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn has_deferred_cas(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.coalescer.has_deferred_cas(branch_id, rel_path)
+    }
+
+    /// Peeks the buffered `after_state` for any pending tracked write on `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn peek_pending_write_state(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+    ) -> Option<FileState> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .coalescer
+            .peek_pending_write_state(branch_id, rel_path)
+            .cloned()
+    }
+
+    /// Immediately solidifies any buffered deferred CAS write (and commits its WAL/SQLite event)
+    /// on `(branch_id, rel_path)`, returning `Ok(true)` if a pending write was flushed.
+    pub fn solidify_deferred_for_path(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+    ) -> Result<bool> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_healthy()?;
+        let flushed = guard
+            .coalescer
+            .flush_exact_path_commits(branch_id, rel_path);
+        let did_flush = !flushed.is_empty();
+        guard.commit_coalesced(flushed)?;
+        Ok(did_flush)
     }
 
     /// Flushes any buffered write on `(branch_id, rel_path)` when accessed by another `(actor_id, session_id)`.
@@ -522,24 +633,26 @@ impl EngineState {
         guard.check_healthy()?;
         let flushed = guard
             .coalescer
-            .on_external_access(branch_id, rel_path, actor_id, session_id);
-        guard.commit_checked(flushed)
+            .on_external_access_commits(branch_id, rel_path, actor_id, session_id);
+        guard.commit_coalesced(flushed)
     }
 
     /// Flushes and commits all buffered events on `branch_id` matching `prefix` or `prefix/...`.
     pub fn flush_path_or_prefix(&self, branch_id: &BranchId, prefix: &RelPath) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_healthy()?;
-        let flushed = guard.coalescer.flush_path_or_prefix(branch_id, prefix);
-        guard.commit_checked(flushed)
+        let flushed = guard
+            .coalescer
+            .flush_path_or_prefix_commits(branch_id, prefix);
+        guard.commit_coalesced(flushed)
     }
 
     /// Drains and commits all currently buffered coalescer events without stopping the flusher thread.
     pub fn flush_all(&self) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_healthy()?;
-        let remaining = guard.coalescer.drain_all();
-        guard.commit_checked(remaining)
+        let remaining = guard.coalescer.drain_all_commits();
+        guard.commit_coalesced(remaining)
     }
 
     /// Invokes `f` with exclusive mutable access to the underlying [`Journal`], optionally
@@ -578,8 +691,8 @@ impl EngineState {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_healthy()?;
         if flush_coalescer {
-            let remaining = guard.coalescer.drain_all();
-            guard.commit_checked(remaining)?;
+            let remaining = guard.coalescer.drain_all_commits();
+            guard.commit_coalesced(remaining)?;
         }
         let prepared = preflight(guard.journal.db())?;
         match commit(&mut guard.journal, prepared) {
@@ -610,9 +723,11 @@ impl EngineState {
         {
             return entry.content_hash;
         }
-        let flushed = guard.coalescer.flush_path_or_prefix(branch_id, rel_path);
+        let flushed = guard
+            .coalescer
+            .flush_path_or_prefix_commits(branch_id, rel_path);
         if !flushed.is_empty()
-            && guard.commit_checked(flushed).is_ok()
+            && guard.commit_coalesced(flushed).is_ok()
             && let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
             && entry.size == expected_size
         {
@@ -625,8 +740,8 @@ impl EngineState {
     pub fn stop_and_drain(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.stop = true;
-        let remaining = guard.coalescer.drain_all();
-        let _ = guard.commit_checked(remaining);
+        let remaining = guard.coalescer.drain_all_commits();
+        let _ = guard.commit_coalesced(remaining);
         self.cv.notify_all();
     }
 
@@ -663,8 +778,8 @@ fn flusher_loop(engine: Arc<EngineState>) {
             Some(deadline) => {
                 let now = Instant::now();
                 if deadline <= now {
-                    let expired = guard.coalescer.drain_expired(now);
-                    let _ = guard.commit_checked(expired);
+                    let expired = guard.coalescer.drain_expired_commits(now);
+                    let _ = guard.commit_coalesced(expired);
                 } else {
                     let dur = deadline.saturating_duration_since(now);
                     let (next_guard, _) = engine

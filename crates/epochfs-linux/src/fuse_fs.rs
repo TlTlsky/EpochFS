@@ -438,6 +438,20 @@ impl Filesystem for EpochFuseFs {
         reply.ok();
     }
 
+    fn fsyncdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        match self.core.fsyncdir_op(ino, datasync) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
         match statvfs(self.core.lower_dir()) {
             Ok(st) => reply.statfs(

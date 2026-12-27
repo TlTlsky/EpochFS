@@ -235,7 +235,7 @@ pub fn recover_branch(
         state_dir,
         work_dir,
         branch_id,
-        repair,
+        opts.mode,
         &item_reason,
         &mut lost_found,
         &mut warnings,
@@ -451,7 +451,7 @@ pub fn check_offline_read_only(
         state_dir,
         work_dir,
         branch_id,
-        false,
+        FsckMode::OfflineCheck,
         &item_reason,
         &mut dummy_lf,
         &mut warnings,
@@ -571,7 +571,7 @@ pub fn verify_online(
         state_dir,
         work_dir,
         branch_id,
-        false,
+        FsckMode::OnlineVerify,
         "unclean_shutdown",
         &mut dummy_lf,
         &mut warnings,
@@ -902,11 +902,13 @@ fn clean_temp_files(
     state_dir: &Path,
     work_dir: &Path,
     branch_id: &BranchId,
-    repair: bool,
+    mode: FsckMode,
     quarantine_reason: &str,
     lost_found: &mut LostFoundRecorder,
     warnings: &mut Vec<String>,
 ) -> Result<TempCleanReport> {
+    let repair = mode == FsckMode::OfflineRepair;
+    let is_online = mode == FsckMode::OnlineVerify;
     let mut report = TempCleanReport::default();
     let self_pid = std::process::id();
 
@@ -975,7 +977,40 @@ fn clean_temp_files(
         )?;
     }
 
-    // 4. Pure state-dir temps: forks/.fork-tmp-*, .workspace.json.tmp.*, sessions/.*.json.tmp.*
+    // 4. Pure state-dir temps: staging/deferred/<branch>/*.pending, forks/.fork-tmp-*,
+    // .workspace.json.tmp.*, sessions/.*.json.tmp.*
+    let deferred_branch_dir = state_dir
+        .join("staging")
+        .join("deferred")
+        .join(branch_id.as_str());
+    if fsutil::is_real_dir(&deferred_branch_dir)? {
+        for entry in fs::read_dir(&deferred_branch_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(".pending") {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if is_online {
+                report.skipped_live += 1;
+                continue;
+            }
+            if repair {
+                fsutil::remove_if_exists(&path)?;
+                report.state_tmp_removed += 1;
+            } else {
+                report.residue_remaining += 1;
+            }
+        }
+    }
+
     let forks_dir = state_dir.join("forks");
     if fsutil::is_real_dir(&forks_dir)? {
         for entry in fs::read_dir(&forks_dir)? {

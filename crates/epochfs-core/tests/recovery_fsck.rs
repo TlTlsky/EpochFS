@@ -1326,3 +1326,142 @@ fn check_offline_read_only_reads_committed_frames_in_existing_sqlite_wal() {
         assert_dir_unchanged(&state_dir, &before);
     }
 }
+
+#[test]
+fn deferred_cas_window_sigkill_quarantines_lower_cleans_pending_and_leaves_zero_orphan_or_dangling_cas()
+ {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("doc.txt"), b"committed-A\n").unwrap();
+    fs::set_permissions(work_dir.join("doc.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp-A".into(),
+                note: None,
+                in_flight_handles: Vec::new(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Simulate SIGKILL while an un-fsynced write `dirty-B` is still in the 200ms deferred CAS window:
+    // - `recovery/main.mounted` exists
+    // - `lower_dir/doc.txt` was atomically promoted to `dirty-B`
+    // - `staging/deferred/main/doc.txt-deadbeef-1.pending` exists
+    // - neither `cas/` nor `wal.log` received `dirty-B`
+    mark_mounted(&state_dir, &main_branch).unwrap();
+    let dirty_b = b"unfsynced-deferred-window-B\n";
+    let dirty_hash = ContentHash::of(dirty_b);
+    fs::write(work_dir.join("doc.txt"), dirty_b).unwrap();
+    let deferred_dir = state_dir.join("staging").join("deferred").join("main");
+    fs::create_dir_all(&deferred_dir).unwrap();
+    let pending_file = deferred_dir.join("doc.txt-deadbeef0123-1.pending");
+    fs::write(&pending_file, dirty_b).unwrap();
+    assert!(!cas.contains(&dirty_hash));
+
+    // 1. Read-only OfflineCheck detects drifted lower file and pending deferred temp without mutating disk.
+    let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    let check_rep = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+    assert!(check_rep.ok);
+    assert_eq!(check_rep.dangling_refs, 0);
+    assert_eq!(check_rep.temp.residue_remaining, 1);
+    assert_eq!(check_rep.lower_sync.drifted_paths, 1);
+    assert!(pending_file.exists());
+    assert_eq!(fs::read(work_dir.join("doc.txt")).unwrap(), dirty_b);
+
+    // 2. OfflineRepair isolates `dirty-B` to `lost+found/`, removes `staging/deferred/main/*.pending`,
+    //    restores `lower_dir/doc.txt` to `committed-A\n`, and leaves zero dangling or orphan CAS objects.
+    let repair_rep = recover_branch(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+    assert!(repair_rep.ok, "repair errors: {:?}", repair_rep.errors);
+    assert_eq!(repair_rep.dangling_refs, 0);
+    assert_eq!(repair_rep.temp.state_tmp_removed, 1);
+    assert_eq!(repair_rep.temp.residue_remaining, 0);
+    assert!(!pending_file.exists());
+    assert_eq!(repair_rep.lower_sync.reverted_paths, 1);
+    assert_eq!(repair_rep.lower_sync.quarantined_paths, 1);
+    assert_eq!(
+        fs::read(work_dir.join("doc.txt")).unwrap(),
+        b"committed-A\n"
+    );
+    assert!(
+        !cas.contains(&dirty_hash),
+        "uncommitted deferred write must never pollute cas/"
+    );
+
+    let lf_dir = Path::new(repair_rep.lower_sync.lost_found_dir.as_ref().unwrap());
+    assert_eq!(fs::read(lf_dir.join("lower/doc.txt")).unwrap(), dirty_b);
+    let manifest: LostFoundManifest =
+        serde_json::from_slice(&fs::read(lf_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest.items.len(), 1);
+    assert_eq!(manifest.items[0].original_path, "doc.txt");
+    assert_eq!(manifest.items[0].blake3, dirty_hash);
+
+    // 3. Second restart / recovery is 100% idempotent.
+    drop(journal);
+    let (mut journal2, open_report2) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    let repair_rep2 = recover_branch(
+        &mut journal2,
+        &open_report2,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: true,
+        },
+    )
+    .unwrap();
+    assert!(repair_rep2.ok);
+    assert_eq!(repair_rep2.dangling_refs, 0);
+    assert_eq!(repair_rep2.temp.state_tmp_removed, 0);
+    assert!(!repair_rep2.lower_sync.triggered);
+    assert_eq!(repair_rep2.lower_sync.reverted_paths, 0);
+    assert!(repair_rep2.lower_sync.recovery_event_seq.is_none());
+}

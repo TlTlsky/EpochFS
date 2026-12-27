@@ -16,6 +16,7 @@ use crate::security_gc::policy::{
     IgnoreLine, default_sensitive_rules, glob_match_segment, match_segments, normalize_rule,
     parse_ignore_line, sensitive_rule_matches,
 };
+use crate::staging::DeferredCasBlob;
 
 const MAX_WINDOW_MULTIPLIER: u32 = 5;
 
@@ -452,12 +453,20 @@ enum EntryKind {
     Bypass,
 }
 
+/// Finalized event popped from [`WriteCoalescer`] alongside any unsolidified [`DeferredCasBlob`].
+#[derive(Debug, Clone)]
+pub struct CoalescedCommit {
+    pub event: WorkspaceEvent,
+    pub deferred_cas: Option<DeferredCasBlob>,
+}
+
 #[derive(Debug, Clone)]
 struct BufferedEntry {
     kind: EntryKind,
     first_seen: Instant,
     deadline: Instant,
     event: WorkspaceEvent,
+    deferred_cas: Option<DeferredCasBlob>,
 }
 
 /// FIFO-ordered post-close burst write coalescer with per-key deadlines and max-age cap.
@@ -487,7 +496,10 @@ impl WriteCoalescer {
     ///
     /// Returns any displaced or immediate events that should be committed before buffering `draft`.
     pub fn submit_write(&mut self, draft: DraftEvent, now: Instant) -> Vec<WorkspaceEvent> {
-        self.submit_write_inner(draft, now, false)
+        self.submit_write_deferred(draft, None, false, now)
+            .into_iter()
+            .map(|c| c.event)
+            .collect()
     }
 
     /// Submits the first handle-seal write after `Create`, absorbing the initial unit when folding into buffered `Create`.
@@ -498,18 +510,29 @@ impl WriteCoalescer {
         draft: DraftEvent,
         now: Instant,
     ) -> Vec<WorkspaceEvent> {
-        self.submit_write_inner(draft, now, true)
+        self.submit_write_deferred(draft, None, true, now)
+            .into_iter()
+            .map(|c| c.event)
+            .collect()
     }
 
-    fn submit_write_inner(
+    /// Submits a tracked write event carrying an optional [`DeferredCasBlob`] snapshot.
+    ///
+    /// When folded into a prior buffered entry of the same `(actor, session)` within window, any
+    /// superseded prior `.pending` snapshot is discarded immediately without writing to `cas/`.
+    pub fn submit_write_deferred(
         &mut self,
         mut draft: DraftEvent,
-        now: Instant,
+        deferred_cas: Option<DeferredCasBlob>,
         absorb_create_unit: bool,
-    ) -> Vec<WorkspaceEvent> {
+        now: Instant,
+    ) -> Vec<CoalescedCommit> {
         draft.meta.coalesced_count = draft.meta.coalesced_count.max(1);
         if self.window.is_zero() {
-            return vec![draft.into_workspace_event()];
+            return vec![CoalescedCommit {
+                event: draft.into_workspace_event(),
+                deferred_cas,
+            }];
         }
 
         if let Some(idx) = self.entries.iter().position(|e| {
@@ -559,16 +582,32 @@ impl WriteCoalescer {
                 if let Some(new_conc) = draft.meta.concurrency {
                     merge_concurrency_meta(&mut entry.event.meta.concurrency, new_conc);
                 }
+                if let Some(superseded) = std::mem::replace(&mut entry.deferred_cas, deferred_cas) {
+                    superseded.discard_pending();
+                }
                 entry.deadline = capped_deadline(now, entry.first_seen, self.window);
                 return Vec::new();
             }
 
             let old = self.entries.remove(idx);
-            self.push_entry(EntryKind::Write, now, draft.into_workspace_event());
-            return vec![old.event];
+            self.push_entry(
+                EntryKind::Write,
+                now,
+                draft.into_workspace_event(),
+                deferred_cas,
+            );
+            return vec![CoalescedCommit {
+                event: old.event,
+                deferred_cas: old.deferred_cas,
+            }];
         }
 
-        self.push_entry(EntryKind::Write, now, draft.into_workspace_event());
+        self.push_entry(
+            EntryKind::Write,
+            now,
+            draft.into_workspace_event(),
+            deferred_cas,
+        );
         Vec::new()
     }
 
@@ -634,11 +673,11 @@ impl WriteCoalescer {
                 return Vec::new();
             }
             let old = self.entries.remove(idx);
-            self.push_entry(EntryKind::Bypass, now, ev);
+            self.push_entry(EntryKind::Bypass, now, ev, None);
             return vec![old.event];
         }
 
-        self.push_entry(EntryKind::Bypass, now, ev);
+        self.push_entry(EntryKind::Bypass, now, ev, None);
         Vec::new()
     }
 
@@ -650,15 +689,47 @@ impl WriteCoalescer {
         actor_id: &ActorId,
         session_id: &SessionId,
     ) -> Vec<WorkspaceEvent> {
+        self.on_external_access_commits(branch_id, rel_path, actor_id, session_id)
+            .into_iter()
+            .map(|c| c.event)
+            .collect()
+    }
+
+    /// Flushes a buffered write (including any deferred CAS snapshot) on `(branch_id, rel_path)`
+    /// when accessed by another actor or session.
+    pub fn on_external_access_commits(
+        &mut self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        actor_id: &ActorId,
+        session_id: &SessionId,
+    ) -> Vec<CoalescedCommit> {
         if let Some(idx) = self.entries.iter().position(|e| {
             e.kind == EntryKind::Write
                 && &e.event.branch_id == branch_id
                 && &e.event.rel_path == rel_path
                 && (&e.event.actor_id != actor_id || &e.event.session_id != session_id)
         }) {
-            return vec![self.entries.remove(idx).event];
+            let entry = self.entries.remove(idx);
+            return vec![CoalescedCommit {
+                event: entry.event,
+                deferred_cas: entry.deferred_cas,
+            }];
         }
         Vec::new()
+    }
+
+    /// Drains any buffered tracked write matching exact `(branch_id, rel_path)`.
+    pub fn flush_exact_path_commits(
+        &mut self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+    ) -> Vec<CoalescedCommit> {
+        self.drain_matching_commits(|e| {
+            e.kind == EntryKind::Write
+                && &e.event.branch_id == branch_id
+                && &e.event.rel_path == rel_path
+        })
     }
 
     /// Drains in arrival order all buffered entries on `branch_id` matching `prefix` or `prefix/...`.
@@ -667,8 +738,21 @@ impl WriteCoalescer {
         branch_id: &BranchId,
         prefix: &RelPath,
     ) -> Vec<WorkspaceEvent> {
+        self.flush_path_or_prefix_commits(branch_id, prefix)
+            .into_iter()
+            .map(|c| c.event)
+            .collect()
+    }
+
+    /// Drains in arrival order all buffered entries (with deferred CAS snapshots) on `branch_id`
+    /// matching `prefix` or `prefix/...`.
+    pub fn flush_path_or_prefix_commits(
+        &mut self,
+        branch_id: &BranchId,
+        prefix: &RelPath,
+    ) -> Vec<CoalescedCommit> {
         let sub_prefix = (!prefix.is_root()).then(|| format!("{}/", prefix.as_str()));
-        self.drain_matching(|e| {
+        self.drain_matching_commits(|e| {
             if &e.event.branch_id != branch_id {
                 return false;
             }
@@ -683,12 +767,34 @@ impl WriteCoalescer {
 
     /// Drains in arrival order all buffered entries whose deadline has reached `now`.
     pub fn drain_expired(&mut self, now: Instant) -> Vec<WorkspaceEvent> {
-        self.drain_matching(|e| e.deadline <= now)
+        self.drain_expired_commits(now)
+            .into_iter()
+            .map(|c| c.event)
+            .collect()
+    }
+
+    /// Drains in arrival order all buffered entries (with deferred CAS snapshots) whose deadline has reached `now`.
+    pub fn drain_expired_commits(&mut self, now: Instant) -> Vec<CoalescedCommit> {
+        self.drain_matching_commits(|e| e.deadline <= now)
     }
 
     /// Drains all buffered entries in arrival order.
     pub fn drain_all(&mut self) -> Vec<WorkspaceEvent> {
-        self.entries.drain(..).map(|e| e.event).collect()
+        self.drain_all_commits()
+            .into_iter()
+            .map(|c| c.event)
+            .collect()
+    }
+
+    /// Drains all buffered entries (with deferred CAS snapshots) in arrival order.
+    pub fn drain_all_commits(&mut self) -> Vec<CoalescedCommit> {
+        self.entries
+            .drain(..)
+            .map(|e| CoalescedCommit {
+                event: e.event,
+                deferred_cas: e.deferred_cas,
+            })
+            .collect()
     }
 
     /// Returns the earliest pending deadline, if any entries are buffered.
@@ -707,22 +813,57 @@ impl WriteCoalescer {
         })
     }
 
+    /// Returns `true` if an unsolidified deferred CAS snapshot is buffered for `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn has_deferred_cas(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        self.entries.iter().any(|e| {
+            e.kind == EntryKind::Write
+                && e.event.branch_id == *branch_id
+                && e.event.rel_path == *rel_path
+                && e.deferred_cas.is_some()
+        })
+    }
+
+    /// Peeks the latest buffered `after_state` for a tracked write on `(branch_id, rel_path)`.
+    #[must_use]
+    pub fn peek_pending_write_state(
+        &self,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+    ) -> Option<&FileState> {
+        self.entries
+            .iter()
+            .find(|e| {
+                e.kind == EntryKind::Write
+                    && e.event.branch_id == *branch_id
+                    && e.event.rel_path == *rel_path
+            })
+            .map(|e| &e.event.after_state)
+    }
+
     /// Returns the number of currently buffered entries.
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.entries.len()
     }
 
-    fn push_entry(&mut self, kind: EntryKind, now: Instant, event: WorkspaceEvent) {
+    fn push_entry(
+        &mut self,
+        kind: EntryKind,
+        now: Instant,
+        event: WorkspaceEvent,
+        deferred_cas: Option<DeferredCasBlob>,
+    ) {
         self.entries.push(BufferedEntry {
             kind,
             first_seen: now,
             deadline: now + self.window,
             event,
+            deferred_cas,
         });
     }
 
-    fn drain_matching<F>(&mut self, mut pred: F) -> Vec<WorkspaceEvent>
+    fn drain_matching_commits<F>(&mut self, mut pred: F) -> Vec<CoalescedCommit>
     where
         F: FnMut(&BufferedEntry) -> bool,
     {
@@ -730,7 +871,10 @@ impl WriteCoalescer {
         let mut kept = Vec::with_capacity(self.entries.len());
         for entry in self.entries.drain(..) {
             if pred(&entry) {
-                drained.push(entry.event);
+                drained.push(CoalescedCommit {
+                    event: entry.event,
+                    deferred_cas: entry.deferred_cas,
+                });
             } else {
                 kept.push(entry);
             }
