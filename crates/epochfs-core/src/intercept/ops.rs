@@ -18,13 +18,12 @@ use crate::git_bridge::{
 };
 use crate::model::{
     ActorId, BranchId, ConcurrencyEventMeta, ConflictEventMeta, ConflictMode, ConflictStatus,
-    ContentHash, EventMeta, FileKind, FileState, InodeId, OpKind, RelPath, Seq, SessionId,
+    ContentHash, EventMeta, FileKind, FileState, InodeId, OpKind, RelPath, SessionId,
     WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, BackingIo};
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode};
-use crate::wal_meta::Journal;
 
 use super::backing::{
     LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, apply_fd_utimens, apply_handle_setattr,
@@ -60,37 +59,71 @@ fn capture_runtime_tracked_state(
     )
 }
 
-fn record_readset_in_journal(
-    ctx: &ViewInterceptContext,
-    journal: &mut Journal,
-    session_id: &SessionId,
-    rel_path: &RelPath,
-    hash: ContentHash,
-    seq: Seq,
-) -> crate::model::Result<u64> {
-    let (already, gen_before) = ctx.shared.concurrency.check_readset_recorded(
-        session_id,
-        &ctx.shared.branch_id,
-        rel_path,
-        hash,
-    );
-    if !already {
-        journal.db().upsert_readset_entry(
-            session_id,
-            &ctx.shared.branch_id,
-            rel_path,
-            &hash,
-            seq,
-            now_unix_ns(),
-        )?;
-        Ok(ctx.shared.concurrency.mark_readset_recorded(
-            session_id,
-            &ctx.shared.branch_id,
-            rel_path,
-            hash,
-        ))
-    } else {
-        Ok(gen_before)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingCacheInvalidation {
+    Inode {
+        exclude_view: Option<String>,
+        ino: u64,
+    },
+    Entry {
+        exclude_view: Option<String>,
+        parent_ino: u64,
+        name: OsString,
+    },
+}
+
+#[derive(Debug, Default)]
+struct CacheInvalidationBatch {
+    ops: Vec<PendingCacheInvalidation>,
+}
+
+impl CacheInvalidationBatch {
+    fn push_inode(&mut self, exclude_view: Option<&str>, ino: u64) {
+        if ino == 0 {
+            return;
+        }
+        let item = PendingCacheInvalidation::Inode {
+            exclude_view: exclude_view.map(str::to_owned),
+            ino,
+        };
+        if !self.ops.contains(&item) {
+            self.ops.push(item);
+        }
+    }
+
+    fn push_entry(&mut self, exclude_view: Option<&str>, parent_ino: u64, name: &OsStr) {
+        if parent_ino == 0 || name.is_empty() {
+            return;
+        }
+        let item = PendingCacheInvalidation::Entry {
+            exclude_view: exclude_view.map(str::to_owned),
+            parent_ino,
+            name: name.to_os_string(),
+        };
+        if !self.ops.contains(&item) {
+            self.ops.push(item);
+        }
+    }
+
+    fn dispatch(self, shared: &SharedInterceptRuntime) {
+        if self.ops.is_empty() {
+            return;
+        }
+        let invalidator = shared.cache_invalidator();
+        for op in self.ops {
+            match op {
+                PendingCacheInvalidation::Inode { exclude_view, ino } => {
+                    invalidator.invalidate_inode(exclude_view.as_deref(), ino);
+                }
+                PendingCacheInvalidation::Entry {
+                    exclude_view,
+                    parent_ino,
+                    name,
+                } => {
+                    invalidator.invalidate_entry(exclude_view.as_deref(), parent_ino, &name);
+                }
+            }
+        }
     }
 }
 
@@ -148,7 +181,7 @@ enum SealAction {
     CommitImmediate(Box<WorkspaceEvent>),
 }
 
-type PendingReadSetRecord = (SessionId, RelPath, ContentHash);
+type PendingReadSetRecord = (AttributedIdentity, RelPath, ContentHash);
 
 impl ViewSessionCore {
     fn lock_handle_session_inode<'a>(
@@ -646,9 +679,23 @@ impl ViewSessionCore {
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-        self.seal_handle_caller_inner(caller_pid, caller_uid, fh, fsync_requested, false)
+        let mut inval = CacheInvalidationBatch::default();
+        let res = {
+            let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+            self.seal_handle_caller_inner(
+                caller_pid,
+                caller_uid,
+                fh,
+                fsync_requested,
+                false,
+                &mut inval,
+            )
+        };
+        if let Some(ref shared) = barrier {
+            inval.dispatch(shared);
+        }
+        res
     }
 
     fn seal_handle_caller_inner(
@@ -658,6 +705,7 @@ impl ViewSessionCore {
         fh: u64,
         fsync_requested: bool,
         is_release: bool,
+        inval: &mut CacheInvalidationBatch,
     ) -> std::result::Result<(), VfsErrno> {
         self.seal_handle_caller_inner_with_lock(
             caller_pid,
@@ -666,9 +714,11 @@ impl ViewSessionCore {
             fsync_requested,
             is_release,
             true,
+            inval,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seal_handle_caller_inner_with_lock(
         &mut self,
         caller_pid: u32,
@@ -677,6 +727,7 @@ impl ViewSessionCore {
         fsync_requested: bool,
         is_release: bool,
         acquire_conc_lock: bool,
+        inval: &mut CacheInvalidationBatch,
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
         let Some(ctx) = self.intercept.as_ref().cloned() else {
@@ -695,6 +746,7 @@ impl ViewSessionCore {
                 (caller_pid, caller_uid),
                 (fh, ino),
                 (fsync_requested, is_release, acquire_conc_lock),
+                inval,
             );
         }
 
@@ -711,6 +763,7 @@ impl ViewSessionCore {
                     file.sync_all().map_err(|e| io_errno(&e))?;
                 }
                 if let Some(open_identity) = shared.take_dirty_git_passthrough(fh) {
+                    inval.push_inode(Some(&ctx.view_id), ino);
                     SealAction::GitObserve { open_identity }
                 } else {
                     SealAction::None
@@ -743,6 +796,7 @@ impl ViewSessionCore {
                 }
                 if *dirty {
                     *dirty = false;
+                    inval.push_inode(Some(&ctx.view_id), ino);
                     SealAction::BypassSeal {
                         matched_rule: matched_rule.clone(),
                         group_prefix: group_prefix.clone(),
@@ -850,9 +904,8 @@ impl ViewSessionCore {
             return Err(errno::EACCES);
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let eff_mode = (mode & !umask) & 0o7777;
-        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+        let Some(shared) = barrier else {
             let (rel, abs) = self.resolve_child(parent, name)?;
             let meta = create_lower_dir_with_mode(&abs, eff_mode).map_err(|e| io_errno(&e))?;
             return self.finish_created_node(
@@ -865,29 +918,41 @@ impl ViewSessionCore {
                 OpKind::Mkdir,
             );
         };
-        for _attempt in 0..MAX_CREATE_RETRIES {
-            let (rel, abs) = self.resolve_child(parent, name)?;
-            let (rel_path, route) = self.route_for(&rel)?;
-            let _conc_lock =
-                match self.acquire_create_lock(&shared, parent, name, &rel, &rel_path, &route)? {
+        let res = {
+            let _restore_guard = shared.read_restore_barrier();
+            let mut out = Err(EAGAIN_ERRNO);
+            for _attempt in 0..MAX_CREATE_RETRIES {
+                let (rel, abs) = self.resolve_child(parent, name)?;
+                let (rel_path, route) = self.route_for(&rel)?;
+                let _conc_lock = match self
+                    .acquire_create_lock(&shared, parent, name, &rel, &rel_path, &route)?
+                {
                     CreateLock::Acquired(lock) => lock,
                     CreateLock::Retry => {
                         std::thread::yield_now();
                         continue;
                     }
                 };
-            let meta = create_lower_dir_with_mode(&abs, eff_mode).map_err(|e| io_errno(&e))?;
-            return self.finish_created_node(
-                caller_pid,
-                caller_uid,
-                rel,
-                &abs,
-                true,
-                &meta,
-                OpKind::Mkdir,
-            );
+                let meta = create_lower_dir_with_mode(&abs, eff_mode).map_err(|e| io_errno(&e))?;
+                out = self.finish_created_node(
+                    caller_pid,
+                    caller_uid,
+                    rel,
+                    &abs,
+                    true,
+                    &meta,
+                    OpKind::Mkdir,
+                );
+                break;
+            }
+            out
+        };
+        if res.is_ok() {
+            shared
+                .cache_invalidator()
+                .invalidate_entry(Some(&self.view_id), parent, name);
         }
-        Err(EAGAIN_ERRNO)
+        res
     }
 
     /// Creates a symbolic link `link_name` under `parent` pointing to `target`.
@@ -903,8 +968,7 @@ impl ViewSessionCore {
             return Err(errno::EACCES);
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+        let Some(shared) = barrier else {
             let (rel, abs) = self.resolve_child(parent, link_name)?;
             LocalBackingIo
                 .symlink(target, &abs)
@@ -926,40 +990,51 @@ impl ViewSessionCore {
                 OpKind::Symlink,
             );
         };
-        for _attempt in 0..MAX_CREATE_RETRIES {
-            let (rel, abs) = self.resolve_child(parent, link_name)?;
-            let (rel_path, route) = self.route_for(&rel)?;
-            let _conc_lock = match self
-                .acquire_create_lock(&shared, parent, link_name, &rel, &rel_path, &route)?
-            {
-                CreateLock::Acquired(lock) => lock,
-                CreateLock::Retry => {
-                    std::thread::yield_now();
-                    continue;
-                }
-            };
+        let res = {
+            let _restore_guard = shared.read_restore_barrier();
+            let mut out = Err(EAGAIN_ERRNO);
+            for _attempt in 0..MAX_CREATE_RETRIES {
+                let (rel, abs) = self.resolve_child(parent, link_name)?;
+                let (rel_path, route) = self.route_for(&rel)?;
+                let _conc_lock = match self
+                    .acquire_create_lock(&shared, parent, link_name, &rel, &rel_path, &route)?
+                {
+                    CreateLock::Acquired(lock) => lock,
+                    CreateLock::Retry => {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                };
+                shared
+                    .backing
+                    .symlink(target, &abs)
+                    .map_err(|e| epoch_err_errno(&e))?;
+                let meta = match fs::symlink_metadata(&abs) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = fs::remove_file(&abs);
+                        return Err(io_errno(&e));
+                    }
+                };
+                out = self.finish_created_node(
+                    caller_pid,
+                    caller_uid,
+                    rel,
+                    &abs,
+                    false,
+                    &meta,
+                    OpKind::Symlink,
+                );
+                break;
+            }
+            out
+        };
+        if res.is_ok() {
             shared
-                .backing
-                .symlink(target, &abs)
-                .map_err(|e| epoch_err_errno(&e))?;
-            let meta = match fs::symlink_metadata(&abs) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = fs::remove_file(&abs);
-                    return Err(io_errno(&e));
-                }
-            };
-            return self.finish_created_node(
-                caller_pid,
-                caller_uid,
-                rel,
-                &abs,
-                false,
-                &meta,
-                OpKind::Symlink,
-            );
+                .cache_invalidator()
+                .invalidate_entry(Some(&self.view_id), parent, link_name);
         }
-        Err(EAGAIN_ERRNO)
+        res
     }
 
     /// Removes a child file/symlink (`is_dir == false`) or directory (`is_dir == true`) under `parent`.
@@ -972,151 +1047,173 @@ impl ViewSessionCore {
         is_dir: bool,
     ) -> std::result::Result<(), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+        let Some(shared) = barrier else {
             let (rel, abs) = self.resolve_child(parent, name)?;
             remove_lower_entry(&abs, is_dir, None)?;
             self.inodes.remove_path(&rel);
             return Ok(());
         };
 
-        let (rel, abs, rel_path, route, _conc_lock) = 'remove_retry: {
-            for _attempt in 0..MAX_CREATE_RETRIES {
-                let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
-                let (rel_path, _) = self.route_for(&rel)?;
-                let pre_existing_ino = self.inodes.get_ino(&rel);
-                let prefix_entries = if is_dir {
-                    sorted_prefix_entries(&self.inodes, &rel)
-                } else {
-                    Vec::new()
-                };
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            let _restore_guard = shared.read_restore_barrier();
+            let (rel, abs, rel_path, route, _conc_lock) = 'remove_retry: {
+                for _attempt in 0..MAX_CREATE_RETRIES {
+                    let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
+                    let (rel_path, _) = self.route_for(&rel)?;
+                    let pre_existing_ino = self.inodes.get_ino(&rel);
+                    let prefix_entries = if is_dir {
+                        sorted_prefix_entries(&self.inodes, &rel)
+                    } else {
+                        Vec::new()
+                    };
 
-                let mut lock_keys = Vec::new();
-                push_path_and_ancestors(&mut lock_keys, &rel_path);
-                if parent != ROOT_INODE_ID {
-                    lock_keys.push(LockKey::Inode(parent));
-                }
-                if let Some(ino) = pre_existing_ino {
-                    lock_keys.push(LockKey::Inode(ino));
-                }
-                for (entry_ino, entry_path) in &prefix_entries {
-                    lock_keys.push(LockKey::Inode(*entry_ino));
-                    if let Ok(rp) = path_to_relpath(entry_path) {
-                        lock_keys.push(LockKey::Path(rp));
+                    let mut lock_keys = Vec::new();
+                    push_path_and_ancestors(&mut lock_keys, &rel_path);
+                    if parent != ROOT_INODE_ID {
+                        lock_keys.push(LockKey::Inode(parent));
                     }
-                }
+                    if let Some(ino) = pre_existing_ino {
+                        lock_keys.push(LockKey::Inode(ino));
+                    }
+                    for (entry_ino, entry_path) in &prefix_entries {
+                        lock_keys.push(LockKey::Inode(*entry_ino));
+                        if let Ok(rp) = path_to_relpath(entry_path) {
+                            lock_keys.push(LockKey::Path(rp));
+                        }
+                    }
 
-                let conc_lock = shared.concurrency.acquire(lock_keys);
-                let Some(live_parent_rel) = self.inodes.get_live_rel(parent) else {
-                    return Err(errno::ENOENT);
-                };
-                let prefix_changed =
-                    is_dir && sorted_prefix_entries(&self.inodes, &rel) != prefix_entries;
-                if live_parent_rel != parent_rel
-                    || self.inodes.get_ino(&rel) != pre_existing_ino
-                    || prefix_changed
-                {
-                    drop(conc_lock);
-                    std::thread::yield_now();
-                    continue;
+                    let conc_lock = shared.concurrency.acquire(lock_keys);
+                    let Some(live_parent_rel) = self.inodes.get_live_rel(parent) else {
+                        return Err(errno::ENOENT);
+                    };
+                    let prefix_changed =
+                        is_dir && sorted_prefix_entries(&self.inodes, &rel) != prefix_entries;
+                    if live_parent_rel != parent_rel
+                        || self.inodes.get_ino(&rel) != pre_existing_ino
+                        || prefix_changed
+                    {
+                        drop(conc_lock);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let (rel_path, route) = self.route_for(&rel)?;
+                    break 'remove_retry (rel, abs, rel_path, route, conc_lock);
                 }
-                let (rel_path, route) = self.route_for(&rel)?;
-                break 'remove_retry (rel, abs, rel_path, route, conc_lock);
-            }
-            return Err(EAGAIN_ERRNO);
-        };
+                return Err(EAGAIN_ERRNO);
+            };
 
-        match route {
-            PathRoute::GitProtected => {
-                remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
-                self.inodes.remove_path(&rel);
-                if let Some(ctx) = self.intercept.as_ref()
-                    && let Some(is_rebase_dir_removal) =
-                        classify_relevant_git_removal(&rel_path, is_dir)
-                {
-                    ctx.observe_git_change(caller_pid, caller_uid, None, is_rebase_dir_removal)?;
+            match route {
+                PathRoute::GitProtected => {
+                    remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
+                    let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
+                    inval.push_entry(Some(&self.view_id), parent, name);
+                    if removed_ino != ROOT_INODE_ID {
+                        inval.push_inode(Some(&self.view_id), removed_ino);
+                    }
+                    if let Some(ctx) = self.intercept.as_ref()
+                        && let Some(is_rebase_dir_removal) =
+                            classify_relevant_git_removal(&rel_path, is_dir)
+                    {
+                        ctx.observe_git_change(
+                            caller_pid,
+                            caller_uid,
+                            None,
+                            is_rebase_dir_removal,
+                        )?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            PathRoute::Bypassed {
-                matched_rule,
-                group_prefix,
-            } => {
-                remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
-                self.inodes.remove_path(&rel);
-                if let Some(ctx) = self.intercept.as_ref() {
-                    ctx.record_bypass_write(
-                        group_prefix,
+                PathRoute::Bypassed {
+                    matched_rule,
+                    group_prefix,
+                } => {
+                    remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
+                    let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
+                    inval.push_entry(Some(&self.view_id), parent, name);
+                    if removed_ino != ROOT_INODE_ID {
+                        inval.push_inode(Some(&self.view_id), removed_ino);
+                    }
+                    if let Some(ctx) = self.intercept.as_ref() {
+                        ctx.record_bypass_write(
+                            group_prefix,
+                            caller_pid,
+                            caller_uid,
+                            None,
+                            &matched_rule,
+                        )?;
+                    }
+                    Ok(())
+                }
+                PathRoute::Tracked => {
+                    shared.flush_path_or_prefix_errno(&rel_path)?;
+                    let before_state = capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                        .map_err(|e| io_errno(&e))?;
+                    let branch_id = shared.branch_id.clone();
+
+                    remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
+
+                    let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
+                    inval.push_entry(Some(&self.view_id), parent, name);
+                    if removed_ino != ROOT_INODE_ID {
+                        inval.push_inode(Some(&self.view_id), removed_ino);
+                    }
+                    if !is_dir && removed_ino != 0 {
+                        self.mark_unlinked_handles(removed_ino);
+                        shared.active_handles.mark_ino_unlinked(removed_ino);
+                        let ident = self
+                            .intercept
+                            .as_ref()
+                            .expect("intercept checked")
+                            .resolve_caller(caller_pid, caller_uid);
+                        shared.concurrency.record_unlink_tombstone(TombstoneRecord {
+                            branch_id: branch_id.clone(),
+                            rel_path: rel_path.clone(),
+                            unlinked_ino: removed_ino,
+                            actor_id: ident.actor_id,
+                            session_id: ident.session_id,
+                            unlinked_at_ns: now_unix_ns(),
+                        });
+                    }
+
+                    let op = if is_dir {
+                        OpKind::Rmdir
+                    } else {
+                        OpKind::Unlink
+                    };
+                    let (audit_reason, concurrency) = if is_dir {
+                        (None, None)
+                    } else {
+                        (
+                            Some("PathTombstone".to_string()),
+                            Some(ConcurrencyEventMeta {
+                                path_tombstone: true,
+                                ..Default::default()
+                            }),
+                        )
+                    };
+                    self.commit_metadata_event(
                         caller_pid,
                         caller_uid,
-                        None,
-                        &matched_rule,
+                        removed_ino,
+                        op,
+                        branch_id,
+                        rel_path.clone(),
+                        before_state,
+                        FileState::default(),
+                        audit_reason,
+                        concurrency,
                     )?;
+                    drop(_conc_lock);
+                    if !is_dir && rel_path.as_str() == ".epochfsignore" {
+                        shared.reload_router();
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
-            PathRoute::Tracked => {
-                shared.flush_path_or_prefix_errno(&rel_path)?;
-                let before_state = capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                    .map_err(|e| io_errno(&e))?;
-                let branch_id = shared.branch_id.clone();
-
-                remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
-
-                let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
-                if !is_dir && removed_ino != 0 {
-                    self.mark_unlinked_handles(removed_ino);
-                    shared.active_handles.mark_ino_unlinked(removed_ino);
-                    let ident = self
-                        .intercept
-                        .as_ref()
-                        .expect("intercept checked")
-                        .resolve_caller(caller_pid, caller_uid);
-                    shared.concurrency.record_unlink_tombstone(TombstoneRecord {
-                        branch_id: branch_id.clone(),
-                        rel_path: rel_path.clone(),
-                        unlinked_ino: removed_ino,
-                        actor_id: ident.actor_id,
-                        session_id: ident.session_id,
-                        unlinked_at_ns: now_unix_ns(),
-                    });
-                }
-
-                let op = if is_dir {
-                    OpKind::Rmdir
-                } else {
-                    OpKind::Unlink
-                };
-                let (audit_reason, concurrency) = if is_dir {
-                    (None, None)
-                } else {
-                    (
-                        Some("PathTombstone".to_string()),
-                        Some(ConcurrencyEventMeta {
-                            path_tombstone: true,
-                            ..Default::default()
-                        }),
-                    )
-                };
-                self.commit_metadata_event(
-                    caller_pid,
-                    caller_uid,
-                    removed_ino,
-                    op,
-                    branch_id,
-                    rel_path.clone(),
-                    before_state,
-                    FileState::default(),
-                    audit_reason,
-                    concurrency,
-                )?;
-                drop(_conc_lock);
-                if !is_dir && rel_path.as_str() == ".epochfsignore" {
-                    shared.reload_router();
-                }
-                Ok(())
-            }
-        }
+        })();
+        inval.dispatch(&shared);
+        res
     }
 
     /// Atomically renames `(parent, name)` to `(newparent, newname)` with optional `renameat2` `flags`.
@@ -1135,8 +1232,7 @@ impl ViewSessionCore {
             return Err(errno::EACCES);
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+        let Some(shared) = barrier else {
             let (old_rel, old_abs) = self.resolve_child(parent, name)?;
             let (new_rel, new_abs) = self.resolve_child(newparent, newname)?;
             let exchange = execute_lower_rename(&old_abs, &new_abs, flags, None)?;
@@ -1144,277 +1240,306 @@ impl ViewSessionCore {
             return Ok(());
         };
 
-        let (
-            old_rel,
-            old_abs,
-            new_rel,
-            new_abs,
-            old_rel_path,
-            old_route,
-            new_rel_path,
-            new_route,
-            _conc_lock,
-        ) = 'rename_retry: {
-            for _attempt in 0..MAX_CREATE_RETRIES {
-                let (old_parent_rel, old_rel, old_abs) =
-                    self.resolve_child_with_parent(parent, name)?;
-                let (new_parent_rel, new_rel, new_abs) =
-                    self.resolve_child_with_parent(newparent, newname)?;
-                let (old_rel_path, _) = self.route_for(&old_rel)?;
-                let (new_rel_path, _) = self.route_for(&new_rel)?;
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            let _restore_guard = shared.read_restore_barrier();
+            let (
+                old_rel,
+                old_abs,
+                new_rel,
+                new_abs,
+                old_rel_path,
+                old_route,
+                new_rel_path,
+                new_route,
+                _conc_lock,
+            ) = 'rename_retry: {
+                for _attempt in 0..MAX_CREATE_RETRIES {
+                    let (old_parent_rel, old_rel, old_abs) =
+                        self.resolve_child_with_parent(parent, name)?;
+                    let (new_parent_rel, new_rel, new_abs) =
+                        self.resolve_child_with_parent(newparent, newname)?;
+                    let (old_rel_path, _) = self.route_for(&old_rel)?;
+                    let (new_rel_path, _) = self.route_for(&new_rel)?;
 
-                let old_prefix = sorted_prefix_entries(&self.inodes, &old_rel);
-                let new_prefix = sorted_prefix_entries(&self.inodes, &new_rel);
+                    let old_prefix = sorted_prefix_entries(&self.inodes, &old_rel);
+                    let new_prefix = sorted_prefix_entries(&self.inodes, &new_rel);
 
-                let mut lock_keys = Vec::new();
-                push_path_and_ancestors(&mut lock_keys, &old_rel_path);
-                push_path_and_ancestors(&mut lock_keys, &new_rel_path);
-                if parent != ROOT_INODE_ID {
-                    lock_keys.push(LockKey::Inode(parent));
-                }
-                if newparent != ROOT_INODE_ID {
-                    lock_keys.push(LockKey::Inode(newparent));
-                }
-                for (entry_ino, entry_path) in old_prefix.iter().chain(new_prefix.iter()) {
-                    lock_keys.push(LockKey::Inode(*entry_ino));
-                    if let Ok(rp) = path_to_relpath(entry_path) {
-                        lock_keys.push(LockKey::Path(rp));
+                    let mut lock_keys = Vec::new();
+                    push_path_and_ancestors(&mut lock_keys, &old_rel_path);
+                    push_path_and_ancestors(&mut lock_keys, &new_rel_path);
+                    if parent != ROOT_INODE_ID {
+                        lock_keys.push(LockKey::Inode(parent));
                     }
-                }
+                    if newparent != ROOT_INODE_ID {
+                        lock_keys.push(LockKey::Inode(newparent));
+                    }
+                    for (entry_ino, entry_path) in old_prefix.iter().chain(new_prefix.iter()) {
+                        lock_keys.push(LockKey::Inode(*entry_ino));
+                        if let Ok(rp) = path_to_relpath(entry_path) {
+                            lock_keys.push(LockKey::Path(rp));
+                        }
+                    }
 
-                let conc_lock = shared.concurrency.acquire(lock_keys);
-                let Some(live_old_parent) = self.inodes.get_live_rel(parent) else {
-                    return Err(errno::ENOENT);
-                };
-                let Some(live_new_parent) = self.inodes.get_live_rel(newparent) else {
-                    return Err(errno::ENOENT);
-                };
-                if live_old_parent != old_parent_rel
-                    || live_new_parent != new_parent_rel
-                    || sorted_prefix_entries(&self.inodes, &old_rel) != old_prefix
-                    || sorted_prefix_entries(&self.inodes, &new_rel) != new_prefix
-                {
-                    drop(conc_lock);
-                    std::thread::yield_now();
-                    continue;
+                    let conc_lock = shared.concurrency.acquire(lock_keys);
+                    let Some(live_old_parent) = self.inodes.get_live_rel(parent) else {
+                        return Err(errno::ENOENT);
+                    };
+                    let Some(live_new_parent) = self.inodes.get_live_rel(newparent) else {
+                        return Err(errno::ENOENT);
+                    };
+                    if live_old_parent != old_parent_rel
+                        || live_new_parent != new_parent_rel
+                        || sorted_prefix_entries(&self.inodes, &old_rel) != old_prefix
+                        || sorted_prefix_entries(&self.inodes, &new_rel) != new_prefix
+                    {
+                        drop(conc_lock);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let (old_rel_path, old_route) = self.route_for(&old_rel)?;
+                    let (new_rel_path, new_route) = self.route_for(&new_rel)?;
+                    break 'rename_retry (
+                        old_rel,
+                        old_abs,
+                        new_rel,
+                        new_abs,
+                        old_rel_path,
+                        old_route,
+                        new_rel_path,
+                        new_route,
+                        conc_lock,
+                    );
                 }
-                let (old_rel_path, old_route) = self.route_for(&old_rel)?;
-                let (new_rel_path, new_route) = self.route_for(&new_rel)?;
-                break 'rename_retry (
-                    old_rel,
-                    old_abs,
-                    new_rel,
-                    new_abs,
-                    old_rel_path,
-                    old_route,
-                    new_rel_path,
-                    new_route,
-                    conc_lock,
+                return Err(EAGAIN_ERRNO);
+            };
+
+            validate_rename_flags(
+                flags,
+                matches!(old_route, PathRoute::Tracked),
+                matches!(new_route, PathRoute::Tracked),
+            )?;
+            let old_ino = self.inodes.get_ino(&old_rel).unwrap_or(0);
+            let dst_existing_ino = self.inodes.get_ino(&new_rel).unwrap_or(0);
+
+            let (old_before, new_before) = {
+                if matches!(old_route, PathRoute::Tracked) {
+                    shared.flush_path_or_prefix_errno(&old_rel_path)?;
+                }
+                if matches!(new_route, PathRoute::Tracked) {
+                    shared.flush_path_or_prefix_errno(&new_rel_path)?;
+                }
+                let ob = if matches!(old_route, PathRoute::Tracked) {
+                    capture_runtime_tracked_state(&old_abs, &old_rel_path, &shared)
+                        .map_err(|e| io_errno(&e))?
+                } else {
+                    FileState::default()
+                };
+                let nb = if matches!(new_route, PathRoute::Tracked) {
+                    capture_runtime_tracked_state(&new_abs, &new_rel_path, &shared)
+                        .map_err(|e| io_errno(&e))?
+                } else {
+                    FileState::default()
+                };
+                (ob, nb)
+            };
+
+            let exchange =
+                execute_lower_rename(&old_abs, &new_abs, flags, Some(shared.backing.as_ref()))?;
+
+            let overwritten = self.inodes.rename(&old_rel, &new_rel, exchange);
+            inval.push_entry(Some(&self.view_id), parent, name);
+            inval.push_entry(Some(&self.view_id), newparent, newname);
+            if old_ino != ROOT_INODE_ID {
+                inval.push_inode(Some(&self.view_id), old_ino);
+            }
+            if dst_existing_ino != ROOT_INODE_ID {
+                inval.push_inode(Some(&self.view_id), dst_existing_ino);
+            }
+            for &ov_ino in &overwritten {
+                if ov_ino != ROOT_INODE_ID {
+                    inval.push_inode(Some(&self.view_id), ov_ino);
+                }
+            }
+            for ino in overwritten {
+                self.mark_unlinked_handles(ino);
+                shared.active_handles.mark_ino_unlinked(ino);
+            }
+            if !exchange && matches!(new_route, PathRoute::Tracked) {
+                shared.concurrency.clear_tombstones_for_paths(
+                    &shared.branch_id,
+                    std::slice::from_ref(&new_rel_path),
                 );
             }
-            return Err(EAGAIN_ERRNO);
-        };
 
-        validate_rename_flags(
-            flags,
-            matches!(old_route, PathRoute::Tracked),
-            matches!(new_route, PathRoute::Tracked),
-        )?;
-        let old_ino = self.inodes.get_ino(&old_rel).unwrap_or(0);
+            let ts = now_unix_ns();
+            let mut events_to_commit = Vec::new();
+            let mut bypass_ops: Vec<(String, RelPath)> = Vec::new();
 
-        let (old_before, new_before) = {
-            if matches!(old_route, PathRoute::Tracked) {
-                shared.flush_path_or_prefix_errno(&old_rel_path)?;
-            }
-            if matches!(new_route, PathRoute::Tracked) {
-                shared.flush_path_or_prefix_errno(&new_rel_path)?;
-            }
-            let ob = if matches!(old_route, PathRoute::Tracked) {
-                capture_runtime_tracked_state(&old_abs, &old_rel_path, &shared)
-                    .map_err(|e| io_errno(&e))?
-            } else {
-                FileState::default()
-            };
-            let nb = if matches!(new_route, PathRoute::Tracked) {
-                capture_runtime_tracked_state(&new_abs, &new_rel_path, &shared)
-                    .map_err(|e| io_errno(&e))?
-            } else {
-                FileState::default()
-            };
-            (ob, nb)
-        };
-
-        let exchange =
-            execute_lower_rename(&old_abs, &new_abs, flags, Some(shared.backing.as_ref()))?;
-
-        let overwritten = self.inodes.rename(&old_rel, &new_rel, exchange);
-        for ino in overwritten {
-            self.mark_unlinked_handles(ino);
-            shared.active_handles.mark_ino_unlinked(ino);
-        }
-        if !exchange && matches!(new_route, PathRoute::Tracked) {
-            shared
-                .concurrency
-                .clear_tombstones_for_paths(&shared.branch_id, std::slice::from_ref(&new_rel_path));
-        }
-
-        let ts = now_unix_ns();
-        let mut events_to_commit = Vec::new();
-        let mut bypass_ops: Vec<(String, RelPath)> = Vec::new();
-
-        {
-            let ctx = self.intercept.as_ref().expect("intercept checked");
-            let shared = &ctx.shared;
-            let ident = ctx.resolve_caller(caller_pid, caller_uid);
-            let git_rename = if matches!(old_route, PathRoute::GitProtected)
-                || matches!(new_route, PathRoute::GitProtected)
             {
-                classify_relevant_git_rename(&old_rel_path, &new_rel_path)
-            } else {
-                None
-            };
-            match (&old_route, &new_route) {
-                (PathRoute::Tracked, PathRoute::Tracked) => {
-                    let mut moved_state = if exchange {
-                        capture_state_from_path(&new_abs, Some(&shared.cas))
-                            .map_err(|e| io_errno(&e))?
-                    } else {
-                        capture_runtime_tracked_state(&new_abs, &new_rel_path, shared)
-                            .map_err(|e| io_errno(&e))?
-                    };
-                    if moved_state.content_hash.is_none()
-                        && moved_state.kind == old_before.kind
-                        && moved_state.size == old_before.size
-                    {
-                        moved_state.content_hash = old_before.content_hash;
+                let ctx = self.intercept.as_ref().expect("intercept checked");
+                let shared = &ctx.shared;
+                let ident = ctx.resolve_caller(caller_pid, caller_uid);
+                let git_rename = if matches!(old_route, PathRoute::GitProtected)
+                    || matches!(new_route, PathRoute::GitProtected)
+                {
+                    classify_relevant_git_rename(&old_rel_path, &new_rel_path)
+                } else {
+                    None
+                };
+                match (&old_route, &new_route) {
+                    (PathRoute::Tracked, PathRoute::Tracked) => {
+                        let mut moved_state = if exchange {
+                            capture_state_from_path(&new_abs, Some(&shared.cas))
+                                .map_err(|e| io_errno(&e))?
+                        } else {
+                            capture_runtime_tracked_state(&new_abs, &new_rel_path, shared)
+                                .map_err(|e| io_errno(&e))?
+                        };
+                        if moved_state.content_hash.is_none()
+                            && moved_state.kind == old_before.kind
+                            && moved_state.size == old_before.size
+                        {
+                            moved_state.content_hash = old_before.content_hash;
+                        }
+                        let audit_reason = exchange.then(|| "rename_exchange".to_string());
+                        events_to_commit.push(
+                            DraftEvent::from_identity(
+                                &ident,
+                                OpKind::Rename,
+                                shared.branch_id.clone(),
+                                old_rel_path.clone(),
+                                InodeId(old_ino),
+                                new_before,
+                                moved_state,
+                            )
+                            .with_timestamp_ns(ts)
+                            .with_dst_path(new_rel_path.clone())
+                            .with_meta(EventMeta {
+                                coalesced_count: 1,
+                                audit_reason,
+                                ..EventMeta::default()
+                            })
+                            .into_workspace_event(),
+                        );
                     }
-                    let audit_reason = exchange.then(|| "rename_exchange".to_string());
-                    events_to_commit.push(
-                        DraftEvent::from_identity(
-                            &ident,
-                            OpKind::Rename,
-                            shared.branch_id.clone(),
-                            old_rel_path.clone(),
-                            InodeId(old_ino),
-                            new_before,
-                            moved_state,
-                        )
-                        .with_timestamp_ns(ts)
-                        .with_dst_path(new_rel_path.clone())
-                        .with_meta(EventMeta {
-                            coalesced_count: 1,
-                            audit_reason,
-                            ..EventMeta::default()
-                        })
-                        .into_workspace_event(),
-                    );
+                    (PathRoute::Tracked, other) => {
+                        let remove_op = if old_before.kind == Some(FileKind::Dir) {
+                            OpKind::Rmdir
+                        } else {
+                            OpKind::Unlink
+                        };
+                        events_to_commit.push(
+                            DraftEvent::from_identity(
+                                &ident,
+                                remove_op,
+                                shared.branch_id.clone(),
+                                old_rel_path.clone(),
+                                InodeId(old_ino),
+                                old_before,
+                                FileState::default(),
+                            )
+                            .with_timestamp_ns(ts)
+                            .into_workspace_event(),
+                        );
+                        if let PathRoute::Bypassed {
+                            matched_rule,
+                            group_prefix,
+                        } = other
+                        {
+                            bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
+                        }
+                    }
+                    (other, PathRoute::Tracked) => {
+                        let moved_state =
+                            capture_runtime_tracked_state(&new_abs, &new_rel_path, shared)
+                                .map_err(|e| io_errno(&e))?;
+                        let is_dir = moved_state.kind == Some(FileKind::Dir);
+                        let create_op = match moved_state.kind {
+                            Some(FileKind::Dir) => OpKind::Mkdir,
+                            Some(FileKind::Symlink) => OpKind::Symlink,
+                            _ => OpKind::Create,
+                        };
+                        let new_ino = self.inodes.get_ino(&new_rel).unwrap_or(0);
+                        events_to_commit.push(
+                            DraftEvent::from_identity(
+                                &ident,
+                                create_op,
+                                shared.branch_id.clone(),
+                                new_rel_path.clone(),
+                                InodeId(new_ino),
+                                new_before,
+                                moved_state,
+                            )
+                            .with_timestamp_ns(ts)
+                            .into_workspace_event(),
+                        );
+                        if is_dir {
+                            collect_moved_dir_children(
+                                &self.inodes,
+                                shared,
+                                &new_rel,
+                                &new_abs,
+                                (ts, &ident),
+                                &mut events_to_commit,
+                                &mut bypass_ops,
+                            )?;
+                        }
+                        if let PathRoute::Bypassed {
+                            matched_rule,
+                            group_prefix,
+                        } = other
+                        {
+                            bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
+                        }
+                    }
+                    (other_a, other_b) => {
+                        if let PathRoute::Bypassed {
+                            matched_rule,
+                            group_prefix,
+                        } = other_a
+                        {
+                            bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
+                        }
+                        if let PathRoute::Bypassed {
+                            matched_rule,
+                            group_prefix,
+                        } = other_b
+                        {
+                            bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
+                        }
+                    }
                 }
-                (PathRoute::Tracked, other) => {
-                    let remove_op = if old_before.kind == Some(FileKind::Dir) {
-                        OpKind::Rmdir
-                    } else {
-                        OpKind::Unlink
-                    };
-                    events_to_commit.push(
-                        DraftEvent::from_identity(
-                            &ident,
-                            remove_op,
-                            shared.branch_id.clone(),
-                            old_rel_path.clone(),
-                            InodeId(old_ino),
-                            old_before,
-                            FileState::default(),
-                        )
-                        .with_timestamp_ns(ts)
-                        .into_workspace_event(),
-                    );
-                    if let PathRoute::Bypassed {
-                        matched_rule,
-                        group_prefix,
-                    } = other
-                    {
-                        bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
-                    }
+
+                if !events_to_commit.is_empty() {
+                    shared.commit_events_errno(events_to_commit)?;
                 }
-                (other, PathRoute::Tracked) => {
-                    let moved_state =
-                        capture_runtime_tracked_state(&new_abs, &new_rel_path, shared)
-                            .map_err(|e| io_errno(&e))?;
-                    let is_dir = moved_state.kind == Some(FileKind::Dir);
-                    let create_op = match moved_state.kind {
-                        Some(FileKind::Dir) => OpKind::Mkdir,
-                        Some(FileKind::Symlink) => OpKind::Symlink,
-                        _ => OpKind::Create,
-                    };
-                    let new_ino = self.inodes.get_ino(&new_rel).unwrap_or(0);
-                    events_to_commit.push(
-                        DraftEvent::from_identity(
-                            &ident,
-                            create_op,
-                            shared.branch_id.clone(),
-                            new_rel_path.clone(),
-                            InodeId(new_ino),
-                            new_before,
-                            moved_state,
-                        )
-                        .with_timestamp_ns(ts)
-                        .into_workspace_event(),
-                    );
-                    if is_dir {
-                        collect_moved_dir_children(
-                            &self.inodes,
-                            shared,
-                            &new_rel,
-                            &new_abs,
-                            (ts, &ident),
-                            &mut events_to_commit,
-                            &mut bypass_ops,
-                        )?;
-                    }
-                    if let PathRoute::Bypassed {
-                        matched_rule,
+                for (matched_rule, group_prefix) in bypass_ops {
+                    ctx.record_bypass_write(
                         group_prefix,
-                    } = other
-                    {
-                        bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
-                    }
+                        caller_pid,
+                        caller_uid,
+                        None,
+                        &matched_rule,
+                    )?;
                 }
-                (other_a, other_b) => {
-                    if let PathRoute::Bypassed {
-                        matched_rule,
-                        group_prefix,
-                    } = other_a
-                    {
-                        bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
-                    }
-                    if let PathRoute::Bypassed {
-                        matched_rule,
-                        group_prefix,
-                    } = other_b
-                    {
-                        bypass_ops.push((matched_rule.clone(), group_prefix.clone()));
-                    }
+                if let Some(is_rebase_dir_removal) = git_rename {
+                    shared.observe_git_change(ident, is_rebase_dir_removal)?;
                 }
             }
 
-            if !events_to_commit.is_empty() {
-                shared.commit_events_errno(events_to_commit)?;
+            drop(_conc_lock);
+            if (old_rel_path.as_str() == ".epochfsignore"
+                || new_rel_path.as_str() == ".epochfsignore")
+                && let Some(ctx) = self.intercept.as_ref()
+            {
+                ctx.shared.reload_router();
             }
-            for (matched_rule, group_prefix) in bypass_ops {
-                ctx.record_bypass_write(group_prefix, caller_pid, caller_uid, None, &matched_rule)?;
-            }
-            if let Some(is_rebase_dir_removal) = git_rename {
-                shared.observe_git_change(ident, is_rebase_dir_removal)?;
-            }
-        }
 
-        if (old_rel_path.as_str() == ".epochfsignore" || new_rel_path.as_str() == ".epochfsignore")
-            && let Some(ctx) = self.intercept.as_ref()
-        {
-            ctx.shared.reload_router();
-        }
-
-        Ok(())
+            Ok(())
+        })();
+        inval.dispatch(&shared);
+        res
     }
 
     /// Opens an existing file at `ino` with `flags`, returning `(fh, open_reply_flags)`.
@@ -1535,245 +1660,263 @@ impl ViewSessionCore {
             return Err(errno::EACCES);
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
         let eff_mode = (mode & !umask) & 0o7777;
 
-        let Some(shared) = barrier.as_ref().map(Arc::clone) else {
+        let Some(shared) = barrier else {
             let (rel, abs) = self.resolve_child(parent, name)?;
             let (attr, fh, _) = self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
             return Ok((attr, fh, 0));
         };
 
-        for _attempt in 0..MAX_CREATE_RETRIES {
-            let (rel, abs) = self.resolve_child(parent, name)?;
-            let (rel_path, route) = self.route_for(&rel)?;
-            let conc_lock =
-                match self.acquire_create_lock(&shared, parent, name, &rel, &rel_path, &route)? {
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<(VfsAttr, u64, u32), VfsErrno> {
+            let _restore_guard = shared.read_restore_barrier();
+            for _attempt in 0..MAX_CREATE_RETRIES {
+                let (rel, abs) = self.resolve_child(parent, name)?;
+                let (rel_path, route) = self.route_for(&rel)?;
+                let conc_lock = match self
+                    .acquire_create_lock(&shared, parent, name, &rel, &rel_path, &route)?
+                {
                     CreateLock::Acquired(lock) => lock,
                     CreateLock::Retry => {
                         std::thread::yield_now();
                         continue;
                     }
                 };
-            match route {
-                PathRoute::GitProtected => {
-                    let (attr, fh, did_create) =
-                        self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
-                    if let Some(ctx) = self.intercept.as_ref()
-                        && is_relevant_git_file(&rel_path)
-                        && (did_create
-                            || (flags & open_flags::O_TRUNC) != 0
-                            || (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY)
-                    {
-                        let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
-                        ctx.shared.register_git_passthrough(
-                            fh,
-                            did_create || (flags & open_flags::O_TRUNC) != 0,
-                            open_identity,
-                        );
-                    }
-                    drop(conc_lock);
-                    return Ok((attr, fh, 0));
-                }
-                PathRoute::Bypassed {
-                    matched_rule,
-                    group_prefix,
-                } => {
-                    let (file, meta, did_create) = open_or_create_untracked(&abs, flags, eff_mode)
-                        .map_err(|e| io_errno(&e))?;
-                    let ino = self.inodes.get_or_alloc(rel);
-                    self.bump_nlookup(ino);
-                    let dirty = did_create || (flags & open_flags::O_TRUNC) != 0;
-                    let open_identity =
-                        if (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || dirty {
-                            Some(
-                                self.intercept
-                                    .as_ref()
-                                    .expect("intercept checked")
-                                    .resolve_caller(caller_pid, caller_uid),
-                            )
-                        } else {
-                            None
-                        };
-                    let fh = self.alloc_fh();
-                    self.insert_handle(
-                        fh,
-                        OpenHandle {
-                            ino,
-                            kind: HandleKind::Bypassed {
-                                file,
-                                matched_rule,
-                                group_prefix,
-                                dirty,
-                                owner_pid: caller_pid,
-                                writer_pids: Vec::new(),
+                match route {
+                    PathRoute::GitProtected => {
+                        let (attr, fh, did_create) =
+                            self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
+                        if did_create {
+                            inval.push_entry(Some(&self.view_id), parent, name);
+                        } else if (flags & open_flags::O_TRUNC) != 0 {
+                            inval.push_inode(Some(&self.view_id), attr.ino);
+                        }
+                        if let Some(ctx) = self.intercept.as_ref()
+                            && is_relevant_git_file(&rel_path)
+                            && (did_create
+                                || (flags & open_flags::O_TRUNC) != 0
+                                || (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY)
+                        {
+                            let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
+                            ctx.shared.register_git_passthrough(
+                                fh,
+                                did_create || (flags & open_flags::O_TRUNC) != 0,
                                 open_identity,
-                            },
-                        },
-                    );
-                    drop(conc_lock);
-                    return Ok((metadata_to_vfs_attr(ino, &meta), fh, 0));
-                }
-                PathRoute::Tracked => {
-                    let create_flags = flags & !open_flags::O_TRUNC;
-
-                    match create_exclusive_with_mode(
-                        &abs,
-                        create_flags,
-                        eff_mode,
-                        open_flags::O_NOFOLLOW,
-                    ) {
-                        Ok((f, meta)) => {
-                            drop(f);
-                            let ino = self.inodes.get_or_alloc(rel);
-                            self.bump_nlookup(ino);
-                            let created_mode = metadata_mode(&meta);
-                            let (empty_outcome, open_identity) = {
-                                let ctx = self.intercept.as_ref().expect("intercept checked");
-                                let o = match ctx.shared.cas.put_bytes(b"") {
-                                    Ok(o) => o,
-                                    Err(_) => {
-                                        let _ = fs::remove_file(&abs);
-                                        self.rollback_created_lookup(ino);
-                                        return Err(errno::EIO);
-                                    }
-                                };
-                                let ident = ctx.resolve_caller(caller_pid, caller_uid);
-                                (o, ident)
-                            };
-                            let created_state = FileState {
-                                exists: true,
-                                kind: Some(FileKind::File),
-                                size: 0,
-                                mode: created_mode,
-                                content_hash: Some(empty_outcome.hash),
-                            };
-                            let (fh, reply_flags) = match self.open_tracked_writable_inner(
-                                ino,
-                                &abs,
-                                create_flags,
-                                TrackedOpenMode::CreatedEmpty,
-                                created_state.clone(),
-                                caller_pid,
-                                open_identity.clone(),
-                            ) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    let _ = fs::remove_file(&abs);
-                                    self.rollback_created_lookup(ino);
-                                    return Err(err);
-                                }
-                            };
-                            let tombstone = shared
-                                .concurrency
-                                .take_tombstone_on_create(&shared.branch_id, &rel_path);
-                            let (audit_reason, concurrency) = if tombstone.is_some() {
-                                (
-                                    Some("ReincarnatedAfterUnlink".to_string()),
-                                    Some(ConcurrencyEventMeta {
-                                        reincarnated_after_unlink: true,
-                                        ..Default::default()
-                                    }),
+                            );
+                        }
+                        drop(conc_lock);
+                        return Ok((attr, fh, 0));
+                    }
+                    PathRoute::Bypassed {
+                        matched_rule,
+                        group_prefix,
+                    } => {
+                        let (file, meta, did_create) =
+                            open_or_create_untracked(&abs, flags, eff_mode)
+                                .map_err(|e| io_errno(&e))?;
+                        let ino = self.inodes.get_or_alloc(rel);
+                        self.bump_nlookup(ino);
+                        if did_create {
+                            inval.push_entry(Some(&self.view_id), parent, name);
+                        } else if (flags & open_flags::O_TRUNC) != 0 {
+                            inval.push_inode(Some(&self.view_id), ino);
+                        }
+                        let dirty = did_create || (flags & open_flags::O_TRUNC) != 0;
+                        let open_identity =
+                            if (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || dirty {
+                                Some(
+                                    self.intercept
+                                        .as_ref()
+                                        .expect("intercept checked")
+                                        .resolve_caller(caller_pid, caller_uid),
                                 )
                             } else {
-                                (None, None)
+                                None
                             };
-                            {
-                                let create_draft = DraftEvent::from_identity(
-                                    &open_identity,
-                                    OpKind::Create,
-                                    shared.branch_id.clone(),
-                                    rel_path,
-                                    InodeId(ino),
-                                    FileState::default(),
-                                    created_state,
-                                )
-                                .with_meta(EventMeta {
-                                    coalesced_count: 1,
-                                    audit_reason,
-                                    concurrency,
-                                    ..EventMeta::default()
-                                });
-                                if let Err(err) = shared.submit_write_errno(create_draft) {
-                                    if let Some(h) = self.remove_handle(fh)
-                                        && let HandleKind::TrackedWritable(tw) = h.kind
-                                        && let Some(st) = tw.staged
-                                    {
-                                        let _ = fs::remove_file(st.path());
+                        let fh = self.alloc_fh();
+                        self.insert_handle(
+                            fh,
+                            OpenHandle {
+                                ino,
+                                kind: HandleKind::Bypassed {
+                                    file,
+                                    matched_rule,
+                                    group_prefix,
+                                    dirty,
+                                    owner_pid: caller_pid,
+                                    writer_pids: Vec::new(),
+                                    open_identity,
+                                },
+                            },
+                        );
+                        drop(conc_lock);
+                        return Ok((metadata_to_vfs_attr(ino, &meta), fh, 0));
+                    }
+                    PathRoute::Tracked => {
+                        let create_flags = flags & !open_flags::O_TRUNC;
+
+                        match create_exclusive_with_mode(
+                            &abs,
+                            create_flags,
+                            eff_mode,
+                            open_flags::O_NOFOLLOW,
+                        ) {
+                            Ok((f, meta)) => {
+                                drop(f);
+                                let ino = self.inodes.get_or_alloc(rel);
+                                self.bump_nlookup(ino);
+                                let created_mode = metadata_mode(&meta);
+                                let (empty_outcome, open_identity) = {
+                                    let ctx = self.intercept.as_ref().expect("intercept checked");
+                                    let o = match ctx.shared.cas.put_bytes(b"") {
+                                        Ok(o) => o,
+                                        Err(_) => {
+                                            let _ = fs::remove_file(&abs);
+                                            self.rollback_created_lookup(ino);
+                                            return Err(errno::EIO);
+                                        }
+                                    };
+                                    let ident = ctx.resolve_caller(caller_pid, caller_uid);
+                                    (o, ident)
+                                };
+                                let created_state = FileState {
+                                    exists: true,
+                                    kind: Some(FileKind::File),
+                                    size: 0,
+                                    mode: created_mode,
+                                    content_hash: Some(empty_outcome.hash),
+                                };
+                                let (fh, reply_flags) = match self.open_tracked_writable_inner(
+                                    ino,
+                                    &abs,
+                                    create_flags,
+                                    TrackedOpenMode::CreatedEmpty,
+                                    created_state.clone(),
+                                    caller_pid,
+                                    open_identity.clone(),
+                                ) {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        let _ = fs::remove_file(&abs);
+                                        self.rollback_created_lookup(ino);
+                                        return Err(err);
                                     }
-                                    let _ = fs::remove_file(&abs);
-                                    self.rollback_created_lookup(ino);
-                                    return Err(err);
+                                };
+                                let tombstone = shared
+                                    .concurrency
+                                    .take_tombstone_on_create(&shared.branch_id, &rel_path);
+                                let (audit_reason, concurrency) = if tombstone.is_some() {
+                                    (
+                                        Some("ReincarnatedAfterUnlink".to_string()),
+                                        Some(ConcurrencyEventMeta {
+                                            reincarnated_after_unlink: true,
+                                            ..Default::default()
+                                        }),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                                {
+                                    let create_draft = DraftEvent::from_identity(
+                                        &open_identity,
+                                        OpKind::Create,
+                                        shared.branch_id.clone(),
+                                        rel_path,
+                                        InodeId(ino),
+                                        FileState::default(),
+                                        created_state,
+                                    )
+                                    .with_meta(EventMeta {
+                                        coalesced_count: 1,
+                                        audit_reason,
+                                        concurrency,
+                                        ..EventMeta::default()
+                                    });
+                                    if let Err(err) = shared.submit_write_errno(create_draft) {
+                                        if let Some(h) = self.remove_handle(fh)
+                                            && let HandleKind::TrackedWritable(tw) = h.kind
+                                            && let Some(st) = tw.staged
+                                        {
+                                            let _ = fs::remove_file(st.path());
+                                        }
+                                        let _ = fs::remove_file(&abs);
+                                        self.rollback_created_lookup(ino);
+                                        return Err(err);
+                                    }
                                 }
+                                if let Some(HandleEntry::SharedWritable { slot, .. }) =
+                                    self.handles.get_entry(fh)
+                                    && let Some(tw) = slot
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_deref_mut()
+                                {
+                                    tw.create_count_pending = true;
+                                }
+                                inval.push_entry(Some(&self.view_id), parent, name);
+                                drop(conc_lock);
+                                return Ok((metadata_to_vfs_attr(ino, &meta), fh, reply_flags));
                             }
-                            if let Some(HandleEntry::SharedWritable { slot, .. }) =
-                                self.handles.get_entry(fh)
-                                && let Some(tw) = slot
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .as_deref_mut()
+                            Err(e)
+                                if e.kind() == io::ErrorKind::AlreadyExists
+                                    && (flags & open_flags::O_EXCL) == 0 =>
                             {
-                                tw.create_count_pending = true;
+                                drop(conc_lock);
+                                let ino = self.inodes.get_or_alloc(rel.clone());
+                                self.bump_nlookup(ino);
+                                let (fh, reply_flags) = match self.open_existing_tracked_ino(
+                                    caller_pid, caller_uid, ino, &abs, &rel_path, flags,
+                                ) {
+                                    Ok(OpenTrackedOutcome::Opened(fh, reply_flags)) => {
+                                        (fh, reply_flags)
+                                    }
+                                    Ok(OpenTrackedOutcome::RelChanged) => {
+                                        self.undo_lookup(ino);
+                                        std::thread::yield_now();
+                                        continue;
+                                    }
+                                    Err(err) if err == errno::ENOENT => {
+                                        self.undo_lookup(ino);
+                                        if !abs.exists()
+                                            && self.inodes.get_live_rel(ino).as_deref()
+                                                == Some(rel.as_path())
+                                        {
+                                            self.inodes.remove_ino_if_unpinned(ino);
+                                        }
+                                        std::thread::yield_now();
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        self.undo_lookup(ino);
+                                        if !abs.exists()
+                                            && self.inodes.get_live_rel(ino).as_deref()
+                                                == Some(rel.as_path())
+                                        {
+                                            self.inodes.remove_ino_if_unpinned(ino);
+                                        }
+                                        return Err(err);
+                                    }
+                                };
+                                let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
+                                    Ok(attr) => attr,
+                                    Err(err) => {
+                                        self.remove_handle(fh);
+                                        self.undo_lookup(ino);
+                                        return Err(err);
+                                    }
+                                };
+                                return Ok((attr, fh, reply_flags));
                             }
-                            drop(conc_lock);
-                            return Ok((metadata_to_vfs_attr(ino, &meta), fh, reply_flags));
+                            Err(e) => return Err(io_errno(&e)),
                         }
-                        Err(e)
-                            if e.kind() == io::ErrorKind::AlreadyExists
-                                && (flags & open_flags::O_EXCL) == 0 =>
-                        {
-                            drop(conc_lock);
-                            let ino = self.inodes.get_or_alloc(rel.clone());
-                            self.bump_nlookup(ino);
-                            let (fh, reply_flags) = match self.open_existing_tracked_ino(
-                                caller_pid, caller_uid, ino, &abs, &rel_path, flags,
-                            ) {
-                                Ok(OpenTrackedOutcome::Opened(fh, reply_flags)) => {
-                                    (fh, reply_flags)
-                                }
-                                Ok(OpenTrackedOutcome::RelChanged) => {
-                                    self.undo_lookup(ino);
-                                    std::thread::yield_now();
-                                    continue;
-                                }
-                                Err(err) if err == errno::ENOENT => {
-                                    self.undo_lookup(ino);
-                                    if !abs.exists()
-                                        && self.inodes.get_live_rel(ino).as_deref()
-                                            == Some(rel.as_path())
-                                    {
-                                        self.inodes.remove_ino_if_unpinned(ino);
-                                    }
-                                    std::thread::yield_now();
-                                    continue;
-                                }
-                                Err(err) => {
-                                    self.undo_lookup(ino);
-                                    if !abs.exists()
-                                        && self.inodes.get_live_rel(ino).as_deref()
-                                            == Some(rel.as_path())
-                                    {
-                                        self.inodes.remove_ino_if_unpinned(ino);
-                                    }
-                                    return Err(err);
-                                }
-                            };
-                            let attr = match self.stat_ino_or_fh(ino, Some(fh)) {
-                                Ok(attr) => attr,
-                                Err(err) => {
-                                    self.remove_handle(fh);
-                                    self.undo_lookup(ino);
-                                    return Err(err);
-                                }
-                            };
-                            return Ok((attr, fh, reply_flags));
-                        }
-                        Err(e) => return Err(io_errno(&e)),
                     }
                 }
             }
-        }
-        Err(EAGAIN_ERRNO)
+            Err(EAGAIN_ERRNO)
+        })();
+        inval.dispatch(&shared);
+        res
     }
 
     fn read_tracked_writable_inner(
@@ -1808,11 +1951,7 @@ impl ViewSessionCore {
                 &tw.opened_rel_path,
                 hash,
             ) {
-            Some((
-                tw.open_identity.session_id.clone(),
-                tw.opened_rel_path.clone(),
-                hash,
-            ))
+            Some((tw.open_identity.clone(), tw.opened_rel_path.clone(), hash))
         } else {
             None
         };
@@ -1822,29 +1961,36 @@ impl ViewSessionCore {
     fn finish_tracked_writable_read(
         &self,
         bytes: Vec<u8>,
-        pending_readset: Option<(SessionId, RelPath, ContentHash)>,
+        pending_readset: Option<PendingReadSetRecord>,
     ) -> std::result::Result<Vec<u8>, VfsErrno> {
-        if let Some((session_id, opened_rel_path, hash)) = pending_readset
+        if let Some((open_identity, opened_rel_path, hash)) = pending_readset
             && let Some(ctx) = self.intercept.as_ref()
         {
-            ctx.shared
-                .engine
-                .with_journal_mut(false, |journal| {
-                    let seq = journal
-                        .db()
-                        .max_seq_for_branch(&ctx.shared.branch_id)?
-                        .unwrap_or(0);
-                    record_readset_in_journal(
-                        ctx,
-                        journal,
-                        &session_id,
-                        &opened_rel_path,
-                        hash,
-                        seq,
-                    )
-                    .map(|_| ())
-                })
-                .map_err(|_| errno::EIO)?;
+            let (already, _) = ctx.shared.concurrency.check_readset_recorded(
+                &open_identity.session_id,
+                &ctx.shared.branch_id,
+                &opened_rel_path,
+                hash,
+            );
+            if !already {
+                let seq = ctx.shared.engine.current_branch_seq(&ctx.shared.branch_id);
+                ctx.shared.engine.record_pending_readset(
+                    &open_identity.session_id,
+                    &ctx.shared.branch_id,
+                    &opened_rel_path,
+                    hash,
+                    seq,
+                    &open_identity.actor_id,
+                    &open_identity.tool.tool_name,
+                    open_identity.trust_level,
+                );
+                ctx.shared.concurrency.mark_readset_recorded(
+                    &open_identity.session_id,
+                    &ctx.shared.branch_id,
+                    &opened_rel_path,
+                    hash,
+                );
+            }
         }
         Ok(bytes)
     }
@@ -1915,20 +2061,19 @@ impl ViewSessionCore {
                                 rel_path,
                                 hash,
                             );
-                        let settled_gen = if need_readset || need_read_ev {
-                            let journal_res =
-                                ctx.shared.engine.with_journal_mut(false, |journal| {
-                                    let emit_read_ev = need_read_ev
-                                        && !ctx
-                                            .shared
-                                            .concurrency
-                                            .is_concurrent_read_event_emitted(
-                                                &open_identity.session_id,
-                                                &ctx.shared.branch_id,
-                                                rel_path,
-                                                hash,
-                                            );
-                                    let seq = if emit_read_ev {
+                        let settled_gen = if need_read_ev {
+                            let seq = ctx
+                                .shared
+                                .engine
+                                .with_journal_mut(false, |journal| {
+                                    let emit_read_ev =
+                                        !ctx.shared.concurrency.is_concurrent_read_event_emitted(
+                                            &open_identity.session_id,
+                                            &ctx.shared.branch_id,
+                                            rel_path,
+                                            hash,
+                                        );
+                                    if emit_read_ev {
                                         let ev = DraftEvent::from_identity(
                                             open_identity,
                                             OpKind::Read,
@@ -1958,27 +2103,53 @@ impl ViewSessionCore {
                                             rel_path,
                                             hash,
                                         );
-                                        receipt.seqs[0]
+                                        Ok(receipt.seqs[0])
                                     } else {
-                                        journal
+                                        Ok(journal
                                             .db()
                                             .max_seq_for_branch(&ctx.shared.branch_id)?
-                                            .unwrap_or(0)
-                                    };
-                                    if need_readset {
-                                        record_readset_in_journal(
-                                            ctx,
-                                            journal,
-                                            &open_identity.session_id,
-                                            rel_path,
-                                            hash,
-                                            seq,
-                                        )
-                                    } else {
-                                        Ok(checked_gen)
+                                            .unwrap_or(0))
                                     }
-                                });
-                            journal_res.map_err(|_| errno::EIO)?
+                                })
+                                .map_err(|_| errno::EIO)?;
+                            if need_readset {
+                                ctx.shared.engine.record_pending_readset(
+                                    &open_identity.session_id,
+                                    &ctx.shared.branch_id,
+                                    rel_path,
+                                    hash,
+                                    seq,
+                                    &open_identity.actor_id,
+                                    &open_identity.tool.tool_name,
+                                    open_identity.trust_level,
+                                );
+                                ctx.shared.concurrency.mark_readset_recorded(
+                                    &open_identity.session_id,
+                                    &ctx.shared.branch_id,
+                                    rel_path,
+                                    hash,
+                                )
+                            } else {
+                                checked_gen
+                            }
+                        } else if need_readset {
+                            let seq = ctx.shared.engine.current_branch_seq(&ctx.shared.branch_id);
+                            ctx.shared.engine.record_pending_readset(
+                                &open_identity.session_id,
+                                &ctx.shared.branch_id,
+                                rel_path,
+                                hash,
+                                seq,
+                                &open_identity.actor_id,
+                                &open_identity.tool.tool_name,
+                                open_identity.trust_level,
+                            );
+                            ctx.shared.concurrency.mark_readset_recorded(
+                                &open_identity.session_id,
+                                &ctx.shared.branch_id,
+                                rel_path,
+                                hash,
+                            )
                         } else {
                             checked_gen
                         };
@@ -2003,62 +2174,70 @@ impl ViewSessionCore {
         }
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-        self.seal_dirty_sibling_writers(fh);
-        if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh) {
-            let ino_is_live = self.inodes.is_live(*ino);
-            let slot = Arc::clone(slot);
-            let Some(ctx) = self.intercept.as_ref() else {
-                return Err(errno::EIO);
-            };
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
-            if tw.is_detached() {
-                return Err(errno::ESTALE);
-            }
-            if tw.is_unlinked() || !ino_is_live {
-                tw.mark_unlinked();
-                tw.wrote_after_unlink = true;
-            }
-            let st = tw
-                .ensure_staged(&ctx.shared.staging, fh, false)
-                .map_err(|e| io_errno(&e))?;
-            let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
-            record_writer_pid(&mut tw.writer_pids, caller_pid);
-            tw.mark_dirty();
-            tw.write_ops = tw.write_ops.saturating_add(1);
-            if written > 0 {
-                tw.pending_mtime = PendingFileTime::Omit;
-            }
-            return Ok(written as u32);
-        }
-
-        let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
-            return Err(errno::EBADF);
-        };
-        match &mut handle.kind {
-            HandleKind::Passthrough { file } => {
-                let written = write_all_at(file, offset as u64, data)?;
-                if let Some(ref shared) = barrier {
-                    shared.mark_git_passthrough_dirty(fh);
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<u32, VfsErrno> {
+            let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+            self.seal_dirty_sibling_writers(fh, &mut inval);
+            if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh)
+            {
+                let ino_is_live = self.inodes.is_live(*ino);
+                let slot = Arc::clone(slot);
+                let Some(ctx) = self.intercept.as_ref() else {
+                    return Err(errno::EIO);
+                };
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+                if tw.is_detached() {
+                    return Err(errno::ESTALE);
                 }
-                Ok(written)
+                if tw.is_unlinked() || !ino_is_live {
+                    tw.mark_unlinked();
+                    tw.wrote_after_unlink = true;
+                }
+                let st = tw
+                    .ensure_staged(&ctx.shared.staging, fh, false)
+                    .map_err(|e| io_errno(&e))?;
+                let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
+                record_writer_pid(&mut tw.writer_pids, caller_pid);
+                tw.mark_dirty();
+                tw.write_ops = tw.write_ops.saturating_add(1);
+                if written > 0 {
+                    tw.pending_mtime = PendingFileTime::Omit;
+                }
+                return Ok(written as u32);
             }
-            HandleKind::Bypassed {
-                file,
-                dirty,
-                writer_pids,
-                ..
-            } => {
-                let written = write_all_at(file, offset as u64, data)?;
-                record_writer_pid(writer_pids, caller_pid);
-                *dirty = true;
-                Ok(written)
+
+            let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
+                return Err(errno::EBADF);
+            };
+            match &mut handle.kind {
+                HandleKind::Passthrough { file } => {
+                    let written = write_all_at(file, offset as u64, data)?;
+                    if let Some(ref shared) = barrier {
+                        shared.mark_git_passthrough_dirty(fh);
+                    }
+                    Ok(written)
+                }
+                HandleKind::Bypassed {
+                    file,
+                    dirty,
+                    writer_pids,
+                    ..
+                } => {
+                    let written = write_all_at(file, offset as u64, data)?;
+                    record_writer_pid(writer_pids, caller_pid);
+                    *dirty = true;
+                    Ok(written)
+                }
+                HandleKind::TrackedReadOnly { .. } => Err(errno::EBADF),
+                HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
             }
-            HandleKind::TrackedReadOnly { .. } => Err(errno::EBADF),
-            HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
+        })();
+        if let Some(ref shared) = barrier {
+            inval.dispatch(shared);
         }
+        res
     }
 
     /// Seals unsealed writes buffered on other same-session `TrackedWritable` handles of the
@@ -2068,7 +2247,7 @@ impl ViewSessionCore {
     /// committed state then becomes `fh`'s merge baseline via
     /// [`refresh_sibling_handles_after_seal_shared`]. Failures are left for the sibling's own
     /// `flush`/`fsync`/`release` to report.
-    fn seal_dirty_sibling_writers(&mut self, fh: u64) {
+    fn seal_dirty_sibling_writers(&mut self, fh: u64, inval: &mut CacheInvalidationBatch) {
         self.handles.check_in();
         let Some(shared) = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared)) else {
             return;
@@ -2134,6 +2313,7 @@ impl ViewSessionCore {
                 (owner_pid, 0),
                 (entry.fh, entry.ino),
                 (false, false, true),
+                inval,
             ) {
                 eprintln!(
                     "epochfs: failed to seal sibling handle {} before writing via {fh}: errno {err}",
@@ -2152,24 +2332,33 @@ impl ViewSessionCore {
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-        let should_flush = match self.handles.get_entry(fh) {
-            Some(HandleEntry::SharedWritable { slot, .. }) => {
-                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                let tw = guard.as_deref().ok_or(errno::EBADF)?;
-                if tw.is_detached() {
-                    return Err(errno::ESTALE);
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+            let should_flush = match self.handles.get_entry(fh) {
+                Some(HandleEntry::SharedWritable { slot, .. }) => {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let tw = guard.as_deref().ok_or(errno::EBADF)?;
+                    if tw.is_detached() {
+                        return Err(errno::ESTALE);
+                    }
+                    caller_pid == tw.owner_pid || tw.writer_pids.contains(&caller_pid)
                 }
-                caller_pid == tw.owner_pid || tw.writer_pids.contains(&caller_pid)
+                Some(HandleEntry::Local(handle)) => handle.kind.should_flush(caller_pid),
+                None => return Err(errno::EBADF),
+            };
+            if should_flush {
+                self.seal_handle_caller_inner(
+                    caller_pid, caller_uid, fh, false, false, &mut inval,
+                )?;
             }
-            Some(HandleEntry::Local(handle)) => handle.kind.should_flush(caller_pid),
-            None => return Err(errno::EBADF),
-        };
-        if should_flush {
-            self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, false)?;
+            Ok(())
+        })();
+        if let Some(ref shared) = barrier {
+            inval.dispatch(shared);
         }
-        Ok(())
+        res
     }
 
     /// Seals and removes `fh` when the kernel drops the last open file description.
@@ -2181,34 +2370,43 @@ impl ViewSessionCore {
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-        let is_detached = match self.handles.get_entry(fh) {
-            Some(HandleEntry::SharedWritable { slot, .. }) => slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_deref()
-                .is_some_and(TrackedWritableState::is_detached),
-            _ => false,
-        };
-        if is_detached {
-            if let Some(mut removed) = self.remove_handle(fh)
-                && let HandleKind::TrackedWritable(tw) = &mut removed.kind
-                && let Some(st) = tw.staged.take()
-            {
-                let _ = st.discard();
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+            let is_detached = match self.handles.get_entry(fh) {
+                Some(HandleEntry::SharedWritable { slot, .. }) => slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .is_some_and(TrackedWritableState::is_detached),
+                _ => false,
+            };
+            if is_detached {
+                if let Some(mut removed) = self.remove_handle(fh)
+                    && let HandleKind::TrackedWritable(tw) = &mut removed.kind
+                    && let Some(st) = tw.staged.take()
+                {
+                    let _ = st.discard();
+                }
+                return Ok(());
             }
-            return Ok(());
+            let seal_res =
+                self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, true, &mut inval);
+            self.remove_handle(fh);
+            if let Some(ctx) = self.intercept.as_ref() {
+                ctx.shared.unregister_git_passthrough(fh);
+            }
+            seal_res
+        })();
+        if let Some(ref shared) = barrier {
+            inval.dispatch(shared);
         }
-        let seal_res = self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, true);
-        self.remove_handle(fh);
-        if let Some(ctx) = self.intercept.as_ref() {
-            ctx.shared.unregister_git_passthrough(fh);
-        }
-        seal_res
+        res
     }
 
-    /// Flushes and `fsync`s `fh` (promoting staged bytes + immediately flushing coalescer drafts).
+    /// Flushes and `fsync`s `fh` (promoting staged bytes + immediately flushing coalescer drafts
+    /// and [`crate::runtime::PendingReadSetBuffer`]).
     pub fn fsync_handle(
         &mut self,
         caller_pid: u32,
@@ -2218,23 +2416,67 @@ impl ViewSessionCore {
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+            if let Some(ref shared) = barrier {
+                self.seal_dirty_sibling_writers(fh, &mut inval);
+                self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false, &mut inval)?;
+                shared
+                    .engine
+                    .flush_pending_readsets_sync()
+                    .map_err(|_| errno::EIO)?;
+                return Ok(());
+            }
+            let Some(HandleEntry::Local(handle)) = self.handles.get_entry(fh) else {
+                return Err(errno::EBADF);
+            };
+            let Some(file) = handle.raw_lower_file() else {
+                return Err(errno::EBADF);
+            };
+            if datasync {
+                file.sync_data().map_err(|e| io_errno(&e))
+            } else {
+                file.sync_all().map_err(|e| io_errno(&e))
+            }
+        })();
+        if let Some(ref shared) = barrier {
+            inval.dispatch(shared);
+        }
+        res
+    }
+
+    /// Synchronizes directory `ino` / `fh` on disk and flushes pending write-coalescer drafts
+    /// and [`crate::runtime::PendingReadSetBuffer`] entries.
+    pub fn fsyncdir_op(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        datasync: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        if !self.dir_handles.contains_key(&fh) {
+            return Err(errno::EBADF);
+        }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-        if self.intercept.is_some() {
-            self.seal_dirty_sibling_writers(fh);
-            return self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false);
-        }
-        let Some(HandleEntry::Local(handle)) = self.handles.get_entry(fh) else {
-            return Err(errno::EBADF);
-        };
-        let Some(file) = handle.raw_lower_file() else {
-            return Err(errno::EBADF);
-        };
+        let (rel, abs) = self.resolve_abs(ino)?;
+        let dir_file =
+            open_with_raw_flags(&abs, open_flags::O_RDONLY, None, 0).map_err(|e| io_errno(&e))?;
         if datasync {
-            file.sync_data().map_err(|e| io_errno(&e))
+            dir_file.sync_data().map_err(|e| io_errno(&e))?;
         } else {
-            file.sync_all().map_err(|e| io_errno(&e))
+            dir_file.sync_all().map_err(|e| io_errno(&e))?;
         }
+        if let Some(ref shared) = barrier {
+            let rel_path = path_to_relpath(&rel)?;
+            shared.flush_path_or_prefix_errno(&rel_path)?;
+            shared
+                .engine
+                .flush_pending_readsets_sync()
+                .map_err(|_| errno::EIO)?;
+        }
+        Ok(())
     }
 
     /// Applies `setattr` (`chmod`, `truncate`, `utimens`, no-op `chown` check) against `ino` or `spec.fh`.
@@ -2257,9 +2499,7 @@ impl ViewSessionCore {
         let has_any_time = atime.is_some() || mtime.is_some();
 
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-
-        if self.intercept.is_none() {
+        let Some(shared) = barrier else {
             let target = self.resolve_setattr_target(ino, fh)?;
             let meta = match &target {
                 SetattrTarget::Handle(file) => {
@@ -2278,266 +2518,293 @@ impl ViewSessionCore {
                 }
             };
             return Ok(metadata_to_vfs_attr(ino, &meta));
-        }
-
-        let effective_fh = if fh.is_some() {
-            fh
-        } else {
-            let path_exists = match self.resolve_abs(ino) {
-                Ok((_, abs)) => match fs::symlink_metadata(&abs) {
-                    Ok(_) => true,
-                    Err(e) if io_errno(&e) == errno::ENOENT => false,
-                    Err(e) => return Err(io_errno(&e)),
-                },
-                Err(e) if e == errno::ENOENT => false,
-                Err(err) => return Err(err),
-            };
-            if path_exists {
-                None
-            } else {
-                Some(self.find_open_handle_id(ino).ok_or(errno::ENOENT)?)
-            }
         };
 
-        if let Some(id) = effective_fh {
-            return self.setattr_by_handle_id(caller_pid, caller_uid, ino, id, spec);
-        }
+        let mut inval = CacheInvalidationBatch::default();
+        let res = (|| -> std::result::Result<VfsAttr, VfsErrno> {
+            let _restore_guard = shared.read_restore_barrier();
 
-        // Path-based setattr (fh = None)
-        for attempt in 0..MAX_CREATE_RETRIES {
-            let Some(rel) = self.inodes.get_live_rel(ino) else {
-                return self.setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec);
+            let effective_fh = if fh.is_some() {
+                fh
+            } else {
+                let path_exists = match self.resolve_abs(ino) {
+                    Ok((_, abs)) => match fs::symlink_metadata(&abs) {
+                        Ok(_) => true,
+                        Err(e) if io_errno(&e) == errno::ENOENT => false,
+                        Err(e) => return Err(io_errno(&e)),
+                    },
+                    Err(e) if e == errno::ENOENT => false,
+                    Err(err) => return Err(err),
+                };
+                if path_exists {
+                    None
+                } else {
+                    Some(self.find_open_handle_id(ino).ok_or(errno::ENOENT)?)
+                }
             };
-            let (rel_path, route) = self.route_for(&rel)?;
-            match route {
-                PathRoute::Tracked => {
-                    let shared =
-                        Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
-                    let caller_identity =
-                        (mode.is_some() || size.is_some() || has_any_time).then(|| {
-                            self.intercept
-                                .as_ref()
-                                .expect("intercept checked")
-                                .resolve_caller(caller_pid, caller_uid)
+
+            if let Some(id) = effective_fh {
+                let attr =
+                    self.setattr_by_handle_id(caller_pid, caller_uid, ino, id, spec, &mut inval)?;
+                inval.push_inode(Some(&self.view_id), ino);
+                return Ok(attr);
+            }
+
+            // Path-based setattr (fh = None)
+            for attempt in 0..MAX_CREATE_RETRIES {
+                let Some(rel) = self.inodes.get_live_rel(ino) else {
+                    let attr = self
+                        .setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec, &mut inval)?;
+                    inval.push_inode(Some(&self.view_id), ino);
+                    return Ok(attr);
+                };
+                let (rel_path, route) = self.route_for(&rel)?;
+                match route {
+                    PathRoute::Tracked => {
+                        let caller_identity = (mode.is_some() || size.is_some() || has_any_time)
+                            .then(|| {
+                                self.intercept
+                                    .as_ref()
+                                    .expect("intercept checked")
+                                    .resolve_caller(caller_pid, caller_uid)
+                            });
+                        let _session_lock = caller_identity.as_ref().map(|ident| {
+                            shared.session_inode_locks.acquire(
+                                ino,
+                                &ident.actor_id,
+                                &ident.session_id,
+                            )
                         });
-                    let _session_lock = caller_identity.as_ref().map(|ident| {
-                        shared
-                            .session_inode_locks
-                            .acquire(ino, &ident.actor_id, &ident.session_id)
-                    });
-                    let _conc_lock = shared
-                        .concurrency
-                        .acquire(path_and_inode_lock_keys(&rel_path, ino));
-                    let Some(live_rel) = self.inodes.get_live_rel(ino) else {
-                        drop(_conc_lock);
-                        drop(_session_lock);
-                        return self.setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec);
-                    };
-                    if live_rel != rel {
-                        drop(_conc_lock);
-                        drop(_session_lock);
-                        std::thread::yield_now();
-                        continue;
-                    }
-                    let abs = self.lower_dir.join(&rel);
-                    let cur = match fs::symlink_metadata(&abs) {
-                        Ok(m) => m,
-                        Err(e) if io_errno(&e) == errno::ENOENT => {
+                        let _conc_lock = shared
+                            .concurrency
+                            .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                        let Some(live_rel) = self.inodes.get_live_rel(ino) else {
                             drop(_conc_lock);
                             drop(_session_lock);
-                            if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
-                                std::thread::yield_now();
-                                continue;
-                            }
-                            return self
-                                .setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec);
+                            let attr = self.setattr_unlinked_fallback(
+                                caller_pid, caller_uid, ino, spec, &mut inval,
+                            )?;
+                            inval.push_inode(Some(&self.view_id), ino);
+                            return Ok(attr);
+                        };
+                        if live_rel != rel {
+                            drop(_conc_lock);
+                            drop(_session_lock);
+                            std::thread::yield_now();
+                            continue;
                         }
-                        Err(e) => return Err(io_errno(&e)),
-                    };
-                    let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
-                    check_chown_noop(cur_uid, cur_gid, uid, gid)?;
-
-                    if let Some(ref caller_identity) = caller_identity {
-                        self.handles.check_in();
-                        let mut dirty_entries: Vec<_> = shared
-                            .active_handles
-                            .snapshot()
-                            .into_iter()
-                            .filter(|entry| {
-                                entry.ino == ino
-                                    && !entry.detached.load(Ordering::Acquire)
-                                    && !entry.unlinked.load(Ordering::Acquire)
-                                    && entry.open_identity.actor_id == caller_identity.actor_id
-                                    && entry.open_identity.session_id == caller_identity.session_id
-                            })
-                            .collect();
-                        dirty_entries.sort_by_key(|e| e.fh);
-                        for entry in dirty_entries {
-                            let is_dirty = entry
-                                .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_deref()
-                                .is_some_and(|tw| tw.dirty && !tw.is_detached());
-                            if is_dirty {
-                                // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
-                                // so skip `concurrency.acquire` to avoid same-thread deadlock.
-                                let entry_ctx = ViewInterceptContext {
-                                    view_id: entry.view_id,
-                                    shared: Arc::clone(&shared),
-                                };
-                                seal_shared_tracked_slot(
-                                    &entry.state,
-                                    &entry_ctx,
-                                    (caller_pid, caller_uid),
-                                    (entry.fh, entry.ino),
-                                    (false, false, false),
-                                )?;
-                            }
-                        }
-                    }
-                    let updated_after_state = if mode.is_some() || size.is_some() {
-                        let (before_state, after_state, branch_id) = {
-                            shared.flush_path_or_prefix_errno(&rel_path)?;
-                            let before_state =
-                                capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                                    .map_err(|e| io_errno(&e))?;
-                            let (trunc_outcome, target_mode) = if let Some(new_size) = size {
-                                let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
-                                let outcome = shared
-                                    .staging
-                                    .atomic_truncate_with_cas(
-                                        &abs,
-                                        new_size,
-                                        target_mode,
-                                        true,
-                                        &shared.cas,
-                                        before_state.content_hash.as_ref(),
-                                    )
-                                    .map_err(|e| io_errno(&e))?;
-                                (Some(outcome), target_mode)
-                            } else if let Some(m) = mode {
-                                shared
-                                    .backing
-                                    .set_mode(&abs, m)
-                                    .map_err(|e| epoch_err_errno(&e))?;
-                                (None, m & 0o7777)
-                            } else {
-                                (None, before_state.mode)
-                            };
-                            apply_path_utimens(&abs, atime, mtime)?;
-                            let after_state = if let Some(outcome) = trunc_outcome {
-                                FileState {
-                                    exists: true,
-                                    kind: Some(FileKind::File),
-                                    size: outcome.size,
-                                    mode: target_mode,
-                                    content_hash: Some(outcome.hash),
+                        let abs = self.lower_dir.join(&rel);
+                        let cur = match fs::symlink_metadata(&abs) {
+                            Ok(m) => m,
+                            Err(e) if io_errno(&e) == errno::ENOENT => {
+                                drop(_conc_lock);
+                                drop(_session_lock);
+                                if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
+                                    std::thread::yield_now();
+                                    continue;
                                 }
-                            } else {
-                                capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                                    .map_err(|e| io_errno(&e))?
-                            };
-                            (before_state, after_state, shared.branch_id.clone())
+                                let attr = self.setattr_unlinked_fallback(
+                                    caller_pid, caller_uid, ino, spec, &mut inval,
+                                )?;
+                                inval.push_inode(Some(&self.view_id), ino);
+                                return Ok(attr);
+                            }
+                            Err(e) => return Err(io_errno(&e)),
                         };
-                        let op = if size.is_some() {
-                            OpKind::Truncate
-                        } else {
-                            OpKind::Chmod
-                        };
-                        self.commit_metadata_event(
-                            caller_pid,
-                            caller_uid,
-                            ino,
-                            op,
-                            branch_id,
-                            rel_path.clone(),
-                            before_state,
-                            after_state.clone(),
-                            None,
-                            None,
-                        )?;
-                        if rel_path.as_str() == ".epochfsignore" && size.is_some() {
-                            shared.reload_router();
-                        }
-                        Some(after_state)
-                    } else {
-                        apply_path_utimens(&abs, atime, mtime)?;
-                        None
-                    };
-                    if let Some(ref caller_identity) = caller_identity {
-                        refresh_open_handles_after_path_setattr_shared(
-                            ino,
-                            &abs,
-                            &shared,
-                            caller_identity,
-                            mode,
-                            size,
-                            atime,
-                            mtime,
-                            updated_after_state.as_ref(),
-                        );
-                    }
-                    let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
-                    return Ok(metadata_to_vfs_attr(ino, &meta));
-                }
-                PathRoute::GitProtected | PathRoute::Bypassed { .. } => {
-                    let abs = self.lower_dir.join(&rel);
-                    let meta_res = (|| -> std::result::Result<fs::Metadata, VfsErrno> {
-                        let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
                         let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
                         check_chown_noop(cur_uid, cur_gid, uid, gid)?;
-                        let backing = self
-                            .intercept
-                            .as_ref()
-                            .map(|ctx| ctx.shared.backing.as_ref());
-                        apply_path_setattr(&abs, mode, size, atime, mtime, backing)?;
-                        fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))
-                    })();
-                    let meta = match meta_res {
-                        Ok(m) => m,
-                        Err(err) if err == errno::ENOENT => {
-                            if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
-                                std::thread::yield_now();
-                                continue;
-                            }
-                            return self
-                                .setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec);
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    match route {
-                        PathRoute::Bypassed {
-                            matched_rule,
-                            group_prefix,
-                        } => {
-                            if (mode.is_some() || size.is_some())
-                                && let Some(ctx) = self.intercept.as_ref()
-                            {
-                                ctx.record_bypass_write(
-                                    group_prefix,
-                                    caller_pid,
-                                    caller_uid,
-                                    None,
-                                    &matched_rule,
-                                )?;
-                            }
-                        }
-                        PathRoute::GitProtected => {
-                            if size.is_some()
-                                && is_relevant_git_file(&rel_path)
-                                && let Some(ctx) = self.intercept.as_ref()
-                            {
-                                ctx.observe_git_change(caller_pid, caller_uid, None, false)?;
+
+                        if let Some(ref caller_identity) = caller_identity {
+                            self.handles.check_in();
+                            let mut dirty_entries: Vec<_> = shared
+                                .active_handles
+                                .snapshot()
+                                .into_iter()
+                                .filter(|entry| {
+                                    entry.ino == ino
+                                        && !entry.detached.load(Ordering::Acquire)
+                                        && !entry.unlinked.load(Ordering::Acquire)
+                                        && entry.open_identity.actor_id == caller_identity.actor_id
+                                        && entry.open_identity.session_id
+                                            == caller_identity.session_id
+                                })
+                                .collect();
+                            dirty_entries.sort_by_key(|e| e.fh);
+                            for entry in dirty_entries {
+                                let is_dirty = entry
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_deref()
+                                    .is_some_and(|tw| tw.dirty && !tw.is_detached());
+                                if is_dirty {
+                                    // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
+                                    // so skip `concurrency.acquire` to avoid same-thread deadlock.
+                                    let entry_ctx = ViewInterceptContext {
+                                        view_id: entry.view_id,
+                                        shared: Arc::clone(&shared),
+                                    };
+                                    seal_shared_tracked_slot(
+                                        &entry.state,
+                                        &entry_ctx,
+                                        (caller_pid, caller_uid),
+                                        (entry.fh, entry.ino),
+                                        (false, false, false),
+                                        &mut inval,
+                                    )?;
+                                }
                             }
                         }
-                        PathRoute::Tracked => unreachable!("handled in outer match"),
+                        let updated_after_state = if mode.is_some() || size.is_some() {
+                            let (before_state, after_state, branch_id) = {
+                                shared.flush_path_or_prefix_errno(&rel_path)?;
+                                let before_state =
+                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                                        .map_err(|e| io_errno(&e))?;
+                                let (trunc_outcome, target_mode) = if let Some(new_size) = size {
+                                    let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
+                                    let outcome = shared
+                                        .staging
+                                        .atomic_truncate_with_cas(
+                                            &abs,
+                                            new_size,
+                                            target_mode,
+                                            true,
+                                            &shared.cas,
+                                            before_state.content_hash.as_ref(),
+                                        )
+                                        .map_err(|e| io_errno(&e))?;
+                                    (Some(outcome), target_mode)
+                                } else if let Some(m) = mode {
+                                    shared
+                                        .backing
+                                        .set_mode(&abs, m)
+                                        .map_err(|e| epoch_err_errno(&e))?;
+                                    (None, m & 0o7777)
+                                } else {
+                                    (None, before_state.mode)
+                                };
+                                apply_path_utimens(&abs, atime, mtime)?;
+                                let after_state = if let Some(outcome) = trunc_outcome {
+                                    FileState {
+                                        exists: true,
+                                        kind: Some(FileKind::File),
+                                        size: outcome.size,
+                                        mode: target_mode,
+                                        content_hash: Some(outcome.hash),
+                                    }
+                                } else {
+                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                                        .map_err(|e| io_errno(&e))?
+                                };
+                                (before_state, after_state, shared.branch_id.clone())
+                            };
+                            let op = if size.is_some() {
+                                OpKind::Truncate
+                            } else {
+                                OpKind::Chmod
+                            };
+                            self.commit_metadata_event(
+                                caller_pid,
+                                caller_uid,
+                                ino,
+                                op,
+                                branch_id,
+                                rel_path.clone(),
+                                before_state,
+                                after_state.clone(),
+                                None,
+                                None,
+                            )?;
+                            if rel_path.as_str() == ".epochfsignore" && size.is_some() {
+                                shared.reload_router();
+                            }
+                            Some(after_state)
+                        } else {
+                            apply_path_utimens(&abs, atime, mtime)?;
+                            None
+                        };
+                        if let Some(ref caller_identity) = caller_identity {
+                            refresh_open_handles_after_path_setattr_shared(
+                                ino,
+                                &abs,
+                                &shared,
+                                caller_identity,
+                                mode,
+                                size,
+                                atime,
+                                mtime,
+                                updated_after_state.as_ref(),
+                            );
+                        }
+                        let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                        inval.push_inode(Some(&self.view_id), ino);
+                        return Ok(metadata_to_vfs_attr(ino, &meta));
                     }
-                    return Ok(metadata_to_vfs_attr(ino, &meta));
+                    PathRoute::GitProtected | PathRoute::Bypassed { .. } => {
+                        let abs = self.lower_dir.join(&rel);
+                        let meta_res = (|| -> std::result::Result<fs::Metadata, VfsErrno> {
+                            let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                            let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
+                            check_chown_noop(cur_uid, cur_gid, uid, gid)?;
+                            let backing = self
+                                .intercept
+                                .as_ref()
+                                .map(|ctx| ctx.shared.backing.as_ref());
+                            apply_path_setattr(&abs, mode, size, atime, mtime, backing)?;
+                            fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))
+                        })();
+                        let meta = match meta_res {
+                            Ok(m) => m,
+                            Err(err) if err == errno::ENOENT => {
+                                if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                                let attr = self.setattr_unlinked_fallback(
+                                    caller_pid, caller_uid, ino, spec, &mut inval,
+                                )?;
+                                inval.push_inode(Some(&self.view_id), ino);
+                                return Ok(attr);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        match route {
+                            PathRoute::Bypassed {
+                                matched_rule,
+                                group_prefix,
+                            } => {
+                                if (mode.is_some() || size.is_some())
+                                    && let Some(ctx) = self.intercept.as_ref()
+                                {
+                                    ctx.record_bypass_write(
+                                        group_prefix,
+                                        caller_pid,
+                                        caller_uid,
+                                        None,
+                                        &matched_rule,
+                                    )?;
+                                }
+                            }
+                            PathRoute::GitProtected => {
+                                if size.is_some()
+                                    && is_relevant_git_file(&rel_path)
+                                    && let Some(ctx) = self.intercept.as_ref()
+                                {
+                                    ctx.observe_git_change(caller_pid, caller_uid, None, false)?;
+                                }
+                            }
+                            PathRoute::Tracked => unreachable!("handled in outer match"),
+                        }
+                        inval.push_inode(Some(&self.view_id), ino);
+                        return Ok(metadata_to_vfs_attr(ino, &meta));
+                    }
                 }
             }
-        }
-        Err(EAGAIN_ERRNO)
+            Err(EAGAIN_ERRNO)
+        })();
+        inval.dispatch(&shared);
+        res
     }
 
     fn setattr_unlinked_fallback(
@@ -2546,9 +2813,10 @@ impl ViewSessionCore {
         caller_uid: u32,
         ino: u64,
         spec: SetattrSpec,
+        inval: &mut CacheInvalidationBatch,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
         if let Some(open_id) = self.find_open_handle_id(ino) {
-            self.setattr_by_handle_id(caller_pid, caller_uid, ino, open_id, spec)
+            self.setattr_by_handle_id(caller_pid, caller_uid, ino, open_id, spec, inval)
         } else {
             Err(errno::ENOENT)
         }
@@ -2561,6 +2829,7 @@ impl ViewSessionCore {
         ino: u64,
         id: u64,
         spec: SetattrSpec,
+        inval: &mut CacheInvalidationBatch,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
         let SetattrSpec {
             mode,
@@ -2586,7 +2855,7 @@ impl ViewSessionCore {
             return Err(errno::ESTALE);
         }
         if mode.is_some() || size.is_some() {
-            self.seal_dirty_sibling_writers(id);
+            self.seal_dirty_sibling_writers(id, inval);
         }
         let cur_attr = self.stat_ino_or_fh(ino, Some(id))?;
         check_chown_noop(cur_attr.uid, cur_attr.gid, uid, gid)?;
@@ -3195,6 +3464,7 @@ fn seal_shared_tracked_slot(
     caller: (u32, u32),
     ids: (u64, u64),
     flags: (bool, bool, bool),
+    inval: &mut CacheInvalidationBatch,
 ) -> std::result::Result<(), VfsErrno> {
     let (fh, ino) = ids;
     let (fsync_requested, is_release, acquire_conc_lock) = flags;
@@ -3264,6 +3534,7 @@ fn seal_shared_tracked_slot(
                         );
                         drop(guard);
                         if let Some((committed, identity)) = promoted {
+                            inval.push_inode(Some(&ctx.view_id), ino);
                             refresh_sibling_handles_after_seal_shared(
                                 shared,
                                 &abs,
@@ -3280,6 +3551,7 @@ fn seal_shared_tracked_slot(
                 }
                 PathRoute::Bypassed { .. } | PathRoute::GitProtected => {
                     tw.promote_non_tracked_staged(&shared.staging, fh, &abs, fsync_requested)?;
+                    inval.push_inode(Some(&ctx.view_id), ino);
                     let action = if let PathRoute::Bypassed {
                         matched_rule,
                         group_prefix,
@@ -3338,6 +3610,7 @@ fn seal_shared_tracked_slot(
             )
         };
         if let Some((committed, identity)) = promoted {
+            inval.push_inode(Some(&ctx.view_id), ino);
             refresh_sibling_handles_after_seal_shared(
                 shared,
                 &abs,

@@ -472,12 +472,25 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
         return;
     }
     for entry in entries {
+        let actor = if entry.actor_id.as_str().is_empty() {
+            "-"
+        } else {
+            entry.actor_id.as_str()
+        };
+        let tool = if entry.last_tool_name.is_empty() {
+            "-"
+        } else {
+            entry.last_tool_name.as_str()
+        };
         println!(
-            "{} [{:?}] branch={} session={} read={} curr={} first_seq={} last_read_ns={}",
+            "{} [{:?}] branch={} session={} actor={} tool={} trust={:?} read={} curr={} first_seq={} last_read_ns={}",
             entry.rel_path,
             entry.status,
             entry.branch_id,
             entry.session_id,
+            actor,
+            tool,
+            entry.trust_level,
             short_digest(&entry.content_hash),
             opt_short_digest(entry.current_hash.as_ref()),
             entry.first_seq,
@@ -950,6 +963,9 @@ mod tests {
             content_hash: h1,
             first_seq: 1,
             last_read_ns: 100,
+            actor_id: ActorId::new("agent:antigravity"),
+            last_tool_name: "read_file".to_string(),
+            trust_level: TrustLevel::L3,
             current_hash: Some(h2),
             status: ClaimStatus::Stale,
         }];

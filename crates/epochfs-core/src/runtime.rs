@@ -5,10 +5,13 @@
 //! attribution caching, session records, and daemon control protocols are shared across all
 //! platform adapters.
 
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::coalesce::{DraftEvent, WriteCoalescer};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
-    EpochError, EvidenceSource, InFlightHandleInfo, RelPath, RestoreReport, Result, SessionId,
-    ToolContext, TrustLevel, WorkspaceEvent,
+    EpochError, EvidenceSource, InFlightHandleInfo, ReadSetEntry, RelPath, RestoreReport, Result,
+    Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
-use crate::platform::AttributedIdentity;
+use crate::platform::{AttributedIdentity, KernelCacheInvalidator, NoopCacheInvalidator};
 use crate::wal_meta::{Journal, MetaDb};
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
@@ -31,6 +34,12 @@ pub const DEFAULT_PID_CACHE_CAPACITY: usize = 4096;
 
 /// Default time-to-live for cached PID attribution entries.
 pub const DEFAULT_PID_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Pending ReadSet entry count threshold triggering an immediate background batch flush.
+pub const READSET_BATCH_CAP: usize = 256;
+
+/// Default periodic flush interval for [`PendingReadSetBuffer`] when write coalescing is zero.
+pub const DEFAULT_READSET_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------
 // 1. Workspace-wide shared logical inode table (`SharedInodeTable`)
@@ -330,11 +339,232 @@ impl SharedInodeTable {
         guard.remap_entries(new_entries, new_rel, old_rel);
         Vec::new()
     }
+
+    /// Returns `true` when the internal inode-table mutex is not currently held.
+    #[must_use]
+    pub fn is_unlocked(&self) -> bool {
+        self.inner.try_lock().is_ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Platform-independent write coalescing & commit engine (`EngineState`)
+// 2. Platform-independent write coalescing, ReadSet batching & commit engine (`EngineState`)
 // ---------------------------------------------------------------------------
+
+/// Composite key deduplicating buffered [`ReadSetEntry`] records inside [`PendingReadSetBuffer`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReadSetKey {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub rel_path: RelPath,
+    pub content_hash: ContentHash,
+}
+
+/// Aggregated value stored per [`ReadSetKey`] inside [`PendingReadSetBuffer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReadSetValue {
+    pub first_seq: Seq,
+    pub last_read_ns: i64,
+    pub actor_id: ActorId,
+    pub last_tool_name: String,
+    pub trust_level: TrustLevel,
+}
+
+/// Lightweight in-memory buffer coalescing ReadSet registrations off the `Journal` I/O mutex.
+#[derive(Debug)]
+pub struct PendingReadSetBuffer {
+    entries: HashMap<ReadSetKey, PendingReadSetValue>,
+    first_buffered_at: Option<Instant>,
+    last_assigned_ns: i64,
+    generation: u64,
+}
+
+impl PendingReadSetBuffer {
+    /// Creates an empty [`PendingReadSetBuffer`] seeded with `initial_last_ns` for monotonic ordering.
+    #[must_use]
+    pub fn new(initial_last_ns: i64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            first_buffered_at: None,
+            last_assigned_ns: initial_last_ns,
+            generation: 0,
+        }
+    }
+
+    /// Returns the number of distinct [`ReadSetKey`] items currently buffered in memory.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no pending ReadSet items are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        key: ReadSetKey,
+        first_seq: Seq,
+        now_ns: i64,
+        actor_id: ActorId,
+        last_tool_name: String,
+        trust_level: TrustLevel,
+        now_instant: Instant,
+    ) -> (u64, bool) {
+        let was_empty = self.entries.is_empty();
+        if was_empty {
+            self.first_buffered_at = Some(now_instant);
+        }
+        let effective_ns = now_ns.max(self.last_assigned_ns.saturating_add(1));
+        self.last_assigned_ns = effective_ns;
+
+        match self.entries.entry(key) {
+            Entry::Occupied(mut occ) => {
+                let existing = occ.get_mut();
+                existing.first_seq = existing.first_seq.min(first_seq);
+                existing.last_read_ns = existing.last_read_ns.max(effective_ns);
+                if !actor_id.as_str().is_empty() {
+                    existing.actor_id = actor_id;
+                }
+                if !last_tool_name.is_empty() {
+                    existing.last_tool_name = last_tool_name;
+                }
+                existing.trust_level = trust_level;
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(PendingReadSetValue {
+                    first_seq,
+                    last_read_ns: effective_ns,
+                    actor_id,
+                    last_tool_name,
+                    trust_level,
+                });
+            }
+        }
+
+        self.generation = self.generation.saturating_add(1);
+        let should_wake = was_empty || self.entries.len() >= READSET_BATCH_CAP;
+        (self.generation, should_wake)
+    }
+
+    fn drain(&mut self) -> (Vec<ReadSetEntry>, u64) {
+        let raw = std::mem::take(&mut self.entries);
+        self.first_buffered_at = None;
+        let generation = self.generation;
+        let mut batch: Vec<ReadSetEntry> = raw
+            .into_iter()
+            .map(|(k, v)| ReadSetEntry {
+                session_id: k.session_id,
+                branch_id: k.branch_id,
+                rel_path: k.rel_path,
+                content_hash: k.content_hash,
+                first_seq: v.first_seq,
+                last_read_ns: v.last_read_ns,
+                actor_id: v.actor_id,
+                last_tool_name: v.last_tool_name,
+                trust_level: v.trust_level,
+            })
+            .collect();
+        batch.sort_by_key(|e| (e.last_read_ns, e.first_seq));
+        (batch, generation)
+    }
+
+    fn next_deadline(&self, interval: Duration, now: Instant) -> Option<Instant> {
+        if self.entries.is_empty() {
+            None
+        } else if self.entries.len() >= READSET_BATCH_CAP {
+            Some(now)
+        } else {
+            self.first_buffered_at.map(|t| t + interval)
+        }
+    }
+}
+
+type LiveEngineEntry = (PathBuf, Weak<EngineState>);
+
+static LIVE_ENGINES: OnceLock<Mutex<Vec<LiveEngineEntry>>> = OnceLock::new();
+
+thread_local! {
+    static HELD_ENGINES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct HeldEngineGuard(usize);
+
+impl HeldEngineGuard {
+    fn enter(engine: &EngineState) -> Self {
+        let addr = std::ptr::from_ref(engine) as usize;
+        HELD_ENGINES.with(|cell| cell.borrow_mut().push(addr));
+        Self(addr)
+    }
+}
+
+impl Drop for HeldEngineGuard {
+    fn drop(&mut self) {
+        HELD_ENGINES.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&a| a == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+fn is_engine_held_on_current_thread(addr: usize) -> bool {
+    HELD_ENGINES.with(|cell| cell.borrow().contains(&addr))
+}
+
+fn register_live_engine(engine: &Arc<EngineState>) {
+    let Some(ref db_path) = engine.meta_db_path else {
+        return;
+    };
+    let registry = LIVE_ENGINES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(_, w)| w.strong_count() > 0);
+    guard.push((db_path.clone(), Arc::downgrade(engine)));
+}
+
+pub(crate) fn flush_live_engines_for_db(db: &MetaDb) -> Result<()> {
+    let Some(target) = db.db_path() else {
+        return Ok(());
+    };
+    flush_live_engines_for_db_path(target)
+}
+
+pub(crate) fn flush_live_engines_for_state_dir(state_dir: &Path) -> Result<()> {
+    let db_file = state_dir.join("meta.db");
+    let target = std::fs::canonicalize(&db_file).unwrap_or(db_file);
+    flush_live_engines_for_db_path(&target)
+}
+
+fn flush_live_engines_for_db_path(target: &Path) -> Result<()> {
+    let Some(registry) = LIVE_ENGINES.get() else {
+        return Ok(());
+    };
+    let matched: Vec<Arc<EngineState>> = {
+        let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        guard.retain(|(path, weak)| match weak.upgrade() {
+            Some(eng) => {
+                if path == target {
+                    out.push(eng);
+                }
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    for eng in matched {
+        let addr = Arc::as_ptr(&eng) as usize;
+        if !is_engine_held_on_current_thread(addr) {
+            eng.flush_pending_readsets_sync()?;
+        }
+    }
+    Ok(())
+}
 
 struct EngineInner {
     journal: Journal,
@@ -353,7 +583,11 @@ impl EngineInner {
         Ok(())
     }
 
-    fn commit_checked(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<()> {
+    fn commit_checked(
+        &mut self,
+        mut events: Vec<WorkspaceEvent>,
+        branch_seqs: &RwLock<HashMap<BranchId, Seq>>,
+    ) -> Result<()> {
         self.check_healthy()?;
         if events.is_empty() {
             return Ok(());
@@ -368,20 +602,41 @@ impl EngineInner {
                 *note = crate::security_gc::redact::redact_str(note);
             }
         }
-        if let Err(err) = self.journal.commit(events) {
-            let msg = err.to_string();
-            eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
-            self.last_error = Some(msg);
-            return Err(err);
+        let branches: Vec<BranchId> = events.iter().map(|e| e.branch_id.clone()).collect();
+        match self.journal.commit(events) {
+            Ok(receipt) => {
+                if !branches.is_empty() {
+                    let mut map = branch_seqs.write().unwrap_or_else(|e| e.into_inner());
+                    for (branch_id, &seq) in branches.into_iter().zip(&receipt.seqs) {
+                        map.entry(branch_id)
+                            .and_modify(|cur| *cur = (*cur).max(seq))
+                            .or_insert(seq);
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
+                self.last_error = Some(msg);
+                Err(err)
+            }
         }
-        Ok(())
     }
 }
 
-/// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`] and [`Journal`] commits.
+/// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`],
+/// [`PendingReadSetBuffer`], [`KernelCacheInvalidator`], and [`Journal`] commits.
 pub struct EngineState {
     inner: Mutex<EngineInner>,
     cv: Condvar,
+    pending_readsets: Mutex<PendingReadSetBuffer>,
+    enqueued_readset_gen: AtomicU64,
+    flushed_readset_gen: AtomicU64,
+    readset_flush_interval: Duration,
+    branch_seqs: RwLock<HashMap<BranchId, Seq>>,
+    cache_invalidator: RwLock<Arc<dyn KernelCacheInvalidator>>,
+    meta_db_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for EngineState {
@@ -394,7 +649,15 @@ impl EngineState {
     /// Constructs a shared [`EngineState`] without spawning a background flusher thread.
     #[must_use]
     pub fn new(journal: Journal, coalesce_window: Duration) -> Arc<Self> {
-        Arc::new(Self {
+        let initial_last_ns = journal.db().max_readset_last_read_ns().unwrap_or(0);
+        let initial_branch_seqs = journal.db().branch_max_seqs().unwrap_or_default();
+        let meta_db_path = journal.db().db_path().map(Path::to_path_buf);
+        let readset_flush_interval = if coalesce_window.is_zero() {
+            DEFAULT_READSET_FLUSH_INTERVAL
+        } else {
+            coalesce_window
+        };
+        let engine = Arc::new(Self {
             inner: Mutex::new(EngineInner {
                 journal,
                 coalescer: WriteCoalescer::new(coalesce_window),
@@ -402,7 +665,16 @@ impl EngineState {
                 last_error: None,
             }),
             cv: Condvar::new(),
-        })
+            pending_readsets: Mutex::new(PendingReadSetBuffer::new(initial_last_ns)),
+            enqueued_readset_gen: AtomicU64::new(0),
+            flushed_readset_gen: AtomicU64::new(0),
+            readset_flush_interval,
+            branch_seqs: RwLock::new(initial_branch_seqs),
+            cache_invalidator: RwLock::new(Arc::new(NoopCacheInvalidator)),
+            meta_db_path,
+        });
+        register_live_engine(&engine);
+        engine
     }
 
     /// Constructs a shared [`EngineState`] and spawns the `"epochfs-coalesce"` background flusher thread.
@@ -417,6 +689,154 @@ impl EngineState {
             .spawn(move || flusher_loop(bg_engine))
             .map_err(|e| EpochError::Platform(format!("failed to spawn coalescer thread: {e}")))?;
         Ok((engine, flusher))
+    }
+
+    /// Returns the registered [`KernelCacheInvalidator`] callback handle.
+    #[must_use]
+    pub fn cache_invalidator(&self) -> Arc<dyn KernelCacheInvalidator> {
+        Arc::clone(
+            &self
+                .cache_invalidator
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Replaces the [`KernelCacheInvalidator`] callback handle used after VFS mutations.
+    pub fn set_cache_invalidator(&self, invalidator: Arc<dyn KernelCacheInvalidator>) {
+        *self
+            .cache_invalidator
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = invalidator;
+    }
+
+    /// Returns `true` when the internal `Journal` mutex is not currently held by any thread.
+    #[must_use]
+    pub fn is_journal_unlocked(&self) -> bool {
+        self.inner.try_lock().is_ok()
+    }
+
+    /// Returns `true` when the current thread holds this engine's internal `Journal` mutex.
+    #[must_use]
+    pub fn is_journal_held_by_current_thread(&self) -> bool {
+        is_engine_held_on_current_thread(std::ptr::from_ref(self) as usize)
+    }
+
+    /// Returns the latest committed event `Seq` for `branch_id` without acquiring the `Journal` lock.
+    #[must_use]
+    pub fn current_branch_seq(&self, branch_id: &BranchId) -> Seq {
+        self.branch_seqs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(branch_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of distinct ReadSet entries currently buffered in memory awaiting SQLite flush.
+    #[must_use]
+    pub fn pending_readset_len(&self) -> usize {
+        self.pending_readsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Records a read dependency in memory inside [`PendingReadSetBuffer`] without touching the
+    /// disk `Journal` lock, waking the background flusher when transitioning non-empty or reaching
+    /// [`READSET_BATCH_CAP`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pending_readset(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        rel_path: &RelPath,
+        content_hash: ContentHash,
+        first_seq: Seq,
+        actor_id: &ActorId,
+        last_tool_name: &str,
+        trust_level: TrustLevel,
+    ) {
+        let now_ns = crate::fsutil::now_unix_ns();
+        let now_instant = Instant::now();
+        let should_wake = {
+            let mut buf = self
+                .pending_readsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (generation, wake) = buf.record(
+                ReadSetKey {
+                    session_id: session_id.clone(),
+                    branch_id: branch_id.clone(),
+                    rel_path: rel_path.clone(),
+                    content_hash,
+                },
+                first_seq,
+                now_ns,
+                actor_id.clone(),
+                last_tool_name.to_owned(),
+                trust_level,
+                now_instant,
+            );
+            self.enqueued_readset_gen
+                .store(generation, Ordering::Release);
+            wake
+        };
+        if should_wake {
+            self.cv.notify_one();
+        }
+    }
+
+    /// Synchronously drains [`PendingReadSetBuffer`] and commits all buffered entries to `meta.db`
+    /// in a single SQLite `UPSERT` transaction (causal flush barrier).
+    pub fn flush_pending_readsets_sync(&self) -> Result<()> {
+        if self.flushed_readset_gen.load(Ordering::Acquire)
+            >= self.enqueued_readset_gen.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
+        guard.check_healthy()?;
+        self.flush_pending_readsets_locked(&mut guard)
+    }
+
+    fn flush_pending_readsets_locked(&self, guard: &mut EngineInner) -> Result<()> {
+        let (batch, drained_gen) = {
+            let mut buf = self
+                .pending_readsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if buf.is_empty() {
+                let generation = buf.generation;
+                drop(buf);
+                self.flushed_readset_gen
+                    .fetch_max(generation, Ordering::Release);
+                return Ok(());
+            }
+            buf.drain()
+        };
+        if !batch.is_empty()
+            && let Err(err) = guard.journal.db().batch_upsert_readset_entries(&batch)
+        {
+            if should_trip_circuit_breaker(&err) {
+                let msg = err.to_string();
+                eprintln!("epochfs: readset batch upsert error: {msg}");
+                guard.last_error = Some(msg);
+            }
+            return Err(err);
+        }
+        self.flushed_readset_gen
+            .fetch_max(drained_gen, Ordering::Release);
+        Ok(())
+    }
+
+    fn pending_readset_deadline(&self, now: Instant) -> Option<Instant> {
+        let buf = self
+            .pending_readsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        buf.next_deadline(self.readset_flush_interval, now)
     }
 
     /// Returns `true` if a prior WAL/SQLite commit failed and tripped the circuit breaker.
@@ -436,7 +856,8 @@ impl EngineState {
     /// Synchronously commits `events` through the underlying [`Journal`].
     pub fn commit_events(&self, events: Vec<WorkspaceEvent>) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.commit_checked(events)
+        let _held = HeldEngineGuard::enter(self);
+        guard.commit_checked(events, &self.branch_seqs)
     }
 
     /// Submits a tracked write event to the coalescer (folding same-session bursts within window).
@@ -451,6 +872,7 @@ impl EngineState {
         absorb_create_unit: bool,
     ) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let now = Instant::now();
         let immediate = if absorb_create_unit {
@@ -458,7 +880,7 @@ impl EngineState {
         } else {
             guard.coalescer.submit_write(draft, now)
         };
-        guard.commit_checked(immediate)?;
+        guard.commit_checked(immediate, &self.branch_seqs)?;
         self.cv.notify_one();
         Ok(())
     }
@@ -473,6 +895,7 @@ impl EngineState {
         matched_rule: &str,
     ) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let immediate = guard.coalescer.record_bypass_write(
             branch_id,
@@ -486,7 +909,7 @@ impl EngineState {
             matched_rule,
             Instant::now(),
         );
-        guard.commit_checked(immediate)?;
+        guard.commit_checked(immediate, &self.branch_seqs)?;
         self.cv.notify_one();
         Ok(())
     }
@@ -495,10 +918,11 @@ impl EngineState {
     /// milestone event.
     pub fn record_git_transition_event(&self, event: WorkspaceEvent) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let mut events = guard.coalescer.drain_all();
         events.push(event);
-        guard.commit_checked(events)?;
+        guard.commit_checked(events, &self.branch_seqs)?;
         self.cv.notify_one();
         Ok(())
     }
@@ -519,31 +943,36 @@ impl EngineState {
         session_id: &SessionId,
     ) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
             .coalescer
             .on_external_access(branch_id, rel_path, actor_id, session_id);
-        guard.commit_checked(flushed)
+        guard.commit_checked(flushed, &self.branch_seqs)
     }
 
     /// Flushes and commits all buffered events on `branch_id` matching `prefix` or `prefix/...`.
     pub fn flush_path_or_prefix(&self, branch_id: &BranchId, prefix: &RelPath) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard.coalescer.flush_path_or_prefix(branch_id, prefix);
-        guard.commit_checked(flushed)
+        guard.commit_checked(flushed, &self.branch_seqs)
     }
 
-    /// Drains and commits all currently buffered coalescer events without stopping the flusher thread.
+    /// Drains and commits all currently buffered coalescer events and pending ReadSet entries
+    /// without stopping the flusher thread.
     pub fn flush_all(&self) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let remaining = guard.coalescer.drain_all();
-        guard.commit_checked(remaining)
+        guard.commit_checked(remaining, &self.branch_seqs)?;
+        self.flush_pending_readsets_locked(&mut guard)
     }
 
     /// Invokes `f` with exclusive mutable access to the underlying [`Journal`], optionally
-    /// flushing buffered coalescer drafts first.
+    /// flushing buffered coalescer drafts first (and always flushing pending ReadSet entries).
     ///
     /// Storage/I/O/serialization errors returned by `f` trip the circuit breaker, whereas
     /// user validation or lookup errors (`NotFound`, `Conflict`, `InvalidArgument`, `InvalidPath`,
@@ -560,7 +989,7 @@ impl EngineState {
     }
 
     /// Runs a read-only `preflight` against [`MetaDb`] before invoking `commit` on [`Journal`],
-    /// optionally flushing buffered coalescer drafts first.
+    /// optionally flushing buffered coalescer drafts first (and always flushing pending ReadSets).
     ///
     /// Any error returned by `preflight` is propagated immediately **without** setting
     /// `last_error` (preserving engine health for subsequent writes), whereas errors from `commit`
@@ -576,14 +1005,24 @@ impl EngineState {
         C: FnOnce(&mut Journal, T) -> Result<R>,
     {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         if flush_coalescer {
             let remaining = guard.coalescer.drain_all();
-            guard.commit_checked(remaining)?;
+            guard.commit_checked(remaining, &self.branch_seqs)?;
         }
+        self.flush_pending_readsets_locked(&mut guard)?;
         let prepared = preflight(guard.journal.db())?;
+        let seq_before = guard.journal.next_seq();
         match commit(&mut guard.journal, prepared) {
-            Ok(res) => Ok(res),
+            Ok(res) => {
+                if guard.journal.next_seq() != seq_before
+                    && let Ok(updated_seqs) = guard.journal.db().branch_max_seqs()
+                {
+                    *self.branch_seqs.write().unwrap_or_else(|e| e.into_inner()) = updated_seqs;
+                }
+                Ok(res)
+            }
             Err(err) => {
                 if should_trip_circuit_breaker(&err) {
                     let msg = err.to_string();
@@ -605,6 +1044,7 @@ impl EngineState {
         expected_size: u64,
     ) -> Option<ContentHash> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         if let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
             && entry.size == expected_size
         {
@@ -612,7 +1052,7 @@ impl EngineState {
         }
         let flushed = guard.coalescer.flush_path_or_prefix(branch_id, rel_path);
         if !flushed.is_empty()
-            && guard.commit_checked(flushed).is_ok()
+            && guard.commit_checked(flushed, &self.branch_seqs).is_ok()
             && let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
             && entry.size == expected_size
         {
@@ -621,21 +1061,25 @@ impl EngineState {
         None
     }
 
-    /// Signals the background flusher to exit, drains all remaining buffered events, and commits them.
+    /// Signals the background flusher to exit, drains all remaining buffered events and ReadSet
+    /// entries, and commits them.
     pub fn stop_and_drain(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = HeldEngineGuard::enter(self);
         guard.stop = true;
         let remaining = guard.coalescer.drain_all();
-        let _ = guard.commit_checked(remaining);
+        let _ = guard.commit_checked(remaining, &self.branch_seqs);
+        let _ = self.flush_pending_readsets_locked(&mut guard);
         self.cv.notify_all();
     }
 
-    /// Stops and drains buffered events, then joins `flusher` if provided.
+    /// Stops and drains buffered events and pending ReadSet entries, then joins `flusher` if provided.
     pub fn shutdown(&self, flusher: Option<JoinHandle<()>>) {
         self.stop_and_drain();
         if let Some(handle) = flusher {
             let _ = handle.join();
         }
+        let _ = self.flush_pending_readsets_sync();
     }
 }
 
@@ -654,17 +1098,29 @@ fn flusher_loop(engine: Arc<EngineState>) {
     let mut guard = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if guard.stop {
+            let _ = engine.flush_pending_readsets_locked(&mut guard);
             break;
         }
-        match guard.coalescer.next_deadline() {
+        let now = Instant::now();
+        let coalesce_dl = guard.coalescer.next_deadline();
+        let readset_dl = engine.pending_readset_deadline(now);
+        let next_dl = match (coalesce_dl, readset_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match next_dl {
             None => {
                 guard = engine.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             Some(deadline) => {
-                let now = Instant::now();
                 if deadline <= now {
                     let expired = guard.coalescer.drain_expired(now);
-                    let _ = guard.commit_checked(expired);
+                    if !expired.is_empty() {
+                        let _ = guard.commit_checked(expired, &engine.branch_seqs);
+                    }
+                    let _ = engine.flush_pending_readsets_locked(&mut guard);
                 } else {
                     let dur = deadline.saturating_duration_since(now);
                     let (next_guard, _) = engine
@@ -1100,6 +1556,7 @@ pub enum DaemonRequest {
         target: String,
     },
     Flush,
+    FlushReadSets,
     CheckpointCreate {
         name: String,
         #[serde(default)]
@@ -1683,6 +2140,7 @@ mod tests {
                 target: "agy-s1".to_string(),
             },
             DaemonRequest::Flush,
+            DaemonRequest::FlushReadSets,
             DaemonRequest::CheckpointCreate {
                 name: "pre-refactor".to_string(),
                 note: Some("baseline checkpoint".to_string()),

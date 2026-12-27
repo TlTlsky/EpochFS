@@ -1,11 +1,11 @@
 //! SQLite WAL metadata index (`meta.db`) and event serialization.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::{self, OpenOptions},
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
@@ -21,7 +21,7 @@ use crate::model::{
     ActorId, BranchId, BranchRecord, CheckpointRecord, ConflictKeepStrategy, ConflictRecord,
     ConflictStatus, ConflictStatusFilter, ContentHash, EpochError, EventMeta, FileKind, FileState,
     InFlightHandleInfo, InodeId, OpKind, ReadSetEntry, RelPath, Result, Seq, SessionId,
-    ToolContext, TreeItemSnapshot, TxId, WorkspaceEvent,
+    ToolContext, TreeItemSnapshot, TrustLevel, TxId, WorkspaceEvent,
 };
 use crate::readset::{
     COVERAGE_NOTE, ClaimDependency, ClaimFilter, ClaimKind, ClaimRecord, ClaimStatus,
@@ -31,7 +31,7 @@ use crate::readset::{
 use crate::version::{HistoryFilter, HistoryFilterExt, TreeEntry};
 use crate::wal_meta::frame::{ScanReport, decode_event};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 const DB_FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
 const PRAGMAS_SQL: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
@@ -45,12 +45,24 @@ CREATE INDEX IF NOT EXISTS idx_events_tx_id ON events(tx_id);
 CREATE TABLE IF NOT EXISTS tree_entries (branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, size INTEGER NOT NULL, blake3 TEXT, updated_seq INTEGER NOT NULL, PRIMARY KEY(branch_id, rel_path));
 CREATE TABLE IF NOT EXISTS checkpoints (cp_id INTEGER PRIMARY KEY, name TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, tree_root TEXT NOT NULL, in_flight_handles TEXT NOT NULL DEFAULT '[]', note TEXT, created_ns INTEGER NOT NULL, UNIQUE(branch_id, name));
 CREATE TABLE IF NOT EXISTS branches (branch_id TEXT PRIMARY KEY, parent_branch TEXT, parent_seq INTEGER, fork_event_seq INTEGER NOT NULL, head_tree_root TEXT NOT NULL, created_ns INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS readsets (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, content_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_read_ns INTEGER NOT NULL, PRIMARY KEY(session_id, branch_id, rel_path, content_hash));
+CREATE TABLE IF NOT EXISTS readsets (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, content_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_read_ns INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', last_tool_name TEXT NOT NULL DEFAULT '', trust_level TEXT NOT NULL DEFAULT 'L1', PRIMARY KEY(session_id, branch_id, rel_path, content_hash));
 CREATE TABLE IF NOT EXISTS claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT, branch_id TEXT NOT NULL DEFAULT 'main', actor_id TEXT NOT NULL DEFAULT '', created_ns INTEGER NOT NULL DEFAULT 0, stale_seq INTEGER);
 CREATE TABLE IF NOT EXISTS claim_deps (claim_id INTEGER NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, bound_hash TEXT NOT NULL, bound_seq INTEGER NOT NULL, PRIMARY KEY(claim_id, rel_path));
 CREATE TABLE IF NOT EXISTS conflicts (conflict_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, rel_path TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Open','Resolved')), base_hash TEXT, prev_hash TEXT, curr_hash TEXT, base_mode INTEGER, base_size INTEGER, prev_mode INTEGER, prev_size INTEGER, curr_mode INTEGER, curr_size INTEGER, prev_actor TEXT, prev_session TEXT, curr_actor TEXT NOT NULL, curr_session TEXT NOT NULL, sidecar_path TEXT, created_ns INTEGER NOT NULL, resolved_seq INTEGER, resolved_strategy TEXT, resolved_ns INTEGER);
 CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);
 CREATE TABLE IF NOT EXISTS cas_tombstones (hash TEXT PRIMARY KEY, reason TEXT NOT NULL CHECK(reason IN ('gc','purge')), rel_path TEXT, seq INTEGER, created_ns INTEGER NOT NULL);";
+
+const UPSERT_READSET_V2_SQL: &str = "\
+INSERT INTO readsets (
+    session_id, branch_id, rel_path, content_hash,
+    first_seq, last_read_ns, actor_id, last_tool_name, trust_level
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+ON CONFLICT(session_id, branch_id, rel_path, content_hash) DO UPDATE SET
+    first_seq = MIN(readsets.first_seq, excluded.first_seq),
+    last_read_ns = MAX(readsets.last_read_ns, excluded.last_read_ns),
+    actor_id = CASE WHEN excluded.actor_id != '' THEN excluded.actor_id ELSE readsets.actor_id END,
+    last_tool_name = CASE WHEN excluded.last_tool_name != '' THEN excluded.last_tool_name ELSE readsets.last_tool_name END,
+    trust_level = excluded.trust_level";
 
 /// Reason a CAS object was removed and recorded in `cas_tombstones`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -107,6 +119,7 @@ const SELECT_EVENTS_SQL: &str = "SELECT seq, tx_id, timestamp_ns, actor_id, sess
 /// Materialized SQLite WAL index (`meta.db`) backing fast event queries and future tables.
 pub struct MetaDb {
     conn: Connection,
+    db_path: Option<PathBuf>,
     /// Private temporary copy backing `conn` (see [`MetaDb::open_read_only_offline`]); dropped after `conn`.
     _snapshot: Option<EphemeralDbGuard>,
 }
@@ -163,6 +176,7 @@ impl MetaDb {
         )?;
         Ok(Self {
             conn,
+            db_path: None,
             _snapshot: None,
         })
     }
@@ -204,7 +218,7 @@ impl MetaDb {
             Err(e) => return Err(EpochError::Io(e)),
         }
 
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         fsutil::set_path_mode(path, DB_FILE_MODE)?;
         conn.execute_batch(PRAGMAS_SQL)?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -213,9 +227,12 @@ impl MetaDb {
             "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION],
         )?;
+        migrate_readsets_v2_schema(&mut conn)?;
 
+        let db_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         let db = Self {
             conn,
+            db_path,
             _snapshot: None,
         };
         let ver = db.schema_version()?;
@@ -233,8 +250,10 @@ impl MetaDb {
         ensure_existing_db_file(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_millis(5000))?;
+        let db_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         Ok(Self {
             conn,
+            db_path,
             _snapshot: None,
         })
     }
@@ -258,6 +277,7 @@ impl MetaDb {
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(EpochError::Io(e)),
         };
+        let db_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         if wal_has_frames {
             let snapshot = EphemeralDbGuard::create()?;
             let copy = snapshot.dir.join("meta.db");
@@ -266,6 +286,7 @@ impl MetaDb {
             let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             return Ok(Self {
                 conn,
+                db_path,
                 _snapshot: Some(snapshot),
             });
         }
@@ -275,8 +296,15 @@ impl MetaDb {
         )?;
         Ok(Self {
             conn,
+            db_path,
             _snapshot: None,
         })
+    }
+
+    /// Returns the canonical filesystem path of this `meta.db`, or `None` for in-memory instances.
+    #[must_use]
+    pub(crate) fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
     }
 
     /// Returns a reference to the underlying `rusqlite` connection.
@@ -1048,7 +1076,9 @@ impl MetaDb {
                    )) \
                  ) \
                  ON CONFLICT(session_id, branch_id, rel_path, content_hash) \
-                 DO UPDATE SET last_read_ns = MAX(readsets.last_read_ns, excluded.last_read_ns)",
+                 DO UPDATE SET \
+                   first_seq = MIN(readsets.first_seq, excluded.first_seq), \
+                   last_read_ns = MAX(readsets.last_read_ns, excluded.last_read_ns)",
                 params![
                     session_id.as_str(),
                     branch_id.as_str(),
@@ -1059,6 +1089,65 @@ impl MetaDb {
                 ],
             )?;
         Ok(())
+    }
+
+    /// Batch-upserts `entries` into `readsets` inside a single SQLite `BEGIN IMMEDIATE` transaction
+    /// using a cached prepared `UPSERT` statement.
+    pub fn batch_upsert_readset_entries(&self, entries: &[ReadSetEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_READSET_V2_SQL)?;
+            for entry in entries {
+                stmt.execute(params![
+                    entry.session_id.as_str(),
+                    entry.branch_id.as_str(),
+                    entry.rel_path.as_str(),
+                    entry.content_hash.to_hex(),
+                    to_i64(entry.first_seq, "first_seq")?,
+                    entry.last_read_ns,
+                    entry.actor_id.as_str(),
+                    entry.last_tool_name.as_str(),
+                    enum_to_str(&entry.trust_level)?,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns the maximum `last_read_ns` currently stored in `readsets`, or `0` if empty.
+    pub(crate) fn max_readset_last_read_ns(&self) -> Result<i64> {
+        if !self.table_exists("readsets")? {
+            return Ok(0);
+        }
+        let max_ns: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(last_read_ns) FROM readsets", [], |r| r.get(0))?;
+        Ok(max_ns.unwrap_or(0))
+    }
+
+    /// Returns a map of `branch_id -> MAX(seq)` across all committed rows in `events`.
+    pub(crate) fn branch_max_seqs(&self) -> Result<HashMap<BranchId, Seq>> {
+        if !self.table_exists("events")? {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT branch_id, MAX(seq) FROM events GROUP BY branch_id")?;
+        let rows = stmt.query_map([], |r| {
+            let b: String = r.get(0)?;
+            let s: i64 = r.get(1)?;
+            Ok((b, s))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (b, s) = row?;
+            out.insert(BranchId::new(b), from_i64(s, "max_seq")?);
+        }
+        Ok(out)
     }
 
     /// Lists materialized `readsets` entries filtered by optional `session_id` and `branch_id`.
@@ -2368,6 +2457,14 @@ fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
     let hash_hex: String = row.get(3)?;
     let first_seq = from_i64(row.get(4)?, "first_seq")?;
     let last_read_ns: i64 = row.get(5)?;
+    let actor_raw: String = row.get(6)?;
+    let last_tool_name: String = row.get(7)?;
+    let trust_raw: String = row.get(8)?;
+    let trust_level = if trust_raw.trim().is_empty() {
+        TrustLevel::L1
+    } else {
+        str_to_enum(&trust_raw)?
+    };
 
     Ok(ReadSetEntry {
         session_id: SessionId::new(session_id),
@@ -2376,6 +2473,9 @@ fn decode_readset_row(row: &Row<'_>) -> Result<ReadSetEntry> {
         content_hash: ContentHash::from_str(&hash_hex)?,
         first_seq,
         last_read_ns,
+        actor_id: ActorId::new(actor_raw),
+        last_tool_name,
+        trust_level,
     })
 }
 
@@ -2416,6 +2516,53 @@ fn table_columns_conn(conn: &Connection, table: &str) -> Result<HashSet<String>>
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
     rows.map(|r| r.map_err(EpochError::from)).collect()
+}
+
+fn migrate_readsets_v2_schema(conn: &mut Connection) -> Result<()> {
+    let stored_ver: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if !matches!(stored_ver.as_deref(), Some("1" | "2")) {
+        return Ok(());
+    }
+    let initial_cols = table_columns_conn(conn, "readsets")?;
+    let all_cols_present = initial_cols.contains("actor_id")
+        && initial_cols.contains("last_tool_name")
+        && initial_cols.contains("trust_level");
+    if stored_ver.as_deref() == Some("2") && all_cols_present {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let cols = table_columns_conn(&tx, "readsets")?;
+    if !cols.contains("actor_id") {
+        tx.execute(
+            "ALTER TABLE readsets ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.contains("last_tool_name") {
+        tx.execute(
+            "ALTER TABLE readsets ADD COLUMN last_tool_name TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.contains("trust_level") {
+        tx.execute(
+            "ALTER TABLE readsets ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'L1'",
+            [],
+        )?;
+    }
+    tx.execute(
+        "UPDATE meta_kv SET value = '2' WHERE key = 'schema_version'",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn migrate_claims_schema(conn: &Connection) -> Result<()> {
@@ -2587,8 +2734,25 @@ fn list_readset_conn(
     if !table_exists_conn(conn, "readsets")? {
         return Ok(Vec::new());
     }
-    let mut sql = String::from(
-        "SELECT session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns FROM readsets",
+    let cols = table_columns_conn(conn, "readsets")?;
+    let actor_expr = if cols.contains("actor_id") {
+        "actor_id"
+    } else {
+        "'' AS actor_id"
+    };
+    let tool_expr = if cols.contains("last_tool_name") {
+        "last_tool_name"
+    } else {
+        "'' AS last_tool_name"
+    };
+    let trust_expr = if cols.contains("trust_level") {
+        "trust_level"
+    } else {
+        "'L1' AS trust_level"
+    };
+    let mut sql = format!(
+        "SELECT session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns, \
+         {actor_expr}, {tool_expr}, {trust_expr} FROM readsets"
     );
     let mut clauses: Vec<String> = Vec::new();
     let mut args: Vec<Value> = Vec::new();

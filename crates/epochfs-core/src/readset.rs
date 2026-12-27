@@ -10,7 +10,7 @@ use crate::fsutil;
 
 use crate::model::{
     ActorId, BranchId, ContentHash, EpochError, FileKind, OpKind, ReadSetEntry, RelPath, Result,
-    Seq, SessionId,
+    Seq, SessionId, TrustLevel,
 };
 use crate::security_gc::redact::redact_str;
 use crate::wal_meta::MetaDb;
@@ -198,6 +198,12 @@ pub struct ReadSetStatusEntry {
     pub content_hash: ContentHash,
     pub first_seq: Seq,
     pub last_read_ns: i64,
+    #[serde(default = "crate::model::default_empty_actor_id")]
+    pub actor_id: ActorId,
+    #[serde(default)]
+    pub last_tool_name: String,
+    #[serde(default = "crate::model::default_readset_trust_level")]
+    pub trust_level: TrustLevel,
     pub current_hash: Option<ContentHash>,
     pub status: ClaimStatus,
 }
@@ -351,6 +357,7 @@ pub fn latest_readset(
     session: &SessionId,
     branch: &BranchId,
 ) -> Result<Vec<ReadSetEntry>> {
+    crate::runtime::flush_live_engines_for_db(db)?;
     let entries = db.list_readset(Some(session), Some(branch))?;
     Ok(collapse_latest_per_path(entries).into_values().collect())
 }
@@ -362,6 +369,7 @@ pub fn readset_status(
     branch: &BranchId,
     all_versions: bool,
 ) -> Result<Vec<ReadSetStatusEntry>> {
+    crate::runtime::flush_live_engines_for_db(db)?;
     let raw_entries = db.list_readset(session, Some(branch))?;
     let selected: Vec<ReadSetEntry> = if all_versions {
         let mut sorted = raw_entries;
@@ -394,6 +402,9 @@ pub fn readset_status(
             content_hash: entry.content_hash,
             first_seq: entry.first_seq,
             last_read_ns: entry.last_read_ns,
+            actor_id: entry.actor_id,
+            last_tool_name: entry.last_tool_name,
+            trust_level: entry.trust_level,
             current_hash,
             status: if is_fresh {
                 ClaimStatus::Fresh
@@ -421,6 +432,7 @@ pub fn register_claim(db: &mut MetaDb, mut req: RegisterClaim) -> Result<ClaimRe
         .map(|paths| dedup_claim_paths(paths))
         .transpose()?;
 
+    crate::runtime::flush_live_engines_for_db(db)?;
     db.register_claim_tx(&req, normalized_paths.as_deref(), fsutil::now_unix_ns())
 }
 
@@ -440,11 +452,13 @@ pub fn verify_claim(db: &mut MetaDb, claim_id: u64) -> Result<ClaimVerifyReport>
 
 /// Live-verifies all claims matching `filter`, persisting any `Fresh -> Stale` transitions.
 pub fn verify_claims(db: &mut MetaDb, filter: &ClaimFilter) -> Result<Vec<ClaimVerifyReport>> {
+    crate::runtime::flush_live_engines_for_db(db)?;
     db.verify_claims_tx(filter)
 }
 
 /// Lists stored claims matching `filter` without mutating `meta.db` (safe with [`MetaDb::open_read_only`]).
 pub fn list_claims(db: &MetaDb, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {
+    crate::runtime::flush_live_engines_for_db(db)?;
     db.list_claims_ro(filter)
 }
 
@@ -465,6 +479,7 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
             "session_id must not be empty".into(),
         ));
     }
+    crate::runtime::flush_live_engines_for_db(db)?;
     let checkpoint = if let Some(ref cp_name) = req.checkpoint {
         let cp = db
             .resolve_checkpoint_with_ancestors(&req.branch_id, cp_name)?
@@ -569,6 +584,7 @@ pub fn verify_handoff(
     current_workspace_id: &str,
     strict_tree: bool,
 ) -> Result<HandoffVerifyReport> {
+    crate::runtime::flush_live_engines_for_db(db)?;
     let effective_branch = branch_override
         .cloned()
         .unwrap_or_else(|| bundle.branch_id.clone());

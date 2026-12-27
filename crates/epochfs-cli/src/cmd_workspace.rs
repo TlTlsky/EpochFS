@@ -630,10 +630,32 @@ pub fn try_flush_branch_daemon(state_dir: &Path, branch: &str) -> Result<()> {
     }
 }
 
+pub fn try_flush_branch_readsets(state_dir: &Path, branch: &str) -> Result<()> {
+    match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::FlushReadSets)? {
+        BranchDaemonCall::Responded(DaemonResponse::Flushed) | BranchDaemonCall::Unreachable => {
+            Ok(())
+        }
+        BranchDaemonCall::Responded(DaemonResponse::Error { message }) => {
+            bail!("daemon readset flush failed on branch '{branch}': {message}")
+        }
+        BranchDaemonCall::Responded(other) => {
+            bail!("unexpected daemon response to FlushReadSets: {other:?}")
+        }
+    }
+}
+
 pub fn try_flush_all_reachable_daemons(state_dir: &Path) -> Result<()> {
     try_flush_branch_daemon(state_dir, "main")?;
     for branch in list_fork_branches(state_dir)? {
         try_flush_branch_daemon(state_dir, &branch)?;
+    }
+    Ok(())
+}
+
+pub fn try_flush_all_reachable_readsets(state_dir: &Path) -> Result<()> {
+    try_flush_branch_readsets(state_dir, "main")?;
+    for branch in list_fork_branches(state_dir)? {
+        try_flush_branch_readsets(state_dir, &branch)?;
     }
     Ok(())
 }

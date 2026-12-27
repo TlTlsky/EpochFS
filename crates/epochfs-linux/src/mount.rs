@@ -689,6 +689,11 @@ impl DaemonControlState {
                 .flush_coalescer()
                 .map(|()| DaemonResponse::Flushed)
                 .map_err(|e| e.to_string()),
+            DaemonRequest::FlushReadSets => self
+                .shared
+                .flush_pending_readsets_sync()
+                .map(|()| DaemonResponse::Flushed)
+                .map_err(|e| e.to_string()),
             DaemonRequest::CheckpointCreate {
                 name,
                 note,

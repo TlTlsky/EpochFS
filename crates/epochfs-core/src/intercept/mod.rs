@@ -5,7 +5,8 @@ pub mod backing;
 pub mod handles;
 pub mod ops;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -24,8 +25,8 @@ use crate::model::{
     EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport, Result as CoreResult,
     SessionId, WorkspaceEvent,
 };
-use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo};
-use crate::runtime::{EngineState, SharedInodeTable};
+use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo, KernelCacheInvalidator};
+use crate::runtime::{EngineState, ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::StagingManager;
 use crate::version::{
     CheckpointOptions, HistoryFilterExt, RestoreOptions, create_checkpoint_with_journal,
@@ -175,6 +176,34 @@ impl SharedInterceptRuntime {
     #[must_use]
     pub fn engine(&self) -> &Arc<EngineState> {
         &self.engine
+    }
+
+    /// Returns the registered [`KernelCacheInvalidator`] callback handle.
+    #[must_use]
+    pub fn cache_invalidator(&self) -> Arc<dyn KernelCacheInvalidator> {
+        self.engine.cache_invalidator()
+    }
+
+    /// Registers a [`KernelCacheInvalidator`] callback handle invoked after VFS/control mutations
+    /// release all internal locks.
+    pub fn set_cache_invalidator(&self, invalidator: Arc<dyn KernelCacheInvalidator>) {
+        self.engine.set_cache_invalidator(invalidator);
+    }
+
+    /// Synchronously drains [`crate::runtime::PendingReadSetBuffer`] into `meta.db`.
+    pub fn flush_pending_readsets_sync(&self) -> CoreResult<()> {
+        self.engine.flush_pending_readsets_sync()
+    }
+
+    /// Returns `true` if any internal `ConcurrencyManager`, `Journal`, `SharedInodeTable`,
+    /// `SessionInodeLocks`, or `restore_barrier` lock is currently held by the caller.
+    #[must_use]
+    pub fn any_core_lock_held(&self) -> bool {
+        self.concurrency.active_lock_keys_count() > 0
+            || self.engine.is_journal_held_by_current_thread()
+            || !self.inodes.is_unlocked()
+            || self.session_inode_locks.active_keys_count() > 0
+            || self.restore_barrier.try_write().is_err()
     }
 
     /// Returns the shared [`AttributionProbe`].
@@ -360,6 +389,7 @@ impl SharedInterceptRuntime {
         actor: Option<(ActorId, SessionId)>,
     ) -> CoreResult<CheckpointRecord> {
         let _barrier = self.write_restore_barrier();
+        self.flush_pending_readsets_sync()?;
         let in_flight_handles = self.snapshot_in_flight_handles();
         let (actor_id, session_id) = match actor {
             Some((a, s)) => (Some(a), Some(s)),
@@ -382,61 +412,79 @@ impl SharedInterceptRuntime {
     /// flushes the coalescer, restores `lower_dir` to `opts.rev`, clears stale `self.inodes`
     /// entries for deleted or type-changed paths, and reloads `.epochfsignore`.
     pub fn restore_live(&self, opts: RestoreOptions) -> CoreResult<RestoreReport> {
-        let _barrier = self.write_restore_barrier();
-        let overlapping = self.overlapping_in_flight_handles(&opts.paths);
-        if !overlapping.is_empty() && !opts.force {
-            return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
-        }
+        let (report, entries_to_inval, inos_to_inval) = {
+            let _barrier = self.write_restore_barrier();
+            let overlapping = self.overlapping_in_flight_handles(&opts.paths);
+            if !overlapping.is_empty() && !opts.force {
+                return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+            }
 
-        let router = self
-            .router
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let (mut report, invalidated_paths) = self.engine.with_journal_mut(true, |journal| {
-            let report = restore_with_journal(
-                journal,
-                &self.lower_dir,
-                &self.branch_id,
-                &self.cas,
-                &router,
-                &opts,
-            )?;
-            let events = journal.db().query_history_ext(&HistoryFilterExt {
-                branch: Some(self.branch_id.as_str().to_string()),
-                op: Some(OpKind::Restore),
-                since_seq: Some(report.audit_seq),
-                until_seq: Some(report.audit_seq),
-                limit: 1,
-                ..Default::default()
-            })?;
-            let invalidated = events
-                .first()
-                .and_then(|ev| ev.meta.restore.as_ref())
-                .map(|rm| {
-                    rm.deltas
-                        .iter()
-                        .filter(|d| {
-                            d.after.is_none()
-                                || d.before
-                                    .as_ref()
-                                    .zip(d.after.as_ref())
-                                    .is_some_and(|(b, a)| b.kind != a.kind)
+            let router = self
+                .router
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let (mut report, invalidated_paths, all_delta_paths) =
+                self.engine.with_journal_mut(true, |journal| {
+                    let report = restore_with_journal(
+                        journal,
+                        &self.lower_dir,
+                        &self.branch_id,
+                        &self.cas,
+                        &router,
+                        &opts,
+                    )?;
+                    let events = journal.db().query_history_ext(&HistoryFilterExt {
+                        branch: Some(self.branch_id.as_str().to_string()),
+                        op: Some(OpKind::Restore),
+                        since_seq: Some(report.audit_seq),
+                        until_seq: Some(report.audit_seq),
+                        limit: 1,
+                        ..Default::default()
+                    })?;
+                    let (invalidated, all_deltas) = events
+                        .first()
+                        .and_then(|ev| ev.meta.restore.as_ref())
+                        .map(|rm| {
+                            let inv = rm
+                                .deltas
+                                .iter()
+                                .filter(|d| {
+                                    d.after.is_none()
+                                        || d.before
+                                            .as_ref()
+                                            .zip(d.after.as_ref())
+                                            .is_some_and(|(b, a)| b.kind != a.kind)
+                                })
+                                .map(|d| d.rel_path.clone())
+                                .collect::<Vec<_>>();
+                            let all = rm
+                                .deltas
+                                .iter()
+                                .map(|d| d.rel_path.clone())
+                                .collect::<Vec<_>>();
+                            (inv, all)
                         })
-                        .map(|d| d.rel_path.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Ok((report, invalidated))
-        })?;
+                        .unwrap_or_default();
+                    Ok((report, invalidated, all_deltas))
+                })?;
 
-        if opts.force {
-            report.detached_handles = self.detach_overlapping_handles(&opts.paths);
-        }
-        self.concurrency
-            .clear_tombstones_for_paths(&self.branch_id, &opts.paths);
-        self.remove_inodes_for_paths(&invalidated_paths);
-        self.reload_router();
+            if opts.force {
+                report.detached_handles = self.detach_overlapping_handles(&opts.paths);
+            }
+            self.concurrency
+                .clear_tombstones_for_paths(&self.branch_id, &opts.paths);
+            let (entries_to_inval, inos_to_inval) =
+                collect_control_plane_invalidation_targets(&self.inodes, &all_delta_paths);
+            self.remove_inodes_for_paths(&invalidated_paths);
+            self.reload_router();
+            (report, entries_to_inval, inos_to_inval)
+        };
+        dispatch_control_plane_invalidations(
+            self.cache_invalidator().as_ref(),
+            &entries_to_inval,
+            &inos_to_inval,
+        );
         Ok(report)
     }
 
@@ -450,51 +498,70 @@ impl SharedInterceptRuntime {
         force: bool,
         actor: Option<(ActorId, SessionId)>,
     ) -> CoreResult<ConflictResolveReport> {
-        let _barrier = self.write_restore_barrier();
-        let (mut report, kind_changed) = self.engine.with_journal_preflight_then_commit(
-            true,
-            |db| {
-                if !force
-                    && let Some(ref rec) =
-                        db.get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?
-                    && rec.status == "Open"
-                {
-                    let overlapping =
-                        self.overlapping_in_flight_handles(std::slice::from_ref(&rec.rel_path));
-                    if !overlapping.is_empty() {
-                        return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
+        let (report, entries_to_inval, inos_to_inval) = {
+            let _barrier = self.write_restore_barrier();
+            let (mut report, kind_changed) = self.engine.with_journal_preflight_then_commit(
+                true,
+                |db| {
+                    if !force
+                        && let Some(ref rec) =
+                            db.get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?
+                        && rec.status == "Open"
+                    {
+                        let overlapping =
+                            self.overlapping_in_flight_handles(std::slice::from_ref(&rec.rel_path));
+                        if !overlapping.is_empty() {
+                            return Err(EpochError::Conflict(format_blocking_handles(
+                                &overlapping,
+                            )));
+                        }
                     }
-                }
-                prepare_conflict_resolve(
-                    db,
-                    &self.lower_dir,
-                    &self.branch_id,
-                    &self.cas,
-                    conflict_selector,
-                    strategy,
-                    actor,
-                )
-            },
-            |journal, prepared| {
-                commit_prepared_conflict_resolve(journal, &self.lower_dir, prepared)
-            },
-        )?;
-        if force {
-            report.detached_handles =
-                self.detach_overlapping_handles(std::slice::from_ref(&report.rel_path));
-        }
-        self.concurrency
-            .clear_tombstones_for_paths(&self.branch_id, std::slice::from_ref(&report.rel_path));
-        let mut invalidated = Vec::new();
-        if report.deleted_target || kind_changed {
-            invalidated.push(report.rel_path.clone());
-        }
-        if let Some(ref sidecar) = report.removed_sidecar {
-            invalidated.push(sidecar.clone());
-        }
-        if !invalidated.is_empty() {
-            self.remove_inodes_for_paths(&invalidated);
-        }
+                    prepare_conflict_resolve(
+                        db,
+                        &self.lower_dir,
+                        &self.branch_id,
+                        &self.cas,
+                        conflict_selector,
+                        strategy,
+                        actor,
+                    )
+                },
+                |journal, prepared| {
+                    commit_prepared_conflict_resolve(journal, &self.lower_dir, prepared)
+                },
+            )?;
+            if force {
+                report.detached_handles =
+                    self.detach_overlapping_handles(std::slice::from_ref(&report.rel_path));
+            }
+            self.concurrency.clear_tombstones_for_paths(
+                &self.branch_id,
+                std::slice::from_ref(&report.rel_path),
+            );
+            let mut affected_paths = vec![report.rel_path.clone()];
+            if let Some(ref sidecar) = report.removed_sidecar {
+                affected_paths.push(sidecar.clone());
+            }
+            let (entries_to_inval, inos_to_inval) =
+                collect_control_plane_invalidation_targets(&self.inodes, &affected_paths);
+
+            let mut invalidated = Vec::new();
+            if report.deleted_target || kind_changed {
+                invalidated.push(report.rel_path.clone());
+            }
+            if let Some(ref sidecar) = report.removed_sidecar {
+                invalidated.push(sidecar.clone());
+            }
+            if !invalidated.is_empty() {
+                self.remove_inodes_for_paths(&invalidated);
+            }
+            (report, entries_to_inval, inos_to_inval)
+        };
+        dispatch_control_plane_invalidations(
+            self.cache_invalidator().as_ref(),
+            &entries_to_inval,
+            &inos_to_inval,
+        );
         Ok(report)
     }
 
@@ -780,4 +847,46 @@ fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
+}
+
+fn collect_control_plane_invalidation_targets(
+    inodes: &SharedInodeTable,
+    paths: &[RelPath],
+) -> (Vec<(u64, OsString)>, Vec<u64>) {
+    let mut entries: BTreeSet<(u64, OsString)> = BTreeSet::new();
+    let mut inos: BTreeSet<u64> = BTreeSet::new();
+    for rel_path in paths {
+        if rel_path.is_root() {
+            continue;
+        }
+        let p = Path::new(rel_path.as_str());
+        let parent_path = p.parent().unwrap_or_else(|| Path::new(""));
+        if let (Some(parent_ino), Some(name)) = (inodes.get_ino(parent_path), p.file_name()) {
+            entries.insert((parent_ino, name.to_os_string()));
+        }
+        if let Some(ino) = inodes.get_ino(p)
+            && ino != ROOT_INODE_ID
+        {
+            inos.insert(ino);
+        }
+        for (desc_ino, _) in inodes.collect_prefix_entries(p) {
+            if desc_ino != ROOT_INODE_ID {
+                inos.insert(desc_ino);
+            }
+        }
+    }
+    (entries.into_iter().collect(), inos.into_iter().collect())
+}
+
+fn dispatch_control_plane_invalidations(
+    invalidator: &dyn KernelCacheInvalidator,
+    entries: &[(u64, OsString)],
+    inos: &[u64],
+) {
+    for (parent_ino, name) in entries {
+        invalidator.invalidate_entry(None, *parent_ino, name);
+    }
+    for &ino in inos {
+        invalidator.invalidate_inode(None, ino);
+    }
 }

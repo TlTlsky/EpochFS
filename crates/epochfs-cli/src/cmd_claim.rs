@@ -10,7 +10,8 @@ use serde_json::json;
 
 use crate::cmd_workspace::{
     WorkspaceLocator, resolve_optional_actor, resolve_optional_session, resolve_required_session,
-    resolve_workspace, try_flush_branch_daemon, validate_identity_flag,
+    resolve_workspace, try_flush_all_reachable_readsets, try_flush_branch_daemon,
+    try_flush_branch_readsets, validate_identity_flag,
 };
 use crate::output::{print_claim_record, print_claim_verify_reports, print_claims_list};
 
@@ -106,6 +107,7 @@ fn run_claim_add(mut args: ClaimAddArgs) -> Result<u8> {
 
     let ws = resolve_workspace(&args.locator)?;
     let target_branch = ws.target_branch(args.branch)?;
+    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
     try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
     let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
@@ -154,6 +156,10 @@ fn run_claim_list(
 
     let ws = resolve_workspace(&locator)?;
     let branch_id = ws.resolve_branch_filter_and_flush(branch, false, true)?;
+    match &branch_id {
+        Some(b) => try_flush_branch_readsets(&ws.state_dir, b.as_str())?,
+        None => try_flush_all_reachable_readsets(&ws.state_dir)?,
+    }
 
     let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
     let claims = list_claims(
@@ -200,6 +206,10 @@ fn run_claim_verify(
 
     let ws = resolve_workspace(&locator)?;
     let branch_id = ws.resolve_branch_filter_and_flush(branch, false, true)?;
+    match &branch_id {
+        Some(b) => try_flush_branch_readsets(&ws.state_dir, b.as_str())?,
+        None => try_flush_all_reachable_readsets(&ws.state_dir)?,
+    }
 
     let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
     let reports = verify_claims(

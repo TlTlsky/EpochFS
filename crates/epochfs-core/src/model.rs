@@ -499,6 +499,14 @@ pub struct ConflictResolveReport {
     pub detached_handles: usize,
 }
 
+pub(crate) fn default_empty_actor_id() -> ActorId {
+    ActorId::new("")
+}
+
+pub(crate) const fn default_readset_trust_level() -> TrustLevel {
+    TrustLevel::L1
+}
+
 /// Materialized read-set record stored in `meta.db` (`readsets`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadSetEntry {
@@ -508,6 +516,12 @@ pub struct ReadSetEntry {
     pub content_hash: ContentHash,
     pub first_seq: Seq,
     pub last_read_ns: i64,
+    #[serde(default = "default_empty_actor_id")]
+    pub actor_id: ActorId,
+    #[serde(default)]
+    pub last_tool_name: String,
+    #[serde(default = "default_readset_trust_level")]
+    pub trust_level: TrustLevel,
 }
 
 /// In-flight open writable file handle captured when creating a checkpoint.

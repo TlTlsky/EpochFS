@@ -60,6 +60,7 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
             "cannot purge workspace root '.'".into(),
         ));
     }
+    crate::runtime::flush_live_engines_for_state_dir(state_dir)?;
 
     if opts.dry_run {
         let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;

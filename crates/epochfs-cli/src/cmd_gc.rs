@@ -7,7 +7,8 @@ use epochfs_core::security_gc::gc::{GcOptions, GcReport, run_gc as run_gc_core};
 
 use crate::cmd_workspace::{
     BranchDaemonCall, WorkspaceLocator, list_fork_branches, resolve_workspace,
-    try_flush_all_reachable_daemons, try_send_branch_daemon_request, validate_ws_name,
+    try_flush_all_reachable_daemons, try_flush_all_reachable_readsets,
+    try_send_branch_daemon_request, validate_ws_name,
 };
 
 pub fn run_gc(
@@ -28,8 +29,10 @@ pub fn run_gc(
     };
 
     if dry_run {
+        try_flush_all_reachable_readsets(&ws.state_dir)?;
         try_flush_all_reachable_daemons(&ws.state_dir)?;
     } else {
+        try_flush_all_reachable_readsets(&ws.state_dir)?;
         ensure_no_live_daemon(&ws.state_dir)?;
     }
 

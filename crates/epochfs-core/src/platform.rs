@@ -90,3 +90,33 @@ pub trait LauncherRuntime: Send + Sync {
     /// Executes `spec` in a controlled session and returns its exit status code.
     fn spawn_session(&self, spec: &LaunchSpec) -> Result<i32>;
 }
+
+/// Cross-platform kernel metadata and page-cache invalidation callback interface.
+pub trait KernelCacheInvalidator: Send + Sync {
+    /// Invalidates cached attributes and pages for `ino` across active views on the branch.
+    ///
+    /// When `exclude_view` is `Some(view_id)`, skips notifying the view that originated the
+    /// mutation; when `None` (e.g. control-plane `restore` or `conflicts resolve`), broadcasts to
+    /// all active views on the branch.
+    fn invalidate_inode(&self, exclude_view: Option<&str>, ino: u64);
+
+    /// Invalidates cached directory entry `name` under `parent_ino` (including negative dentries)
+    /// across active views on the branch.
+    fn invalidate_entry(&self, exclude_view: Option<&str>, parent_ino: u64, name: &std::ffi::OsStr);
+}
+
+/// Default no-op [`KernelCacheInvalidator`] implementation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopCacheInvalidator;
+
+impl KernelCacheInvalidator for NoopCacheInvalidator {
+    fn invalidate_inode(&self, _exclude_view: Option<&str>, _ino: u64) {}
+
+    fn invalidate_entry(
+        &self,
+        _exclude_view: Option<&str>,
+        _parent_ino: u64,
+        _name: &std::ffi::OsStr,
+    ) {
+    }
+}

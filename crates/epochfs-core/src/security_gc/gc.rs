@@ -64,6 +64,7 @@ pub fn run_gc(state_dir: &Path, opts: &GcOptions) -> Result<GcReport> {
     if let Some(ref branch_id) = opts.branch {
         validate_ws_id(branch_id.as_str())?;
     }
+    crate::runtime::flush_live_engines_for_state_dir(state_dir)?;
 
     if opts.dry_run {
         let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;

@@ -75,7 +75,7 @@ fn meta_db_schema_pragmas_and_permissions() {
     let db_path = dir.path().join("meta.db");
     let db = MetaDb::open(&db_path).unwrap();
 
-    assert_eq!(db.schema_version().unwrap(), "1");
+    assert_eq!(db.schema_version().unwrap(), "2");
     assert_eq!(db.event_count().unwrap(), 0);
     assert_eq!(db.max_seq().unwrap(), None);
     assert_eq!(db.last_applied_tx().unwrap(), None);
@@ -127,7 +127,7 @@ fn meta_db_schema_pragmas_and_permissions() {
     // Reopening is idempotent.
     drop(db);
     let reopened = MetaDb::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), "1");
+    assert_eq!(reopened.schema_version().unwrap(), "2");
 }
 
 #[test]
@@ -607,7 +607,7 @@ fn inspect_is_read_only_and_reports_lock_pending_and_torn_tail() {
     assert_eq!(status.unmaterialized_txs, 1);
     assert_eq!(status.event_count, 1);
     assert_eq!(status.max_seq, Some(1));
-    assert_eq!(status.schema_version.as_deref(), Some("1"));
+    assert_eq!(status.schema_version.as_deref(), Some("2"));
     assert!(status.incomplete_txs.is_empty());
     assert!(status.invalid_txs.is_empty());
 
@@ -779,7 +779,7 @@ fn open_read_only_offline_handles_uri_special_chars_and_creates_no_sidecars() {
     let db_path = dir.join("meta.db");
     {
         let db = MetaDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), "1");
+        assert_eq!(db.schema_version().unwrap(), "2");
     }
     let names = |d: &std::path::Path| {
         let mut v: Vec<_> = fs::read_dir(d)
@@ -792,7 +792,7 @@ fn open_read_only_offline_handles_uri_special_chars_and_creates_no_sidecars() {
     assert_eq!(names(&dir), vec![std::ffi::OsString::from("meta.db")]);
 
     let db = MetaDb::open_read_only_offline(&db_path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), "1");
+    assert_eq!(db.schema_version().unwrap(), "2");
     assert!(
         db.conn().execute("DELETE FROM meta_kv", []).is_err(),
         "offline connection must be read-only"

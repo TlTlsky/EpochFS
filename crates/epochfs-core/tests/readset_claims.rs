@@ -224,9 +224,9 @@ fn test_migration_of_old_schema_db_and_readonly_compat() {
         assert_eq!(rs[0].status, ClaimStatus::Fresh);
     }
 
-    // Read-write open triggers `migrate_claims_schema` while keeping schema_version == "1".
+    // Read-write open triggers `migrate_claims_schema` and `v1 -> v2` readsets migration.
     let mut db = MetaDb::open(&db_path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), "1");
+    assert_eq!(db.schema_version().unwrap(), "2");
 
     // Verify new columns, `claim_deps`, and indexes exist and backfilled claim #1 is tracked.
     let col_count: i64 = db
@@ -2003,4 +2003,1019 @@ fn test_retained_rdonly_fd_across_two_views_rebinds_readset_after_a_b_a() {
     assert_eq!(claim.status, ClaimStatus::Fresh);
     assert_eq!(claim.dependencies[0].bound_hash, hash_a);
     reader.release_handle(101, 1000, fd_a).unwrap();
+}
+
+#[test]
+fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
+    use epochfs_core::model::ReadSetEntry;
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("v1_readsets.db");
+    let h_v1 = ContentHash::of(b"legacy-v1-read");
+    let h_v2 = ContentHash::of(b"batch-v2-read");
+
+    // 1. Construct a strict v1 database (`schema_version = '1'`, 6-column `readsets`).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta_kv(key, value) VALUES ('schema_version', '1');
+             CREATE TABLE events (seq INTEGER PRIMARY KEY, tx_id INTEGER NOT NULL, timestamp_ns INTEGER NOT NULL, actor_id TEXT NOT NULL, session_id TEXT NOT NULL, tool_name TEXT NOT NULL, pid INTEGER, ppid INTEGER, exe_basename TEXT, trust_level TEXT NOT NULL, evidence TEXT NOT NULL, op TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, dst_path TEXT, inode_id INTEGER NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL, meta TEXT NOT NULL);
+             CREATE TABLE tree_entries (branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, size INTEGER NOT NULL, blake3 TEXT, updated_seq INTEGER NOT NULL, PRIMARY KEY(branch_id, rel_path));
+             CREATE TABLE checkpoints (cp_id INTEGER PRIMARY KEY, name TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, tree_root TEXT NOT NULL, in_flight_handles TEXT NOT NULL DEFAULT '[]', note TEXT, created_ns INTEGER NOT NULL, UNIQUE(branch_id, name));
+             CREATE TABLE branches (branch_id TEXT PRIMARY KEY, parent_branch TEXT, parent_seq INTEGER, fork_event_seq INTEGER NOT NULL, head_tree_root TEXT NOT NULL, created_ns INTEGER NOT NULL);
+             CREATE TABLE readsets (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, content_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_read_ns INTEGER NOT NULL, PRIMARY KEY(session_id, branch_id, rel_path, content_hash));
+             CREATE TABLE claims (claim_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, deps TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Fresh','Stale')), created_seq INTEGER NOT NULL, stale_reason TEXT, branch_id TEXT NOT NULL DEFAULT 'main', actor_id TEXT NOT NULL DEFAULT '', created_ns INTEGER NOT NULL DEFAULT 0, stale_seq INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO readsets (session_id, branch_id, rel_path, content_hash, first_seq, last_read_ns) VALUES ('sess-v1', 'main', 'src/old.rs', ?1, 7, 500)",
+            params![h_v1.to_hex()],
+        )
+        .unwrap();
+    }
+
+    // 2. Pre-migration read-only open succeeds with default v2 attribution values.
+    {
+        let ro = MetaDb::open_read_only(&db_path).unwrap();
+        assert_eq!(ro.schema_version().unwrap(), "1");
+        let entries = ro.list_readset(None, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id.as_str(), "sess-v1");
+        assert_eq!(entries[0].actor_id.as_str(), "");
+        assert_eq!(entries[0].last_tool_name, "");
+        assert_eq!(entries[0].trust_level, TrustLevel::L1);
+    }
+
+    // 3. Read-write open performs atomic v1 -> v2 online migration and preserves existing rows.
+    let db = MetaDb::open(&db_path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), "2");
+    let col_count: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('readsets') WHERE name IN ('actor_id', 'last_tool_name', 'trust_level')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(col_count, 3);
+    let migrated = db.list_readset(None, None).unwrap();
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0].first_seq, 7);
+    assert_eq!(migrated[0].last_read_ns, 500);
+    assert_eq!(migrated[0].actor_id.as_str(), "");
+    assert_eq!(migrated[0].last_tool_name, "");
+    assert_eq!(migrated[0].trust_level, TrustLevel::L1);
+
+    // 4. Re-opening is completely idempotent.
+    drop(db);
+    let db = MetaDb::open(&db_path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), "2");
+
+    // 5. `batch_upsert_readset_entries` preserves MIN(first_seq), MAX(last_read_ns),
+    // non-empty actor_id / last_tool_name, and updates trust_level.
+    db.batch_upsert_readset_entries(&[
+        ReadSetEntry {
+            session_id: SessionId::new("sess-v1"),
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("src/old.rs").unwrap(),
+            content_hash: h_v1,
+            first_seq: 12,
+            last_read_ns: 900,
+            actor_id: ActorId::new("agent:antigravity"),
+            last_tool_name: "python3".to_string(),
+            trust_level: TrustLevel::L3,
+        },
+        ReadSetEntry {
+            session_id: SessionId::new("sess-v1"),
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("src/new.rs").unwrap(),
+            content_hash: h_v2,
+            first_seq: 10,
+            last_read_ns: 800,
+            actor_id: ActorId::new("agent:claude-code"),
+            last_tool_name: "rg".to_string(),
+            trust_level: TrustLevel::L2,
+        },
+    ])
+    .unwrap();
+
+    // Conflict update with smaller `first_seq`, smaller `last_read_ns`, and empty actor/tool.
+    db.batch_upsert_readset_entries(&[
+        ReadSetEntry {
+            session_id: SessionId::new("sess-v1"),
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("src/old.rs").unwrap(),
+            content_hash: h_v1,
+            first_seq: 3,
+            last_read_ns: 600,
+            actor_id: ActorId::new(""),
+            last_tool_name: String::new(),
+            trust_level: TrustLevel::L3,
+        },
+        ReadSetEntry {
+            session_id: SessionId::new("sess-v1"),
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("src/new.rs").unwrap(),
+            content_hash: h_v2,
+            first_seq: 15,
+            last_read_ns: 1200,
+            actor_id: ActorId::new("agent:codex"),
+            last_tool_name: "pytest".to_string(),
+            trust_level: TrustLevel::L3,
+        },
+    ])
+    .unwrap();
+
+    let rows = db
+        .list_readset(
+            Some(&SessionId::new("sess-v1")),
+            Some(&BranchId::new("main")),
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let old_row = rows
+        .iter()
+        .find(|r| r.rel_path.as_str() == "src/old.rs")
+        .unwrap();
+    assert_eq!(old_row.first_seq, 3, "MIN(7, 12, 3) == 3");
+    assert_eq!(old_row.last_read_ns, 900, "MAX(500, 900, 600) == 900");
+    assert_eq!(old_row.actor_id.as_str(), "agent:antigravity");
+    assert_eq!(old_row.last_tool_name, "python3");
+    assert_eq!(old_row.trust_level, TrustLevel::L3);
+
+    let new_row = rows
+        .iter()
+        .find(|r| r.rel_path.as_str() == "src/new.rs")
+        .unwrap();
+    assert_eq!(new_row.first_seq, 10, "MIN(10, 15) == 10");
+    assert_eq!(new_row.last_read_ns, 1200, "MAX(800, 1200) == 1200");
+    assert_eq!(new_row.actor_id.as_str(), "agent:codex");
+    assert_eq!(new_row.last_tool_name, "pytest");
+    assert_eq!(new_row.trust_level, TrustLevel::L3);
+}
+
+#[test]
+fn test_pending_readset_buffer_3col_attribution_batch_cap_periodic_and_all_barriers() {
+    use std::time::Instant;
+
+    use epochfs_core::runtime::READSET_BATCH_CAP;
+    use epochfs_core::security_gc::gc::{GcOptions, run_gc};
+    use epochfs_core::wal_meta::Journal;
+    use rusqlite::OpenFlags;
+
+    struct AttributedReadProbe;
+    impl AttributionProbe for AttributedReadProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let (tool_name, trust) = match pid {
+                101 => ("pytest", TrustLevel::L3),
+                102 => ("cargo-test", TrustLevel::L2),
+                _ => ("writer-tool", TrustLevel::L3),
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(format!("sess-{view_id}")),
+                tool: ToolContext {
+                    tool_name: tool_name.to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: tool_name.to_string(),
+                },
+                trust_level: trust,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let raw_sqlite_readset_count = |db_file: &Path| -> i64 {
+        let conn = Connection::open_with_flags(db_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM readsets", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    for idx in 0..12 {
+        fs::write(
+            lower_dir.join(format!("f{idx}.txt")),
+            format!("payload-{idx}"),
+        )
+        .unwrap();
+    }
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    // Long 10s periodic window so NO background timer fires during immediate barrier checks!
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas.clone(),
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_secs(10),
+        },
+        Arc::new(AttributedReadProbe),
+    )
+    .unwrap();
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "antigravity");
+    let db_file = state_dir.join("meta.db");
+
+    let read_file_once = |v: &mut ViewSessionCore, pid: u32, name: &str, flags: i32| {
+        let attr = v.lookup_op(ROOT_INODE_ID, OsStr::new(name)).unwrap();
+        let (fh, _) = v.open_existing(pid, 1000, attr.ino, flags).unwrap();
+        let _ = v.read_handle(fh, 0, 64).unwrap();
+        v.release_handle(pid, 1000, fh).unwrap();
+    };
+
+    // 1. Pure reads buffer in memory (`pending_readset_len == 2`, raw SQLite rows == 0).
+    read_file_once(&mut view, 101, "f0.txt", open_flags::O_RDONLY);
+    read_file_once(&mut view, 102, "f1.txt", open_flags::O_RDWR);
+    assert_eq!(shared.engine().pending_readset_len(), 2);
+    assert_eq!(raw_sqlite_readset_count(&db_file), 0);
+
+    // Barrier (4): `readset_status` flushes immediately before 10s window and exposes 3-column attribution.
+    {
+        let ro = MetaDb::open_read_only(&db_file).unwrap();
+        let rs = readset_status(
+            &ro,
+            Some(&SessionId::new("sess-antigravity")),
+            &branch,
+            false,
+        )
+        .unwrap();
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+        assert_eq!(raw_sqlite_readset_count(&db_file), 2);
+        assert_eq!(rs.len(), 2);
+
+        let e0 = rs.iter().find(|e| e.rel_path.as_str() == "f0.txt").unwrap();
+        assert_eq!(e0.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(e0.last_tool_name, "pytest");
+        assert_eq!(e0.trust_level, TrustLevel::L3);
+
+        let e1 = rs.iter().find(|e| e.rel_path.as_str() == "f1.txt").unwrap();
+        assert_eq!(e1.actor_id.as_str(), "agent:antigravity");
+        assert_eq!(e1.last_tool_name, "cargo-test");
+        assert_eq!(e1.trust_level, TrustLevel::L2);
+    }
+
+    // Barrier (1) & (2): `register_claim`, `list_claims`, `verify_claims`.
+    read_file_once(&mut view, 101, "f2.txt", open_flags::O_RDONLY);
+    assert_eq!(shared.engine().pending_readset_len(), 1);
+    {
+        let mut db = MetaDb::open(&db_file).unwrap();
+        let clm = register_claim(
+            &mut db,
+            RegisterClaim {
+                branch_id: branch.clone(),
+                session_id: SessionId::new("sess-antigravity"),
+                actor_id: Some(ActorId::new("agent:antigravity")),
+                kind: ClaimKind::TestResult,
+                summary: "f2 immediate barrier claim".to_string(),
+                paths: Some(vec![RelPath::new("f2.txt").unwrap()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(clm.status, ClaimStatus::Fresh);
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+        assert_eq!(raw_sqlite_readset_count(&db_file), 3);
+
+        read_file_once(&mut view, 101, "f3.txt", open_flags::O_RDONLY);
+        assert_eq!(shared.engine().pending_readset_len(), 1);
+        let _ = list_claims(&db, &ClaimFilter::default()).unwrap();
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+
+        read_file_once(&mut view, 101, "f4.txt", open_flags::O_RDONLY);
+        assert_eq!(shared.engine().pending_readset_len(), 1);
+        let _ = verify_claims(&mut db, &ClaimFilter::default()).unwrap();
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+    }
+
+    // Barrier (3): `export_handoff` & `verify_handoff`.
+    read_file_once(&mut view, 101, "f5.txt", open_flags::O_RDONLY);
+    assert_eq!(shared.engine().pending_readset_len(), 1);
+    {
+        let mut db = MetaDb::open(&db_file).unwrap();
+        let bundle = export_handoff(
+            &mut db,
+            HandoffExportRequest {
+                workspace_id: "ws-barrier".to_string(),
+                branch_id: branch.clone(),
+                session_id: SessionId::new("sess-antigravity"),
+                checkpoint: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+        assert!(
+            bundle
+                .readset
+                .iter()
+                .any(|r| r.rel_path.as_str() == "f5.txt")
+        );
+
+        read_file_once(&mut view, 101, "f6.txt", open_flags::O_RDONLY);
+        assert_eq!(shared.engine().pending_readset_len(), 1);
+        let rep = verify_handoff(&db, &bundle, None, "ws-barrier", false).unwrap();
+        assert_eq!(rep.verdict, HandoffVerdict::Accept);
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+    }
+
+    // Barrier (6): `create_checkpoint_live`.
+    read_file_once(&mut view, 101, "f7.txt", open_flags::O_RDONLY);
+    assert_eq!(shared.engine().pending_readset_len(), 1);
+    shared
+        .create_checkpoint_live("cp-barrier", None, None)
+        .unwrap();
+    assert_eq!(shared.engine().pending_readset_len(), 0);
+    assert_eq!(raw_sqlite_readset_count(&db_file), 8);
+
+    // Barrier (7): `fsync_handle` and `fsyncdir_op`.
+    {
+        let attr8 = view.lookup_op(ROOT_INODE_ID, OsStr::new("f8.txt")).unwrap();
+        let (fh8, _) = view
+            .open_existing(101, 1000, attr8.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let _ = view.read_handle(fh8, 0, 64).unwrap();
+        assert_eq!(shared.engine().pending_readset_len(), 1);
+        view.fsync_handle(101, 1000, fh8, false).unwrap();
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+        assert_eq!(raw_sqlite_readset_count(&db_file), 9);
+        view.release_handle(101, 1000, fh8).unwrap();
+
+        read_file_once(&mut view, 101, "f9.txt", open_flags::O_RDONLY);
+        assert_eq!(shared.engine().pending_readset_len(), 1);
+        let dir_fh = view.opendir_op(ROOT_INODE_ID).unwrap();
+        view.fsyncdir_op(ROOT_INODE_ID, dir_fh, false).unwrap();
+        view.releasedir_op(dir_fh);
+        assert_eq!(shared.engine().pending_readset_len(), 0);
+        assert_eq!(raw_sqlite_readset_count(&db_file), 10);
+    }
+
+    // Barrier (8): `run_gc` flushes pending ReadSets before scanning live CAS references.
+    read_file_once(&mut view, 101, "f10.txt", open_flags::O_RDONLY);
+    assert_eq!(shared.engine().pending_readset_len(), 1);
+    let _gc_rep = run_gc(
+        &state_dir,
+        &GcOptions {
+            branch: None,
+            dry_run: true,
+            grace_secs: 0,
+            keep_events: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(shared.engine().pending_readset_len(), 0);
+    assert_eq!(raw_sqlite_readset_count(&db_file), 11);
+
+    // `READSET_BATCH_CAP` (256) automatic background flush under the 10s periodic window!
+    let batch_count = READSET_BATCH_CAP + 4;
+    for idx in 0..batch_count {
+        let name = format!("cap_{idx}.txt");
+        let payload = format!("cap-payload-{idx}");
+        fs::write(lower_dir.join(&name), payload.as_bytes()).unwrap();
+        cas.put_bytes(payload.as_bytes()).unwrap();
+        read_file_once(&mut view, 101, &name, open_flags::O_RDONLY);
+    }
+    let start = Instant::now();
+    while raw_sqlite_readset_count(&db_file) < (11 + READSET_BATCH_CAP as i64) {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "BATCH_CAP=256 failed to trigger background flush before 10s window"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Barrier (9): `shutdown` flushes remaining tail entries (`+ 4` + `f11.txt`) synchronously.
+    read_file_once(&mut view, 101, "f11.txt", open_flags::O_RDONLY);
+    drop(view);
+    shared.shutdown();
+    assert_eq!(raw_sqlite_readset_count(&db_file), 12 + batch_count as i64);
+
+    // Periodic ~60ms background tick flush without hitting BATCH_CAP or explicit barrier.
+    let tmp_tick = tempdir().unwrap();
+    let tick_state = tmp_tick.path().join("state");
+    let tick_lower = tmp_tick.path().join("lower");
+    fs::create_dir_all(&tick_lower).unwrap();
+    fs::write(tick_lower.join("tick.txt"), b"periodic-tick").unwrap();
+    let (mut tick_journal, _) = Journal::open(&tick_state).unwrap();
+    let tick_cas = CasStore::open(&tick_state, CasConfig::default()).unwrap();
+    let tick_router = PathRouter::load(&tick_lower).unwrap();
+    tick_journal
+        .ensure_baseline_seeded(&tick_lower, &tick_cas, &tick_router, &branch)
+        .unwrap();
+    let tick_shared = SharedInterceptRuntime::new(
+        tick_lower,
+        tick_journal,
+        tick_cas,
+        InterceptConfig {
+            state_dir: tick_state.clone(),
+            branch_id: branch,
+            coalesce_window: Duration::from_millis(60),
+        },
+        Arc::new(AttributedReadProbe),
+    )
+    .unwrap();
+    let mut tick_view = ViewSessionCore::with_shared_runtime(Arc::clone(&tick_shared), "tickview");
+    read_file_once(&mut tick_view, 101, "tick.txt", open_flags::O_RDONLY);
+    assert_eq!(tick_shared.engine().pending_readset_len(), 1);
+    let tick_db_file = tick_state.join("meta.db");
+    let wait_start = Instant::now();
+    while raw_sqlite_readset_count(&tick_db_file) < 1 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "periodic flusher tick did not drain pending ReadSet buffer"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(tick_shared.engine().pending_readset_len(), 0);
+}
+
+#[test]
+fn test_pending_readset_buffer_preserves_open_rdonly_a_b_a_dynamic_rebinding_with_3col_attribution()
+{
+    use epochfs_core::wal_meta::Journal;
+
+    struct RebindProbe;
+    impl AttributionProbe for RebindProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            let tool = match pid {
+                101 => "python3",
+                102 => "rg",
+                _ => "editor",
+            };
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(view_id),
+                tool: ToolContext {
+                    tool_name: tool.to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: tool.to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+    fs::write(lower_dir.join("limit.conf"), b"100\n").unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    // Use a 10s coalesce_window so the entire A -> B -> A sequence on retained fdA happens
+    // inside `PendingReadSetBuffer` before being flushed by the claim barrier!
+    let shared = SharedInterceptRuntime::new(
+        lower_dir,
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_secs(10),
+        },
+        Arc::new(RebindProbe),
+    )
+    .unwrap();
+    let mut reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "reader-v2");
+    let mut writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "writer-v2");
+
+    let r_ino = reader
+        .lookup_op(ROOT_INODE_ID, OsStr::new("limit.conf"))
+        .unwrap()
+        .ino;
+    let w_ino = writer
+        .lookup_op(ROOT_INODE_ID, OsStr::new("limit.conf"))
+        .unwrap()
+        .ino;
+
+    let write_and_fsync = |v: &mut ViewSessionCore, data: &[u8]| {
+        let (wfh, _) = v
+            .open_existing(201, 1000, w_ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .unwrap();
+        v.write_handle(201, wfh, 0, data).unwrap();
+        // Seal without fsync + flush coalescer path only so PendingReadSetBuffer stays buffered!
+        v.flush_handle(201, 1000, wfh).unwrap();
+        v.release_handle(201, 1000, wfh).unwrap();
+        shared
+            .engine()
+            .flush_path_or_prefix(&branch, &RelPath::new("limit.conf").unwrap())
+            .unwrap();
+    };
+
+    let h_100 = ContentHash::of(b"100\n");
+    let h_200 = ContentHash::of(b"200\n");
+
+    // 1. Reader opens fd_a (pid 101 -> tool "python3"), reads "100\n", and retains fd_a open.
+    let (fd_a, _) = reader
+        .open_existing(101, 1000, r_ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(reader.read_handle(fd_a, 0, 32).unwrap(), b"100\n");
+
+    // 2. Writer updates to "200\n"; Reader opens fd_b (pid 102 -> tool "rg"), reads "200\n", closes fd_b.
+    write_and_fsync(&mut writer, b"200\n");
+    let (fd_b, _) = reader
+        .open_existing(102, 1000, r_ino, open_flags::O_RDONLY)
+        .unwrap();
+    assert_eq!(reader.read_handle(fd_b, 0, 32).unwrap(), b"200\n");
+    reader.release_handle(102, 1000, fd_b).unwrap();
+
+    // 3. Writer reverts to "100\n"; Reader re-reads on retained fd_a!
+    write_and_fsync(&mut writer, b"100\n");
+    assert_eq!(reader.read_handle(fd_a, 0, 32).unwrap(), b"100\n");
+    reader.release_handle(101, 1000, fd_a).unwrap();
+
+    // Both `h_100` and `h_200` are still in `PendingReadSetBuffer` prior to barrier.
+    assert_eq!(shared.engine().pending_readset_len(), 2);
+
+    // 4. Barrier flushes in-memory `A -> B -> A` batch and binds Fresh `h_100` with 3-col attribution!
+    let mut db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+    let rs = readset_status(&db, Some(&SessionId::new("reader-v2")), &branch, false).unwrap();
+    assert_eq!(rs.len(), 1);
+    assert_eq!(rs[0].content_hash, h_100);
+    assert_eq!(rs[0].status, ClaimStatus::Fresh);
+    assert_eq!(
+        rs[0].first_seq, 0,
+        "MIN(first_seq) from initial baseline read preserved"
+    );
+    assert_eq!(rs[0].actor_id.as_str(), "agent:reader-v2");
+    assert_eq!(rs[0].last_tool_name, "python3");
+    assert_eq!(rs[0].trust_level, TrustLevel::L3);
+
+    let all_rs = readset_status(&db, Some(&SessionId::new("reader-v2")), &branch, true).unwrap();
+    assert_eq!(all_rs.len(), 2);
+    let b_entry = all_rs.iter().find(|e| e.content_hash == h_200).unwrap();
+    assert_eq!(b_entry.last_tool_name, "rg");
+    assert!(rs[0].last_read_ns > b_entry.last_read_ns);
+
+    let claim = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch,
+            session_id: SessionId::new("reader-v2"),
+            actor_id: Some(ActorId::new("agent:reader-v2")),
+            kind: ClaimKind::TestResult,
+            summary: "Buffered A->B->A retained fd dynamic rebinding".to_string(),
+            paths: Some(vec![RelPath::new("limit.conf").unwrap()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(claim.status, ClaimStatus::Fresh);
+    assert_eq!(claim.dependencies[0].bound_hash, h_100);
+}
+
+#[test]
+fn test_kernel_cache_invalidator_fires_outside_locks_across_all_six_mutation_classes() {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, Weak};
+
+    use epochfs_core::intercept::SetattrSpec;
+    use epochfs_core::model::ConflictKeepStrategy;
+    use epochfs_core::platform::KernelCacheInvalidator;
+    use epochfs_core::staging::PendingFileTime;
+    use epochfs_core::version::RestoreOptions;
+    use epochfs_core::wal_meta::Journal;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedInvalidation {
+        Inode {
+            exclude_view: Option<String>,
+            ino: u64,
+        },
+        Entry {
+            exclude_view: Option<String>,
+            parent_ino: u64,
+            name: OsString,
+        },
+    }
+
+    struct RecordingCacheInvalidator {
+        runtime: Weak<SharedInterceptRuntime>,
+        events: Mutex<Vec<RecordedInvalidation>>,
+    }
+
+    impl RecordingCacheInvalidator {
+        fn assert_all_locks_released(&self, ctx: &str) {
+            let rt = self
+                .runtime
+                .upgrade()
+                .expect("SharedInterceptRuntime alive during callback");
+            assert!(
+                !rt.any_core_lock_held(),
+                "Deadlock-Free Rule violated during {ctx}: internal lock was still held!"
+            );
+        }
+
+        fn take(&self) -> Vec<RecordedInvalidation> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl KernelCacheInvalidator for RecordingCacheInvalidator {
+        fn invalidate_inode(&self, exclude_view: Option<&str>, ino: u64) {
+            self.assert_all_locks_released("invalidate_inode");
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedInvalidation::Inode {
+                    exclude_view: exclude_view.map(str::to_owned),
+                    ino,
+                });
+        }
+
+        fn invalidate_entry(&self, exclude_view: Option<&str>, parent_ino: u64, name: &OsStr) {
+            self.assert_all_locks_released("invalidate_entry");
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedInvalidation::Entry {
+                    exclude_view: exclude_view.map(str::to_owned),
+                    parent_ino,
+                    name: name.to_os_string(),
+                });
+        }
+    }
+
+    struct TwoViewProbe;
+    impl AttributionProbe for TwoViewProbe {
+        fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> CoreResult<AttributedIdentity> {
+            Ok(AttributedIdentity {
+                actor_id: ActorId::new(format!("agent:{view_id}")),
+                session_id: SessionId::new(view_id),
+                tool: ToolContext {
+                    tool_name: "vfs-inval-test".to_string(),
+                    pid,
+                    ppid: 1,
+                    exe_basename: "vfs-inval-test".to_string(),
+                },
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+            })
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let lower_dir = tmp.path().join("lower");
+    fs::create_dir_all(&lower_dir).unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let branch = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+        .unwrap();
+
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch.clone(),
+            coalesce_window: Duration::from_millis(20),
+        },
+        Arc::new(TwoViewProbe),
+    )
+    .unwrap();
+
+    let recorder = Arc::new(RecordingCacheInvalidator {
+        runtime: Arc::downgrade(&shared),
+        events: Mutex::new(Vec::new()),
+    });
+    shared.set_cache_invalidator(Arc::clone(&recorder) as Arc<dyn KernelCacheInvalidator>);
+
+    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-a");
+    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-b");
+
+    // 1. Class: Create / Mkdir / Symlink -> `invalidate_entry(Some("view-a"), parent, name)`
+    let dir_attr = view_a
+        .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("sub"), 0o755, 0)
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![RecordedInvalidation::Entry {
+            exclude_view: Some("view-a".into()),
+            parent_ino: ROOT_INODE_ID,
+            name: OsString::from("sub"),
+        }]
+    );
+
+    let sym_attr = view_a
+        .symlink_op(
+            101,
+            1000,
+            dir_attr.ino,
+            OsStr::new("link.txt"),
+            Path::new("target.txt"),
+        )
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![RecordedInvalidation::Entry {
+            exclude_view: Some("view-a".into()),
+            parent_ino: dir_attr.ino,
+            name: OsString::from("link.txt"),
+        }]
+    );
+
+    let (file_attr, fh_create, _) = view_a
+        .create_file(
+            101,
+            1000,
+            dir_attr.ino,
+            OsStr::new("a.txt"),
+            0o644,
+            0,
+            open_flags::O_WRONLY,
+        )
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![RecordedInvalidation::Entry {
+            exclude_view: Some("view-a".into()),
+            parent_ino: dir_attr.ino,
+            name: OsString::from("a.txt"),
+        }]
+    );
+
+    // 2. Class: Write / Truncate seal -> `invalidate_inode(Some("view-a"), file_attr.ino)`
+    view_a.write_handle(101, fh_create, 0, b"hello-v1").unwrap();
+    assert!(
+        recorder.take().is_empty(),
+        "staging write before seal must not fire invalidation"
+    );
+    view_a.flush_handle(101, 1000, fh_create).unwrap();
+    view_a.release_handle(101, 1000, fh_create).unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![RecordedInvalidation::Inode {
+            exclude_view: Some("view-a".into()),
+            ino: file_attr.ino,
+        }]
+    );
+
+    // Create checkpoint `cp-v1` while `sub/a.txt` is at `hello-v1`.
+    shared.create_checkpoint_live("cp-v1", None, None).unwrap();
+
+    // 3. Class: Chmod / Utimens / Truncate (`setattr_op`) -> `invalidate_inode(Some("view-a"), ino)`
+    view_a
+        .setattr_op(
+            101,
+            1000,
+            file_attr.ino,
+            SetattrSpec {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![RecordedInvalidation::Inode {
+            exclude_view: Some("view-a".into()),
+            ino: file_attr.ino,
+        }]
+    );
+
+    view_a
+        .setattr_op(
+            101,
+            1000,
+            file_attr.ino,
+            SetattrSpec {
+                mtime: PendingFileTime::Now,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![RecordedInvalidation::Inode {
+            exclude_view: Some("view-a".into()),
+            ino: file_attr.ino,
+        }]
+    );
+
+    // 4. Class: Rename (including overwriting an existing destination inode)
+    let (dst_attr, dst_fh, _) = view_a
+        .create_file(
+            101,
+            1000,
+            ROOT_INODE_ID,
+            OsStr::new("moved.txt"),
+            0o644,
+            0,
+            open_flags::O_WRONLY,
+        )
+        .unwrap();
+    view_a.write_handle(101, dst_fh, 0, b"old-dst").unwrap();
+    view_a.release_handle(101, 1000, dst_fh).unwrap();
+    let _ = recorder.take();
+
+    view_a
+        .rename_op(
+            101,
+            1000,
+            dir_attr.ino,
+            OsStr::new("a.txt"),
+            ROOT_INODE_ID,
+            OsStr::new("moved.txt"),
+            0,
+        )
+        .unwrap();
+    let rename_events = recorder.take();
+    assert!(rename_events.contains(&RecordedInvalidation::Entry {
+        exclude_view: Some("view-a".into()),
+        parent_ino: dir_attr.ino,
+        name: OsString::from("a.txt"),
+    }));
+    assert!(rename_events.contains(&RecordedInvalidation::Entry {
+        exclude_view: Some("view-a".into()),
+        parent_ino: ROOT_INODE_ID,
+        name: OsString::from("moved.txt"),
+    }));
+    assert!(rename_events.contains(&RecordedInvalidation::Inode {
+        exclude_view: Some("view-a".into()),
+        ino: file_attr.ino,
+    }));
+    assert!(rename_events.contains(&RecordedInvalidation::Inode {
+        exclude_view: Some("view-a".into()),
+        ino: dst_attr.ino,
+    }));
+
+    // 5. Class: Unlink / Rmdir -> `invalidate_entry` + `invalidate_inode`
+    view_a
+        .remove_entry_op(101, 1000, dir_attr.ino, OsStr::new("link.txt"), false)
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![
+            RecordedInvalidation::Entry {
+                exclude_view: Some("view-a".into()),
+                parent_ino: dir_attr.ino,
+                name: OsString::from("link.txt"),
+            },
+            RecordedInvalidation::Inode {
+                exclude_view: Some("view-a".into()),
+                ino: sym_attr.ino,
+            },
+        ]
+    );
+
+    view_a
+        .remove_entry_op(101, 1000, ROOT_INODE_ID, OsStr::new("sub"), true)
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        vec![
+            RecordedInvalidation::Entry {
+                exclude_view: Some("view-a".into()),
+                parent_ino: ROOT_INODE_ID,
+                name: OsString::from("sub"),
+            },
+            RecordedInvalidation::Inode {
+                exclude_view: Some("view-a".into()),
+                ino: dir_attr.ino,
+            },
+        ]
+    );
+
+    // 6a. Class: Control-plane `restore_live` -> `exclude_view == None` broadcast!
+    shared
+        .restore_live(RestoreOptions {
+            rev: "cp-v1".to_string(),
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let restore_events = recorder.take();
+    assert!(
+        restore_events.contains(&RecordedInvalidation::Entry {
+            exclude_view: None,
+            parent_ino: ROOT_INODE_ID,
+            name: OsString::from("moved.txt"),
+        }),
+        "restore_events: {restore_events:?}"
+    );
+    assert!(
+        restore_events.contains(&RecordedInvalidation::Inode {
+            exclude_view: None,
+            ino: file_attr.ino,
+        }),
+        "restore_events: {restore_events:?}"
+    );
+
+    // 6b. Class: Control-plane `resolve_conflict_live` -> `exclude_view == None` broadcast!
+    let restored_sub = view_a.lookup_op(ROOT_INODE_ID, OsStr::new("sub")).unwrap();
+    let restored_a = view_a
+        .lookup_op(restored_sub.ino, OsStr::new("a.txt"))
+        .unwrap();
+    let _ = view_b.lookup_op(ROOT_INODE_ID, OsStr::new("sub")).unwrap();
+    let (fh_a_cfl, _) = view_a
+        .open_existing(
+            101,
+            1000,
+            restored_a.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
+        .unwrap();
+    let (fh_b_cfl, _) = view_b
+        .open_existing(
+            202,
+            1000,
+            restored_a.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
+        .unwrap();
+    view_a
+        .write_handle(101, fh_a_cfl, 0, b"view-a-150")
+        .unwrap();
+    view_a.release_handle(101, 1000, fh_a_cfl).unwrap();
+    view_b
+        .write_handle(202, fh_b_cfl, 0, b"view-b-200")
+        .unwrap();
+    view_b.release_handle(202, 1000, fh_b_cfl).unwrap();
+
+    // Look up the generated sidecar so it also has a live inode in `SharedInodeTable`.
+    let dir_entries = view_a.read_dir_entries(restored_sub.ino).unwrap();
+    let sidecar_name = dir_entries
+        .iter()
+        .find(|e| e.name.to_string_lossy().contains(".epochfs-conflict."))
+        .expect("sidecar created")
+        .name
+        .clone();
+    let sidecar_attr = view_a.lookup_op(restored_sub.ino, &sidecar_name).unwrap();
+    let _ = recorder.take();
+
+    let conflicts = shared
+        .engine()
+        .with_journal_mut(true, |j| {
+            j.db().list_conflicts(
+                Some(&branch),
+                epochfs_core::model::ConflictStatusFilter::Open,
+                None,
+            )
+        })
+        .unwrap();
+    assert_eq!(conflicts.len(), 1);
+
+    shared
+        .resolve_conflict_live(
+            &conflicts[0].conflict_id,
+            ConflictKeepStrategy::Prev,
+            true,
+            None,
+        )
+        .unwrap();
+    let resolve_events = recorder.take();
+    assert!(
+        resolve_events.contains(&RecordedInvalidation::Entry {
+            exclude_view: None,
+            parent_ino: restored_sub.ino,
+            name: OsString::from("a.txt"),
+        }),
+        "resolve_events: {resolve_events:?}"
+    );
+    assert!(
+        resolve_events.contains(&RecordedInvalidation::Entry {
+            exclude_view: None,
+            parent_ino: restored_sub.ino,
+            name: sidecar_name,
+        }),
+        "resolve_events: {resolve_events:?}"
+    );
+    assert!(
+        resolve_events.contains(&RecordedInvalidation::Inode {
+            exclude_view: None,
+            ino: restored_a.ino,
+        }),
+        "resolve_events: {resolve_events:?}"
+    );
+    assert!(
+        resolve_events.contains(&RecordedInvalidation::Inode {
+            exclude_view: None,
+            ino: sidecar_attr.ino,
+        }),
+        "resolve_events: {resolve_events:?}"
+    );
 }

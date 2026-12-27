@@ -22,4 +22,7 @@ pub use fsutil::{
     ensure_private_dir, hash_file_blake3, now_unix_ms, now_unix_ns, write_private_file_atomic,
 };
 pub use intercept::LocalBackingIo;
-pub use platform::{AttributionProbe, BackingIo, LauncherRuntime, VfsSessionHost};
+pub use platform::{
+    AttributionProbe, BackingIo, KernelCacheInvalidator, LauncherRuntime, NoopCacheInvalidator,
+    VfsSessionHost,
+};

@@ -344,7 +344,6 @@ impl SessionInodeLocks {
         }
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn active_keys_count(&self) -> usize {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()

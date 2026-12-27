@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::cmd_workspace::{
     WorkspaceLocator, detect_mounted_branch, resolve_required_session, resolve_workspace,
-    try_flush_branch_daemon, validate_ws_name, write_output_file_atomic,
+    try_flush_branch_daemon, try_flush_branch_readsets, validate_ws_name, write_output_file_atomic,
 };
 use crate::output::{print_handoff_export_summary, print_handoff_verify_report};
 
@@ -92,6 +92,7 @@ fn run_handoff_export(
 
     let ws = resolve_workspace(&locator)?;
     let target_branch = ws.target_branch(branch)?;
+    try_flush_branch_readsets(&ws.state_dir, &target_branch)?;
     try_flush_branch_daemon(&ws.state_dir, &target_branch)?;
 
     let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
@@ -153,11 +154,13 @@ fn run_handoff_verify(
     let branch_override = match branch {
         Some(b) => {
             validate_ws_name(&b)?;
+            try_flush_branch_readsets(&ws.state_dir, &b)?;
             try_flush_branch_daemon(&ws.state_dir, &b)?;
             Some(BranchId::new(b))
         }
         None => {
             if validate_ws_name(bundle.branch_id.as_str()).is_ok() {
+                try_flush_branch_readsets(&ws.state_dir, bundle.branch_id.as_str())?;
                 try_flush_branch_daemon(&ws.state_dir, bundle.branch_id.as_str())?;
             }
             if let Some(ref mnt) = ws.mount
@@ -165,6 +168,7 @@ fn run_handoff_verify(
                 && mounted != bundle.branch_id.as_str()
                 && validate_ws_name(&mounted).is_ok()
             {
+                try_flush_branch_readsets(&ws.state_dir, &mounted)?;
                 try_flush_branch_daemon(&ws.state_dir, &mounted)?;
             }
             None

@@ -1423,3 +1423,114 @@ fn t8_readset_a_b_a_revert_binds_fresh_claim_across_five_rounds() {
 
     ws.unmount_clean(idx);
 }
+
+#[test]
+fn t10_live_fuse_readset_v2_attribution_and_daemon_flush_readsets_barrier() {
+    use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
+    use epochfs_core::wal_meta::MetaDb;
+    use epochfs_linux::mount::send_daemon_request;
+
+    if !fuse_available() {
+        eprintln!(
+            "skipping t10_live_fuse_readset_v2_attribution_and_daemon_flush_readsets_barrier: FUSE unavailable"
+        );
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let mut ws = ClaimsWorkspace::new("t10-v2");
+    fs::write(ws.lower.join("limit.conf"), b"batch_limit = 100\n").unwrap();
+    fs::write(ws.lower.join("dir_sync_read.txt"), b"fsyncdir-barrier\n").unwrap();
+    fs::write(ws.lower.join("unmount_read.txt"), b"unmount-barrier\n").unwrap();
+    ws.init_workspace("t10-v2-ws");
+
+    // Mount with a 5000ms coalesce/flush window so background periodic ticks CANNOT mask
+    // missing synchronous flush barriers!
+    let idx = ws.spawn_mount(5000);
+    ws.setup_standard_views();
+
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+    let state_dir = ws.state_dir();
+
+    // 1. Pure read through isolated L3 view `agy-s1`, then IMMEDIATELY run `epochfs readset show --json`
+    // (0ms sleep, well before 5000ms periodic flush!).
+    assert_eq!(
+        fs::read(ws.view_a.join("limit.conf")).unwrap(),
+        b"batch_limit = 100\n"
+    );
+    let rs = ws.run_json(&[
+        "readset",
+        "show",
+        "--mount",
+        &mnt_str,
+        "--session",
+        "agy-s1",
+        "--json",
+    ]);
+    let arr = rs.as_array().expect("readset JSON array");
+    assert_eq!(arr.len(), 1, "readset: {rs}");
+    assert_eq!(arr[0]["rel_path"], "limit.conf");
+    assert_eq!(arr[0]["actor_id"], "agent:antigravity");
+    assert_eq!(arr[0]["trust_level"], "L3");
+    assert!(
+        !arr[0]["last_tool_name"].as_str().unwrap_or("").is_empty(),
+        "expected non-empty resolved last_tool_name on pure read: {rs}"
+    );
+    assert_eq!(arr[0]["status"], "Fresh");
+
+    // 2. Direct `DaemonRequest::FlushReadSets` over `daemon.sock` + `fsyncdir` over FUSE.
+    assert_eq!(
+        fs::read(ws.view_a.join("dir_sync_read.txt")).unwrap(),
+        b"fsyncdir-barrier\n"
+    );
+    let dir_file = fs::File::open(&ws.view_a).unwrap();
+    dir_file.sync_all().unwrap();
+    drop(dir_file);
+
+    assert_eq!(
+        send_daemon_request(&state_dir, &DaemonRequest::FlushReadSets).unwrap(),
+        DaemonResponse::Flushed
+    );
+
+    // 3. Immediate `claim add`, `handoff export`, and `gc --dry-run` while mounted.
+    let clm = ws.run_json(&[
+        "claim",
+        "add",
+        "--mount",
+        &mnt_str,
+        "--session",
+        "agy-s1",
+        "--actor",
+        "agent:antigravity",
+        "--kind",
+        "TestResult",
+        "--summary",
+        "v2 attribution + immediate flush barrier",
+        "--json",
+    ]);
+    assert_eq!(clm["status"], "Fresh");
+    assert_eq!(clm["dependencies"].as_array().map(Vec::len), Some(2));
+
+    let gc_json = ws.run_json(&["gc", "--mount", &mnt_str, "--dry-run", "--json"]);
+    assert_eq!(gc_json["dry_run"], true);
+
+    // 4. Read `unmount_read.txt` right before unmount (without any CLI query) and verify
+    // unmount barrier flushes it durably into `meta.db` v2!
+    assert_eq!(
+        fs::read(ws.view_a.join("unmount_read.txt")).unwrap(),
+        b"unmount-barrier\n"
+    );
+    ws.unmount_clean(idx);
+
+    let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+    assert_eq!(db.schema_version().unwrap(), "2");
+    let persisted = db.list_readset(None, None).unwrap();
+    assert_eq!(persisted.len(), 3);
+    assert!(
+        persisted
+            .iter()
+            .any(|e| e.rel_path.as_str() == "unmount_read.txt"
+                && e.actor_id.as_str() == "agent:antigravity"
+                && !e.last_tool_name.is_empty())
+    );
+}
