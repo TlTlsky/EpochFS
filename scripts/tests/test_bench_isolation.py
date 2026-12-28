@@ -80,6 +80,47 @@ class BenchmarkIsolationTests(unittest.TestCase):
             proc.wait.assert_called_once_with(timeout=3.0)
             unmount.assert_called_once_with(self.root / "mnt")
 
+    def test_export_predictions_propagates_readset_v2_attribution_fields(self):
+        pred_path = self.root / "pred.jsonl"
+        fake_history = []
+        fake_readsets = [
+            {
+                "session_id": "agy-s1",
+                "branch_id": "main",
+                "rel_path": "iso/config.toml",
+                "content_hash": "a" * 64,
+                "first_seq": 7,
+                "last_read_ns": 123456789,
+                "actor_id": "agent:antigravity",
+                "last_tool_name": "python3",
+                "trust_level": "L3",
+            },
+            {
+                "session_id": "user-main",
+                "branch_id": "main",
+                "rel_path": "iso/legacy.txt",
+                "content_hash": "b" * 64,
+                "first_seq": 8,
+                "last_read_ns": 123456999,
+                "actor_id": "",
+                "last_tool_name": "   ",
+                "trust_level": "",
+            },
+        ]
+        with patch.object(eval_lib, "run_cli", side_effect=[fake_history, fake_readsets]):
+            hist_cnt, rs_cnt = bench_attribution.export_predictions(
+                self.root / "mnt", "r1_isolated", pred_path, self.root / "epochfs"
+            )
+        self.assertEqual((hist_cnt, rs_cnt), (0, 2))
+        rows = [json.loads(line) for line in pred_path.read_text("utf8").splitlines() if line.strip()]
+        self.assertEqual(rows[0]["actor"], "agent:antigravity")
+        self.assertEqual(rows[0]["session"], "agy-s1")
+        self.assertEqual(rows[0]["tool"], "python3")
+        self.assertEqual(rows[0]["trust_level"], "L3")
+        self.assertIsNone(rows[1]["actor"])
+        self.assertIsNone(rows[1]["tool"])
+        self.assertIsNone(rows[1]["trust_level"])
+
 
 if __name__ == "__main__":
     unittest.main()

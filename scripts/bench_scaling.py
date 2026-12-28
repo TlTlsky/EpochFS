@@ -600,6 +600,19 @@ def run_dimension_views(
                     agg_throughput = total_ops / wall_s
                     p95_ms = _percentile(all_latencies, 95.0)
 
+                    stats_out = eval_lib.run_cli(
+                        ["stats", "--mount", str(mountpoint), "--json"],
+                        bin_path=bin_path,
+                        parse_json=True,
+                        timeout_s=60.0,
+                    )
+                    lock_metrics = stats_out.get("lock_metrics") or {}
+                    wait_ns_total = float(lock_metrics.get("wait_ns_total", 0))
+                    lock_wait_avg_us = float(lock_metrics.get("wait_avg_us", 0.0))
+                    lock_wait_max_us = float(lock_metrics.get("wait_max_us", 0.0))
+                    lock_contended_count = float(lock_metrics.get("contended_count", 0))
+                    lock_wait_share = wait_ns_total / max(wall_s * 1_000_000_000.0 * n_views, 1.0)
+
                     history_limit = max(expected_mutating_total * 2 + 100, 1000)
                     events = eval_lib.run_cli(
                         [
@@ -635,6 +648,18 @@ def run_dimension_views(
                     ),
                     _row(run_id, "views", tier_label, it, "op_p95_ms", p95_ms, "ms"),
                     _row(run_id, "views", tier_label, it, "attribution_accuracy", accuracy, "ratio"),
+                    _row(run_id, "views", tier_label, it, "lock_wait_share", lock_wait_share, "ratio"),
+                    _row(run_id, "views", tier_label, it, "lock_wait_avg_us", lock_wait_avg_us, "us"),
+                    _row(run_id, "views", tier_label, it, "lock_wait_max_us", lock_wait_max_us, "us"),
+                    _row(
+                        run_id,
+                        "views",
+                        tier_label,
+                        it,
+                        "lock_contended_count",
+                        lock_contended_count,
+                        "count",
+                    ),
                 ]
                 eval_lib.append_csv_rows(csv_path, eval_lib.SCALING_RAW_COLUMNS, rows)
                 print(
@@ -642,7 +667,9 @@ def run_dimension_views(
                     f"throughput={agg_throughput:.1f}ops/s p95={p95_ms:.2f}ms "
                     f"accuracy={accuracy:.4f} ({correct_cnt}/{observed_cnt}, "
                     f"expected_mut={expected_mutating_total}); "
-                    f"lock_wait_share=not_instrumented",
+                    f"lock_wait_share={lock_wait_share:.6f} "
+                    f"(avg={lock_wait_avg_us:.1f}us max={lock_wait_max_us:.1f}us "
+                    f"contended={int(lock_contended_count)})",
                     flush=True,
                 )
             finally:
@@ -836,6 +863,44 @@ def run_dimension_history(
 
                 apparent_bytes, disk_bytes = eval_lib.dir_size_bytes(state_dir)
 
+                # Seed verified watermark via full fsck (untimed), then measure incremental fsck.
+                wm_seed_out = eval_lib.run_cli(
+                    [
+                        "fsck",
+                        "--state-dir",
+                        str(state_dir),
+                        "--verify-content",
+                        "--json",
+                    ],
+                    bin_path=bin_path,
+                    parse_json=True,
+                    timeout_s=180.0,
+                )
+                if not wm_seed_out.get("ok", False) or wm_seed_out.get("dangling_refs", -1) != 0:
+                    raise RuntimeError(f"fsck watermark seed failed: {wm_seed_out}")
+
+                fsck_inc_ms, fsck_inc_out = eval_lib.measure_ms(
+                    eval_lib.run_cli,
+                    [
+                        "fsck",
+                        "--state-dir",
+                        str(state_dir),
+                        "--incremental",
+                        "--check-only",
+                        "--verify-content",
+                        "--json",
+                    ],
+                    bin_path=bin_path,
+                    parse_json=True,
+                    timeout_s=180.0,
+                )
+                if (
+                    not fsck_inc_out.get("ok", False)
+                    or fsck_inc_out.get("dangling_refs", -1) != 0
+                    or not fsck_inc_out.get("incremental_used", False)
+                ):
+                    raise RuntimeError(f"incremental fsck failed after history benchmark: {fsck_inc_out}")
+
                 rows = [
                     _row(
                         run_id,
@@ -849,6 +914,7 @@ def run_dimension_history(
                     _row(run_id, "history", tier_label, it, "diff_nearest_ms", diff_nearest_ms, "ms"),
                     _row(run_id, "history", tier_label, it, "restore_ms", restore_ms, "ms"),
                     _row(run_id, "history", tier_label, it, "fsck_ms", fsck_ms, "ms"),
+                    _row(run_id, "history", tier_label, it, "fsck_incremental_ms", fsck_inc_ms, "ms"),
                     _row(run_id, "history", tier_label, it, "state_dir_bytes", disk_bytes, "bytes"),
                     _row(
                         run_id,
@@ -865,6 +931,7 @@ def run_dimension_history(
                     f"[E6 history tier={tier_label} iter={it}/{runs}] "
                     f"hist20={history_limit20_ms:.2f}ms diff={diff_nearest_ms:.2f}ms "
                     f"restore={restore_ms:.2f}ms fsck={fsck_ms:.2f}ms "
+                    f"fsck_inc={fsck_inc_ms:.2f}ms "
                     f"state_dir={disk_bytes / (1024 * 1024):.2f}MB",
                     flush=True,
                 )
@@ -960,8 +1027,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "p95_method": "linear_interpolation",
                 "state_dir_size_metric": "state_dir_bytes uses disk allocated bytes (du -s --block-size=1); state_dir_apparent_bytes uses apparent bytes (du -sb)",
                 "lock_wait_share": {
-                    "instrumented": False,
-                    "reason": "epochfs daemon does not expose WAL/SQLite lock-wait timers; omitted rather than estimated",
+                    "instrumented": True,
+                    "formula": "lock_metrics.wait_ns_total / (wall_s * 1e9 * n_views)",
+                    "source": "epochfs stats --mount <mnt> --json (JournalLockMetrics)",
                 },
                 "tiers": tiers,
             },

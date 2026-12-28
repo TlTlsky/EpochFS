@@ -544,15 +544,18 @@ def export_predictions(
     )
     for entry in sorted_rs:
         chash = entry.get("content_hash")
+        raw_actor = entry.get("actor_id")
+        raw_tool = entry.get("last_tool_name")
+        raw_trust = entry.get("trust_level")
         records.append(
             {
                 "run": run_label,
                 "source": "readset",
                 "event_seq": int(entry.get("first_seq", 0)),
-                "actor": None,
+                "actor": raw_actor.strip() if isinstance(raw_actor, str) and raw_actor.strip() else None,
                 "session": entry.get("session_id"),
-                "tool": None,
-                "trust_level": None,
+                "tool": raw_tool.strip() if isinstance(raw_tool, str) and raw_tool.strip() else None,
+                "trust_level": raw_trust.strip() if isinstance(raw_trust, str) and raw_trust.strip() else None,
                 "op_type": "read",
                 "rel_path": entry.get("rel_path", ""),
                 "pre_blake3": chash,

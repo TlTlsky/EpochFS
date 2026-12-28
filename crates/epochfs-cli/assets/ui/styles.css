@@ -6,7 +6,7 @@
 :root {
   color-scheme: light;
   --font-sans: "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "SimHei", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", "DejaVu Sans Mono", "Ubuntu Mono", "Liberation Mono", "Consolas", "Noto Sans Mono CJK SC", ui-monospace, monospace;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "DejaVu Sans Mono", "Ubuntu Mono", "Liberation Mono", "Consolas", "Noto Sans Mono CJK SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", ui-monospace, monospace;
 
   --bg-page: #f1f5f9;
   --bg-surface: #ffffff;
@@ -860,7 +860,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .delta-files-bar {
