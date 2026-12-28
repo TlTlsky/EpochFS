@@ -156,7 +156,8 @@ impl Journal {
         state_dir: impl AsRef<Path>,
         branch_id: &BranchId,
     ) -> Result<(Self, JournalOpenReport)> {
-        let (journal, report, _) = Self::open_for_branch_with_watermark(state_dir, branch_id, None)?;
+        let (journal, report, _) =
+            Self::open_for_branch_with_watermark(state_dir, branch_id, None)?;
         Ok((journal, report))
     }
 
@@ -262,7 +263,8 @@ impl Journal {
             ));
         }
 
-        let _commit_lock = acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
+        let _commit_lock =
+            acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
         let new_next_seq = self
@@ -316,7 +318,8 @@ impl Journal {
             ));
         }
 
-        let _commit_lock = acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
+        let _commit_lock =
+            acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
         let audit_seq = self.next_seq;
@@ -394,7 +397,8 @@ impl Journal {
             ));
         }
 
-        let _commit_lock = acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
+        let _commit_lock =
+            acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
         if self.db.get_branch(&fork_event.branch_id)?.is_some() {
@@ -781,6 +785,36 @@ pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
 }
 
 #[cfg(not(unix))]
+pub(crate) fn try_acquire_commit_read_lock(state_dir: &Path) -> Result<Option<CommitLockGuard>> {
+    let lock_path = state_dir.join("wal").join("commit.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "commit lock path must be a regular non-symlink file: {}",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(EpochError::Storage(format!(
+            "commit lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+    file.lock_shared().map_err(EpochError::Io)?;
+    Ok(Some(CommitLockGuard { _file: file }))
+}
+
+#[cfg(not(unix))]
 pub(crate) fn acquire_commit_lock_with_metrics(
     state_dir: &Path,
     metrics: Option<&JournalLockMetrics>,
@@ -823,6 +857,59 @@ pub(crate) fn acquire_commit_lock_with_metrics(
 #[cfg(unix)]
 pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
     acquire_commit_lock_with_metrics(state_dir, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn try_acquire_commit_read_lock(state_dir: &Path) -> Result<Option<CommitLockGuard>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let lock_path = state_dir.join("wal").join("commit.lock");
+    let (dev, ino, inode_mutex) = {
+        let map_mutex = COMMIT_INODE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        let meta = match fs::symlink_metadata(&lock_path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "commit lock path must be a regular non-symlink file: {}",
+                        lock_path.display()
+                    )));
+                }
+                m
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+
+        let key = (meta.dev(), meta.ino());
+        let mutex = Arc::clone(map.entry(key).or_default());
+        (key.0, key.1, mutex)
+    };
+
+    let in_proc_guard = inode_mutex.lock_arc();
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    fsutil::open_nofollow(&mut opts);
+    let file = match opts.open(&lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(EpochError::Io(e)),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || (meta.dev(), meta.ino()) != (dev, ino) {
+        return Err(EpochError::Storage(format!(
+            "commit lock path changed or is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+    fcntl_lock(&file, libc::F_SETLKW, libc::F_RDLCK as libc::c_short)?;
+
+    Ok(Some(CommitLockGuard {
+        file: Some(file),
+        _in_proc_guard: in_proc_guard,
+    }))
 }
 
 #[cfg(unix)]
@@ -1123,5 +1210,40 @@ mod tests {
         }
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
         assert!(state_dir.join("wal").join("commit.lock").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_acquire_commit_read_lock_has_zero_side_effects_when_absent_or_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // Missing `wal/` and `wal/commit.lock` -> returns Ok(None) without creating anything.
+        assert!(try_acquire_commit_read_lock(&state_dir).unwrap().is_none());
+        assert!(!state_dir.join("wal").exists());
+
+        // Create `wal/commit.lock`, lock permissions down to `0400` inside `0500` directories.
+        drop(acquire_commit_lock(&state_dir).unwrap());
+        let wal_dir = state_dir.join("wal");
+        let lock_path = wal_dir.join("commit.lock");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&wal_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let guard = try_acquire_commit_read_lock(&state_dir)
+            .unwrap()
+            .expect("existing commit.lock should be locked read-only");
+        drop(guard);
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&wal_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

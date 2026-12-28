@@ -1606,7 +1606,10 @@ fn incremental_fsck_watermark_speedup_readonly_zero_side_effects_and_fault_parit
     assert!(full_rep.ok, "full fsck errors: {:?}", full_rep.errors);
     assert!(!full_rep.incremental_requested);
     assert!(!full_rep.incremental_used);
-    assert!(wm_path.is_file(), "OfflineRepair ok=true must write watermark");
+    assert!(
+        wm_path.is_file(),
+        "OfflineRepair ok=true must write watermark"
+    );
 
     let wm_main = read_fsck_watermark(&state_dir, &main_branch).expect("main watermark");
     assert_eq!(wm_main.verified_seq, 304);
@@ -1744,8 +1747,7 @@ fn incremental_fsck_watermark_speedup_readonly_zero_side_effects_and_fault_parit
             "missing branch watermark must fall back to full fsck"
         );
     }
-    let wm_doc: FsckWatermarkFile =
-        serde_json::from_slice(&fs::read(&wm_path).unwrap()).unwrap();
+    let wm_doc: FsckWatermarkFile = serde_json::from_slice(&fs::read(&wm_path).unwrap()).unwrap();
     assert!(wm_doc.branches.contains_key("main"));
     assert!(wm_doc.branches.contains_key("feat"));
     assert_eq!(wm_doc.branches["main"].verified_seq, 304);
@@ -1948,4 +1950,560 @@ fn incremental_fsck_watermark_speedup_readonly_zero_side_effects_and_fault_parit
     );
     assert!(lock_stats.wait_max_us >= 1_000.0, "got {lock_stats:?}");
     assert!(lock_stats.wait_avg_us > 0.0, "got {lock_stats:?}");
+}
+
+#[test]
+fn verify_online_readonly_0500_zero_side_effects_and_unreplayed_committed_wal_check() {
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("base.txt"), b"seeded-v1\n").unwrap();
+    fs::set_permissions(work_dir.join("base.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+    {
+        let (mut journal, open_rep) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        recover_branch(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+                incremental: false,
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. When `wal/commit.lock` does NOT exist and `state_dir` + `state_dir/wal` are `0o500`,
+    // `verify_online` must succeed without creating `commit.lock` or SQLite `-wal`/`-shm` sidecars.
+    let wal_dir = state_dir.join("wal");
+    let commit_lock_path = wal_dir.join("commit.lock");
+    let _ = fs::remove_file(&commit_lock_path);
+    assert!(!commit_lock_path.exists());
+
+    let before_no_lock = snapshot_dir(&state_dir);
+    {
+        let _ro_wal = ReadOnlyDirGuard::new(&wal_dir);
+        let _ro_state = ReadOnlyDirGuard::new(&state_dir);
+        for incremental in [false, true] {
+            let rep = verify_online(
+                &state_dir,
+                &work_dir,
+                &main_branch,
+                &RecoveryOptions {
+                    mode: FsckMode::OnlineVerify,
+                    verify_content: true,
+                    incremental,
+                },
+            )
+            .unwrap();
+            assert!(rep.ok, "unexpected errors: {:?}", rep.errors);
+            assert_eq!(rep.mode, FsckMode::OnlineVerify);
+            assert_eq!(rep.incremental_used, incremental);
+        }
+    }
+    assert!(!commit_lock_path.exists());
+    assert_dir_unchanged(&state_dir, &before_no_lock);
+
+    // 2. Append an unmaterialized committed WAL tx referencing a missing CAS object, keep an existing
+    // `0o400` `wal/commit.lock` inside `0o500` `wal/` and `state_dir`, and verify `verify_online`
+    // replays into an ephemeral snapshot, catches the dangling CAS hash, and mutates zero bytes/modes.
+    let missing_bytes = b"online-unreplayed-missing-cas-payload";
+    let missing_hash = ContentHash::of(missing_bytes);
+    assert!(!cas.contains(&missing_hash));
+    {
+        let (mut wal, _) = WalWriter::open(wal_dir.join("wal.log")).unwrap();
+        let mut ev = make_event(
+            OpKind::Create,
+            "main",
+            "online_pending.txt",
+            FileState::default(),
+            file_state(missing_bytes, 0o644),
+        );
+        ev.seq = 1;
+        ev.tx_id = 1;
+        let tx_id = wal.append_tx(&[encode_event(&ev).unwrap()]).unwrap();
+        assert_eq!(tx_id, 1);
+    }
+    fs::write(&commit_lock_path, b"").unwrap();
+    fs::set_permissions(&commit_lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let before_with_pending = snapshot_dir(&state_dir);
+    {
+        let _ro_wal = ReadOnlyDirGuard::new(&wal_dir);
+        let _ro_state = ReadOnlyDirGuard::new(&state_dir);
+        for incremental in [false, true] {
+            let rep = verify_online(
+                &state_dir,
+                &work_dir,
+                &main_branch,
+                &RecoveryOptions {
+                    mode: FsckMode::OnlineVerify,
+                    verify_content: true,
+                    incremental,
+                },
+            )
+            .unwrap();
+            assert!(
+                !rep.ok,
+                "expected missing CAS failure (incremental={incremental}): {rep:?}"
+            );
+            assert!(
+                rep.warnings
+                    .iter()
+                    .any(|w| w.contains("pending replay into meta.db")),
+                "expected pending replay warning, got {:?}",
+                rep.warnings
+            );
+            assert_eq!(rep.dangling_refs, 1);
+            assert_eq!(rep.dangling[0].hash, missing_hash);
+            assert_eq!(
+                rep.dangling[0].references,
+                vec![
+                    "event:1:after:online_pending.txt".to_string(),
+                    "tree:main:online_pending.txt".to_string(),
+                ]
+            );
+            // `online_pending.txt` is in projected tree_entries (via ephemeral replay) but absent in work_dir.
+            assert_eq!(rep.lower_sync.drifted_paths, 1);
+        }
+    }
+    assert_dir_unchanged(&state_dir, &before_with_pending);
+    let _ = fs::set_permissions(&commit_lock_path, fs::Permissions::from_mode(0o600));
+}
+
+#[test]
+fn equal_length_lower_drift_blocks_watermark_advance_and_keeps_full_vs_incremental_parity() {
+    use epochfs_core::wal_meta::recovery::{
+        FSCK_WATERMARK_FILE, check_offline_read_only_with_options, read_fsck_watermark,
+    };
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    // Commit seq=1 (`a.txt` = "AAAA") and establish baseline watermark at verified_seq = 1.
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "a.txt", b"AAAA");
+    }
+    {
+        let (mut journal, open_rep) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        let clean = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+                incremental: false,
+            },
+        )
+        .unwrap();
+        assert!(clean.ok);
+        assert_eq!(clean.lower_sync.drifted_paths, 0);
+    }
+    assert_eq!(
+        read_fsck_watermark(&state_dir, &main_branch)
+            .unwrap()
+            .verified_seq,
+        1
+    );
+
+    // Commit seq=2 (`b.txt` = "1111"), then externally tamper `b.txt` to equal-length "2222" (4B, 0644).
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "b.txt", b"1111");
+    }
+    fs::write(work_dir.join("b.txt"), b"2222").unwrap();
+    fs::set_permissions(work_dir.join("b.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Clean-offline full OfflineCheck and `--incremental` OfflineCheck must have identical lower_sync findings.
+    let full_check = check_offline_read_only_with_options(
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            incremental: false,
+        },
+    )
+    .unwrap();
+    let inc_check = check_offline_read_only_with_options(
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            incremental: true,
+        },
+    )
+    .unwrap();
+    assert!(full_check.ok && inc_check.ok);
+    assert!(!full_check.incremental_used);
+    assert!(inc_check.incremental_used);
+    assert_eq!(full_check.lower_sync.checked_paths, 2);
+    assert_eq!(inc_check.lower_sync.checked_paths, 2);
+    assert_eq!(full_check.lower_sync.drifted_paths, 1);
+    assert_eq!(inc_check.lower_sync.drifted_paths, 1);
+    assert_eq!(full_check.warnings, inc_check.warnings);
+
+    // Two consecutive `OfflineRepair --incremental` runs must BOTH report the equal-length drift
+    // and refuse to advance `fsck_watermark.json` past verified_seq = 1.
+    for round in 1..=2 {
+        let wm_cursor = read_fsck_watermark(&state_dir, &main_branch).map(|w| w.wal_cursor());
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, wm_cursor).unwrap();
+        let rep = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+                incremental: true,
+            },
+        )
+        .unwrap();
+        assert!(rep.ok, "round {round} errors: {:?}", rep.errors);
+        assert!(rep.incremental_used, "round {round} must use watermark");
+        assert_eq!(
+            rep.lower_sync.drifted_paths, 1,
+            "round {round} lost equal-length drift warning"
+        );
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("lower work tree differs from committed metadata on 1 path(s)")),
+            "round {round} warnings: {:?}",
+            rep.warnings
+        );
+        assert_eq!(
+            read_fsck_watermark(&state_dir, &main_branch)
+                .unwrap()
+                .verified_seq,
+            1,
+            "round {round} must not advance watermark while lower_dir is drifted"
+        );
+    }
+
+    // Restoring `b.txt` to committed bytes allows `OfflineRepair --incremental` to advance watermark to 2.
+    fs::write(work_dir.join("b.txt"), b"1111").unwrap();
+    fs::set_permissions(work_dir.join("b.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    {
+        let wm_cursor = read_fsck_watermark(&state_dir, &main_branch).map(|w| w.wal_cursor());
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, wm_cursor).unwrap();
+        let rep = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+                incremental: true,
+            },
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.lower_sync.drifted_paths, 0);
+    }
+    let upgraded_wm = read_fsck_watermark(&state_dir, &main_branch).unwrap();
+    assert_eq!(upgraded_wm.verified_seq, 2);
+    assert!(upgraded_wm.verified_last_frame_offset.is_some());
+
+    // Hand-authored flat JSON without `verified_last_frame_offset` on a non-empty WAL must degrade
+    // smoothly to a full WAL scan (`incremental_used == false`) and get upgraded by OfflineRepair.
+    let flat_json = serde_json::json!({
+        "branch": "main",
+        "verified_seq": 2,
+        "verified_wal_len": upgraded_wm.verified_wal_len,
+        "verified_at_ns": 1_700_000_000_000_000_000i64
+    });
+    fs::write(
+        state_dir.join(FSCK_WATERMARK_FILE),
+        serde_json::to_vec_pretty(&flat_json).unwrap(),
+    )
+    .unwrap();
+
+    let degraded_check = check_offline_read_only_with_options(
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: false,
+            incremental: true,
+        },
+    )
+    .unwrap();
+    assert!(degraded_check.ok);
+    assert!(degraded_check.incremental_requested);
+    assert!(
+        !degraded_check.incremental_used,
+        "flat watermark without verified_last_frame_offset on non-empty WAL must degrade to full scan"
+    );
+
+    {
+        let (mut journal, open_rep) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        let rep = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: false,
+                incremental: true,
+            },
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert!(!rep.incremental_used);
+    }
+    assert!(
+        read_fsck_watermark(&state_dir, &main_branch)
+            .unwrap()
+            .verified_last_frame_offset
+            .is_some(),
+        "OfflineRepair must populate full cursor after flat-JSON degradation"
+    );
+}
+
+#[test]
+fn multi_branch_watermark_concurrent_persistence_and_sibling_writer_isolation() {
+    use std::sync::{Arc, Barrier};
+
+    use epochfs_core::wal_meta::recovery::{
+        FSCK_WATERMARK_FILE, FsckWatermarkFile, read_fsck_watermark,
+    };
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("seed.txt"), b"initial-seed\n").unwrap();
+    fs::set_permissions(work_dir.join("seed.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp-root".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let branch_names = ["feat-a", "feat-b", "feat-c", "feat-d"];
+    for name in branch_names {
+        fork_branch(
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &ForkOptions {
+                new_branch: name.into(),
+                source_rev: "cp-root".into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Concurrent `recover_branch` across 4 forked branches + simultaneous live commits on `main`
+    // must never lose any branch's watermark entry, never truncate `main`'s in-flight WAL frames,
+    // and never bind an unverified seq beyond a valid WAL frame boundary.
+    let barrier = Arc::new(Barrier::new(branch_names.len() + 1));
+    let mut handles = Vec::new();
+
+    for name in branch_names {
+        let sd = state_dir.clone();
+        let b_id = BranchId::new(name);
+        let b_dir = sd.join("forks").join(name);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let cas_local = CasStore::open(&sd, CasConfig::default()).unwrap();
+            let router_local = PathRouter::load(&b_dir).unwrap();
+            bar.wait();
+            for _ in 0..4 {
+                let (mut j, open_rep) = Journal::open_for_branch(&sd, &b_id).unwrap();
+                let rep = recover_branch(
+                    &mut j,
+                    &open_rep,
+                    &sd,
+                    &b_dir,
+                    &b_id,
+                    &cas_local,
+                    &router_local,
+                    &RecoveryOptions {
+                        mode: FsckMode::OfflineRepair,
+                        verify_content: true,
+                        incremental: false,
+                    },
+                )
+                .unwrap();
+                assert!(rep.ok, "branch {b_id} recovery failed: {:?}", rep.errors);
+            }
+        }));
+    }
+
+    // Pre-populate CAS blobs before spawning same-PID threads (`clean_temp_files` treats `<self_pid>-*.part`
+    // in `cas/tmp/` as same-process crash leftovers; real multi-branch daemons run under distinct PIDs).
+    for step in 0..12 {
+        let body = format!("sibling-live-write-{step}\n");
+        cas.put_bytes(body.as_bytes()).unwrap();
+    }
+
+    // Concurrent sibling writer on `main` committing WAL + SQLite txs while fork recoveries run.
+    let writer_handle = {
+        let sd = state_dir.clone();
+        let wd = work_dir.clone();
+        let bar = Arc::clone(&barrier);
+        let main_b = main_branch.clone();
+        std::thread::spawn(move || {
+            let (mut j_main, _) = Journal::open_for_branch(&sd, &main_b).unwrap();
+            bar.wait();
+            for step in 0..12 {
+                let body = format!("sibling-live-write-{step}\n");
+                let rel = format!("live_{step}.txt");
+                let abs = wd.join(&rel);
+                fs::write(&abs, body.as_bytes()).unwrap();
+                fs::set_permissions(&abs, fs::Permissions::from_mode(0o644)).unwrap();
+                let ev = make_event(
+                    OpKind::Create,
+                    "main",
+                    &rel,
+                    FileState::default(),
+                    file_state(body.as_bytes(), 0o644),
+                );
+                j_main.commit(vec![ev]).unwrap();
+            }
+        })
+    };
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    writer_handle.join().unwrap();
+
+    // All 4 fork branches must be present in `fsck_watermark.json` with valid WAL cursors,
+    // and the shared WAL must have zero torn/corrupt frames and all 12 sibling writes intact.
+    let wm_doc: FsckWatermarkFile =
+        serde_json::from_slice(&fs::read(state_dir.join(FSCK_WATERMARK_FILE)).unwrap()).unwrap();
+    for name in branch_names {
+        let b_id = BranchId::new(name);
+        let wm = read_fsck_watermark(&state_dir, &b_id)
+            .unwrap_or_else(|| panic!("missing watermark for {name}: {wm_doc:?}"));
+        assert!(wm.verified_seq >= 5);
+        assert!(wm.verified_wal_len > 0);
+        assert!(wm.verified_last_frame_offset.is_some());
+        assert!(
+            scan(state_dir.join("wal/wal.log")).unwrap().valid_len >= wm.verified_wal_len,
+            "watermark wal_len exceeded actual WAL"
+        );
+    }
+
+    let final_scan = scan(state_dir.join("wal/wal.log")).unwrap();
+    assert_eq!(
+        final_scan.tail,
+        epochfs_core::wal_meta::TailState::Clean,
+        "concurrent recover_branch must never corrupt or truncate sibling WAL"
+    );
+    assert!(final_scan.invalid_txs.is_empty());
+    assert!(final_scan.incomplete_txs.is_empty());
+
+    // 2. Also verify `RecoverySync` (from quarantining staging residue with zero lower drift)
+    // updates the persisted watermark cursor cleanly under `commit.lock` so the next `--incremental`
+    // scan sees 0 delta WAL frames.
+    let stage_dir = state_dir.join("staging").join("main");
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::write(stage_dir.join("99.stage"), b"leftover-stage").unwrap();
+    let rec_seq = {
+        let (mut j_main, open_rep) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        let rep = recover_branch(
+            &mut j_main,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+                incremental: false,
+            },
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.temp.staging_quarantined, 1);
+        rep.lower_sync
+            .recovery_event_seq
+            .expect("RecoverySync committed")
+    };
+    let wm_main = read_fsck_watermark(&state_dir, &main_branch).unwrap();
+    assert_eq!(wm_main.verified_seq, rec_seq);
+
+    let post_rec_inc = epochfs_core::wal_meta::recovery::check_offline_read_only_with_options(
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            incremental: true,
+        },
+    )
+    .unwrap();
+    assert!(post_rec_inc.ok);
+    assert!(post_rec_inc.incremental_used);
+    assert_eq!(post_rec_inc.wal.frames, 0);
 }

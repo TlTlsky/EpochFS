@@ -295,10 +295,11 @@ impl WalWriter {
         }
 
         let inc_candidate = match watermark {
-            Some(wm) if wm.valid_len == 0
-                || (wm.last_frame_offset.is_some()
-                    && wm.last_frame_seq.is_some()
-                    && wm.max_tx_id.is_some()) =>
+            Some(wm)
+                if wm.valid_len == 0
+                    || (wm.last_frame_offset.is_some()
+                        && wm.last_frame_seq.is_some()
+                        && wm.max_tx_id.is_some()) =>
             {
                 scan_open_file_from_watermark(&mut file, wm)?
             }
@@ -644,42 +645,24 @@ fn scan_open_file_from_watermark(
         return scan_open_file_from(file, file_len, 0, None).map(Some);
     }
 
-    let prev_seq = if let Some(last_off) = cursor.last_frame_offset {
-        if last_off >= cursor.valid_len {
-            return Ok(None);
-        }
-        let Some((parsed, end_off)) = verify_single_frame_at(file, file_len, last_off)? else {
-            return Ok(None);
-        };
-        if end_off != cursor.valid_len {
-            return Ok(None);
-        }
-        if let Some(exp_seq) = cursor.last_frame_seq
-            && parsed.seq != exp_seq
-        {
-            return Ok(None);
-        }
-        Some(parsed.seq)
-    } else {
-        if file_len > cursor.valid_len && file_len - cursor.valid_len >= HEADER_LEN as u64 {
-            file.seek(SeekFrom::Start(cursor.valid_len))?;
-            let mut hdr = [0u8; HEADER_LEN];
-            if !read_exact_or_eof(file, &mut hdr)? {
-                return Ok(None);
-            }
-            if parse_header(&hdr).is_err() && !hdr.iter().all(|&b| b == 0) {
-                return Ok(None);
-            }
-        } else if cursor.valid_len < HEADER_LEN as u64 {
-            return Ok(None);
-        } else {
-            // Confirm file begins with a valid WAL header when no last_frame_offset was stored.
-            if verify_single_frame_at(file, file_len, 0)?.is_none() {
-                return Ok(None);
-            }
-        }
-        cursor.last_frame_seq
+    let Some(last_off) = cursor.last_frame_offset else {
+        return Ok(None);
     };
+    if last_off >= cursor.valid_len {
+        return Ok(None);
+    }
+    let Some((parsed, end_off)) = verify_single_frame_at(file, file_len, last_off)? else {
+        return Ok(None);
+    };
+    if end_off != cursor.valid_len {
+        return Ok(None);
+    }
+    if let Some(exp_seq) = cursor.last_frame_seq
+        && parsed.seq != exp_seq
+    {
+        return Ok(None);
+    }
+    let prev_seq = Some(parsed.seq);
 
     scan_open_file_from(file, file_len, cursor.valid_len, prev_seq).map(Some)
 }
@@ -935,5 +918,35 @@ mod tests {
             writer.append(FrameKind::Prepare, 1, &[]),
             Err(EpochError::Storage(_))
         ));
+    }
+
+    #[test]
+    fn scan_from_watermark_degrades_when_last_frame_offset_missing_on_nonempty_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("wm.log");
+        let full_cursor = {
+            let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+            writer.append_tx(&[b"frame-payload".to_vec()]).unwrap();
+            writer.watermark_cursor()
+        };
+        assert!(full_cursor.valid_len > 0);
+        assert!(full_cursor.last_frame_offset.is_some());
+
+        let incomplete_cursor = WalWatermarkCursor {
+            valid_len: full_cursor.valid_len,
+            last_frame_offset: None,
+            last_frame_seq: full_cursor.last_frame_seq,
+            max_tx_id: full_cursor.max_tx_id,
+        };
+        assert!(
+            scan_from_watermark(&wal_path, incomplete_cursor)
+                .unwrap()
+                .is_none()
+        );
+        let inc = scan_from_watermark(&wal_path, full_cursor)
+            .unwrap()
+            .expect("complete cursor must succeed");
+        assert_eq!(inc.frames.len(), 0);
+        assert_eq!(inc.valid_len, full_cursor.valid_len);
     }
 }
