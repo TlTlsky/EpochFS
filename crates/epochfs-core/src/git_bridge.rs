@@ -8,6 +8,8 @@
 
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::model::{BranchId, EventMeta, FileState, InodeId, OpKind, RelPath, WorkspaceEvent};
@@ -45,6 +47,55 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Returns `true` when `work_dir/.git` is a regular file (as created by `git worktree add` or
+/// `git submodule`), rather than a directory, symlink, or missing entry.
+#[must_use]
+pub fn is_linked_worktree_dot_git(work_dir: &Path) -> bool {
+    fs::symlink_metadata(work_dir.join(".git"))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+/// When `work_dir/.git` is a linked-worktree pointer file containing a **relative**
+/// `gitdir: <rel_path>` target that resolves to a valid Git directory, returns synthetic
+/// normalized file bytes `gitdir: <canonical_abs_git_dir>\n` suitable for transparent read-only
+/// VFS presentation on out-of-place FUSE mounts without mutating `work_dir/.git` on disk.
+///
+/// Returns `None` when `.git` is a directory, missing, malformed, broken, or already contains an
+/// absolute `gitdir:` path.
+#[must_use]
+pub fn virtualized_worktree_dot_git_bytes(work_dir: &Path) -> Option<Vec<u8>> {
+    let dot_git = work_dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_GIT_POINTER_FILE_BYTES {
+        return None;
+    }
+
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let trimmed_bom = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let first_line = trimmed_bom.lines().next()?.trim();
+    let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+    if gitdir_raw.is_empty() || gitdir_raw.contains('\0') || Path::new(gitdir_raw).is_absolute() {
+        return None;
+    }
+
+    let dirs = resolve_git_dirs(work_dir)?;
+    #[cfg(unix)]
+    let path_bytes = dirs.git_dir.as_os_str().as_bytes();
+    #[cfg(not(unix))]
+    let path_bytes = dirs.git_dir.to_str()?.as_bytes();
+
+    if path_bytes.is_empty() || path_bytes.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(8 + path_bytes.len() + 1);
+    out.extend_from_slice(b"gitdir: ");
+    out.extend_from_slice(path_bytes);
+    out.push(b'\n');
+    Some(out)
 }
 
 /// Resolves `(git_dir, common_dir)` for `work_dir`:
@@ -414,10 +465,7 @@ fn parse_reflog_line_new_sha(line: &str) -> Option<&str> {
     (is_valid_sha1_hex(old_sha) && is_valid_sha1_hex(new_sha)).then_some(new_sha)
 }
 
-fn read_git_op_from_reflog(lower_dir: &Path, curr_sha: Option<&str>) -> GitOp {
-    let Some(dirs) = resolve_git_dirs(lower_dir) else {
-        return GitOp::Other;
-    };
+fn read_git_op_from_reflog_dirs(dirs: &ResolvedGitDirs, curr_sha: Option<&str>) -> GitOp {
     let Ok(raw) = fs::read_to_string(dirs.git_dir.join("logs/HEAD")) else {
         return GitOp::Other;
     };
@@ -430,6 +478,58 @@ fn read_git_op_from_reflog(lower_dir: &Path, curr_sha: Option<&str>) -> GitOp {
         return GitOp::Other;
     }
     parse_reflog_op(last_line)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileMetaStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { len: meta.len() }
+        }
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeProbeCache {
+    dot_git_stamp: FileMetaStamp,
+    commondir_stamp: Option<FileMetaStamp>,
+    dirs: ResolvedGitDirs,
+    packed_refs_cache: Option<(FileMetaStamp, String, Option<String>)>,
 }
 
 fn effective_identity(state: Option<&GitHeadState>) -> (Option<&str>, Option<&str>) {
@@ -461,6 +561,7 @@ pub struct GitHeadTracker {
     lower_dir: PathBuf,
     last_committed: Option<GitHeadState>,
     in_rebase: bool,
+    worktree_cache: Option<WorktreeProbeCache>,
 }
 
 impl GitHeadTracker {
@@ -471,6 +572,7 @@ impl GitHeadTracker {
             lower_dir: lower_dir.to_path_buf(),
             last_committed: read_git_head_state(lower_dir),
             in_rebase: rebase_dir_exists(lower_dir),
+            worktree_cache: None,
         }
     }
 
@@ -486,6 +588,125 @@ impl GitHeadTracker {
         self.in_rebase
     }
 
+    fn resolve_dirs_cached(&mut self) -> Option<ResolvedGitDirs> {
+        let dot_git = self.lower_dir.join(".git");
+        let meta = match fs::symlink_metadata(&dot_git) {
+            Ok(m) => m,
+            Err(_) => {
+                self.worktree_cache = None;
+                return None;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            self.worktree_cache = None;
+            return None;
+        }
+        if meta.is_file() {
+            let dot_stamp = FileMetaStamp::from_metadata(&meta);
+            if let Some(ref cache) = self.worktree_cache
+                && cache.dot_git_stamp == dot_stamp
+                && FileMetaStamp::from_path(&cache.dirs.git_dir.join("commondir"))
+                    == cache.commondir_stamp
+                && cache.dirs.git_dir.is_dir()
+                && cache.dirs.common_dir.is_dir()
+            {
+                return Some(cache.dirs.clone());
+            }
+            let dirs = resolve_git_dirs(&self.lower_dir)?;
+            let commondir_stamp = FileMetaStamp::from_path(&dirs.git_dir.join("commondir"));
+            self.worktree_cache = Some(WorktreeProbeCache {
+                dot_git_stamp: dot_stamp,
+                commondir_stamp,
+                dirs: dirs.clone(),
+                packed_refs_cache: None,
+            });
+            return Some(dirs);
+        }
+        self.worktree_cache = None;
+        resolve_git_dirs(&self.lower_dir)
+    }
+
+    fn lookup_packed_ref_cached(
+        &mut self,
+        dirs: &ResolvedGitDirs,
+        target_ref: &str,
+    ) -> Option<String> {
+        let common_packed = dirs.common_dir.join("packed-refs");
+        let common_sha = if let Some(p_stamp) = FileMetaStamp::from_path(&common_packed) {
+            if let Some(ref cache) = self.worktree_cache
+                && let Some((ref c_stamp, ref c_ref, ref c_sha)) = cache.packed_refs_cache
+                && *c_stamp == p_stamp
+                && c_ref == target_ref
+            {
+                c_sha.clone()
+            } else {
+                let resolved = fs::read_to_string(&common_packed)
+                    .ok()
+                    .and_then(|raw| lookup_packed_ref(&raw, target_ref));
+                if let Some(ref mut cache) = self.worktree_cache {
+                    cache.packed_refs_cache =
+                        Some((p_stamp, target_ref.to_owned(), resolved.clone()));
+                }
+                resolved
+            }
+        } else {
+            if let Some(ref mut cache) = self.worktree_cache {
+                cache.packed_refs_cache = None;
+            }
+            None
+        };
+
+        common_sha.or_else(|| {
+            (dirs.git_dir != dirs.common_dir)
+                .then(|| {
+                    fs::read_to_string(dirs.git_dir.join("packed-refs"))
+                        .ok()
+                        .and_then(|raw| lookup_packed_ref(&raw, target_ref))
+                })
+                .flatten()
+        })
+    }
+
+    fn read_head_state_cached(&mut self, dirs: &ResolvedGitDirs) -> Option<GitHeadState> {
+        let head_raw = fs::read_to_string(dirs.git_dir.join("HEAD")).ok()?;
+        match parse_head_contents(&head_raw)? {
+            ParsedHead::Detached { sha } => Some(GitHeadState {
+                sha: Some(sha),
+                branch: None,
+            }),
+            ParsedHead::Symref { target_ref, branch } => {
+                let is_shared_ref = target_ref.starts_with("refs/heads/")
+                    || target_ref.starts_with("refs/tags/")
+                    || target_ref.starts_with("refs/remotes/");
+                let loose_sha = if is_shared_ref {
+                    read_loose_sha(&dirs.common_dir.join(&target_ref)).or_else(|| {
+                        (dirs.git_dir != dirs.common_dir)
+                            .then(|| read_loose_sha(&dirs.git_dir.join(&target_ref)))
+                            .flatten()
+                    })
+                } else {
+                    read_loose_sha(&dirs.git_dir.join(&target_ref)).or_else(|| {
+                        (dirs.git_dir != dirs.common_dir)
+                            .then(|| read_loose_sha(&dirs.common_dir.join(&target_ref)))
+                            .flatten()
+                    })
+                };
+                let resolved_sha =
+                    loose_sha.or_else(|| self.lookup_packed_ref_cached(dirs, &target_ref));
+                match resolved_sha {
+                    Some(sha) => Some(GitHeadState {
+                        sha: Some(sha),
+                        branch,
+                    }),
+                    None => Some(GitHeadState {
+                        sha: None,
+                        branch: None,
+                    }),
+                }
+            }
+        }
+    }
+
     /// Checks `lower_dir/.git` for a milestone `HEAD` transition.
     ///
     /// While `.git/rebase-merge` or `.git/rebase-apply` exists, updates `in_rebase = true` and
@@ -493,7 +714,12 @@ impl GitHeadTracker {
     /// When the rebase directory disappears and `HEAD` differs from `last_committed`, returns a
     /// single [`GitTransitionInfo`] classified as [`GitOp::Rebase`].
     pub fn check_transition(&mut self, is_rebase_dir_removal: bool) -> Option<GitTransitionInfo> {
-        if rebase_dir_exists(&self.lower_dir) {
+        let dirs_opt = self.resolve_dirs_cached();
+        let in_rebase_now = dirs_opt.as_ref().is_some_and(|dirs| {
+            fs::symlink_metadata(dirs.git_dir.join(REBASE_MERGE_NAME)).is_ok()
+                || fs::symlink_metadata(dirs.git_dir.join(REBASE_APPLY_NAME)).is_ok()
+        });
+        if in_rebase_now {
             self.in_rebase = true;
             return None;
         }
@@ -501,7 +727,10 @@ impl GitHeadTracker {
         let exited_rebase = self.in_rebase || is_rebase_dir_removal;
         self.in_rebase = false;
 
-        let curr = read_git_head_state(&self.lower_dir);
+        let curr = match dirs_opt.as_ref() {
+            Some(dirs) => self.read_head_state_cached(dirs),
+            None => None,
+        };
         if !states_differ(self.last_committed.as_ref(), curr.as_ref()) {
             return None;
         }
@@ -509,10 +738,12 @@ impl GitHeadTracker {
         let op = if exited_rebase {
             GitOp::Rebase
         } else {
-            let parsed = read_git_op_from_reflog(
-                &self.lower_dir,
-                curr.as_ref().and_then(|s| s.sha.as_deref()),
-            );
+            let parsed = match dirs_opt.as_ref() {
+                Some(dirs) => {
+                    read_git_op_from_reflog_dirs(dirs, curr.as_ref().and_then(|s| s.sha.as_deref()))
+                }
+                None => GitOp::Other,
+            };
             if parsed == GitOp::Other && branch_changed(self.last_committed.as_ref(), curr.as_ref())
             {
                 GitOp::Switch
@@ -917,11 +1148,7 @@ mod tests {
         );
 
         // 2. Shared loose ref in `common_dir` overrides `packed-refs`, and worktree `rebase-merge` is detected.
-        fs::write(
-            main_git.join("refs/heads/wt-branch"),
-            format!("{SHA_B}\n"),
-        )
-        .unwrap();
+        fs::write(main_git.join("refs/heads/wt-branch"), format!("{SHA_B}\n")).unwrap();
         assert_eq!(
             read_git_head_state(&wt_work),
             Some(GitHeadState {

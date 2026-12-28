@@ -9,26 +9,46 @@ source "$SCRIPT_DIR/mount_paths.sh"
 RUN_ID=""
 QUICK=0
 INCLUDE_PASSTHROUGH=1
+ONLY=""
 
 usage() {
     cat <<'EOF'
-Usage: scripts/eval_all.sh [--run-id <id>] [--quick] [--no-passthrough] [--help]
+Usage: scripts/eval_all.sh [--run-id <id>] [--quick] [--no-passthrough] [--only <stages>] [--help]
 
 Run the full EpochFS evaluation pipeline:
   1. cargo build --release --locked -p epochfs-cli -p epochfs-mcp
-  2. scripts/bench_attribution.py  (E2 Ground Truth attribution & ReadSet probes)
-  3. scripts/bench_perf_storage.py (E3 three-way perf w/ --include-passthrough & E4 storage)
-  4. scripts/bench_scaling.py      (E6 scaling across files/views/history)
-  5. scripts/calc_stats.py         (E2/E3/E4/E6 statistics -> summary.{json,md})
+  2. scripts/bench_attribution.py        (E2 Ground Truth attribution & ReadSet probes)
+  3. scripts/bench_perf_storage.py       (E3 three-way perf w/ --include-passthrough & E4 storage)
+  4. scripts/bench_scaling.py            (E6 scaling across files/views/history)
+  5. scripts/bench_metadata_cache.py     (Linux FUSE --attr-ttl-ms 0 vs 1000 metadata cache)
+  6. scripts/bench_shadow_git_inotify.py (Linux Shadow Git + inotify async baseline vs EpochFS)
+  7. scripts/calc_stats.py               (Unified statistics -> summary.{json,md})
 
 Options:
   --run-id <id>     Run identifier under eval/raw_results/<id>/ and eval/reports/<id>/
                     (defaults to smoke_<utc_ts> when --quick is set, else eval_<utc_ts>).
   --quick           Pass --quick to all benchmark scripts for fast smoke verification.
   --no-passthrough  Omit --include-passthrough when invoking bench_perf_storage.py.
+  --only <stages>   Comma-separated subset of stages to run:
+                    build,e2,e3,e6,metadata_cache,shadow_git,stats
   --help, -h        Show this help message and exit.
 EOF
 }
+
+normalize_stage() {
+    case "$1" in
+        build) echo "build" ;;
+        e2|attribution) echo "e2" ;;
+        e3|e4|e3_e4|perf|storage) echo "e3" ;;
+        e6|scaling) echo "e6" ;;
+        metadata_cache|metadata|attr_ttl) echo "metadata_cache" ;;
+        shadow_git|shadow|inotify|shadow_inotify) echo "shadow_git" ;;
+        stats|report) echo "stats" ;;
+        *) return 1 ;;
+    esac
+}
+
+declare -A SELECTED_STAGES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -48,6 +68,22 @@ while [[ $# -gt 0 ]]; do
             INCLUDE_PASSTHROUGH=0
             shift
             ;;
+        --only)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "error: --only requires a non-empty comma-separated stage list" >&2
+                exit 2
+            fi
+            ONLY="$2"
+            shift 2
+            ;;
+        --only=*)
+            ONLY="${1#--only=}"
+            if [[ -z "$ONLY" ]]; then
+                echo "error: --only requires a non-empty comma-separated stage list" >&2
+                exit 2
+            fi
+            shift
+            ;;
         --help|-h)
             usage
             exit 0
@@ -59,6 +95,34 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$ONLY" ]]; then
+    if [[ "$ONLY" == ,* || "$ONLY" == *, || "$ONLY" == *,,* ]]; then
+        echo "error: empty stage in --only '$ONLY'" >&2
+        exit 2
+    fi
+    IFS=',' read -r -a raw_stages <<< "$ONLY"
+    for raw_stage in "${raw_stages[@]}"; do
+        trimmed="${raw_stage//[[:space:]]/}"
+        if [[ -z "$trimmed" ]]; then
+            echo "error: empty stage in --only '$ONLY'" >&2
+            exit 2
+        fi
+        if ! norm="$(normalize_stage "$trimmed")"; then
+            echo "error: unknown stage '$trimmed' in --only (expected build,e2,e3,e6,metadata_cache,shadow_git,stats)" >&2
+            exit 2
+        fi
+        SELECTED_STAGES["$norm"]=1
+    done
+fi
+
+stage_enabled() {
+    local stage="$1"
+    if [[ -z "$ONLY" ]]; then
+        return 0
+    fi
+    [[ -n "${SELECTED_STAGES[$stage]:-}" ]]
+}
 
 if [[ -z "$RUN_ID" ]]; then
     TS="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -122,25 +186,82 @@ if [[ "$QUICK" -eq 1 ]]; then
     QUICK_ARGS+=(--quick)
 fi
 
-echo "[eval_all] Step 1/5: Building release binaries..."
-cargo build --release --locked -p epochfs-cli -p epochfs-mcp
+RUN_DIR="eval/raw_results/${RUN_ID}"
+REPORT_DIR="eval/reports/${RUN_ID}"
+mkdir -p "$SCRATCH_BASE" "$RUN_DIR"
+EPOCHFS_BIN="${EPOCHFS_BIN:-$REPO_ROOT/target/release/epochfs}"
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 
-echo "[eval_all] Step 2/5: Running E2 attribution benchmark..."
-python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
-
-echo "[eval_all] Step 3/5: Running E3/E4 performance & storage benchmark..."
-PERF_ARGS=()
-if [[ "$INCLUDE_PASSTHROUGH" -eq 1 ]]; then
-    PERF_ARGS+=(--include-passthrough)
+NEEDS_BIN=0
+if stage_enabled e2 || stage_enabled e3 || stage_enabled e6 || stage_enabled metadata_cache || stage_enabled shadow_git; then
+    NEEDS_BIN=1
 fi
-python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
 
-echo "[eval_all] Step 4/5: Running E6 scaling benchmark..."
-python3 scripts/bench_scaling.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+if stage_enabled build || { [[ "$NEEDS_BIN" -eq 1 && ! -x "$EPOCHFS_BIN" ]]; }; then
+    echo "[eval_all] Step 1/7: Building release binaries..."
+    cargo build --release --locked -p epochfs-cli -p epochfs-mcp
+else
+    echo "[eval_all] Step 1/7: Skipping cargo build (stage filtered; binary=${EPOCHFS_BIN})."
+fi
 
-echo "[eval_all] Step 5/5: Computing statistics & rendering reports..."
-python3 scripts/calc_stats.py --input "eval/raw_results/${RUN_ID}" --output "eval/reports/${RUN_ID}"
+if stage_enabled e2; then
+    echo "[eval_all] Step 2/7: Running E2 attribution benchmark..."
+    python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+fi
+
+if stage_enabled e3; then
+    echo "[eval_all] Step 3/7: Running E3/E4 performance & storage benchmark..."
+    PERF_ARGS=()
+    if [[ "$INCLUDE_PASSTHROUGH" -eq 1 ]]; then
+        PERF_ARGS+=(--include-passthrough)
+    fi
+    python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
+fi
+
+if stage_enabled e6; then
+    echo "[eval_all] Step 4/7: Running E6 scaling benchmark..."
+    python3 scripts/bench_scaling.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+fi
+
+if stage_enabled metadata_cache; then
+    if [[ "$HOST_OS" == "Linux" ]]; then
+        echo "[eval_all] Step 5/7: Running FUSE metadata attribute cache benchmark (--attr-ttl-ms 0 vs 1000)..."
+        python3 scripts/bench_metadata_cache.py \
+            --bin "$EPOCHFS_BIN" \
+            --scratch "$SCRATCH_BASE" \
+            --out "${RUN_DIR}/metadata_cache.json" \
+            "${QUICK_ARGS[@]}"
+    else
+        echo "[eval_all] Step 5/7: Skipping Linux-only metadata_cache benchmark on ${HOST_OS}."
+    fi
+fi
+
+if stage_enabled shadow_git; then
+    if [[ "$HOST_OS" == "Linux" ]]; then
+        echo "[eval_all] Step 6/7: Running Shadow Git + inotify async baseline benchmark..."
+        rm -rf -- "${RUN_DIR}/shadow_git"
+        mkdir -p "${RUN_DIR}/shadow_git"
+        SHADOW_ARGS=()
+        if [[ "$QUICK" -eq 1 ]]; then
+            SHADOW_ARGS+=(--quick)
+        else
+            SHADOW_ARGS+=(--runs 5)
+        fi
+        python3 scripts/bench_shadow_git_inotify.py \
+            "${SHADOW_ARGS[@]}" \
+            --bin "$EPOCHFS_BIN" \
+            --scratch "$SCRATCH_BASE" \
+            --out "${RUN_DIR}/shadow_git"
+    else
+        echo "[eval_all] Step 6/7: Skipping Linux-only shadow_git_inotify benchmark on ${HOST_OS}."
+    fi
+fi
+
+if stage_enabled stats; then
+    echo "[eval_all] Step 7/7: Computing statistics & rendering reports..."
+    python3 scripts/calc_stats.py --input "${RUN_DIR}" --output "${REPORT_DIR}"
+fi
 
 echo "[eval_all] Completed run_id=${RUN_ID}"
-echo "[eval_all] Raw results: eval/raw_results/${RUN_ID}/"
-echo "[eval_all] Report:      eval/reports/${RUN_ID}/summary.md"
+echo "[eval_all] Raw results: ${RUN_DIR}/"
+echo "[eval_all] Report:      ${REPORT_DIR}/summary.md"

@@ -66,6 +66,23 @@ SCENARIO_ORDER: dict[str, int] = {
     "shared_mount_boundary": 1,
 }
 
+METADATA_CACHE_MODE_ORDER: dict[str, int] = {
+    "ext4": 0,
+    "passthrough": 1,
+    "ttl0": 2,
+    "ttl1000": 3,
+}
+METADATA_CACHE_MODE_LABELS: dict[str, str] = {
+    "ext4": "Baseline-0 (ext4)",
+    "passthrough": "Control-Passthrough",
+    "ttl0": "EpochFS (--attr-ttl-ms 0)",
+    "ttl1000": "EpochFS (--attr-ttl-ms 1000)",
+}
+SHADOW_GIT_SYSTEM_LABELS: dict[str, str] = {
+    "shadow": "Baseline-ShadowGit-Inotify",
+    "epochfs": "EpochFS",
+}
+
 
 # ---------------------------------------------------------------------------
 # Core descriptive statistics
@@ -911,12 +928,281 @@ def analyze_recovery(path: Path) -> dict[str, dict[str, int]]:
     return groups
 
 
+# ---------------------------------------------------------------------------
+# Course Design Multi-Baseline Comparisons (Table 4: Metadata Cache & Shadow Git)
+# ---------------------------------------------------------------------------
+
+
+def _coerce_stats_dict(
+    raw_stats: Any,
+    rows: Sequence[dict[str, Any]] | None = None,
+    row_key: str | None = None,
+) -> dict[str, Any]:
+    if rows and row_key:
+        samples = [
+            float(r[row_key])
+            for r in rows
+            if not r.get("warmup") and r.get(row_key) is not None
+        ]
+        if samples:
+            return compute_sample_stats(samples)
+    if isinstance(raw_stats, dict) and "mean" in raw_stats:
+        base = compute_sample_stats([])
+        base.update(raw_stats)
+        if base.get("median") is None and base.get("mean") is not None:
+            base["median"] = base["mean"]
+        return base
+    if isinstance(raw_stats, (list, tuple)):
+        return compute_sample_stats([float(v) for v in raw_stats])
+    if isinstance(raw_stats, (int, float)) and not isinstance(raw_stats, bool):
+        return compute_sample_stats([float(raw_stats)])
+    return compute_sample_stats([])
+
+
+def resolve_metadata_cache_path(input_dir: Path) -> Path | None:
+    for name in ("metadata_cache.json", "metadata.json"):
+        candidate = input_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def resolve_shadow_git_path(input_dir: Path) -> Path | None:
+    for candidate in (
+        input_dir / "shadow_git" / "summary.json",
+        input_dir / "shadow_inotify.json",
+        input_dir / "shadow" / "summary.json",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
+    if not json_path.is_file():
+        return {"status": "not_present", "path": str(json_path)}
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    cells = data.get("cells") if isinstance(data, dict) else None
+    if not isinstance(cells, dict) or not cells:
+        return {
+            "status": "empty",
+            "path": str(json_path),
+            "modes": {},
+            "comparisons": {},
+        }
+
+    ordered_modes = sorted(
+        cells.keys(),
+        key=lambda m: (METADATA_CACHE_MODE_ORDER.get(m, 99), m),
+    )
+    modes_out: dict[str, Any] = {}
+    for mode in ordered_modes:
+        cell = cells.get(mode) or {}
+        rows = cell.get("rows") if isinstance(cell.get("rows"), list) else []
+        warmup_excluded = sum(1 for r in rows if isinstance(r, dict) and r.get("warmup"))
+        modes_out[mode] = {
+            "label": METADATA_CACHE_MODE_LABELS.get(mode, mode),
+            "warmup_rows_excluded": warmup_excluded,
+            "git_ms": _coerce_stats_dict(cell.get("git_ms"), rows, "git_ms"),
+            "stat_ms": _coerce_stats_dict(cell.get("stat_ms"), rows, "stat_ms"),
+        }
+
+    for metric in ("git_ms", "stat_ms"):
+        ext4_mean = ((modes_out.get("ext4") or {}).get(metric) or {}).get("mean")
+        ttl0_mean = ((modes_out.get("ttl0") or {}).get(metric) or {}).get("mean")
+        for mode_entry in modes_out.values():
+            st = mode_entry[metric]
+            mean = st.get("mean")
+            st["overhead_ratio_vs_ext4"] = (
+                (mean / ext4_mean)
+                if (mean is not None and ext4_mean is not None and ext4_mean > 0.0)
+                else None
+            )
+            st["speedup_vs_ttl0"] = (
+                (ttl0_mean / mean)
+                if (ttl0_mean is not None and mean is not None and mean > 0.0)
+                else None
+            )
+
+    comparisons: dict[str, Any] = {}
+    for metric in ("git_ms", "stat_ms"):
+        ttl0_st = ((modes_out.get("ttl0") or {}).get(metric)) or {}
+        ttl1000_st = ((modes_out.get("ttl1000") or {}).get(metric)) or {}
+        t0_mean = ttl0_st.get("mean")
+        t1_mean = ttl1000_st.get("mean")
+        t0_med = ttl0_st.get("median")
+        t1_med = ttl1000_st.get("median")
+        comparisons[metric] = {
+            "ttl0_mean": t0_mean,
+            "ttl1000_mean": t1_mean,
+            "ttl0_median": t0_med,
+            "ttl1000_median": t1_med,
+            "speedup_mean": (
+                (t0_mean / t1_mean)
+                if (t0_mean is not None and t1_mean is not None and t1_mean > 0.0)
+                else None
+            ),
+            "speedup_median": (
+                (t0_med / t1_med)
+                if (t0_med is not None and t1_med is not None and t1_med > 0.0)
+                else None
+            ),
+            "latency_reduction_pct": (
+                ((1.0 - (t1_mean / t0_mean)) * 100.0)
+                if (t0_mean is not None and t0_mean > 0.0 and t1_mean is not None)
+                else None
+            ),
+        }
+
+    return {
+        "status": "present",
+        "path": str(json_path),
+        "files": data.get("files"),
+        "runs": data.get("runs"),
+        "seed": data.get("seed"),
+        "modes": modes_out,
+        "comparisons": comparisons,
+    }
+
+
+def analyze_shadow_git(json_path: Path) -> dict[str, Any]:
+    if not json_path.is_file():
+        return {"status": "not_present", "path": str(json_path)}
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or ("shadow" not in data and "epochfs" not in data):
+        return {
+            "status": "empty",
+            "path": str(json_path),
+            "systems": {},
+            "comparison": {},
+        }
+
+    def _opt_stat(raw_sys: dict[str, Any], *keys: str) -> dict[str, Any] | None:
+        for k in keys:
+            if f"{k}_stats" in raw_sys and raw_sys[f"{k}_stats"] is not None:
+                return _coerce_stats_dict(raw_sys[f"{k}_stats"])
+            if k in raw_sys and raw_sys[k] is not None:
+                return _coerce_stats_dict(raw_sys[k])
+        return None
+
+    systems_out: dict[str, Any] = {}
+    for sys_key in ("shadow", "epochfs"):
+        raw = data.get(sys_key)
+        if not isinstance(raw, dict):
+            continue
+        rounds = int(raw.get("rounds") or 0)
+        false_fresh = int(raw.get("false_fresh") or 0)
+        false_fresh_pct = (
+            float(raw["false_fresh_pct"])
+            if raw.get("false_fresh_pct") is not None
+            else ((100.0 * false_fresh / rounds) if rounds > 0 else None)
+        )
+        written_versions = int(raw.get("written_versions") or 0)
+        missed_versions = int(raw.get("missed_versions") or 0)
+        missed_version_pct = (
+            float(raw["missed_version_pct"])
+            if raw.get("missed_version_pct") is not None
+            else ((100.0 * missed_versions / written_versions) if written_versions > 0 else None)
+        )
+
+        init_bytes_st = (
+            _opt_stat(raw, "initial_git_bytes", "initial_bytes")
+            if sys_key == "shadow"
+            else _opt_stat(raw, "initial_state_bytes", "initial_bytes")
+        )
+        after_bytes_st = (
+            _opt_stat(raw, "after_saves_git_bytes", "after_saves_bytes")
+            if sys_key == "shadow"
+            else _opt_stat(raw, "after_saves_state_bytes", "after_saves_bytes")
+        )
+        init_mean = (init_bytes_st or {}).get("mean")
+        after_mean = (after_bytes_st or {}).get("mean")
+        growth_bytes = (
+            (after_mean - init_mean)
+            if (init_mean is not None and after_mean is not None)
+            else None
+        )
+
+        systems_out[sys_key] = {
+            "label": SHADOW_GIT_SYSTEM_LABELS.get(sys_key, sys_key),
+            "rounds": rounds,
+            "false_fresh": false_fresh,
+            "false_fresh_rate_pct": false_fresh_pct,
+            "written_versions": written_versions,
+            "missed_versions": missed_versions,
+            "missed_version_rate_pct": missed_version_pct,
+            "late_reads": int(raw.get("late_reads") or 0),
+            "read_drift": int(raw.get("read_drift") or 0),
+            "missing_claims": int(raw.get("missing_claims") or 0),
+            "gaps_outside_window": int(raw.get("gaps_outside_window") or 0),
+            "checkpoint_ms": _opt_stat(raw, "checkpoint_ms"),
+            "save_ms": _opt_stat(raw, "save_ms"),
+            "save_drain_ms": _opt_stat(raw, "save_drain_ms"),
+            "race_drain_ms": _opt_stat(raw, "race_drain_ms"),
+            "false_fresh_pct_stats": _opt_stat(raw, "false_fresh_pct"),
+            "missed_version_pct_stats": _opt_stat(raw, "missed_version_pct"),
+            "initial_bytes": init_bytes_st,
+            "after_saves_bytes": after_bytes_st,
+            "storage_growth_bytes": growth_bytes,
+        }
+
+    sh = systems_out.get("shadow") or {}
+    ep = systems_out.get("epochfs") or {}
+    sh_cp = (sh.get("checkpoint_ms") or {}).get("mean")
+    ep_cp = (ep.get("checkpoint_ms") or {}).get("mean")
+    sh_save = (sh.get("save_ms") or {}).get("mean")
+    sh_drain = (sh.get("save_drain_ms") or {}).get("mean")
+    sh_save_total = (
+        (sh_save + (sh_drain or 0.0)) if sh_save is not None else None
+    )
+    ep_save = (ep.get("save_ms") or {}).get("mean")
+    sh_ff = sh.get("false_fresh_rate_pct")
+    ep_ff = ep.get("false_fresh_rate_pct")
+    sh_mv = sh.get("missed_version_rate_pct")
+    ep_mv = ep.get("missed_version_rate_pct")
+
+    comparison = {
+        "checkpoint_speedup": (
+            (sh_cp / ep_cp)
+            if (sh_cp is not None and ep_cp is not None and ep_cp > 0.0)
+            else None
+        ),
+        "shadow_save_plus_drain_mean_ms": sh_save_total,
+        "epochfs_save_mean_ms": ep_save,
+        "save_total_speedup": (
+            (sh_save_total / ep_save)
+            if (sh_save_total is not None and ep_save is not None and ep_save > 0.0)
+            else None
+        ),
+        "false_fresh_rate_delta_pct": (
+            (sh_ff - ep_ff) if (sh_ff is not None and ep_ff is not None) else None
+        ),
+        "missed_version_rate_delta_pct": (
+            (sh_mv - ep_mv) if (sh_mv is not None and ep_mv is not None) else None
+        ),
+    }
+
+    return {
+        "status": "present",
+        "path": str(json_path),
+        "runs": int(data.get("runs") or 1),
+        "warmups_excluded": int(data.get("warmups_excluded") or 0),
+        "files": data.get("files"),
+        "saves": data.get("saves"),
+        "quick": data.get("quick"),
+        "attr_ttl_ms": data.get("attr_ttl_ms"),
+        "coalesce_ms": data.get("coalesce_ms"),
+        "systems": systems_out,
+        "comparison": comparison,
+    }
+
+
 def build_summary(input_dir: Path) -> dict[str, Any]:
     input_dir = Path(input_dir)
     env_manifest = _read_json_optional(input_dir / "env_manifest.json")
     bench_params = _read_json_optional(input_dir / "bench_params.json")
 
-    return {
+    summary: dict[str, Any] = {
         "run_id": input_dir.name,
         "input_dir": str(input_dir),
         "env_manifest": (
@@ -939,6 +1225,13 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
         "e4_storage": analyze_storage(input_dir / "storage_metrics.csv"),
         "e6_scaling": analyze_scaling(input_dir / "scaling_raw.csv"),
     }
+    meta_cache_path = resolve_metadata_cache_path(input_dir)
+    if meta_cache_path is not None:
+        summary["metadata_cache"] = analyze_metadata_cache(meta_cache_path)
+    shadow_git_path = resolve_shadow_git_path(input_dir)
+    if shadow_git_path is not None:
+        summary["shadow_git"] = analyze_shadow_git(shadow_git_path)
+    return summary
 
 
 def render_markdown(summary: dict[str, Any]) -> str:
@@ -1131,6 +1424,136 @@ def render_markdown(summary: dict[str, Any]) -> str:
                 f"{item['n']} | {_fmt_ci(item)} |"
             )
     lines.append("")
+
+    meta_sec = summary.get("metadata_cache")
+    shadow_sec = summary.get("shadow_git")
+    has_meta = isinstance(meta_sec, dict) and meta_sec.get("status") == "present"
+    has_shadow = isinstance(shadow_sec, dict) and shadow_sec.get("status") == "present"
+    if has_meta or has_shadow:
+        lines.append("## 6. Course Design Multi-Baseline Comparisons (Table 4)")
+        lines.append("")
+        if has_meta:
+            assert isinstance(meta_sec, dict)
+            lines.append("### 6.1 FUSE Metadata Attribute Cache (`--attr-ttl-ms 0` vs `1000`)")
+            files_desc = meta_sec.get("files") if meta_sec.get("files") is not None else "N/A"
+            runs_desc = meta_sec.get("runs") if meta_sec.get("runs") is not None else "N/A"
+            lines.append(f"- Tracked Files: `{files_desc}`, Measured Runs: `{runs_desc}`")
+            cmp_git = (meta_sec.get("comparisons") or {}).get("git_ms") or {}
+            cmp_stat = (meta_sec.get("comparisons") or {}).get("stat_ms") or {}
+            if cmp_git.get("speedup_mean") is not None or cmp_stat.get("speedup_mean") is not None:
+                git_sp = (
+                    f"{cmp_git['speedup_mean']:.2f}x ({cmp_git['latency_reduction_pct']:.2f}% reduction)"
+                    if cmp_git.get("speedup_mean") is not None
+                    and cmp_git.get("latency_reduction_pct") is not None
+                    else "N/A"
+                )
+                stat_sp = (
+                    f"{cmp_stat['speedup_mean']:.2f}x ({cmp_stat['latency_reduction_pct']:.2f}% reduction)"
+                    if cmp_stat.get("speedup_mean") is not None
+                    and cmp_stat.get("latency_reduction_pct") is not None
+                    else "N/A"
+                )
+                lines.append(
+                    f"- **TTL 0 -> 1000 Speedup (Mean)**: `git status` **{git_sp}**; batch `stat` **{stat_sp}**"
+                )
+            lines.append("")
+            lines.append(
+                "| Mode (Table 4 Group) | Metric (Unit) | n | Median | Mean ± SD [95% CI] | Ratio vs ext4 | Speedup vs TTL=0 |"
+            )
+            lines.append(
+                "| :--- | :--- | ---: | ---: | :--- | ---: | ---: |"
+            )
+            for mode_key, mode_data in (meta_sec.get("modes") or {}).items():
+                label = mode_data.get("label") or mode_key
+                for metric_key, metric_label in (
+                    ("git_ms", "git_status_ms"),
+                    ("stat_ms", "batch_stat_ms"),
+                ):
+                    st = mode_data.get(metric_key) or {}
+                    ratio_ext4 = (
+                        f"{st['overhead_ratio_vs_ext4']:.2f}x"
+                        if st.get("overhead_ratio_vs_ext4") is not None
+                        else "N/A"
+                    )
+                    sp_ttl0 = (
+                        f"{st['speedup_vs_ttl0']:.2f}x"
+                        if st.get("speedup_vs_ttl0") is not None
+                        else "N/A"
+                    )
+                    lines.append(
+                        f"| `{mode_key}` ({label}) | `{metric_label}` (ms) | {st.get('n', 0)} | "
+                        f"{_fmt_num(st.get('median'))} | {_fmt_ci(st)} | {ratio_ext4} | {sp_ttl0} |"
+                    )
+            lines.append("")
+
+        if has_shadow:
+            assert isinstance(shadow_sec, dict)
+            lines.append(
+                "### 6.2 Shadow Git + `inotify` Async Baseline vs EpochFS (Table 4)"
+            )
+            comp = shadow_sec.get("comparison") or {}
+            runs_str = f"runs={shadow_sec.get('runs', 1)}, warmups_excluded={shadow_sec.get('warmups_excluded', 0)}"
+            if shadow_sec.get("files") is not None:
+                runs_str += f", files={shadow_sec['files']}, saves={shadow_sec.get('saves', 'N/A')}"
+            lines.append(f"- Trial Config: `{runs_str}`")
+            if comp.get("checkpoint_speedup") is not None:
+                lines.append(
+                    f"- **Checkpoint Latency Ratio (Shadow Git / EpochFS)**: **{comp['checkpoint_speedup']:.2f}x**"
+                )
+            if comp.get("save_total_speedup") is not None:
+                lines.append(
+                    f"- **Burst Save + Drain Ratio (Shadow Git / EpochFS)**: **{comp['save_total_speedup']:.2f}x**"
+                )
+            lines.append("")
+            lines.append(
+                "| System (Table 4 Group) | Checkpoint Latency (ms) | Burst Save Latency (ms) | Async Drain Backlog (ms) | Initial Metadata/Repo (bytes) | After-Saves Metadata/Repo (bytes) |"
+            )
+            lines.append(
+                "| :--- | :--- | :--- | :--- | :--- | :--- |"
+            )
+            for sys_key in ("shadow", "epochfs"):
+                sys_d = (shadow_sec.get("systems") or {}).get(sys_key)
+                if not sys_d:
+                    continue
+                cp_s = _fmt_ci(sys_d["checkpoint_ms"]) if sys_d.get("checkpoint_ms") else "N/A"
+                sv_s = _fmt_ci(sys_d["save_ms"]) if sys_d.get("save_ms") else "N/A"
+                dr_s = (
+                    _fmt_ci(sys_d["save_drain_ms"])
+                    if sys_d.get("save_drain_ms")
+                    else ("0.000 (sync)" if sys_key == "epochfs" else "N/A")
+                )
+                ib_s = _fmt_ci(sys_d["initial_bytes"], digits=1) if sys_d.get("initial_bytes") else "N/A"
+                ab_s = _fmt_ci(sys_d["after_saves_bytes"], digits=1) if sys_d.get("after_saves_bytes") else "N/A"
+                lines.append(
+                    f"| `{sys_d['label']}` | {cp_s} | {sv_s} | {dr_s} | {ib_s} | {ab_s} |"
+                )
+            lines.append("")
+            lines.append(
+                "| System (Table 4 Group) | Race Rounds | False Fresh | False Fresh Rate | Written Versions | Missed Versions | Missed Version Rate | Late Reads | Read Drift | Missing Claims |"
+            )
+            lines.append(
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            )
+            for sys_key in ("shadow", "epochfs"):
+                sys_d = (shadow_sec.get("systems") or {}).get(sys_key)
+                if not sys_d:
+                    continue
+                ff_rate = (
+                    f"{sys_d['false_fresh_rate_pct']:.2f}%"
+                    if sys_d.get("false_fresh_rate_pct") is not None
+                    else "N/A"
+                )
+                mv_rate = (
+                    f"{sys_d['missed_version_rate_pct']:.2f}%"
+                    if sys_d.get("missed_version_rate_pct") is not None
+                    else "N/A"
+                )
+                lines.append(
+                    f"| `{sys_d['label']}` | {sys_d['rounds']} | {sys_d['false_fresh']} | **{ff_rate}** | "
+                    f"{sys_d['written_versions']} | {sys_d['missed_versions']} | **{mv_rate}** | "
+                    f"{sys_d['late_reads']} | {sys_d['read_drift']} | {sys_d['missing_claims']} |"
+                )
+            lines.append("")
 
     return "\n".join(lines)
 

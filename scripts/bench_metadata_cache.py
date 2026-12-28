@@ -56,9 +56,14 @@ def main():
     parser.add_argument("--bin", type=Path, default=eval_lib.REPO_ROOT / "target/release/epochfs")
     parser.add_argument("--out", type=Path, default=Path("metadata_cache.json"))
     parser.add_argument("--scratch", type=Path, default=Path.home() / ".cache/epochfs-eval")
-    parser.add_argument("--files", type=int, default=2000)
-    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--quick", action="store_true", help="smoke: 150 files, 2 runs")
+    parser.add_argument("--files", type=int, default=None)
+    parser.add_argument("--runs", type=int, default=None)
     args = parser.parse_args()
+    if args.files is None:
+        args.files = 150 if args.quick else 2000
+    if args.runs is None:
+        args.runs = 2 if args.quick else 5
     if args.files < 1 or args.runs < 1:
         parser.error("--files and --runs must be positive")
     args.bin = args.bin.resolve(strict=True)

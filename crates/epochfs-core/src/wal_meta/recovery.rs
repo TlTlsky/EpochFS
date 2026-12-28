@@ -41,8 +41,11 @@ use crate::wal_meta::frame::{
     FrameKind, FrameSeq, ScanReport, TailState, WalWatermarkCursor, decode_event, scan,
     scan_from_watermark,
 };
-use crate::wal_meta::journal::{Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock};
-use crate::wal_meta::sqlite::MetaDb;
+use crate::wal_meta::journal::{
+    CommitReceipt, Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock,
+    try_acquire_commit_read_lock,
+};
+use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 use rusqlite::params;
 
 /// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
@@ -171,8 +174,10 @@ fn persist_fsck_watermark(
     state_dir: &Path,
     branch_id: &BranchId,
     db: &MetaDb,
+    verified_seq: Seq,
     wal_cursor: WalWatermarkCursor,
 ) -> Result<FsckBranchWatermark> {
+    let _commit_lock = acquire_commit_lock(state_dir)?;
     let path = state_dir.join(FSCK_WATERMARK_FILE);
     let mut doc = match fs::symlink_metadata(&path) {
         Ok(m) if !m.file_type().is_symlink() && m.is_file() => fs::read(&path)
@@ -210,11 +215,11 @@ fn persist_fsck_watermark(
         doc.version = 1;
     }
 
-    let verified_seq = db.max_seq()?.unwrap_or(0);
     let verified_checkpoint = db
         .list_checkpoints(Some(branch_id))?
-        .last()
-        .map(|cp| cp.name.clone());
+        .into_iter()
+        .rfind(|cp| cp.seq <= verified_seq)
+        .map(|cp| cp.name);
     let entry = FsckBranchWatermark {
         verified_seq,
         verified_wal_len: wal_cursor.valid_len,
@@ -356,29 +361,19 @@ pub fn recover_branch(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    let db_max_seq = journal.db().max_seq()?.unwrap_or(0);
-    let candidate_wm = if opts.incremental {
-        read_fsck_watermark(state_dir, branch_id).filter(|wm| wm.verified_seq <= db_max_seq)
-    } else {
-        None
-    };
-
-    // 1–2. ScanWAL / ReplayCommitted / AbortUnfinished under `wal/commit.lock`.
+    // 1–2. ScanWAL / ReplayCommitted / AbortUnfinished under `wal/commit.lock`, capturing the
+    // exact verified `(verified_seq, verified_wal_cursor)` baseline while holding `commit.lock`.
     let wal_phase = run_wal_recovery_phase(
         journal,
         open_report,
         state_dir,
         branch_id,
         repair,
-        candidate_wm.as_ref(),
+        opts.incremental,
     )?;
     errors.extend(wal_phase.errors);
     warnings.extend(wal_phase.warnings);
-    let active_wm = if wal_phase.incremental_used {
-        candidate_wm
-    } else {
-        None
-    };
+    let active_wm = wal_phase.active_wm;
 
     let recovery_id = allocate_recovery_id(state_dir, branch_id);
     let mounted_path = mounted_marker_path(state_dir, branch_id);
@@ -411,15 +406,18 @@ pub fn recover_branch(
 
     // 4. VerifyCAS.
     let cas_phase = match active_wm.as_ref() {
-        Some(wm) => {
-            verify_cas_references_incremental(journal.db(), cas, opts.verify_content, wm.verified_seq)?
-        }
+        Some(wm) => verify_cas_references_incremental(
+            journal.db(),
+            cas,
+            opts.verify_content,
+            wm.verified_seq,
+        )?,
         None => verify_cas_references(journal.db(), cas, opts.verify_content)?,
     };
     errors.extend(cas_phase.errors);
 
     // 5. SyncLower.
-    let (mut lower_sync, lower_sync_ok) = run_lower_sync_phase(
+    let (mut lower_sync, lower_sync_ok, recovery_commit) = run_lower_sync_phase(
         journal,
         state_dir,
         work_dir,
@@ -437,25 +435,24 @@ pub fn recover_branch(
         &mut warnings,
     )?;
 
-    // In incremental mode on a clean offline branch, run a fast metadata (`size` + `mode` + `kind`)
-    // work-dir check that hashes only metadata-changed or post-watermark paths.
-    if sync_reason.is_none()
-        && let Some(ref wm) = active_wm
-    {
+    // On a clean offline branch, inspect `work_dir` against committed `tree_entries` (using the
+    // fast metadata cache for pre-watermark unchanged files when `active_wm` is present).
+    if sync_reason.is_none() {
         let target_entries = journal.db().list_tree_entries(branch_id)?;
-        if !target_entries.is_empty() || db_max_seq > 0 {
-            let plan = plan_lower_sync_with_watermark(
-                work_dir,
-                cas,
-                router,
-                &target_entries,
-                Some(wm.verified_seq),
-            )?;
+        let wm_seq = active_wm.as_ref().map(|wm| wm.verified_seq);
+        if !target_entries.is_empty() || wal_phase.verified_seq > 0 {
+            let plan =
+                plan_lower_sync_with_watermark(work_dir, cas, router, &target_entries, wm_seq)?;
             lower_sync.checked_paths = plan.checked_paths;
             lower_sync.drifted_paths = plan.drifted_paths;
             if plan.drifted_paths > 0 {
+                let suffix = if repair {
+                    ""
+                } else {
+                    " (check-only; not reverted)"
+                };
                 warnings.push(format!(
-                    "lower work tree differs from committed metadata on {} path(s)",
+                    "lower work tree differs from committed metadata on {} path(s){suffix}",
                     plan.drifted_paths
                 ));
             }
@@ -472,10 +469,28 @@ pub fn recover_branch(
     }
 
     let ok = errors.is_empty();
-    if repair && ok {
-        journal.sync_with_external()?;
-        let cursor = journal.wal_watermark_cursor();
-        persist_fsck_watermark(state_dir, branch_id, journal.db(), cursor)?;
+    if repair && ok && lower_sync.drifted_paths == 0 {
+        let (verified_seq, verified_wal_cursor) = match recovery_commit {
+            Some((ref receipt, rec_cursor))
+                if receipt.materialized
+                    && receipt.seqs.as_slice() == [wal_phase.verified_seq.saturating_add(1)]
+                    && receipt.tx_id
+                        == wal_phase
+                            .verified_wal_cursor
+                            .max_tx_id
+                            .map_or(1, |t| t.saturating_add(1)) =>
+            {
+                (receipt.seqs[0], rec_cursor)
+            }
+            _ => (wal_phase.verified_seq, wal_phase.verified_wal_cursor),
+        };
+        persist_fsck_watermark(
+            state_dir,
+            branch_id,
+            journal.db(),
+            verified_seq,
+            verified_wal_cursor,
+        )?;
     }
 
     Ok(FsckReport {
@@ -617,19 +632,7 @@ pub fn check_offline_read_only_with_options(
         ));
     }
 
-    let unreplayed_committed = match (scan_report.as_ref(), db_opt.as_ref()) {
-        (Some(r), Some(db)) => {
-            let mut pending = 0usize;
-            for &tx_id in &r.committed_txs {
-                if !db.tx_exists(tx_id)? {
-                    pending += 1;
-                }
-            }
-            pending
-        }
-        (Some(r), None) => r.committed_txs.len(),
-        (None, _) => 0,
-    };
+    let unreplayed_committed = count_unreplayed_committed(scan_report.as_ref(), db_opt.as_ref())?;
     if unreplayed_committed > 0 {
         warnings.push(format!(
             "WAL has {unreplayed_committed} committed transaction(s) pending replay into meta.db (check-only; not replayed)"
@@ -705,29 +708,12 @@ pub fn check_offline_read_only_with_options(
         &mut warnings,
     )?;
 
-    let mut _ephemeral_guard = None;
-    let mut ephemeral_db = None;
-    if unreplayed_committed > 0
-        && let Some(r) = scan_report.as_ref()
-    {
-        let mut replay_db = match db_opt.as_ref() {
-            Some(db) => {
-                let (cloned, guard) = db.clone_to_ephemeral()?;
-                _ephemeral_guard = Some(guard);
-                cloned
-            }
-            None => MetaDb::open_in_memory()?,
-        };
-        match replay_db.apply_committed(r) {
-            Ok(_) => ephemeral_db = Some(replay_db),
-            Err(err) => {
-                errors.push(err.to_string());
-                if db_opt.is_some() || replay_db.event_count().unwrap_or(0) > 0 {
-                    ephemeral_db = Some(replay_db);
-                }
-            }
-        }
-    }
+    let (ephemeral_db, _ephemeral_guard) = replay_unreplayed_to_ephemeral(
+        unreplayed_committed,
+        scan_report.as_ref(),
+        db_opt.as_ref(),
+        &mut errors,
+    )?;
     let effective_db = ephemeral_db.as_ref().or(db_opt.as_ref());
 
     let cas = CasStore::open_read_only(state_dir, CasConfig::default());
@@ -761,17 +747,13 @@ pub fn check_offline_read_only_with_options(
                 ));
             }
         }
-    } else if let (Some(db), Some(wm)) = (effective_db, active_wm.as_ref()) {
+    } else if let Some(db) = effective_db {
         let target_entries = db.list_tree_entries(branch_id)?;
-        if !target_entries.is_empty() || wm.verified_seq > 0 || db.event_count()? > 0 {
+        let wm_seq = active_wm.as_ref().map(|wm| wm.verified_seq);
+        if !target_entries.is_empty() || wm_seq.unwrap_or(0) > 0 || db.event_count()? > 0 {
             let router = PathRouter::load(work_dir)?;
-            let plan = plan_lower_sync_with_watermark(
-                work_dir,
-                &cas,
-                &router,
-                &target_entries,
-                Some(wm.verified_seq),
-            )?;
+            let plan =
+                plan_lower_sync_with_watermark(work_dir, &cas, &router, &target_entries, wm_seq)?;
             lower_sync.checked_paths = plan.checked_paths;
             lower_sync.drifted_paths = plan.drifted_paths;
             if plan.drifted_paths > 0 {
@@ -821,7 +803,12 @@ pub fn verify_online(
     let mut warnings = Vec::new();
 
     let db_path = state_dir.join("meta.db");
-    let db_opt = match MetaDb::open_read_only(&db_path) {
+    let db_res = if Journal::any_lock_held(state_dir)? {
+        MetaDb::open_read_only(&db_path)
+    } else {
+        MetaDb::open_read_only_offline(&db_path)
+    };
+    let db_opt = match db_res {
         Ok(db) => Some(db),
         Err(EpochError::NotFound(_)) => {
             warnings.push(format!("meta.db not found at {}", db_path.display()));
@@ -838,13 +825,9 @@ pub fn verify_online(
         _ => None,
     };
 
-    let (wal_report, wal_inc_used) = {
+    let (wal_report, scan_report, wal_inc_used) = {
         let wal_path = state_dir.join("wal").join("wal.log");
-        let _lock = if state_dir.join("wal").is_dir() {
-            Some(acquire_commit_lock(state_dir)?)
-        } else {
-            None
-        };
+        let _lock = try_acquire_commit_read_lock(state_dir)?;
         inspect_wal_read_only_with_watermark(
             &wal_path,
             candidate_wm.as_ref(),
@@ -853,6 +836,21 @@ pub fn verify_online(
         )?
     };
     let active_wm = if wal_inc_used { candidate_wm } else { None };
+
+    let unreplayed_committed = count_unreplayed_committed(scan_report.as_ref(), db_opt.as_ref())?;
+    if unreplayed_committed > 0 {
+        warnings.push(format!(
+            "WAL has {unreplayed_committed} committed transaction(s) pending replay into meta.db (check-only; not replayed)"
+        ));
+    }
+
+    let (ephemeral_db, _ephemeral_guard) = replay_unreplayed_to_ephemeral(
+        unreplayed_committed,
+        scan_report.as_ref(),
+        db_opt.as_ref(),
+        &mut errors,
+    )?;
+    let effective_db = ephemeral_db.as_ref().or(db_opt.as_ref());
 
     let cas = CasStore::open_read_only(state_dir, CasConfig::default());
     let mut dummy_lf = LostFoundRecorder::new(state_dir, "online-noop", branch_id, None);
@@ -866,7 +864,7 @@ pub fn verify_online(
         &mut warnings,
     )?;
 
-    let cas_phase = match (db_opt.as_ref(), active_wm.as_ref()) {
+    let cas_phase = match (effective_db, active_wm.as_ref()) {
         (Some(db), Some(wm)) => {
             verify_cas_references_incremental(db, &cas, opts.verify_content, wm.verified_seq)?
         }
@@ -876,7 +874,7 @@ pub fn verify_online(
     errors.extend(cas_phase.errors);
 
     let mut lower_sync = LowerSyncReport::default();
-    if let Some(db) = db_opt.as_ref() {
+    if let Some(db) = effective_db {
         let target_entries = db.list_tree_entries(branch_id)?;
         let event_count = db.event_count()?;
         if !target_entries.is_empty() || event_count > 0 {
@@ -942,7 +940,9 @@ pub fn clear_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
 
 struct WalPhaseResult {
     report: WalCheckReport,
-    incremental_used: bool,
+    active_wm: Option<FsckBranchWatermark>,
+    verified_seq: Seq,
+    verified_wal_cursor: WalWatermarkCursor,
     current_implicated: bool,
     current_restore_interrupted: bool,
     current_tx_id: Option<TxId>,
@@ -957,13 +957,22 @@ fn run_wal_recovery_phase(
     state_dir: &Path,
     branch_id: &BranchId,
     repair: bool,
-    watermark: Option<&FsckBranchWatermark>,
+    incremental: bool,
 ) -> Result<WalPhaseResult> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
     let _commit_lock = acquire_commit_lock(state_dir)?;
     journal.sync_with_external()?;
+    if journal.pending_txs() > 0 {
+        let _ = journal.materialize_pending();
+    }
+    let verified_seq = journal.db().max_seq()?.unwrap_or(0);
+    let candidate_wm = if incremental {
+        read_fsck_watermark(state_dir, branch_id).filter(|wm| wm.verified_seq <= verified_seq)
+    } else {
+        None
+    };
 
     let wal_path = state_dir.join("wal").join("wal.log");
     let (scan_report, incremental_used): (Option<ScanReport>, bool) =
@@ -974,7 +983,7 @@ fn run_wal_recovery_phase(
                     wal_path.display()
                 )));
             }
-            Ok(_) => match watermark {
+            Ok(_) => match candidate_wm.as_ref() {
                 Some(wm) => match scan_from_watermark(&wal_path, wm.wal_cursor())? {
                     Some(r) => (Some(r), true),
                     None => (Some(scan(&wal_path)?), false),
@@ -983,7 +992,9 @@ fn run_wal_recovery_phase(
             },
             Err(e) if e.kind() == ErrorKind::NotFound => (
                 None,
-                watermark.is_some_and(|wm| wm.verified_wal_len == 0),
+                candidate_wm
+                    .as_ref()
+                    .is_some_and(|wm| wm.verified_wal_len == 0),
             ),
             Err(e) => return Err(EpochError::Io(e)),
         };
@@ -1077,6 +1088,9 @@ fn run_wal_recovery_phase(
         }
     }
 
+    let verified_wal_cursor = journal.wal_watermark_cursor();
+    let active_wm = if incremental_used { candidate_wm } else { None };
+
     Ok(WalPhaseResult {
         report: WalCheckReport {
             frames: if incremental_used {
@@ -1092,7 +1106,9 @@ fn run_wal_recovery_phase(
             aborted_txs: aborted_tx_ids.len(),
             invalid_txs: invalid_txs.len(),
         },
-        incremental_used,
+        active_wm,
+        verified_seq,
+        verified_wal_cursor,
         current_implicated,
         current_restore_interrupted,
         current_tx_id,
@@ -1102,12 +1118,63 @@ fn run_wal_recovery_phase(
     })
 }
 
+fn count_unreplayed_committed(
+    scan_report: Option<&ScanReport>,
+    db_opt: Option<&MetaDb>,
+) -> Result<usize> {
+    match (scan_report, db_opt) {
+        (Some(r), Some(db)) => {
+            let mut pending = 0usize;
+            for &tx_id in &r.committed_txs {
+                if !db.tx_exists(tx_id)? {
+                    pending += 1;
+                }
+            }
+            Ok(pending)
+        }
+        (Some(r), None) => Ok(r.committed_txs.len()),
+        (None, _) => Ok(0),
+    }
+}
+
+fn replay_unreplayed_to_ephemeral(
+    unreplayed_committed: usize,
+    scan_report: Option<&ScanReport>,
+    db_opt: Option<&MetaDb>,
+    errors: &mut Vec<String>,
+) -> Result<(Option<MetaDb>, Option<EphemeralDbGuard>)> {
+    let mut ephemeral_guard = None;
+    let mut ephemeral_db = None;
+    if unreplayed_committed > 0
+        && let Some(r) = scan_report
+    {
+        let mut replay_db = match db_opt {
+            Some(db) => {
+                let (cloned, guard) = db.clone_to_ephemeral()?;
+                ephemeral_guard = Some(guard);
+                cloned
+            }
+            None => MetaDb::open_in_memory()?,
+        };
+        match replay_db.apply_committed(r) {
+            Ok(_) => ephemeral_db = Some(replay_db),
+            Err(err) => {
+                errors.push(err.to_string());
+                if db_opt.is_some() || replay_db.event_count().unwrap_or(0) > 0 {
+                    ephemeral_db = Some(replay_db);
+                }
+            }
+        }
+    }
+    Ok((ephemeral_db, ephemeral_guard))
+}
+
 fn inspect_wal_read_only_with_watermark(
     wal_path: &Path,
     watermark: Option<&FsckBranchWatermark>,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) -> Result<(WalCheckReport, bool)> {
+) -> Result<(WalCheckReport, Option<ScanReport>, bool)> {
     let (report, inc_used) = match fs::symlink_metadata(wal_path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
             return Err(EpochError::Storage(format!(
@@ -1125,6 +1192,7 @@ fn inspect_wal_read_only_with_watermark(
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Ok((
                 WalCheckReport::default(),
+                None,
                 watermark.is_some_and(|wm| wm.verified_wal_len == 0),
             ));
         }
@@ -1156,19 +1224,17 @@ fn inspect_wal_read_only_with_watermark(
         ));
     }
 
-    Ok((
-        WalCheckReport {
-            frames: report.frames.len(),
-            valid_len: report.valid_len,
-            torn_tail_repaired: false,
-            committed_txs: report.committed_txs.len(),
-            replayed_txs: 0,
-            incomplete_txs: report.incomplete_txs.len(),
-            aborted_txs: 0,
-            invalid_txs: report.invalid_txs.len(),
-        },
-        inc_used,
-    ))
+    let wal_check = WalCheckReport {
+        frames: report.frames.len(),
+        valid_len: report.valid_len,
+        torn_tail_repaired: false,
+        committed_txs: report.committed_txs.len(),
+        replayed_txs: 0,
+        incomplete_txs: report.incomplete_txs.len(),
+        aborted_txs: 0,
+        invalid_txs: report.invalid_txs.len(),
+    };
+    Ok((wal_check, Some(report), inc_used))
 }
 
 struct IncompleteTxInfo {
@@ -2225,6 +2291,12 @@ struct LowerSyncPlan {
     dangling_errors: Vec<String>,
 }
 
+type LowerSyncPhaseOutput = (
+    LowerSyncReport,
+    bool,
+    Option<(CommitReceipt, WalWatermarkCursor)>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn run_lower_sync_phase(
     journal: &mut Journal,
@@ -2242,15 +2314,16 @@ fn run_lower_sync_phase(
     lost_found: &mut LostFoundRecorder,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) -> Result<(LowerSyncReport, bool)> {
+) -> Result<LowerSyncPhaseOutput> {
     let mut lower_sync = LowerSyncReport::default();
     let total_temp_quarantined = temp.staging_quarantined + temp.promote_quarantined;
 
     let Some(reason) = sync_reason else {
+        let mut rec_commit = None;
         if repair && total_temp_quarantined > 0 {
             lost_found.write_manifest()?;
             let lf_dir = lost_found.dir_path_string();
-            let seq = commit_recovery_sync_event(
+            let (receipt, cursor) = commit_recovery_sync_event(
                 journal,
                 branch_id,
                 lost_found.recovery_id(),
@@ -2260,18 +2333,20 @@ fn run_lower_sync_phase(
                 lf_dir.as_deref(),
             )?;
             lower_sync.lost_found_dir = lf_dir;
-            lower_sync.recovery_event_seq = Some(seq);
+            lower_sync.recovery_event_seq = Some(receipt.seqs[0]);
+            rec_commit = Some((receipt, cursor));
         }
-        return Ok((lower_sync, true));
+        return Ok((lower_sync, true, rec_commit));
     };
 
     let target_entries = journal.db().list_tree_entries(branch_id)?;
     let event_count = journal.db().event_count()?;
     if target_entries.is_empty() && event_count == 0 {
+        let mut rec_commit = None;
         if repair && total_temp_quarantined > 0 {
             lost_found.write_manifest()?;
             let lf_dir = lost_found.dir_path_string();
-            let seq = commit_recovery_sync_event(
+            let (receipt, cursor) = commit_recovery_sync_event(
                 journal,
                 branch_id,
                 lost_found.recovery_id(),
@@ -2281,9 +2356,10 @@ fn run_lower_sync_phase(
                 lf_dir.as_deref(),
             )?;
             lower_sync.lost_found_dir = lf_dir;
-            lower_sync.recovery_event_seq = Some(seq);
+            lower_sync.recovery_event_seq = Some(receipt.seqs[0]);
+            rec_commit = Some((receipt, cursor));
         }
-        return Ok((lower_sync, true));
+        return Ok((lower_sync, true, rec_commit));
     }
 
     lower_sync.triggered = true;
@@ -2305,7 +2381,7 @@ fn run_lower_sync_phase(
                 plan.drifted_paths
             ));
         }
-        return Ok((lower_sync, !had_dangling));
+        return Ok((lower_sync, !had_dangling, None));
     }
 
     let mut reverted_paths_list = Vec::new();
@@ -2348,8 +2424,9 @@ fn run_lower_sync_phase(
     let lf_dir = lost_found.dir_path_string();
     lower_sync.lost_found_dir = lf_dir.clone();
 
+    let mut rec_commit = None;
     if !reverted_paths_list.is_empty() || total_quarantined > 0 {
-        let seq = commit_recovery_sync_event(
+        let (receipt, cursor) = commit_recovery_sync_event(
             journal,
             branch_id,
             lost_found.recovery_id(),
@@ -2358,11 +2435,12 @@ fn run_lower_sync_phase(
             total_quarantined,
             lf_dir.as_deref(),
         )?;
-        lower_sync.recovery_event_seq = Some(seq);
+        lower_sync.recovery_event_seq = Some(receipt.seqs[0]);
+        rec_commit = Some((receipt, cursor));
     }
 
     let _ = state_dir;
-    Ok((lower_sync, !had_dangling))
+    Ok((lower_sync, !had_dangling, rec_commit))
 }
 
 fn plan_lower_sync(
@@ -2697,7 +2775,7 @@ fn commit_recovery_sync_event(
     reverted_paths: &[RelPath],
     quarantined_count: usize,
     lost_found_dir: Option<&str>,
-) -> Result<Seq> {
+) -> Result<(CommitReceipt, WalWatermarkCursor)> {
     let truncated = reverted_paths.len() > RECOVERY_PATHS_CAP;
     let capped_paths: Vec<RelPath> = reverted_paths
         .iter()
@@ -2742,7 +2820,8 @@ fn commit_recovery_sync_event(
     };
 
     let receipt = journal.commit(vec![ev])?;
-    Ok(receipt.seqs[0])
+    let cursor = journal.wal_watermark_cursor();
+    Ok((receipt, cursor))
 }
 
 struct LostFoundRecorder {

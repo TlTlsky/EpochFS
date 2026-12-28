@@ -15,13 +15,14 @@ use crate::concurrency::{
 use crate::fsutil::hash_file_blake3;
 use crate::git_bridge::{
     classify_relevant_git_removal, classify_relevant_git_rename, is_relevant_git_file,
+    virtualized_worktree_dot_git_bytes,
 };
 use crate::model::{
     ActorId, BranchId, ConcurrencyEventMeta, ConflictEventMeta, ConflictMode, ConflictStatus,
     ContentHash, EventMeta, FileKind, FileState, InodeId, OpKind, RelPath, SessionId,
     WorkspaceEvent,
 };
-use crate::platform::{AttributedIdentity, BackingIo};
+use crate::platform::{AttributedIdentity, BackingIo, CacheInvalidationOp};
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode};
 
@@ -59,22 +60,9 @@ fn capture_runtime_tracked_state(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PendingCacheInvalidation {
-    Inode {
-        exclude_view: Option<String>,
-        ino: u64,
-    },
-    Entry {
-        exclude_view: Option<String>,
-        parent_ino: u64,
-        name: OsString,
-    },
-}
-
 #[derive(Debug, Default)]
 struct CacheInvalidationBatch {
-    ops: Vec<PendingCacheInvalidation>,
+    ops: Vec<CacheInvalidationOp>,
 }
 
 impl CacheInvalidationBatch {
@@ -82,7 +70,7 @@ impl CacheInvalidationBatch {
         if ino == 0 {
             return;
         }
-        let item = PendingCacheInvalidation::Inode {
+        let item = CacheInvalidationOp::Inode {
             exclude_view: exclude_view.map(str::to_owned),
             ino,
         };
@@ -95,7 +83,7 @@ impl CacheInvalidationBatch {
         if parent_ino == 0 || name.is_empty() {
             return;
         }
-        let item = PendingCacheInvalidation::Entry {
+        let item = CacheInvalidationOp::Entry {
             exclude_view: exclude_view.map(str::to_owned),
             parent_ino,
             name: name.to_os_string(),
@@ -109,21 +97,7 @@ impl CacheInvalidationBatch {
         if self.ops.is_empty() {
             return;
         }
-        let invalidator = shared.cache_invalidator();
-        for op in self.ops {
-            match op {
-                PendingCacheInvalidation::Inode { exclude_view, ino } => {
-                    invalidator.invalidate_inode(exclude_view.as_deref(), ino);
-                }
-                PendingCacheInvalidation::Entry {
-                    exclude_view,
-                    parent_ino,
-                    name,
-                } => {
-                    invalidator.invalidate_entry(exclude_view.as_deref(), parent_ino, &name);
-                }
-            }
-        }
+        shared.cache_invalidator().invalidate_batch(&self.ops);
     }
 }
 
@@ -459,6 +433,7 @@ impl ViewSessionCore {
                 open_flags::VFS_FOPEN_DIRECT_IO,
             ))
         } else {
+            self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
             let open_identity = self
                 .intercept
@@ -679,6 +654,21 @@ impl ViewSessionCore {
         Ok((fh, reply_flags))
     }
 
+    fn poll_linked_worktree_git(
+        &self,
+        caller_pid: u32,
+        caller_uid: u32,
+    ) -> std::result::Result<(), VfsErrno> {
+        let Some(ctx) = self.intercept.as_ref() else {
+            return Ok(());
+        };
+        if !ctx.shared.is_linked_worktree_mode() {
+            return Ok(());
+        }
+        ctx.shared
+            .poll_linked_worktree_git_change_with(|| ctx.resolve_caller(caller_pid, caller_uid))
+    }
+
     /// Seals buffered staged/bypassed writes on `fh` to CAS, `lower_dir`, and the write coalescer.
     pub fn seal_handle_caller(
         &mut self,
@@ -692,15 +682,21 @@ impl ViewSessionCore {
         let mut inval = CacheInvalidationBatch::default();
         let res = {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-            self.seal_handle_caller_inner(
-                caller_pid,
-                caller_uid,
-                fh,
-                fsync_requested,
-                false,
-                &mut inval,
-            )
+            let seal_res = {
+                let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+                self.seal_handle_caller_inner(
+                    caller_pid,
+                    caller_uid,
+                    fh,
+                    fsync_requested,
+                    false,
+                    &mut inval,
+                )
+            };
+            if seal_res.is_ok() {
+                self.poll_linked_worktree_git(caller_pid, caller_uid)?;
+            }
+            seal_res
         };
         if let Some(ref shared) = barrier {
             inval.dispatch(shared);
@@ -877,7 +873,20 @@ impl ViewSessionCore {
             let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
             let ino = self.inodes.get_or_alloc(rel);
             self.bump_nlookup(ino);
-            return Ok(metadata_to_vfs_attr(ino, &meta));
+            let mut attr = metadata_to_vfs_attr(ino, &meta);
+            drop(_conc_lock);
+            if parent == ROOT_INODE_ID && name == OsStr::new(".git") {
+                let is_file = !meta.file_type().is_symlink() && meta.is_file();
+                shared.set_linked_worktree_mode(is_file);
+                if is_file {
+                    if let Some(vbytes) = virtualized_worktree_dot_git_bytes(&self.lower_dir) {
+                        attr.size = vbytes.len() as u64;
+                        attr.blocks = attr.size.div_ceil(512);
+                    }
+                    shared.poll_linked_worktree_git_change_errno(None)?;
+                }
+            }
+            return Ok(attr);
         }
         Err(EAGAIN_ERRNO)
     }
@@ -894,13 +903,28 @@ impl ViewSessionCore {
         ino: u64,
         fh: Option<u64>,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
-        if fh.is_none()
+        let mut attr = if fh.is_none()
             && let Some(attr_res) = self.stat_open_staged_handle_for_pid(ino, caller_pid)
         {
-            attr_res
+            attr_res?
         } else {
-            self.stat_ino_or_fh(ino, fh)
+            self.stat_ino_or_fh(ino, fh)?
+        };
+        if let Some(ctx) = self.intercept.as_ref() {
+            if let Some(id) = fh {
+                if let Some(vlen) = ctx.shared.virtual_git_passthrough_len(id) {
+                    attr.size = vlen;
+                    attr.blocks = vlen.div_ceil(512);
+                }
+            } else if attr.kind == VfsEntryKind::RegularFile
+                && self.inodes.get_ino(Path::new(".git")) == Some(ino)
+                && let Some(vbytes) = virtualized_worktree_dot_git_bytes(&self.lower_dir)
+            {
+                attr.size = vbytes.len() as u64;
+                attr.blocks = attr.size.div_ceil(512);
+            }
         }
+        Ok(attr)
     }
 
     /// Reads the target path of a symbolic link at `ino`.
@@ -1132,6 +1156,9 @@ impl ViewSessionCore {
             match route {
                 PathRoute::GitProtected => {
                     remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
+                    if rel_path.as_str() == ".git" {
+                        let _ = shared.refresh_linked_worktree_mode();
+                    }
                     let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
                     inval.push_entry(Some(&self.view_id), parent, name);
                     if removed_ino != ROOT_INODE_ID {
@@ -1550,6 +1577,9 @@ impl ViewSessionCore {
                     )?;
                 }
                 if let Some(is_rebase_dir_removal) = git_rename {
+                    if old_rel_path.as_str() == ".git" || new_rel_path.as_str() == ".git" {
+                        let _ = shared.refresh_linked_worktree_mode();
+                    }
                     shared.observe_git_change(ident, is_rebase_dir_removal)?;
                 }
             }
@@ -1601,6 +1631,9 @@ impl ViewSessionCore {
             let (rel_path, route) = self.route_for(&rel)?;
             match route {
                 PathRoute::GitProtected => {
+                    let is_root_dot_git = rel_path.as_str() == ".git";
+                    let is_ro = (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY
+                        && (flags & open_flags::O_TRUNC) == 0;
                     let fh = self.open_passthrough_handle(ino, &abs, flags)?;
                     let truncated = (flags & open_flags::O_TRUNC) != 0;
                     if let Some(ctx) = self.intercept.as_ref() {
@@ -1608,6 +1641,34 @@ impl ViewSessionCore {
                             ctx.shared
                                 .cache_invalidator()
                                 .invalidate_inode(Some(&self.view_id), ino);
+                        }
+                        if is_root_dot_git {
+                            let is_file = fs::symlink_metadata(&abs)
+                                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                                .unwrap_or(false);
+                            ctx.shared.set_linked_worktree_mode(is_file);
+                            if is_file && is_ro {
+                                let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
+                                if let Err(err) = ctx.shared.poll_linked_worktree_git_change_errno(
+                                    Some(open_identity.clone()),
+                                ) {
+                                    self.remove_handle(fh);
+                                    return Err(err);
+                                }
+                                ctx.shared
+                                    .record_worktree_git_accessor(open_identity.clone());
+                                let virtual_bytes =
+                                    virtualized_worktree_dot_git_bytes(&self.lower_dir)
+                                        .map(Arc::<[u8]>::from);
+                                ctx.shared.register_git_passthrough_full(
+                                    fh,
+                                    false,
+                                    true,
+                                    virtual_bytes,
+                                    open_identity,
+                                );
+                                return Ok((fh, open_flags::VFS_FOPEN_DIRECT_IO));
+                            }
                         }
                         if is_relevant_git_file(&rel_path)
                             && ((flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY
@@ -1706,6 +1767,7 @@ impl ViewSessionCore {
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(VfsAttr, u64, u32), VfsErrno> {
             let _restore_guard = shared.read_restore_barrier();
+            self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             for _attempt in 0..MAX_CREATE_RETRIES {
                 let (rel, abs) = self.resolve_child(parent, name)?;
                 let (rel_path, route) = self.route_for(&rel)?;
@@ -1722,6 +1784,9 @@ impl ViewSessionCore {
                     PathRoute::GitProtected => {
                         let (attr, fh, did_create) =
                             self.create_passthrough_handle(rel, &abs, flags, eff_mode)?;
+                        if rel_path.as_str() == ".git" {
+                            let _ = shared.refresh_linked_worktree_mode();
+                        }
                         if did_create {
                             inval.push_entry(Some(&self.view_id), parent, name);
                         } else if (flags & open_flags::O_TRUNC) != 0 {
@@ -2065,9 +2130,20 @@ impl ViewSessionCore {
                 let (bytes, pending) = self.read_tracked_writable_inner(tw, offset as u64, size)?;
                 self.finish_tracked_writable_read(bytes, pending)
             }
-            HandleKind::Passthrough { file, .. } | HandleKind::Bypassed { file, .. } => {
+            HandleKind::Passthrough { file, .. } => {
+                if let Some(ctx) = self.intercept.as_ref()
+                    && let Some(vbytes) = ctx.shared.virtual_git_passthrough_bytes(fh)
+                {
+                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                    if start >= vbytes.len() {
+                        return Ok(Vec::new());
+                    }
+                    let end = start.saturating_add(size as usize).min(vbytes.len());
+                    return Ok(vbytes[start..end].to_vec());
+                }
                 read_up_to_at(file, offset as u64, size)
             }
+            HandleKind::Bypassed { file, .. } => read_up_to_at(file, offset as u64, size),
             HandleKind::TrackedReadOnly {
                 file,
                 rel_path,
@@ -2382,23 +2458,29 @@ impl ViewSessionCore {
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(), VfsErrno> {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-            let should_flush = match self.handles.get_entry(fh) {
-                Some(HandleEntry::SharedWritable { slot, .. }) => {
-                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let tw = guard.as_deref().ok_or(errno::EBADF)?;
-                    if tw.is_detached() {
-                        return Err(errno::ESTALE);
+            let should_flush = {
+                let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+                let should_flush = match self.handles.get_entry(fh) {
+                    Some(HandleEntry::SharedWritable { slot, .. }) => {
+                        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let tw = guard.as_deref().ok_or(errno::EBADF)?;
+                        if tw.is_detached() {
+                            return Err(errno::ESTALE);
+                        }
+                        caller_pid == tw.owner_pid || tw.writer_pids.contains(&caller_pid)
                     }
-                    caller_pid == tw.owner_pid || tw.writer_pids.contains(&caller_pid)
+                    Some(HandleEntry::Local(handle)) => handle.kind.should_flush(caller_pid),
+                    None => return Err(errno::EBADF),
+                };
+                if should_flush {
+                    self.seal_handle_caller_inner(
+                        caller_pid, caller_uid, fh, false, false, &mut inval,
+                    )?;
                 }
-                Some(HandleEntry::Local(handle)) => handle.kind.should_flush(caller_pid),
-                None => return Err(errno::EBADF),
+                should_flush
             };
             if should_flush {
-                self.seal_handle_caller_inner(
-                    caller_pid, caller_uid, fh, false, false, &mut inval,
-                )?;
+                self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             }
             Ok(())
         })();
@@ -2420,31 +2502,47 @@ impl ViewSessionCore {
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(), VfsErrno> {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-            let is_detached = match self.handles.get_entry(fh) {
-                Some(HandleEntry::SharedWritable { slot, .. }) => slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_deref()
-                    .is_some_and(TrackedWritableState::is_detached),
-                _ => false,
-            };
-            if is_detached {
-                if let Some(mut removed) = self.remove_handle(fh)
-                    && let HandleKind::TrackedWritable(tw) = &mut removed.kind
-                    && let Some(st) = tw.staged.take()
-                {
-                    let _ = st.discard();
+            let (seal_res, released_git) = {
+                let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+                let is_detached = match self.handles.get_entry(fh) {
+                    Some(HandleEntry::SharedWritable { slot, .. }) => slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_deref()
+                        .is_some_and(TrackedWritableState::is_detached),
+                    _ => false,
+                };
+                if is_detached {
+                    if let Some(mut removed) = self.remove_handle(fh)
+                        && let HandleKind::TrackedWritable(tw) = &mut removed.kind
+                        && let Some(st) = tw.staged.take()
+                    {
+                        let _ = st.discard();
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                let seal_res = self
+                    .seal_handle_caller_inner(caller_pid, caller_uid, fh, false, true, &mut inval);
+                self.remove_handle(fh);
+                let released_git = self
+                    .intercept
+                    .as_ref()
+                    .and_then(|ctx| ctx.shared.unregister_git_passthrough(fh));
+                (seal_res, released_git)
+            };
+            seal_res?;
+            if let (Some(ctx), Some(gh)) = (self.intercept.as_ref(), released_git) {
+                if gh.poll_worktree_on_release {
+                    let ident =
+                        ctx.resolve_with_handle(caller_pid, caller_uid, Some(&gh.open_identity));
+                    ctx.shared.record_worktree_git_accessor(ident.clone());
+                    ctx.shared
+                        .poll_linked_worktree_git_change_errno(Some(ident))?;
+                }
+            } else {
+                self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             }
-            let seal_res =
-                self.seal_handle_caller_inner(caller_pid, caller_uid, fh, false, true, &mut inval);
-            self.remove_handle(fh);
-            if let Some(ctx) = self.intercept.as_ref() {
-                ctx.shared.unregister_git_passthrough(fh);
-            }
-            seal_res
+            Ok(())
         })();
         if let Some(ref shared) = barrier {
             inval.dispatch(shared);
@@ -2466,20 +2564,24 @@ impl ViewSessionCore {
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(), VfsErrno> {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
             if let Some(ref shared) = barrier {
-                if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(fh)
-                    && let Some(tw) = slot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_deref_mut()
                 {
-                    tw.explicit_fsynced = true;
+                    let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+                    if let Some(HandleEntry::SharedWritable { slot, .. }) =
+                        self.handles.get_entry(fh)
+                        && let Some(tw) = slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_deref_mut()
+                    {
+                        tw.explicit_fsynced = true;
+                    }
+                    self.seal_dirty_sibling_writers(fh, &mut inval);
+                    self.seal_handle_caller_inner(
+                        caller_pid, caller_uid, fh, true, false, &mut inval,
+                    )?;
                 }
-                self.seal_dirty_sibling_writers(fh, &mut inval);
-                self.seal_handle_caller_inner(caller_pid, caller_uid, fh, true, false, &mut inval)?;
                 shared
-                    .engine
                     .flush_pending_readsets_sync()
                     .map_err(|_| errno::EIO)?;
                 return Ok(());
@@ -2522,7 +2624,6 @@ impl ViewSessionCore {
                 shared.flush_path_or_prefix_errno(&rel_path)?;
             }
             shared
-                .engine
                 .flush_pending_readsets_sync()
                 .map_err(|_| errno::EIO)?;
         }
@@ -4394,9 +4495,7 @@ fn seal_live_tracked_route(
         tw.opened_rel_path = rel_path.clone();
     }
 
-    let sidecar_rel = conflict_meta
-        .as_ref()
-        .and_then(|m| m.sidecar_path.clone());
+    let sidecar_rel = conflict_meta.as_ref().and_then(|m| m.sidecar_path.clone());
 
     // The live `lower_dir` file was replaced (even if a later parent-dir fsync fails):
     // same-session sibling handles across all views on this branch must rebase onto `after_state`.

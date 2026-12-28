@@ -29,7 +29,6 @@ use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
 const FORK_TMP_PREFIX: &str = ".fork-tmp-";
 const MAX_MYERS_D: usize = 2048;
 const DIFF_CONTEXT_LINES: usize = 3;
-const BINARY_SNIFF_BYTES: usize = 8192;
 static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Logical workspace tree entry materialized in `meta.db` (`tree_entries`).
@@ -950,8 +949,7 @@ fn matches_path_filter(path: &RelPath, paths: &[RelPath]) -> bool {
 }
 
 fn is_binary_payload(bytes: &[u8]) -> bool {
-    let prefix = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
-    prefix.contains(&0) || std::str::from_utf8(bytes).is_err()
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
 fn git_file_mode(kind: FileKind, mode: u32) -> u32 {
@@ -1363,38 +1361,34 @@ fn myers_ses<'a>(a: &[&'a str], b: &[&'a str], max_d: usize) -> Option<Vec<LineE
             }
             v[idx] = x;
             if x as usize >= n && y as usize >= m {
-                trace.push(v.clone());
-                return Some(backtrack_myers(a, b, &trace, offset));
+                trace.push(v[(offset - d_isize) as usize..=(offset + d_isize) as usize].to_vec());
+                return Some(backtrack_myers(a, b, &trace));
             }
         }
-        trace.push(v.clone());
+        trace.push(v[(offset - d_isize) as usize..=(offset + d_isize) as usize].to_vec());
     }
     None
 }
 
-fn backtrack_myers<'a>(
-    a: &[&'a str],
-    b: &[&'a str],
-    trace: &[Vec<isize>],
-    offset: isize,
-) -> Vec<LineEdit<'a>> {
+fn backtrack_myers<'a>(a: &[&'a str], b: &[&'a str], trace: &[Vec<isize>]) -> Vec<LineEdit<'a>> {
     let mut x = a.len() as isize;
     let mut y = b.len() as isize;
     let mut rev_ops = Vec::new();
 
     for d in (1..trace.len()).rev() {
         let prev_v = &trace[d - 1];
+        let prev_offset = (d - 1) as isize;
         let k = x - y;
         let d_isize = d as isize;
         let prev_k = if k == -d_isize
             || (k != d_isize
-                && prev_v[(k - 1 + offset) as usize] < prev_v[(k + 1 + offset) as usize])
+                && prev_v[(k - 1 + prev_offset) as usize] < prev_v[(k + 1 + prev_offset) as usize])
         {
             k + 1
         } else {
             k - 1
         };
-        let prev_x = prev_v[(prev_k + offset) as usize];
+        let prev_x = prev_v[(prev_k + prev_offset) as usize];
         let prev_y = prev_x - prev_k;
 
         while x > prev_x && y > prev_y {
@@ -1757,26 +1751,27 @@ pub fn diff_revisions_side_by_side(
         &to_spec,
     )?;
 
-    let extract_side = |entries: &[TreeEntry], src: &ByteSource<'_>| -> Result<(FileState, Vec<u8>)> {
-        let Some(te) = entries.iter().find(|e| e.rel_path == rel) else {
-            return Ok((FileState::default(), Vec::new()));
+    let extract_side =
+        |entries: &[TreeEntry], src: &ByteSource<'_>| -> Result<(FileState, Vec<u8>)> {
+            let Some(te) = entries.iter().find(|e| e.rel_path == rel) else {
+                return Ok((FileState::default(), Vec::new()));
+            };
+            let state = FileState {
+                exists: true,
+                kind: Some(te.kind),
+                size: te.size,
+                mode: te.mode,
+                content_hash: te.content_hash,
+            };
+            if te.kind == FileKind::Dir {
+                return Ok((state, Vec::new()));
+            }
+            let bytes = match src.read_entry_payload(te)? {
+                EntryPayload::Bytes(b) => b,
+                EntryPayload::Purged => b"[PURGED]\n".to_vec(),
+            };
+            Ok((state, bytes))
         };
-        let state = FileState {
-            exists: true,
-            kind: Some(te.kind),
-            size: te.size,
-            mode: te.mode,
-            content_hash: te.content_hash,
-        };
-        if te.kind == FileKind::Dir {
-            return Ok((state, Vec::new()));
-        }
-        let bytes = match src.read_entry_payload(te)? {
-            EntryPayload::Bytes(b) => b,
-            EntryPayload::Purged => b"[PURGED]\n".to_vec(),
-        };
-        Ok((state, bytes))
-    };
 
     let (before_state, old_bytes) = extract_side(&left_entries, &left_src)?;
     let (after_state, new_bytes) = extract_side(&right_entries, &right_src)?;
@@ -3371,5 +3366,125 @@ mod tests {
         assert!(!huge_diff.is_binary);
         assert!(huge_diff.truncated);
         assert_eq!(huge_diff.rows.len(), MAX_SIDE_BY_SIDE_DIFF_ROWS);
+    }
+
+    #[test]
+    fn nul_byte_after_8kib_detected_as_binary_and_compact_myers_backtracks_accurately() {
+        use super::{
+            ByteSource, DiffSummary, LineEdit, SideBySideChangeKind, TreeEntry, build_added_diff,
+            build_both_diff, build_deleted_diff, compute_side_by_side_diff, is_binary_payload,
+            myers_ses,
+        };
+        use crate::model::{BranchId, ContentHash, FileKind, RelPath};
+
+        // 1. Valid UTF-8 prefix > 8 KiB followed by a NUL byte at ~10 KiB must be treated as binary.
+        let mut late_nul = "0123456789abcdef\n".repeat(600).into_bytes(); // 10,200 bytes (> 8192)
+        assert!(!is_binary_payload(&late_nul));
+        let clean_prefix = late_nul.clone();
+        late_nul.push(0);
+        late_nul.extend_from_slice(b"trailing-valid-utf8\n");
+        assert!(std::str::from_utf8(&late_nul).is_ok());
+        assert!(is_binary_payload(&late_nul));
+
+        let sbs = compute_side_by_side_diff(&clean_prefix, &late_nul);
+        assert!(sbs.is_binary);
+        assert!(sbs.rows.is_empty());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir_old = tmp.path().join("old");
+        let dir_new = tmp.path().join("new");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        std::fs::create_dir_all(&dir_new).unwrap();
+        std::fs::write(dir_old.join("blob.dat"), &clean_prefix).unwrap();
+        std::fs::write(dir_new.join("blob.dat"), &late_nul).unwrap();
+
+        let entry_old = TreeEntry {
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("blob.dat").unwrap(),
+            kind: FileKind::File,
+            mode: 0o644,
+            size: clean_prefix.len() as u64,
+            content_hash: Some(ContentHash::of(&clean_prefix)),
+            updated_seq: 1,
+        };
+        let entry_new = TreeEntry {
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("blob.dat").unwrap(),
+            kind: FileKind::File,
+            mode: 0o644,
+            size: late_nul.len() as u64,
+            content_hash: Some(ContentHash::of(&late_nul)),
+            updated_seq: 2,
+        };
+        let src_old = ByteSource::WorkDir(dir_old);
+        let src_new = ByteSource::WorkDir(dir_new);
+
+        let added = build_added_diff(&entry_new, &src_new).unwrap();
+        assert!(added.is_binary);
+        assert!(
+            added
+                .patch
+                .contains("Binary files /dev/null and b/blob.dat differ")
+        );
+
+        let deleted = build_deleted_diff(&entry_old, &src_old).unwrap();
+        assert!(!deleted.is_binary);
+        let deleted_bin = build_deleted_diff(&entry_new, &src_new).unwrap();
+        assert!(deleted_bin.is_binary);
+
+        let mut summary = DiffSummary::default();
+        let modified = build_both_diff(&entry_old, &entry_new, &src_old, &src_new, 3, &mut summary)
+            .unwrap()
+            .unwrap();
+        assert!(modified.is_binary);
+        assert!(
+            modified
+                .patch
+                .contains("Binary files a/blob.dat and b/blob.dat differ")
+        );
+
+        // 2. Compact Myers SES trace reconstructs exact edit script across boundary diagonals.
+        let old_lines: Vec<String> = (0..120).map(|i| format!("line-{i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines.remove(10); // delete at 10 (-d boundary early)
+        new_lines.insert(40, "inserted-A".to_string());
+        new_lines.insert(41, "inserted-B".to_string());
+        new_lines[85] = "replaced-85".to_string();
+        new_lines.push("tail-insert".to_string()); // +d boundary
+
+        let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+        let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
+        let ops = myers_ses(&old_refs, &new_refs, 64).expect("within max_d");
+
+        let mut reconstructed_old = Vec::new();
+        let mut reconstructed_new = Vec::new();
+        for op in ops {
+            match op {
+                LineEdit::Equal(s) => {
+                    reconstructed_old.push(s);
+                    reconstructed_new.push(s);
+                }
+                LineEdit::Delete(s) => reconstructed_old.push(s),
+                LineEdit::Insert(s) => reconstructed_new.push(s),
+            }
+        }
+        assert_eq!(reconstructed_old, old_refs);
+        assert_eq!(reconstructed_new, new_refs);
+
+        let old_blob = old_lines.join("\n");
+        let new_blob = new_lines.join("\n");
+        let aligned = compute_side_by_side_diff(old_blob.as_bytes(), new_blob.as_bytes());
+        assert!(!aligned.is_binary);
+        assert_eq!(aligned.deleted_lines, 1);
+        assert_eq!(aligned.modified_lines, 1);
+        assert_eq!(aligned.added_lines, 3);
+        assert!(
+            aligned
+                .rows
+                .iter()
+                .any(|r| r.change_kind == SideBySideChangeKind::Modify
+                    && r.left_text.as_deref() == Some("line-84")
+                    && r.right_text.as_deref() == Some("replaced-85"))
+        );
     }
 }

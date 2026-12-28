@@ -581,5 +581,243 @@ class TestE3E4E6AndDeterminism(unittest.TestCase):
             self.assertEqual(tiers, ["20_100", "100_10", "1000_50", "10000_200"])
 
 
+class TestCourseBaselineIntegrations(unittest.TestCase):
+    def test_optional_course_baselines_absent_preserves_exact_schema_and_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "raw" / "legacy_run"
+            in_dir.mkdir(parents=True)
+            summary = calc_stats.build_summary(in_dir)
+            self.assertNotIn("metadata_cache", summary)
+            self.assertNotIn("shadow_git", summary)
+            md = calc_stats.render_markdown(summary)
+            self.assertNotIn("## 6. Course Design Multi-Baseline Comparisons", md)
+
+            # Capture baseline bytes without optional files, then verify adding & removing
+            # optional files restores 100% byte-for-byte identical summary.{json,md}.
+            j_base, m_base = calc_stats.write_reports(in_dir, root / "out_base")
+            base_json_bytes = j_base.read_bytes()
+            base_md_bytes = m_base.read_bytes()
+
+            meta_file = in_dir / "metadata_cache.json"
+            meta_file.write_text(
+                json.dumps(
+                    {
+                        "files": 150,
+                        "runs": 2,
+                        "seed": 20261226,
+                        "cells": {
+                            "ttl0": {
+                                "rows": [
+                                    {"iteration": 1, "warmup": True, "git_ms": 999.0, "stat_ms": 999.0},
+                                    {"iteration": 1, "warmup": False, "git_ms": 100.0, "stat_ms": 40.0},
+                                    {"iteration": 2, "warmup": False, "git_ms": 120.0, "stat_ms": 50.0},
+                                ]
+                            },
+                            "ttl1000": {
+                                "rows": [
+                                    {"iteration": 1, "warmup": True, "git_ms": 888.0, "stat_ms": 888.0},
+                                    {"iteration": 1, "warmup": False, "git_ms": 20.0, "stat_ms": 8.0},
+                                    {"iteration": 2, "warmup": False, "git_ms": 24.0, "stat_ms": 10.0},
+                                ]
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            j_with, m_with = calc_stats.write_reports(in_dir, root / "out_with")
+            self.assertNotEqual(j_with.read_bytes(), base_json_bytes)
+            self.assertNotEqual(m_with.read_bytes(), base_md_bytes)
+
+            meta_file.unlink()
+            j_after, m_after = calc_stats.write_reports(in_dir, root / "out_after")
+            self.assertEqual(j_after.read_bytes(), base_json_bytes)
+            self.assertEqual(m_after.read_bytes(), base_md_bytes)
+
+    def test_metadata_cache_and_shadow_git_multi_run_summary_and_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "raw" / "course_run"
+            (in_dir / "shadow_git").mkdir(parents=True)
+
+            meta_payload = {
+                "files": 2000,
+                "seed": 20261226,
+                "runs": 3,
+                "cells": {
+                    "ext4": {
+                        "rows": [
+                            {"iteration": 1, "warmup": True, "git_ms": 50.0, "stat_ms": 20.0},
+                            {"iteration": 1, "warmup": False, "git_ms": 10.0, "stat_ms": 4.0},
+                            {"iteration": 2, "warmup": False, "git_ms": 12.0, "stat_ms": 5.0},
+                            {"iteration": 3, "warmup": False, "git_ms": 14.0, "stat_ms": 6.0},
+                        ]
+                    },
+                    "passthrough": {
+                        "rows": [
+                            {"iteration": 1, "warmup": False, "git_ms": 80.0, "stat_ms": 30.0},
+                            {"iteration": 2, "warmup": False, "git_ms": 90.0, "stat_ms": 35.0},
+                            {"iteration": 3, "warmup": False, "git_ms": 100.0, "stat_ms": 40.0},
+                        ]
+                    },
+                    "ttl0": {
+                        "rows": [
+                            {"iteration": 1, "warmup": True, "git_ms": 5000.0, "stat_ms": 2000.0},
+                            {"iteration": 1, "warmup": False, "git_ms": 300.0, "stat_ms": 120.0},
+                            {"iteration": 2, "warmup": False, "git_ms": 360.0, "stat_ms": 150.0},
+                            {"iteration": 3, "warmup": False, "git_ms": 420.0, "stat_ms": 180.0},
+                        ]
+                    },
+                    "ttl1000": {
+                        "rows": [
+                            {"iteration": 1, "warmup": True, "git_ms": 900.0, "stat_ms": 400.0},
+                            {"iteration": 1, "warmup": False, "git_ms": 60.0, "stat_ms": 24.0},
+                            {"iteration": 2, "warmup": False, "git_ms": 72.0, "stat_ms": 30.0},
+                            {"iteration": 3, "warmup": False, "git_ms": 84.0, "stat_ms": 36.0},
+                        ]
+                    },
+                },
+            }
+            (in_dir / "metadata_cache.json").write_text(
+                json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8"
+            )
+
+            shadow_payload = {
+                "runs": 3,
+                "warmups_excluded": 1,
+                "shadow": {
+                    "rounds": 150,
+                    "false_fresh": 63,
+                    "missing_claims": 0,
+                    "late_reads": 65,
+                    "written_versions": 300,
+                    "missed_versions": 135,
+                    "read_drift": 63,
+                    "gaps_outside_window": 2,
+                    "false_fresh_pct": 42.0,
+                    "missed_version_pct": 45.0,
+                    "checkpoint_ms_stats": calc_stats.compute_sample_stats([180.0, 200.0, 220.0]),
+                    "save_ms_stats": calc_stats.compute_sample_stats([15.0, 16.0, 17.0]),
+                    "save_drain_ms_stats": calc_stats.compute_sample_stats([1400.0, 1500.0, 1600.0]),
+                    "initial_git_bytes_stats": calc_stats.compute_sample_stats([250000.0, 250000.0, 250000.0]),
+                    "after_saves_git_bytes_stats": calc_stats.compute_sample_stats([380000.0, 385000.0, 390000.0]),
+                },
+                "epochfs": {
+                    "rounds": 150,
+                    "false_fresh": 0,
+                    "missing_claims": 0,
+                    "late_reads": 0,
+                    "written_versions": 300,
+                    "missed_versions": 0,
+                    "read_drift": 0,
+                    "gaps_outside_window": 1,
+                    "false_fresh_pct": 0.0,
+                    "missed_version_pct": 0.0,
+                    "checkpoint_ms_stats": calc_stats.compute_sample_stats([9.0, 10.0, 11.0]),
+                    "save_ms_stats": calc_stats.compute_sample_stats([110.0, 120.0, 130.0]),
+                    "initial_state_bytes_stats": calc_stats.compute_sample_stats([210000.0, 210000.0, 210000.0]),
+                    "after_saves_state_bytes_stats": calc_stats.compute_sample_stats([245000.0, 246000.0, 247000.0]),
+                },
+            }
+            (in_dir / "shadow_git" / "summary.json").write_text(
+                json.dumps(shadow_payload, indent=2) + "\n", encoding="utf-8"
+            )
+
+            j_path, m_path = calc_stats.write_reports(in_dir, root / "out")
+            summary = json.loads(j_path.read_text(encoding="utf-8"))
+            md = m_path.read_text(encoding="utf-8")
+
+            # Verify metadata_cache stats & speedup (360 / 72 = 5.0x; 150 / 30 = 5.0x)
+            mc = summary["metadata_cache"]
+            self.assertEqual(mc["status"], "present")
+            self.assertEqual( list(mc["modes"].keys()), ["ext4", "passthrough", "ttl0", "ttl1000"] )
+            self.assertEqual(mc["modes"]["ttl0"]["warmup_rows_excluded"], 1)
+            self.assertAlmostEqual(mc["modes"]["ttl0"]["git_ms"]["mean"], 360.0, places=9)
+            self.assertAlmostEqual(mc["modes"]["ttl1000"]["git_ms"]["mean"], 72.0, places=9)
+            self.assertAlmostEqual(mc["comparisons"]["git_ms"]["speedup_mean"], 5.0, places=9)
+            self.assertAlmostEqual(mc["comparisons"]["git_ms"]["latency_reduction_pct"], 80.0, places=9)
+            self.assertAlmostEqual(mc["comparisons"]["stat_ms"]["speedup_mean"], 5.0, places=9)
+
+            # Verify shadow_git stats & comparisons (checkpoint: 200 / 10 = 20.0x)
+            sg = summary["shadow_git"]
+            self.assertEqual(sg["status"], "present")
+            self.assertEqual(sg["runs"], 3)
+            self.assertAlmostEqual(sg["comparison"]["checkpoint_speedup"], 20.0, places=9)
+            self.assertAlmostEqual(sg["systems"]["shadow"]["false_fresh_rate_pct"], 42.0, places=9)
+            self.assertAlmostEqual(sg["systems"]["shadow"]["missed_version_rate_pct"], 45.0, places=9)
+            self.assertAlmostEqual(sg["systems"]["epochfs"]["false_fresh_rate_pct"], 0.0, places=9)
+            self.assertAlmostEqual(sg["systems"]["epochfs"]["missed_version_rate_pct"], 0.0, places=9)
+
+            # Verify Markdown section rendering
+            self.assertIn("## 6. Course Design Multi-Baseline Comparisons (Table 4)", md)
+            self.assertIn("### 6.1 FUSE Metadata Attribute Cache (`--attr-ttl-ms 0` vs `1000`)", md)
+            self.assertIn("5.00x (80.00% reduction)", md)
+            self.assertIn("### 6.2 Shadow Git + `inotify` Async Baseline vs EpochFS (Table 4)", md)
+            self.assertIn("`Baseline-ShadowGit-Inotify`", md)
+            self.assertIn("**42.00%**", md)
+            self.assertIn("**45.00%**", md)
+            self.assertIn("**0.00%**", md)
+
+    def test_shadow_inotify_json_single_trial_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "raw" / "quick_shadow_run"
+            in_dir.mkdir(parents=True)
+            single_trial = {
+                "files": 100,
+                "saves": 10,
+                "rounds": 10,
+                "quick": True,
+                "attr_ttl_ms": 1000,
+                "coalesce_ms": 0,
+                "shadow": {
+                    "initial_git_bytes": 12000,
+                    "after_saves_git_bytes": 28000,
+                    "checkpoint_ms": 45.0,
+                    "save_ms": 3.0,
+                    "save_drain_ms": 197.0,
+                    "rounds": 10,
+                    "false_fresh": 4,
+                    "false_fresh_pct": 40.0,
+                    "missing_claims": 0,
+                    "read_drift": 4,
+                    "late_reads": 4,
+                    "written_versions": 20,
+                    "missed_versions": 9,
+                    "missed_version_pct": 45.0,
+                },
+                "epochfs": {
+                    "initial_state_bytes": 15000,
+                    "after_saves_state_bytes": 19000,
+                    "checkpoint_ms": 4.5,
+                    "save_ms": 20.0,
+                    "rounds": 10,
+                    "false_fresh": 0,
+                    "false_fresh_pct": 0.0,
+                    "missing_claims": 0,
+                    "read_drift": 0,
+                    "late_reads": 0,
+                    "written_versions": 20,
+                    "missed_versions": 0,
+                    "missed_version_pct": 0.0,
+                },
+            }
+            (in_dir / "shadow_inotify.json").write_text(
+                json.dumps(single_trial), encoding="utf-8"
+            )
+            summary = calc_stats.build_summary(in_dir)
+            self.assertNotIn("metadata_cache", summary)
+            sg = summary["shadow_git"]
+            self.assertEqual(sg["status"], "present")
+            self.assertEqual(sg["files"], 100)
+            self.assertAlmostEqual(sg["comparison"]["checkpoint_speedup"], 10.0, places=9)
+            self.assertAlmostEqual(sg["comparison"]["save_total_speedup"], 10.0, places=9)
+            md = calc_stats.render_markdown(summary)
+            self.assertIn("False Fresh Rate", md)
+            self.assertIn("Missed Version Rate", md)
+            self.assertIn("**40.00%**", md)
+
+
 if __name__ == "__main__":
     unittest.main()

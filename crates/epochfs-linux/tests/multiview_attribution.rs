@@ -1527,3 +1527,322 @@ fn warm_sibling_metadata_is_invalidated_before_ttl_expiry() {
     );
     env.shutdown();
 }
+
+#[test]
+fn real_fuse_git_worktree_relative_gitdir_auto_records_commit_and_checkout_b() {
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!(
+            "skipping real_fuse_git_worktree_relative_gitdir_auto_records_commit_and_checkout_b: FUSE unavailable"
+        );
+        return;
+    }
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-c")
+            .arg("user.name=EpochFS Worktree Tester")
+            .arg("-c")
+            .arg("user.email=wt@epochfs.local")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed: stdout={}, stderr={}",
+            args,
+            cwd.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("create tempdir on ext4");
+    let main_repo = root.path().join("main_repo");
+    // Nest `wt_lower` 3 levels deep (`a/b/wt_lower`) while `mnt_main` & `mnt_agy` are 1 level deep,
+    // so a relative `gitdir: ../../../main_repo/.git/worktrees/wt_fuse` would FAIL inside the FUSE
+    // mountpoint unless VFS transparently virtualizes `mnt/.git` to the canonical absolute path!
+    let wt_lower = root.path().join("nested/worktrees/wt_fuse");
+    let mnt_main = root.path().join("mnt_main");
+    let state_dir = root.path().join("state");
+    let runtime_dir = root.path().join("runtime");
+    let ready_file = root.path().join("ready");
+
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::create_dir_all(wt_lower.parent().unwrap()).unwrap();
+    fs::create_dir_all(&mnt_main).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    fs::write(main_repo.join("app.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    run_git(&main_repo, &["add", "app.rs"]);
+    run_git(&main_repo, &["commit", "-m", "init-main"]);
+    let sha_init = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-base",
+            wt_lower.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let dot_git_lower = wt_lower.join(".git");
+    let rel_gitdir = b"gitdir: ../../../main_repo/.git/worktrees/wt_fuse\n";
+    fs::write(&dot_git_lower, rel_gitdir).unwrap();
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&wt_lower).unwrap();
+    let branch_id = BranchId::new("main");
+    journal
+        .ensure_baseline_seeded(&wt_lower, &cas, &router, &branch_id)
+        .unwrap();
+
+    let (probe, callbacks) = build_multiview_probe(&mnt_main, Some(runtime_dir), None).unwrap();
+
+    let lower_bg = wt_lower.clone();
+    let mnt_bg = mnt_main.clone();
+    let state_bg = state_dir.clone();
+    let ready_bg = ready_file.clone();
+    let probe_bg = Arc::clone(&probe);
+
+    let daemon_handle = thread::spawn(move || {
+        run_mount_multiview_with_cache(
+            &lower_bg,
+            &mnt_bg,
+            "mv-wt-git",
+            Some(&ready_bg),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_bg,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::from_millis(40),
+            },
+            probe_bg,
+            callbacks,
+            epochfs_core::model::ConflictMode::Sidecar,
+            true,
+            Duration::from_millis(1000),
+        )
+    });
+
+    let start = Instant::now();
+    while !ready_file.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for FUSE worktree mount ready_file"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let mnt_agy_path = root.path().join("mnt_agy");
+    let mnt_agy = match send_daemon_request(
+        &state_dir,
+        &DaemonRequest::CreateView {
+            view_id: Some("agy-wt".to_string()),
+            mountpoint: mnt_agy_path,
+            actor_id: ActorId::new("agent:antigravity"),
+            session_id: SessionId::new("agy-wt-s1"),
+        },
+    )
+    .unwrap()
+    {
+        DaemonResponse::ViewCreated { view } => view.mountpoint,
+        other => panic!("expected ViewCreated, got {other:?}"),
+    };
+
+    // 1) Verify `stat(mnt_agy/.git).len()` strictly matches `read(mnt_agy/.git).len()` (canonical
+    //    absolute `gitdir:`), while `wt_lower/.git` on disk remains the untouched relative bytes!
+    let mnt_dot_git = mnt_agy.join(".git");
+    let mnt_git_bytes = fs::read(&mnt_dot_git).unwrap();
+    let mnt_git_meta = fs::symlink_metadata(&mnt_dot_git).unwrap();
+    assert_eq!(mnt_git_meta.len(), mnt_git_bytes.len() as u64);
+    assert!(
+        String::from_utf8_lossy(&mnt_git_bytes).starts_with("gitdir: /"),
+        "expected virtualized absolute gitdir via FUSE, got {:?}",
+        String::from_utf8_lossy(&mnt_git_bytes)
+    );
+    assert_eq!(fs::read(&dot_git_lower).unwrap(), rel_gitdir);
+
+    // 2) Run real `git checkout -b wt-feat` AND `git commit` directly inside the out-of-place FUSE
+    //    mountpoint `mnt_agy` WITHOUT ever calling `observe_git_change` manually!
+    run_git(&mnt_agy, &["checkout", "-b", "wt-feat"]);
+    fs::write(mnt_agy.join("app.rs"), "pub fn v() -> u32 { 42 }\n").unwrap();
+    run_git(&mnt_agy, &["add", "app.rs"]);
+    run_git(&mnt_agy, &["commit", "-m", "commit-inside-fuse-worktree"]);
+    let sha_feat = run_git(&mnt_agy, &["rev-parse", "HEAD"]);
+    assert_ne!(sha_feat, sha_init);
+
+    // Trigger read-only overview barrier (`FlushReadSets`) and verify live `meta.db` ALREADY has
+    // both `GitTransition` events (`Switch` and `Commit`) attributed to `agent:antigravity` / `agy-wt-s1`!
+    let flushed = send_daemon_request(&state_dir, &DaemonRequest::FlushReadSets).unwrap();
+    assert!(matches!(flushed, DaemonResponse::Flushed), "{flushed:?}");
+
+    {
+        let live_db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let mut transitions: Vec<_> = live_db
+            .query_history(&HistoryFilter {
+                limit: 50,
+                ..HistoryFilter::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.op == OpKind::GitTransition)
+            .collect();
+        transitions.sort_by_key(|e| e.seq);
+        assert_eq!(
+            transitions.len(),
+            2,
+            "expected 2 live GitTransition events in FUSE worktree, got: {transitions:#?}"
+        );
+        assert_eq!(
+            transitions[0].meta.audit_reason.as_deref(),
+            Some("git_op=Switch;branch_before=wt-base;branch_after=wt-feat")
+        );
+        assert_eq!(transitions[0].actor_id.as_str(), "agent:antigravity");
+        assert_eq!(transitions[0].session_id.as_str(), "agy-wt-s1");
+        assert_eq!(transitions[0].trust_level, TrustLevel::L3);
+
+        assert_eq!(
+            transitions[1].meta.git_head_before.as_deref(),
+            Some(sha_init.as_str())
+        );
+        assert_eq!(
+            transitions[1].meta.git_head_after.as_deref(),
+            Some(sha_feat.as_str())
+        );
+        assert_eq!(
+            transitions[1].meta.audit_reason.as_deref(),
+            Some("git_op=Commit;branch_before=wt-feat;branch_after=wt-feat")
+        );
+        assert_eq!(transitions[1].actor_id.as_str(), "agent:antigravity");
+        assert_eq!(transitions[1].session_id.as_str(), "agy-wt-s1");
+        assert_eq!(transitions[1].trust_level, TrustLevel::L3);
+    }
+
+    let fsck_out = run_git(&mnt_agy, &["fsck", "--full"]);
+    assert!(!fsck_out.to_ascii_lowercase().contains("error"));
+
+    unmount(&mnt_main).expect("unmount primary worktree view");
+    daemon_handle
+        .join()
+        .expect("daemon thread panicked")
+        .expect("worktree mount exited cleanly");
+
+    assert_eq!(
+        fs::read(&dot_git_lower).unwrap(),
+        rel_gitdir,
+        "lower_dir/.git must remain untouched after FUSE worktree mount lifecycle"
+    );
+}
+
+#[test]
+fn attr_ttl_1000ms_caches_mkdir_symlink_and_path_setattr_with_zero_cross_view_staleness() {
+    let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        eprintln!("skipping attr_ttl_1000ms test: FUSE unavailable");
+        return;
+    }
+
+    let mut env = MultiviewTestEnv::start_with_ttl(
+        "mv-ttl-1000",
+        Duration::ZERO,
+        &[("target.txt", b"hello\n")],
+        Duration::from_millis(1000),
+    );
+    let view_a = env.create_isolated_view("a", "mnt_ttl_a", "agent:a", "sess-a");
+    let view_b = env.create_isolated_view("b", "mnt_ttl_b", "agent:b", "sess-b");
+
+    // 1. `mkdir`, `symlink`, and path-based `chmod` (`setattr` with `fh=None`, no open writer)
+    //    on `view_b` populate `view_b`'s kernel entry/attr cache immediately (500 stats in <40ms)
+    //    while cross-view mutations from `view_a` invalidate `view_b` with zero staleness.
+    let dir_b = view_b.join("fresh_dir");
+    fs::create_dir(&dir_b).unwrap();
+    let t_dir = Instant::now();
+    for _ in 0..500 {
+        assert!(fs::symlink_metadata(&dir_b).unwrap().is_dir());
+    }
+    assert!(
+        t_dir.elapsed() < Duration::from_millis(40),
+        "mkdir reply should populate kernel attr cache under --attr-ttl-ms 1000, took {:?}",
+        t_dir.elapsed()
+    );
+
+    let link_b = view_b.join("fresh_link");
+    std::os::unix::fs::symlink("target.txt", &link_b).unwrap();
+    let t_link = Instant::now();
+    for _ in 0..500 {
+        assert!(
+            fs::symlink_metadata(&link_b)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    assert!(
+        t_link.elapsed() < Duration::from_millis(40),
+        "symlink reply should populate kernel attr cache under --attr-ttl-ms 1000, took {:?}",
+        t_link.elapsed()
+    );
+
+    let target_b = view_b.join("target.txt");
+    let target_a = view_a.join("target.txt");
+    assert_eq!(fs::metadata(&target_a).unwrap().len(), 6);
+    fs::set_permissions(&target_b, fs::Permissions::from_mode(0o600)).unwrap();
+    let t_chmod = Instant::now();
+    for _ in 0..500 {
+        assert_eq!(
+            fs::symlink_metadata(&target_b)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(
+        t_chmod.elapsed() < Duration::from_millis(40),
+        "path-based setattr reply should populate kernel attr cache under --attr-ttl-ms 1000, took {:?}",
+        t_chmod.elapsed()
+    );
+    // Sibling `view_a` immediately sees `0o600` (zero staleness).
+    assert_eq!(
+        fs::symlink_metadata(&target_a)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Cross-view mutations from `view_a` immediately invalidate `view_b`'s warm 1000ms cache!
+    fs::set_permissions(&target_a, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&target_b)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    fs::remove_file(view_a.join("fresh_link")).unwrap();
+    assert!(fs::symlink_metadata(&link_b).is_err());
+    fs::remove_dir(view_a.join("fresh_dir")).unwrap();
+    assert!(fs::symlink_metadata(&dir_b).is_err());
+
+    env.shutdown();
+}

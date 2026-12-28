@@ -111,12 +111,21 @@ impl EpochFuseFs {
     }
 
     pub(crate) fn with_cache(mut self, cache: Option<Arc<LinuxFuseCacheInvalidator>>) -> Self {
+        if let Some(ref c) = cache {
+            c.ensure_view(self.core.view_id());
+        }
         self.cache = cache;
         self
     }
 
     fn epoch(&self) -> u64 {
-        self.cache.as_ref().map_or(0, |c| c.epoch())
+        self.cache
+            .as_ref()
+            .map_or(0, |c| c.epoch(self.core.view_id()))
+    }
+
+    fn is_writing(&self, ino: u64) -> bool {
+        self.writing_inodes.contains_key(&ino)
     }
 
     fn track_writer(&mut self, fh: u64, ino: u64) {
@@ -141,12 +150,88 @@ impl EpochFuseFs {
         // renaming an unsealed file never caches the pre-seal lower size, without degrading
         // metadata caching for unrelated files in the workspace.
         if let Some(cache) = &self.cache
-            && !self.writing_inodes.contains_key(&ino)
+            && !self.is_writing(ino)
         {
-            cache.publish(before, reply);
+            cache.publish(self.core.view_id(), before, reply);
         } else {
             reply(Duration::ZERO);
         }
+    }
+
+    fn lookup_with_ttl(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+    ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
+        let epoch = self.epoch();
+        let attr = self.core.lookup_op(parent, name)?;
+        let mut ttl = Duration::ZERO;
+        self.publish(attr.ino, epoch, |d| ttl = d);
+        Ok((ttl, attr))
+    }
+
+    fn getattr_with_ttl(
+        &self,
+        pid: u32,
+        ino: u64,
+        fh: Option<u64>,
+    ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
+        let epoch = self.epoch();
+        let attr = self.core.getattr_op(pid, ino, fh)?;
+        // Per-handle staged metadata must not leak into shared kernel attributes.
+        let mut ttl = Duration::ZERO;
+        if fh.is_none() {
+            self.publish(ino, epoch, |d| ttl = d);
+        }
+        Ok((ttl, attr))
+    }
+
+    fn setattr_with_ttl(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        ino: u64,
+        spec: SetattrSpec,
+    ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
+        let epoch = self.epoch();
+        let fh = spec.fh;
+        let attr = self.core.setattr_op(pid, uid, ino, spec)?;
+        let mut ttl = Duration::ZERO;
+        if fh.is_none() && !self.is_writing(ino) && self.core.inodes.is_live(ino) {
+            self.publish(ino, epoch, |d| ttl = d);
+        }
+        Ok((ttl, attr))
+    }
+
+    fn mkdir_with_ttl(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+    ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
+        let epoch = self.epoch();
+        let attr = self.core.mkdir_op(pid, uid, parent, name, mode, umask)?;
+        let mut ttl = Duration::ZERO;
+        self.publish(attr.ino, epoch, |d| ttl = d);
+        Ok((ttl, attr))
+    }
+
+    fn symlink_with_ttl(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+    ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
+        let epoch = self.epoch();
+        let attr = self.core.symlink_op(pid, uid, parent, link_name, target)?;
+        let mut ttl = Duration::ZERO;
+        self.publish(attr.ino, epoch, |d| ttl = d);
+        Ok((ttl, attr))
     }
 
     /// Returns this view's identifier (`"primary"` by default).
@@ -227,13 +312,8 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let epoch = self.epoch();
-        match self.core.lookup_op(parent, name) {
-            Ok(attr) => {
-                self.publish(attr.ino, epoch, |ttl| {
-                    reply.entry(&ttl, &to_fuse_attr(attr), 0)
-                });
-            }
+        match self.lookup_with_ttl(parent, name) {
+            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
             Err(err) => reply.error(err),
         }
     }
@@ -243,16 +323,8 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        let epoch = self.epoch();
-        match self.core.getattr_op(req.pid(), ino, fh) {
-            Ok(attr) => {
-                // Per-handle staged metadata must not leak into shared kernel attributes.
-                if fh.is_some() {
-                    reply.attr(&Duration::ZERO, &to_fuse_attr(attr));
-                } else {
-                    self.publish(ino, epoch, |ttl| reply.attr(&ttl, &to_fuse_attr(attr)));
-                }
-            }
+        match self.getattr_with_ttl(req.pid(), ino, fh) {
+            Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
             Err(err) => reply.error(err),
         }
     }
@@ -284,8 +356,8 @@ impl Filesystem for EpochFuseFs {
             mtime: to_pending_time(mtime),
             fh,
         };
-        match self.core.setattr_op(req.pid(), req.uid(), ino, spec) {
-            Ok(attr) => reply.attr(&Duration::ZERO, &to_fuse_attr(attr)),
+        match self.setattr_with_ttl(req.pid(), req.uid(), ino, spec) {
+            Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
             Err(err) => reply.error(err),
         }
     }
@@ -306,11 +378,8 @@ impl Filesystem for EpochFuseFs {
         umask: u32,
         reply: ReplyEntry,
     ) {
-        match self
-            .core
-            .mkdir_op(req.pid(), req.uid(), parent, name, mode, umask)
-        {
-            Ok(attr) => reply.entry(&Duration::ZERO, &to_fuse_attr(attr), 0),
+        match self.mkdir_with_ttl(req.pid(), req.uid(), parent, name, mode, umask) {
+            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
             Err(err) => reply.error(err),
         }
     }
@@ -343,11 +412,8 @@ impl Filesystem for EpochFuseFs {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        match self
-            .core
-            .symlink_op(req.pid(), req.uid(), parent, link_name, target)
-        {
-            Ok(attr) => reply.entry(&Duration::ZERO, &to_fuse_attr(attr), 0),
+        match self.symlink_with_ttl(req.pid(), req.uid(), parent, link_name, target) {
+            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
             Err(err) => reply.error(err),
         }
     }
@@ -1183,5 +1249,180 @@ mod tests {
                 .any(|e| e.op == OpKind::BypassWrite && e.session_id.as_str() == "agy-s2"),
             "expected BypassWrite attributed to agy-s2"
         );
+    }
+
+    #[test]
+    fn mkdir_symlink_and_path_setattr_publish_configured_attr_ttl_while_active_writers_return_zero()
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        fs::write(lower_dir.join("seed.txt"), b"seed-payload\n").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let ttl = Duration::from_millis(1000);
+        let cache = LinuxFuseCacheInvalidator::start(ttl)
+            .unwrap()
+            .expect("start cache invalidator");
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        shared.set_cache_invalidator(
+            Arc::clone(&cache) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+
+        let mut fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+        let fs_b = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        // 1. `mkdir` on `fs_a` returns `ttl == 1000ms` on `fs_a` and advances `fs_b`'s epoch!
+        let b_epoch_before_mkdir = fs_b.epoch();
+        let (mkdir_ttl, dir_attr) = fs_a
+            .mkdir_with_ttl(101, 1000, ROOT_INODE_ID, OsStr::new("new_dir"), 0o755, 0)
+            .unwrap();
+        assert_eq!(mkdir_ttl, ttl, "mkdir must publish configured attr_ttl");
+        assert_ne!(
+            fs_b.epoch(),
+            b_epoch_before_mkdir,
+            "sibling view epoch must advance on mkdir"
+        );
+        let mut stale_b_ttl = None;
+        fs_b.publish(dir_attr.ino, b_epoch_before_mkdir, |d| {
+            stale_b_ttl = Some(d)
+        });
+        assert_eq!(
+            stale_b_ttl,
+            Some(Duration::ZERO),
+            "in-flight sibling lookup spanning mkdir must publish Duration::ZERO"
+        );
+
+        // 2. `symlink` on `fs_a` returns `ttl == 1000ms` on `fs_a` and advances `fs_b`'s epoch!
+        let b_epoch_before_symlink = fs_b.epoch();
+        let (symlink_ttl, _sym_attr) = fs_a
+            .symlink_with_ttl(
+                101,
+                1000,
+                dir_attr.ino,
+                OsStr::new("seed_link"),
+                Path::new("../seed.txt"),
+            )
+            .unwrap();
+        assert_eq!(symlink_ttl, ttl, "symlink must publish configured attr_ttl");
+        assert_ne!(
+            fs_b.epoch(),
+            b_epoch_before_symlink,
+            "sibling view epoch must advance on symlink"
+        );
+
+        // 3. Path-based `setattr` (`fh: None`, no active writer) returns `ttl == 1000ms`!
+        let (lookup_ttl, seed_attr) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("seed.txt"))
+            .unwrap();
+        assert_eq!(lookup_ttl, ttl);
+        let b_epoch_before_setattr = fs_b.epoch();
+        let (setattr_path_ttl, chmod_attr) = fs_a
+            .setattr_with_ttl(
+                101,
+                1000,
+                seed_attr.ino,
+                SetattrSpec {
+                    mode: Some(0o640),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            setattr_path_ttl, ttl,
+            "path-based setattr without active writer must publish configured attr_ttl"
+        );
+        assert_eq!(chmod_attr.perm & 0o777, 0o640);
+        assert_ne!(
+            fs_b.epoch(),
+            b_epoch_before_setattr,
+            "sibling view epoch must advance on setattr"
+        );
+
+        // 4. Handle-based `setattr` (`fh: Some(fh)`) and path-based `setattr` WHILE an active
+        //    writer is open on `ino` MUST both return `Duration::ZERO`!
+        let (w_fh, _) = fs_a
+            .core_mut()
+            .open_existing(101, 1000, seed_attr.ino, libc::O_RDWR)
+            .unwrap();
+        fs_a.track_writer(w_fh, seed_attr.ino);
+
+        let (setattr_fh_ttl, _) = fs_a
+            .setattr_with_ttl(
+                101,
+                1000,
+                seed_attr.ino,
+                SetattrSpec {
+                    mode: Some(0o600),
+                    fh: Some(w_fh),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            setattr_fh_ttl,
+            Duration::ZERO,
+            "fh.is_some() setattr must return Duration::ZERO"
+        );
+
+        let (setattr_writing_ttl, _) = fs_a
+            .setattr_with_ttl(
+                101,
+                1000,
+                seed_attr.ino,
+                SetattrSpec {
+                    mode: Some(0o644),
+                    fh: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            setattr_writing_ttl,
+            Duration::ZERO,
+            "setattr while inode has active writer must return Duration::ZERO"
+        );
+
+        // Release active writer -> subsequent path-based `setattr` publishes `ttl` again!
+        fs_a.untrack_writer(w_fh);
+        fs_a.core_mut().release_handle(101, 1000, w_fh).unwrap();
+        let (setattr_after_close_ttl, _) = fs_a
+            .setattr_with_ttl(
+                101,
+                1000,
+                seed_attr.ino,
+                SetattrSpec {
+                    mode: Some(0o640),
+                    fh: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(setattr_after_close_ttl, ttl);
+
+        drop(fs_a);
+        drop(fs_b);
+        shared.shutdown();
     }
 }

@@ -100,6 +100,23 @@ class CourseExperiments(unittest.TestCase):
             pipes.MANIFEST["fixtures"]["access_120.log"]["blake3"],
         )
 
+    def test_attr_ttl_ms_defaults_to_1000_and_allows_zero_ablation(self):
+        import argparse
+
+        fake_bin = self.out / "fake_epochfs"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        out_default = self.out / "out_default"
+        out_zero = self.out / "out_zero"
+
+        with patch.object(sys, "argv", ["exp_pipe_twoproc.py", "--bin", str(fake_bin), "--scratch", str(self.out), "--out", str(out_default)]):
+            args_default = pipes.options(argparse.ArgumentParser(prog="exp_pipe_twoproc.py"))
+        self.assertEqual(args_default.attr_ttl_ms, 1000)
+
+        with patch.object(sys, "argv", ["exp_pipe_twoproc.py", "--bin", str(fake_bin), "--scratch", str(self.out), "--out", str(out_zero), "--attr-ttl-ms", "0"]):
+            args_zero = pipes.options(argparse.ArgumentParser(prog="exp_pipe_twoproc.py"))
+        self.assertEqual(args_zero.attr_ttl_ms, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

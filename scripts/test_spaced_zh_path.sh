@@ -3,12 +3,29 @@
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 fixtures="$repo/fixtures/course_design_samples"
-bin="${EPOCHFS_BIN:-$repo/target/release/epochfs}"
-if [[ ! -x "$bin" && -z "${EPOCHFS_BIN:-}" ]]; then
-    bin="$repo/target/debug/epochfs"
+target_dir="${CARGO_TARGET_DIR:-$repo/target}"
+if [[ -n "${EPOCHFS_BIN:-}" ]]; then
+    bin="$EPOCHFS_BIN"
     if [[ ! -x "$bin" ]]; then
+        echo "EPOCHFS_BIN 不可执行: $bin" >&2
+        exit 1
+    fi
+else
+    release_bin="$target_dir/release/epochfs"
+    debug_bin="$target_dir/debug/epochfs"
+    if [[ -x "$debug_bin" && -x "$release_bin" ]]; then
+        if [[ "$debug_bin" -nt "$release_bin" ]]; then
+            bin="$debug_bin"
+        else
+            bin="$release_bin"
+        fi
+    elif [[ -x "$release_bin" ]]; then
+        bin="$release_bin"
+    elif [[ -x "$debug_bin" ]]; then
+        bin="$debug_bin"
+    else
         (cd "$repo" && cargo build --locked -p epochfs-cli)
-        bin="${CARGO_TARGET_DIR:-$repo/target}/debug/epochfs"
+        bin="$debug_bin"
     fi
 fi
 for tool in cc rustc fusermount3 mountpoint python3 cmp; do
@@ -25,10 +42,15 @@ view="$root/会话 乙"
 state="$root/状态 目录/深层 中文 路径/超过九十六字节的控制套接字回归/本地 存储"
 export XDG_STATE_HOME="$root/用户 状态" EPOCHFS_RUNTIME_DIR="$root/运行 环境"
 pid=""
+ui_pid=""
 cleanup() {
     local rc=$?
     trap - EXIT
     set +e
+    if [[ -n "$ui_pid" ]]; then
+        kill -TERM "$ui_pid" 2>/dev/null
+        wait "$ui_pid" 2>/dev/null
+    fi
     for mp in "$view" "$mnt"; do
         if mountpoint -q -- "$mp"; then fusermount3 -uz "$mp"; fi
     done
@@ -39,6 +61,7 @@ cleanup() {
     if ((rc != 0)) || mountpoint -q -- "$mnt" || mountpoint -q -- "$view"; then
         echo "试装失败，保留目录 $root" >&2
         [[ -f "$root/mount.log" ]] && cat "$root/mount.log" >&2
+        [[ -f "$root/ui.log" ]] && cat "$root/ui.log" >&2
         exit 1
     fi
     rm -rf -- "$root"
@@ -123,6 +146,60 @@ for required in ("Write", "Create", "Rename"):
     if required not in ops:
         raise SystemExit(f"history missing expected op {required!r}: {ops}")
 PY
+
+ui_port="$(python3 -c '
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+')"
+"$bin" ui --state-dir "$state" --host 127.0.0.1 --port "$ui_port" >"$root/ui.log" 2>&1 &
+ui_pid=$!
+python3 - "$ui_pid" "$ui_port" <<'PY'
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ui_pid = int(sys.argv[1])
+port = int(sys.argv[2])
+base_url = f"http://127.0.0.1:{port}"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+html = None
+last_err = None
+for _ in range(200):
+    try:
+        os.kill(ui_pid, 0)
+    except OSError as exc:
+        raise SystemExit(f"epochfs ui exited prematurely (pid={ui_pid}): {exc}")
+    try:
+        with opener.open(f"{base_url}/", timeout=2.0) as resp:
+            if resp.status == 200:
+                html = resp.read().decode("utf-8", errors="strict")
+                break
+    except (urllib.error.URLError, OSError) as exc:
+        last_err = exc
+        time.sleep(0.05)
+
+if html is None:
+    raise SystemExit(f"timed out waiting for epochfs ui on {base_url}/: {last_err}")
+if ("EpochFS 中文工作台" not in html) and ("EpochFS 中文图形工作台" not in html):
+    raise SystemExit("epochfs ui index page missing expected Chinese workbench title")
+
+with opener.open(f"{base_url}/api/overview", timeout=5.0) as resp:
+    if resp.status != 200:
+        raise SystemExit(f"unexpected /api/overview status: {resp.status}")
+    overview = json.loads(resp.read().decode("utf-8"))
+if overview.get("daemon_online") is not True:
+    raise SystemExit(f"expected daemon_online == True over long UTF-8 daemon.sock, got: {overview!r}")
+print(f"中文工作台在线探活通过 (http://127.0.0.1:{port}, daemon_online=True)")
+PY
+kill -TERM "$ui_pid" 2>/dev/null || true
+wait "$ui_pid" 2>/dev/null || true
+ui_pid=""
 
 "$bin" --lang zh view remove --mount "$mnt" --dir "$view"
 "$bin" --lang zh unmount --mountpoint "$mnt"

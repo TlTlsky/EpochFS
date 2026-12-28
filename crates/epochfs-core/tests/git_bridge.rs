@@ -1074,16 +1074,37 @@ fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidati
     assert_eq!(read_bytes, b"limit = 100\n");
     view_agent.release_handle(202, 1000, r_fh).unwrap();
 
-    // Reading/rewriting file-type `.git` through VFS must not create conflict sidecars or ReadSet entries.
-    let dot_git_ino = view_git
+    // Reading file-type `.git` with relative `gitdir:` through VFS transparently presents the
+    // canonicalized absolute `gitdir: <abs_git_dir>\n` (with matching `lookup_op`/`getattr_op`
+    // `st_size`) without modifying `lower_dir/.git` on disk, creating sidecars, or recording ReadSets.
+    let expected_virtual_gitdir = format!("gitdir: {}\n", dirs_rel.git_dir.display());
+    let dot_git_attr = view_git
         .lookup_op(ROOT_INODE_ID, OsStr::new(".git"))
-        .unwrap()
-        .ino;
-    let (g_fh, _) = view_git
+        .unwrap();
+    let dot_git_ino = dot_git_attr.ino;
+    assert_eq!(dot_git_attr.size, expected_virtual_gitdir.len() as u64);
+    assert_eq!(
+        view_git.getattr_op(101, dot_git_ino, None).unwrap().size,
+        expected_virtual_gitdir.len() as u64
+    );
+    let (g_fh, g_reply_flags) = view_git
         .open_existing(101, 1000, dot_git_ino, open_flags::O_RDONLY)
         .unwrap();
+    assert_eq!(g_reply_flags, open_flags::VFS_FOPEN_DIRECT_IO);
+    assert_eq!(
+        view_git
+            .getattr_op(101, dot_git_ino, Some(g_fh))
+            .unwrap()
+            .size,
+        expected_virtual_gitdir.len() as u64
+    );
     let g_bytes = view_git.read_handle(g_fh, 0, 1024).unwrap();
-    assert_eq!(g_bytes, rel_gitdir.as_bytes());
+    assert_eq!(g_bytes, expected_virtual_gitdir.as_bytes());
+    assert_eq!(
+        fs::read(&dot_git_path).unwrap(),
+        rel_gitdir.as_bytes(),
+        "lower_dir/.git on disk must never be modified by VFS virtualization"
+    );
     view_git.release_handle(101, 1000, g_fh).unwrap();
 
     shared.flush_pending_readsets_sync().unwrap();
@@ -1223,7 +1244,10 @@ fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidati
         })
         .unwrap();
     assert!(restore_rep.skipped_git);
-    assert_eq!(fs::read(wt_dir.join("config.toml")).unwrap(), b"limit = 100\n");
+    assert_eq!(
+        fs::read(wt_dir.join("config.toml")).unwrap(),
+        b"limit = 100\n"
+    );
     assert!(!wt_dir.join("extra.txt").exists());
     assert!(fs::symlink_metadata(&dot_git_path).unwrap().is_file());
     assert_eq!(fs::read(&dot_git_path).unwrap(), abs_gitdir_bytes);
@@ -1245,4 +1269,196 @@ fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidati
     .unwrap();
     assert!(fsck_rep.ok, "worktree fsck errors: {:?}", fsck_rep.errors);
     assert_eq!(fs::read(&dot_git_path).unwrap(), abs_gitdir_bytes);
+}
+
+#[test]
+fn git_worktree_auto_detects_commit_checkout_b_and_rebase_without_manual_observe() {
+    use epochfs_core::coalesce::PathRouter;
+
+    let root = TempDir::new().unwrap();
+    let main_repo = root.path().join("main_repo");
+    let wt_dir = root.path().join("worktrees/wt_auto");
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    fs::write(main_repo.join("base.txt"), "base-v1\n").unwrap();
+    run_git(&main_repo, &["add", "base.txt"]);
+    run_git(&main_repo, &["commit", "-m", "c-base"]);
+    let sha_base = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-start",
+            wt_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    // Replace `.git` with a relative `gitdir:` pointer and verify disk bytes stay untouched throughout.
+    let dot_git_path = wt_dir.join(".git");
+    let rel_gitdir = b"gitdir: ../../main_repo/.git/worktrees/wt_auto\n";
+    fs::write(&dot_git_path, rel_gitdir).unwrap();
+
+    let state_dir = root.path().join("state");
+    let main_branch = BranchId::new("main");
+    let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&wt_dir).unwrap();
+    journal
+        .ensure_baseline_seeded(&wt_dir, &cas, &router, &main_branch)
+        .unwrap();
+
+    let shared = SharedInterceptRuntime::new(
+        wt_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: main_branch,
+            coalesce_window: Duration::from_millis(20),
+        },
+        Arc::new(TestProbe),
+    )
+    .unwrap();
+
+    let mut view_agent = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agent-view");
+    let mut view_user = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "user-view");
+
+    // Helper simulating host `git`'s read-only probe of `mnt/.git` at command startup.
+    let touch_dot_git_ro = |view: &mut ViewSessionCore, pid: u32| {
+        let attr = view.lookup_op(ROOT_INODE_ID, OsStr::new(".git")).unwrap();
+        let (fh, _) = view
+            .open_existing(pid, 1000, attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let bytes = view.read_handle(fh, 0, 1024).unwrap();
+        assert_eq!(bytes.len() as u64, attr.size);
+        view.release_handle(pid, 1000, fh).unwrap();
+    };
+
+    // 1. Agent runs `git checkout -b wt-topic` (reads `mnt/.git` O_RDONLY, then mutates external
+    //    `<git_dir>/HEAD` + `<common_dir>/refs/heads/wt-topic`), followed by a `.git` RO check
+    //    (e.g. `git status`) -> auto-records `GitTransition(Switch)` WITHOUT manual `observe_git_change`!
+    touch_dot_git_ro(&mut view_agent, 202);
+    run_git(&wt_dir, &["checkout", "-b", "wt-topic"]);
+    touch_dot_git_ro(&mut view_agent, 202);
+
+    // 2. Agent edits `topic.txt` via VFS (`seal`) and runs `git commit` -> auto-detected on control-plane
+    //    `flush_pending_readsets_sync` (Web UI `/api/overview` path) WITHOUT manual `observe_git_change`!
+    vfs_write_file_mode(
+        &mut view_agent,
+        202,
+        Path::new("topic.txt"),
+        b"topic-v1\n",
+        0o644,
+        open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_TRUNC,
+    );
+    touch_dot_git_ro(&mut view_agent, 202);
+    run_git(&wt_dir, &["add", "topic.txt"]);
+    run_git(&wt_dir, &["commit", "-m", "topic-c1"]);
+    let sha_topic_1 = run_git(&wt_dir, &["rev-parse", "HEAD"]);
+    shared.flush_pending_readsets_sync().unwrap();
+
+    // 3. User advances `main` in `main_repo`, then runs `git rebase main` in `wt_dir`, followed by
+    //    writing `after_rebase.txt` via `view_user` (`seal` hook) -> auto-records `GitTransition(Rebase)`
+    //    attributed to `user-view` (`user:local`)!
+    fs::write(main_repo.join("main_only.txt"), "main-v2\n").unwrap();
+    run_git(&main_repo, &["add", "main_only.txt"]);
+    run_git(&main_repo, &["commit", "-m", "main-c2"]);
+
+    touch_dot_git_ro(&mut view_user, 101);
+    run_git(&wt_dir, &["rebase", "main"]);
+    let sha_topic_rebased = run_git(&wt_dir, &["rev-parse", "HEAD"]);
+    assert_ne!(sha_topic_rebased, sha_topic_1);
+
+    vfs_write_file_mode(
+        &mut view_user,
+        101,
+        Path::new("after_rebase.txt"),
+        b"post-rebase-edit\n",
+        0o644,
+        open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_TRUNC,
+    );
+
+    let all_events = query_all_events(&state_dir, &shared);
+    let transitions: Vec<&WorkspaceEvent> = all_events
+        .iter()
+        .filter(|e| e.op == OpKind::GitTransition)
+        .collect();
+    assert_eq!(
+        transitions.len(),
+        3,
+        "expected 3 automatic GitTransitions without manual observe_git_change, got: {transitions:#?}"
+    );
+
+    // Transition 0: `checkout -b wt-topic` attributed to `agent-view` (`agent:antigravity` / `agy-s2`)
+    assert_eq!(
+        transitions[0].meta.git_head_before.as_deref(),
+        Some(sha_base.as_str())
+    );
+    assert_eq!(
+        transitions[0].meta.git_head_after.as_deref(),
+        Some(sha_base.as_str())
+    );
+    assert_eq!(
+        transitions[0].meta.audit_reason.as_deref(),
+        Some("git_op=Switch;branch_before=wt-start;branch_after=wt-topic")
+    );
+    assert_eq!(transitions[0].actor_id.as_str(), "agent:antigravity");
+    assert_eq!(transitions[0].session_id.as_str(), "agy-s2");
+
+    // Transition 1: `commit -m topic-c1` attributed to `agent-view`
+    assert_eq!(
+        transitions[1].meta.git_head_before.as_deref(),
+        Some(sha_base.as_str())
+    );
+    assert_eq!(
+        transitions[1].meta.git_head_after.as_deref(),
+        Some(sha_topic_1.as_str())
+    );
+    assert_eq!(
+        transitions[1].meta.audit_reason.as_deref(),
+        Some("git_op=Commit;branch_before=wt-topic;branch_after=wt-topic")
+    );
+    assert_eq!(transitions[1].actor_id.as_str(), "agent:antigravity");
+    assert_eq!(transitions[1].session_id.as_str(), "agy-s2");
+
+    // Transition 2: `rebase main` attributed to `user-view` (`user:local`), ordered BEFORE `after_rebase.txt` write!
+    assert_eq!(
+        transitions[2].meta.git_head_before.as_deref(),
+        Some(sha_topic_1.as_str())
+    );
+    assert_eq!(
+        transitions[2].meta.git_head_after.as_deref(),
+        Some(sha_topic_rebased.as_str())
+    );
+    assert_eq!(
+        transitions[2].meta.audit_reason.as_deref(),
+        Some("git_op=Rebase;branch_before=wt-topic;branch_after=wt-topic")
+    );
+    assert_eq!(transitions[2].actor_id.as_str(), "user:local");
+    assert_eq!(transitions[2].session_id.as_str(), "user-view");
+
+    let post_rebase_write = all_events
+        .iter()
+        .find(|e| e.rel_path.as_str() == "after_rebase.txt")
+        .expect("after_rebase.txt write event");
+    assert!(
+        transitions[2].seq < post_rebase_write.seq,
+        "Rebase GitTransition (seq={}) must precede subsequent VFS file edit (seq={})",
+        transitions[2].seq,
+        post_rebase_write.seq
+    );
+
+    assert_eq!(
+        fs::read(&dot_git_path).unwrap(),
+        rel_gitdir,
+        "lower_dir/.git relative pointer file must remain untouched on disk"
+    );
+    assert!(!has_conflict_sidecar(&wt_dir));
+    shared.shutdown();
 }
