@@ -60,7 +60,7 @@ def record(path, /, **data):
 
 def options(parser):
     parser.add_argument("--bin", type=Path, default=os.getenv("EPOCHFS_BIN"))
-    parser.add_argument("--attr-ttl-ms", type=int, default=0)
+    parser.add_argument("--attr-ttl-ms", type=int, default=1000)
     parser.add_argument("--out", "--output-dir", "--out-dir", type=Path)
     parser.add_argument("--scratch", type=Path, default=Path.home() / ".cache/epochfs-eval")
     args = parser.parse_args()
@@ -104,7 +104,7 @@ def mounted(args, out, inputs):
                hashes={n: blake3_bytes(v) for n, v in inputs.items()})
         env = {"XDG_STATE_HOME": str(root / "xdg"), "EPOCHFS_RUNTIME_DIR": str(root / "run")}
         try:
-            extra = ["--attr-ttl-ms", str(args.attr_ttl_ms)] if args.attr_ttl_ms else []
+            extra = ["--attr-ttl-ms", str(args.attr_ttl_ms)]
             with epochfs_mount(root / "mnt", lower=lower, state_dir=root / "state", extra_args=extra,
                                coalesce_ms=0, bin_path=args.bin, env=env,
                                timeout_s=STEP_TIMEOUT_SEC) as h:

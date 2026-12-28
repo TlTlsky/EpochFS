@@ -19,6 +19,7 @@ import eval_lib  # noqa: E402
 
 REPO_ROOT = SCRIPTS_DIR.parent
 TEST_ALL_SH = SCRIPTS_DIR / "test_all.sh"
+EVAL_ALL_SH = SCRIPTS_DIR / "eval_all.sh"
 FAULT_INJECTION_SH = SCRIPTS_DIR / "fault_injection.sh"
 E1_E5_RUNNER_PY = SCRIPTS_DIR / "e1_e5_runner.py"
 
@@ -206,6 +207,41 @@ class TestTestAllScriptCliAndGuards(unittest.TestCase):
                 matches,
                 [],
                 f"found hardcoded '*verified': True literal in {script_path.name}: {matches}",
+            )
+
+    def test_eval_all_help_and_only_stage_validation(self) -> None:
+        for flag in ("--help", "-h"):
+            proc = subprocess.run(
+                ["bash", str(EVAL_ALL_SH), flag],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("bench_metadata_cache.py", proc.stdout)
+            self.assertIn("bench_shadow_git_inotify.py", proc.stdout)
+            self.assertIn("--only", proc.stdout)
+
+        for bad_args in (
+            ["--only"],
+            ["--only="],
+            ["--only", "nonexistent_stage"],
+            ["--only", "metadata_cache,"],
+            ["--run-id", "../escape"],
+            ["--unknown-flag"],
+        ):
+            proc = subprocess.run(
+                ["bash", str(EVAL_ALL_SH), *bad_args],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertEqual(
+                proc.returncode,
+                2,
+                f"expected exit 2 for {bad_args}, got {proc.returncode}: {proc.stderr}",
             )
 
 

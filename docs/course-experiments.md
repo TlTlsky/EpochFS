@@ -25,7 +25,7 @@ EPOCHFS_LANG=zh "$EPOCHFS_BIN" stats --state-dir "$sample/state"
 bash scripts/test_spaced_zh_path.sh
 ```
 
-`--lang` 优先于 `EPOCHFS_LANG`，默认英文，JSON 字段保持原样。设 S 为初始受管文件逻辑字节，W 为所有分支 Create、Write、Truncate 事件写后文件大小之和，C₀、C 分别为初始化后和当前 CAS 内容字节。全生命周期节省率为 `100 × (1 − C/(S + W))%`，增量节省率为 `100 × (1 − max(C − C₀, 0)/W)%`。缺少对应基线或分母为零时显示 `N/A`，JSON 为 `null`。上述只初始化的样本尚无增量写入。
+`--lang` 优先于 `EPOCHFS_LANG`，默认英文，JSON 字段保持原样。设 S 为初始受管文件逻辑字节，W 为所有分支 Create、Write、Truncate、Symlink 事件写后文件大小之和，C₀、C 分别为初始化后和当前 CAS 内容字节。全生命周期节省率为 `100 × (1 − C/(S + W))%`，增量节省率为 `100 × (1 − max(C − C₀, 0)/W)%`。缺少对应基线或分母为零时显示 `N/A`，JSON 为 `null`。上述只初始化的样本尚无增量写入。
 
 中文试装覆盖含空格的长路径、控制套接字、C/Rust 编译运行、跨视图原地写入与原子替换、卸载。每台机器分别执行。非零 TTL 依赖同一守护进程发送失效通知。并发请求互相等待时，20 毫秒后先放行普通请求，通知继续排队。直接修改底层目录会绕过通知，严格要求下保留默认 TTL 0。
 

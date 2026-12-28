@@ -157,7 +157,7 @@ def build_workload_params(args: argparse.Namespace) -> dict[str, Any]:
             "MA-2 patches the 2 preset fixture bugs (TC-FAIL-1, TC-FAIL-2) in scratch copies so cargo test and pytest exit 0.",
             "E4 CAS directory is <state_dir>/cas (EpochFS implementation path) and WAL/SQLite includes <state_dir>/wal/wal.log + meta.db*.",
             "E4 raw_write_syscalls is counted directly in Python for MA-3/fork-3way and taken from FUSE stats (raw_write_ops, excluding bypass_raw_ops) for external cargo/pytest in MA-2 so coalescing_ratio reflects tracked writes only.",
-            "Dedup savings use CAS content bytes, tracked seed logical bytes and all branches' Create/Write/Truncate after sizes.",
+            "Dedup savings use CAS content bytes, tracked seed logical bytes and all branches' Create/Write/Truncate/Symlink after sizes.",
             "SQLite-4KiB is an offline chunk replay, not an AgentFS mount. WAL frame bytes exclude checkpoint writes.",
         ],
     }
