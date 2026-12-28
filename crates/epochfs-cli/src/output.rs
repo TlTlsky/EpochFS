@@ -504,6 +504,19 @@ pub fn print_fsck_report(report: &FsckReport) {
     for w in &report.warnings {
         localized!(println, "warning: {w}", "警告：{w}");
     }
+    if report.incremental_requested || report.incremental_used || report.watermark_seq.is_some() {
+        let wm_disp = report
+            .watermark_seq
+            .map_or_else(|| "-".to_string(), |s| s.to_string());
+        localized!(
+            println,
+            "incremental: requested={} used={} watermark_seq={}",
+            "增量巡检：已请求={} 实际启用={} 水位线序号={}",
+            report.incremental_requested,
+            report.incremental_used,
+            wm_disp,
+        );
+    }
     for e in &report.errors {
         localized!(println, "error: {e}", "错误：{e}");
     }
@@ -1064,6 +1077,7 @@ mod tests {
             warnings: vec!["online coalesce lag".to_string()],
             ok: false,
             duration_ms: 12,
+            ..Default::default()
         };
         print_fsck_report(&report);
     }

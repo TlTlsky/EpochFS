@@ -225,6 +225,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         &RecoveryOptions {
             mode: FsckMode::OfflineRepair,
             verify_content: false,
+            incremental: false,
         },
     )?;
     localized!(

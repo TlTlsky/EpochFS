@@ -171,3 +171,65 @@ fn dedup_baseline_tracks_duplicate_content_and_preserves_unknowns() {
         assert_eq!(legacy.get(key), Some(&Value::Null));
     }
 }
+
+#[test]
+fn incremental_fsck_and_offline_lock_stats_cli_contract() {
+    let ws = Workspace::new();
+    let wm_file = ws.0.join("state/fsck_watermark.json");
+    assert!(!wm_file.exists());
+
+    // 1. `--check-only --incremental` falls back cleanly and does not create `fsck_watermark.json`.
+    let check_json: Value = serde_json::from_str(&ws.run(
+        &[
+            "fsck",
+            "--workspace",
+            "demo",
+            "--check-only",
+            "--incremental",
+            "--json",
+        ],
+        "en",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(check_json["ok"], true);
+    assert_eq!(check_json["incremental_requested"], true);
+    assert_eq!(check_json["incremental_used"], false);
+    assert_eq!(check_json["watermark_seq"], Value::Null);
+    assert!(!wm_file.exists());
+
+    // 2. Offline full `fsck` writes `fsck_watermark.json`, then `--incremental` uses watermark.
+    let full_json: Value =
+        serde_json::from_str(&ws.run(&["fsck", "--workspace", "demo", "--json"], "en", 0)).unwrap();
+    assert_eq!(full_json["ok"], true);
+    assert!(wm_file.is_file());
+
+    let zh_inc = ws.run(
+        &[
+            "--lang",
+            "zh",
+            "fsck",
+            "--workspace",
+            "demo",
+            "--check-only",
+            "--incremental",
+        ],
+        "en",
+        0,
+    );
+    assert!(zh_inc.contains("增量巡检：已请求=true 实际启用=true"), "{zh_inc}");
+
+    // 3. Offline `stats` exposes null/0 lock metrics in JSON and localized status in En/Zh.
+    let stats = ws.stats();
+    assert_eq!(stats["daemon_online"], false);
+    assert_eq!(stats["lock_metrics"], Value::Null);
+    assert_eq!(stats["lock_acquire_count"], 0);
+    assert_eq!(stats["lock_contended_count"], 0);
+    assert_eq!(stats["lock_wait_avg_us"], Value::Null);
+    assert_eq!(stats["lock_wait_max_us"], Value::Null);
+
+    let stats_zh = ws.run(&["--lang", "zh", "stats", "--workspace", "demo"], "en", 0);
+    assert!(stats_zh.contains("日志锁等待：状态=离线未挂载"), "{stats_zh}");
+    let stats_en = ws.run(&["--lang", "en", "stats", "--workspace", "demo"], "zh", 0);
+    assert!(stats_en.contains("journal_lock: status=offline"), "{stats_en}");
+}

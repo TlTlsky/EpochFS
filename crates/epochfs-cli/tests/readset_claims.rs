@@ -1538,6 +1538,21 @@ fn t10_live_fuse_readset_v2_attribution_and_daemon_flush_readsets_barrier() {
         send_daemon_request(&state_dir, &DaemonRequest::FlushReadSets).unwrap(),
         DaemonResponse::Flushed
     );
+    match send_daemon_request(&state_dir, &DaemonRequest::LockMetrics).unwrap() {
+        DaemonResponse::LockMetrics { metrics } => {
+            assert!(metrics.acquire_count >= 1, "metrics: {metrics:?}");
+            assert!(metrics.wait_max_us >= 0.0);
+        }
+        other => panic!("expected LockMetrics response, got {other:?}"),
+    }
+    let live_stats = ws.run_json(&["stats", "--mount", &mnt_str, "--json"]);
+    assert_eq!(live_stats["daemon_online"], true, "{live_stats}");
+    assert!(
+        live_stats["lock_acquire_count"].as_u64().unwrap_or(0) >= 1,
+        "{live_stats}"
+    );
+    assert!(live_stats["lock_wait_avg_us"].is_f64(), "{live_stats}");
+    assert!(live_stats["lock_wait_max_us"].is_f64(), "{live_stats}");
 
     // 3. Immediate `claim add`, `handoff export`, and `gc --dry-run` while mounted.
     let clm = ws.run_json(&[

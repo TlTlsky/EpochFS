@@ -37,9 +37,16 @@ use crate::model::{
 use crate::runtime::validate_ws_id;
 use crate::staging::{is_internal_promote_name, metadata_mode};
 use crate::version::{TreeEntry, materialize_tree_for_recovery};
-use crate::wal_meta::frame::{FrameKind, TailState, decode_event, scan};
+use crate::wal_meta::frame::{
+    FrameKind, FrameSeq, ScanReport, TailState, WalWatermarkCursor, decode_event, scan,
+    scan_from_watermark,
+};
 use crate::wal_meta::journal::{Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock};
 use crate::wal_meta::sqlite::MetaDb;
+use rusqlite::params;
+
+/// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
+pub const FSCK_WATERMARK_FILE: &str = "fsck_watermark.json";
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -86,6 +93,142 @@ impl fmt::Display for FsckMode {
 pub struct RecoveryOptions {
     pub mode: FsckMode,
     pub verify_content: bool,
+    pub incremental: bool,
+}
+
+const fn default_watermark_version() -> u32 {
+    1
+}
+
+/// Verified per-branch `fsck` watermark stored in `<state_dir>/fsck_watermark.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsckBranchWatermark {
+    pub verified_seq: Seq,
+    pub verified_wal_len: u64,
+    #[serde(default)]
+    pub verified_checkpoint: Option<String>,
+    pub verified_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_last_frame_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_last_frame_seq: Option<FrameSeq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_max_tx_id: Option<TxId>,
+}
+
+impl FsckBranchWatermark {
+    /// Converts the persisted WAL boundary fields into a [`WalWatermarkCursor`].
+    #[must_use]
+    pub const fn wal_cursor(&self) -> WalWatermarkCursor {
+        WalWatermarkCursor {
+            valid_len: self.verified_wal_len,
+            last_frame_offset: self.verified_last_frame_offset,
+            last_frame_seq: self.verified_last_frame_seq,
+            max_tx_id: self.verified_max_tx_id,
+        }
+    }
+}
+
+/// Multi-branch watermark document persisted atomically at `<state_dir>/fsck_watermark.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FsckWatermarkFile {
+    #[serde(default = "default_watermark_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub branches: BTreeMap<String, FsckBranchWatermark>,
+}
+
+/// Reads the verified [`FsckBranchWatermark`] for `branch_id` from `<state_dir>/fsck_watermark.json`
+/// without mutating or creating any files. Returns `None` if absent, unreadable, corrupt, or missing `branch_id`.
+#[must_use]
+pub fn read_fsck_watermark(state_dir: &Path, branch_id: &BranchId) -> Option<FsckBranchWatermark> {
+    let path = state_dir.join(FSCK_WATERMARK_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(branches_obj) = raw.get("branches").and_then(serde_json::Value::as_object) {
+        let entry_val = branches_obj.get(branch_id.as_str())?;
+        return serde_json::from_value(entry_val.clone()).ok();
+    }
+    // Compatibility with flat single-branch JSON (`verified_seq` + optional `branch_id`/`branch`).
+    if raw.get("verified_seq").is_some() && raw.get("verified_wal_len").is_some() {
+        let flat_branch = raw
+            .get("branch_id")
+            .or_else(|| raw.get("branch"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("main");
+        if flat_branch == branch_id.as_str() {
+            return serde_json::from_value(raw).ok();
+        }
+    }
+    None
+}
+
+fn persist_fsck_watermark(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    db: &MetaDb,
+    wal_cursor: WalWatermarkCursor,
+) -> Result<FsckBranchWatermark> {
+    let path = state_dir.join(FSCK_WATERMARK_FILE);
+    let mut doc = match fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<FsckWatermarkFile>(&b).ok())
+            .filter(|d| !d.branches.is_empty())
+            .unwrap_or_else(|| {
+                // Preserve flat single-branch entry if previously hand-authored.
+                let mut migrated = FsckWatermarkFile {
+                    version: 1,
+                    branches: BTreeMap::new(),
+                };
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && raw.get("verified_seq").is_some()
+                {
+                    let b_name = raw
+                        .get("branch_id")
+                        .or_else(|| raw.get("branch"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("main")
+                        .to_string();
+                    if let Ok(wm) = serde_json::from_value::<FsckBranchWatermark>(raw) {
+                        migrated.branches.insert(b_name, wm);
+                    }
+                }
+                migrated
+            }),
+        _ => FsckWatermarkFile {
+            version: 1,
+            branches: BTreeMap::new(),
+        },
+    };
+    if doc.version == 0 {
+        doc.version = 1;
+    }
+
+    let verified_seq = db.max_seq()?.unwrap_or(0);
+    let verified_checkpoint = db
+        .list_checkpoints(Some(branch_id))?
+        .last()
+        .map(|cp| cp.name.clone());
+    let entry = FsckBranchWatermark {
+        verified_seq,
+        verified_wal_len: wal_cursor.valid_len,
+        verified_checkpoint,
+        verified_at_ns: fsutil::now_unix_ns(),
+        verified_last_frame_offset: wal_cursor.last_frame_offset,
+        verified_last_frame_seq: wal_cursor.last_frame_seq,
+        verified_max_tx_id: wal_cursor.max_tx_id,
+    };
+    doc.branches
+        .insert(branch_id.as_str().to_string(), entry.clone());
+    let bytes = serde_json::to_vec_pretty(&doc)?;
+    fsutil::write_private_file_atomic(&path, &bytes, FILE_MODE)?;
+    Ok(entry)
 }
 
 /// WAL inspection and repair counters included in [`FsckReport`].
@@ -142,12 +285,18 @@ pub struct LowerSyncReport {
 }
 
 /// Structured crash-recovery / `fsck` report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FsckReport {
     pub ws_id: Option<String>,
     pub state_dir: String,
     pub branch: String,
     pub mode: FsckMode,
+    #[serde(default)]
+    pub incremental_requested: bool,
+    #[serde(default)]
+    pub incremental_used: bool,
+    #[serde(default)]
+    pub watermark_seq: Option<Seq>,
     pub wal: WalCheckReport,
     pub temp: TempCleanReport,
     pub cas: CasVerifyReport,
@@ -207,10 +356,29 @@ pub fn recover_branch(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
+    let db_max_seq = journal.db().max_seq()?.unwrap_or(0);
+    let candidate_wm = if opts.incremental {
+        read_fsck_watermark(state_dir, branch_id).filter(|wm| wm.verified_seq <= db_max_seq)
+    } else {
+        None
+    };
+
     // 1–2. ScanWAL / ReplayCommitted / AbortUnfinished under `wal/commit.lock`.
-    let wal_phase = run_wal_recovery_phase(journal, open_report, state_dir, branch_id, repair)?;
+    let wal_phase = run_wal_recovery_phase(
+        journal,
+        open_report,
+        state_dir,
+        branch_id,
+        repair,
+        candidate_wm.as_ref(),
+    )?;
     errors.extend(wal_phase.errors);
     warnings.extend(wal_phase.warnings);
+    let active_wm = if wal_phase.incremental_used {
+        candidate_wm
+    } else {
+        None
+    };
 
     let recovery_id = allocate_recovery_id(state_dir, branch_id);
     let mounted_path = mounted_marker_path(state_dir, branch_id);
@@ -242,11 +410,16 @@ pub fn recover_branch(
     )?;
 
     // 4. VerifyCAS.
-    let cas_phase = verify_cas_references(journal.db(), cas, opts.verify_content)?;
+    let cas_phase = match active_wm.as_ref() {
+        Some(wm) => {
+            verify_cas_references_incremental(journal.db(), cas, opts.verify_content, wm.verified_seq)?
+        }
+        None => verify_cas_references(journal.db(), cas, opts.verify_content)?,
+    };
     errors.extend(cas_phase.errors);
 
     // 5. SyncLower.
-    let (lower_sync, lower_sync_ok) = run_lower_sync_phase(
+    let (mut lower_sync, lower_sync_ok) = run_lower_sync_phase(
         journal,
         state_dir,
         work_dir,
@@ -254,7 +427,7 @@ pub fn recover_branch(
         cas,
         router,
         repair,
-        sync_reason,
+        sync_reason.clone(),
         mounted_exists,
         needs_sync_exists,
         &wal_phase.aborted_tx_ids,
@@ -263,6 +436,31 @@ pub fn recover_branch(
         &mut errors,
         &mut warnings,
     )?;
+
+    // In incremental mode on a clean offline branch, run a fast metadata (`size` + `mode` + `kind`)
+    // work-dir check that hashes only metadata-changed or post-watermark paths.
+    if sync_reason.is_none()
+        && let Some(ref wm) = active_wm
+    {
+        let target_entries = journal.db().list_tree_entries(branch_id)?;
+        if !target_entries.is_empty() || db_max_seq > 0 {
+            let plan = plan_lower_sync_with_watermark(
+                work_dir,
+                cas,
+                router,
+                &target_entries,
+                Some(wm.verified_seq),
+            )?;
+            lower_sync.checked_paths = plan.checked_paths;
+            lower_sync.drifted_paths = plan.drifted_paths;
+            if plan.drifted_paths > 0 {
+                warnings.push(format!(
+                    "lower work tree differs from committed metadata on {} path(s)",
+                    plan.drifted_paths
+                ));
+            }
+        }
+    }
 
     if repair && lower_sync_ok {
         if needs_sync_exists {
@@ -274,11 +472,20 @@ pub fn recover_branch(
     }
 
     let ok = errors.is_empty();
+    if repair && ok {
+        journal.sync_with_external()?;
+        let cursor = journal.wal_watermark_cursor();
+        persist_fsck_watermark(state_dir, branch_id, journal.db(), cursor)?;
+    }
+
     Ok(FsckReport {
         ws_id: None,
         state_dir: state_dir.display().to_string(),
         branch: branch_id.as_str().to_string(),
         mode: opts.mode,
+        incremental_requested: opts.incremental,
+        incremental_used: active_wm.is_some(),
+        watermark_seq: active_wm.as_ref().map(|wm| wm.verified_seq),
         wal: wal_phase.report,
         temp,
         cas: cas_phase.report,
@@ -302,6 +509,27 @@ pub fn check_offline_read_only(
     branch_id: &BranchId,
     verify_content: bool,
 ) -> Result<FsckReport> {
+    check_offline_read_only_with_options(
+        state_dir,
+        work_dir,
+        branch_id,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content,
+            incremental: false,
+        },
+    )
+}
+
+/// Performs a strictly read-only offline `fsck` inspection (`OfflineCheck`) with full [`RecoveryOptions`]
+/// (including `--incremental`), guaranteed never to write or modify `fsck_watermark.json` or any state file.
+pub fn check_offline_read_only_with_options(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    opts: &RecoveryOptions,
+) -> Result<FsckReport> {
+    let verify_content = opts.verify_content;
     validate_ws_id(branch_id.as_str())?;
     let start = Instant::now();
     let mut errors = Vec::new();
@@ -324,18 +552,38 @@ pub fn check_offline_read_only(
         Err(err) => return Err(err),
     };
 
+    let candidate_wm = match (opts.incremental, db_opt.as_ref()) {
+        (true, Some(db)) => {
+            let max_seq = db.max_seq()?.unwrap_or(0);
+            read_fsck_watermark(state_dir, branch_id).filter(|wm| wm.verified_seq <= max_seq)
+        }
+        _ => None,
+    };
+
     let wal_path = state_dir.join("wal").join("wal.log");
-    let scan_report = match fs::symlink_metadata(&wal_path) {
+    let (scan_report, wal_inc_used) = match fs::symlink_metadata(&wal_path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
             return Err(EpochError::Storage(format!(
                 "WAL path must be a regular non-symlink file: {}",
                 wal_path.display()
             )));
         }
-        Ok(_) => Some(scan(&wal_path)?),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Ok(_) => match candidate_wm.as_ref() {
+            Some(wm) => match scan_from_watermark(&wal_path, wm.wal_cursor())? {
+                Some(r) => (Some(r), true),
+                None => (Some(scan(&wal_path)?), false),
+            },
+            None => (Some(scan(&wal_path)?), false),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => (
+            None,
+            candidate_wm
+                .as_ref()
+                .is_some_and(|wm| wm.verified_wal_len == 0),
+        ),
         Err(e) => return Err(EpochError::Io(e)),
     };
+    let active_wm = if wal_inc_used { candidate_wm } else { None };
 
     let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) =
         match scan_report.as_ref() {
@@ -483,9 +731,12 @@ pub fn check_offline_read_only(
     let effective_db = ephemeral_db.as_ref().or(db_opt.as_ref());
 
     let cas = CasStore::open_read_only(state_dir, CasConfig::default());
-    let cas_phase = match effective_db {
-        Some(db) => verify_cas_references(db, &cas, verify_content)?,
-        None => CasPhaseResult::empty(),
+    let cas_phase = match (effective_db, active_wm.as_ref()) {
+        (Some(db), Some(wm)) => {
+            verify_cas_references_incremental(db, &cas, verify_content, wm.verified_seq)?
+        }
+        (Some(db), None) => verify_cas_references(db, &cas, verify_content)?,
+        (None, _) => CasPhaseResult::empty(),
     };
     errors.extend(cas_phase.errors);
 
@@ -510,6 +761,26 @@ pub fn check_offline_read_only(
                 ));
             }
         }
+    } else if let (Some(db), Some(wm)) = (effective_db, active_wm.as_ref()) {
+        let target_entries = db.list_tree_entries(branch_id)?;
+        if !target_entries.is_empty() || wm.verified_seq > 0 || db.event_count()? > 0 {
+            let router = PathRouter::load(work_dir)?;
+            let plan = plan_lower_sync_with_watermark(
+                work_dir,
+                &cas,
+                &router,
+                &target_entries,
+                Some(wm.verified_seq),
+            )?;
+            lower_sync.checked_paths = plan.checked_paths;
+            lower_sync.drifted_paths = plan.drifted_paths;
+            if plan.drifted_paths > 0 {
+                warnings.push(format!(
+                    "lower work tree differs from committed metadata on {} path(s) (check-only; not reverted)",
+                    plan.drifted_paths
+                ));
+            }
+        }
     }
 
     let ok = errors.is_empty();
@@ -518,6 +789,9 @@ pub fn check_offline_read_only(
         state_dir: state_dir.display().to_string(),
         branch: branch_id.as_str().to_string(),
         mode: FsckMode::OfflineCheck,
+        incremental_requested: opts.incremental,
+        incremental_used: active_wm.is_some(),
+        watermark_seq: active_wm.as_ref().map(|wm| wm.verified_seq),
         wal,
         temp,
         cas: cas_phase.report,
@@ -546,16 +820,6 @@ pub fn verify_online(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    let wal_report = {
-        let wal_path = state_dir.join("wal").join("wal.log");
-        let _lock = if state_dir.join("wal").is_dir() {
-            Some(acquire_commit_lock(state_dir)?)
-        } else {
-            None
-        };
-        inspect_wal_read_only(&wal_path, &mut errors, &mut warnings)?
-    };
-
     let db_path = state_dir.join("meta.db");
     let db_opt = match MetaDb::open_read_only(&db_path) {
         Ok(db) => Some(db),
@@ -565,6 +829,30 @@ pub fn verify_online(
         }
         Err(err) => return Err(err),
     };
+
+    let candidate_wm = match (opts.incremental, db_opt.as_ref()) {
+        (true, Some(db)) => {
+            let max_seq = db.max_seq()?.unwrap_or(0);
+            read_fsck_watermark(state_dir, branch_id).filter(|wm| wm.verified_seq <= max_seq)
+        }
+        _ => None,
+    };
+
+    let (wal_report, wal_inc_used) = {
+        let wal_path = state_dir.join("wal").join("wal.log");
+        let _lock = if state_dir.join("wal").is_dir() {
+            Some(acquire_commit_lock(state_dir)?)
+        } else {
+            None
+        };
+        inspect_wal_read_only_with_watermark(
+            &wal_path,
+            candidate_wm.as_ref(),
+            &mut errors,
+            &mut warnings,
+        )?
+    };
+    let active_wm = if wal_inc_used { candidate_wm } else { None };
 
     let cas = CasStore::open_read_only(state_dir, CasConfig::default());
     let mut dummy_lf = LostFoundRecorder::new(state_dir, "online-noop", branch_id, None);
@@ -578,9 +866,12 @@ pub fn verify_online(
         &mut warnings,
     )?;
 
-    let cas_phase = match db_opt.as_ref() {
-        Some(db) => verify_cas_references(db, &cas, opts.verify_content)?,
-        None => CasPhaseResult::empty(),
+    let cas_phase = match (db_opt.as_ref(), active_wm.as_ref()) {
+        (Some(db), Some(wm)) => {
+            verify_cas_references_incremental(db, &cas, opts.verify_content, wm.verified_seq)?
+        }
+        (Some(db), None) => verify_cas_references(db, &cas, opts.verify_content)?,
+        (None, _) => CasPhaseResult::empty(),
     };
     errors.extend(cas_phase.errors);
 
@@ -590,7 +881,13 @@ pub fn verify_online(
         let event_count = db.event_count()?;
         if !target_entries.is_empty() || event_count > 0 {
             let router = PathRouter::load(work_dir)?;
-            let plan = plan_lower_sync(work_dir, &cas, &router, &target_entries)?;
+            let plan = plan_lower_sync_with_watermark(
+                work_dir,
+                &cas,
+                &router,
+                &target_entries,
+                active_wm.as_ref().map(|wm| wm.verified_seq),
+            )?;
             lower_sync.checked_paths = plan.checked_paths;
             lower_sync.drifted_paths = plan.drifted_paths;
             if plan.drifted_paths > 0 {
@@ -608,6 +905,9 @@ pub fn verify_online(
         state_dir: state_dir.display().to_string(),
         branch: branch_id.as_str().to_string(),
         mode: FsckMode::OnlineVerify,
+        incremental_requested: opts.incremental,
+        incremental_used: active_wm.is_some(),
+        watermark_seq: active_wm.as_ref().map(|wm| wm.verified_seq),
         wal: wal_report,
         temp,
         cas: cas_phase.report,
@@ -642,6 +942,7 @@ pub fn clear_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
 
 struct WalPhaseResult {
     report: WalCheckReport,
+    incremental_used: bool,
     current_implicated: bool,
     current_restore_interrupted: bool,
     current_tx_id: Option<TxId>,
@@ -656,6 +957,7 @@ fn run_wal_recovery_phase(
     state_dir: &Path,
     branch_id: &BranchId,
     repair: bool,
+    watermark: Option<&FsckBranchWatermark>,
 ) -> Result<WalPhaseResult> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -664,17 +966,27 @@ fn run_wal_recovery_phase(
     journal.sync_with_external()?;
 
     let wal_path = state_dir.join("wal").join("wal.log");
-    let scan_report = match fs::symlink_metadata(&wal_path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err(EpochError::Storage(format!(
-                "WAL path must be a regular non-symlink file: {}",
-                wal_path.display()
-            )));
-        }
-        Ok(_) => Some(scan(&wal_path)?),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(EpochError::Io(e)),
-    };
+    let (scan_report, incremental_used): (Option<ScanReport>, bool) =
+        match fs::symlink_metadata(&wal_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "WAL path must be a regular non-symlink file: {}",
+                    wal_path.display()
+                )));
+            }
+            Ok(_) => match watermark {
+                Some(wm) => match scan_from_watermark(&wal_path, wm.wal_cursor())? {
+                    Some(r) => (Some(r), true),
+                    None => (Some(scan(&wal_path)?), false),
+                },
+                None => (Some(scan(&wal_path)?), false),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => (
+                None,
+                watermark.is_some_and(|wm| wm.verified_wal_len == 0),
+            ),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
 
     let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) =
         match scan_report.as_ref() {
@@ -767,7 +1079,11 @@ fn run_wal_recovery_phase(
 
     Ok(WalPhaseResult {
         report: WalCheckReport {
-            frames: frames.max(open_report.wal_frames),
+            frames: if incremental_used {
+                frames
+            } else {
+                frames.max(open_report.wal_frames)
+            },
             valid_len,
             torn_tail_repaired: open_report.torn_tail_repaired,
             committed_txs,
@@ -776,6 +1092,7 @@ fn run_wal_recovery_phase(
             aborted_txs: aborted_tx_ids.len(),
             invalid_txs: invalid_txs.len(),
         },
+        incremental_used,
         current_implicated,
         current_restore_interrupted,
         current_tx_id,
@@ -785,21 +1102,31 @@ fn run_wal_recovery_phase(
     })
 }
 
-fn inspect_wal_read_only(
+fn inspect_wal_read_only_with_watermark(
     wal_path: &Path,
+    watermark: Option<&FsckBranchWatermark>,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) -> Result<WalCheckReport> {
-    let report = match fs::symlink_metadata(wal_path) {
+) -> Result<(WalCheckReport, bool)> {
+    let (report, inc_used) = match fs::symlink_metadata(wal_path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
             return Err(EpochError::Storage(format!(
                 "WAL path must be a regular non-symlink file: {}",
                 wal_path.display()
             )));
         }
-        Ok(_) => scan(wal_path)?,
+        Ok(_) => match watermark {
+            Some(wm) => match scan_from_watermark(wal_path, wm.wal_cursor())? {
+                Some(r) => (r, true),
+                None => (scan(wal_path)?, false),
+            },
+            None => (scan(wal_path)?, false),
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(WalCheckReport::default());
+            return Ok((
+                WalCheckReport::default(),
+                watermark.is_some_and(|wm| wm.verified_wal_len == 0),
+            ));
         }
         Err(e) => return Err(EpochError::Io(e)),
     };
@@ -829,16 +1156,19 @@ fn inspect_wal_read_only(
         ));
     }
 
-    Ok(WalCheckReport {
-        frames: report.frames.len(),
-        valid_len: report.valid_len,
-        torn_tail_repaired: false,
-        committed_txs: report.committed_txs.len(),
-        replayed_txs: 0,
-        incomplete_txs: report.incomplete_txs.len(),
-        aborted_txs: 0,
-        invalid_txs: report.invalid_txs.len(),
-    })
+    Ok((
+        WalCheckReport {
+            frames: report.frames.len(),
+            valid_len: report.valid_len,
+            torn_tail_repaired: false,
+            committed_txs: report.committed_txs.len(),
+            replayed_txs: 0,
+            incomplete_txs: report.incomplete_txs.len(),
+            aborted_txs: 0,
+            invalid_txs: report.invalid_txs.len(),
+        },
+        inc_used,
+    ))
 }
 
 struct IncompleteTxInfo {
@@ -1499,6 +1829,224 @@ fn verify_cas_references(
     })
 }
 
+fn collect_cas_references_incremental(
+    db: &MetaDb,
+    threshold: u64,
+    after_seq: Seq,
+) -> Result<CollectedCasRefs> {
+    let mut ref_map: BTreeMap<ContentHash, CasRefInfo> = BTreeMap::new();
+    let mut damaged_cps: BTreeSet<String> = BTreeSet::new();
+    let mut errors = Vec::new();
+    let after_seq_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+
+    // 1. tree_entries updated strictly after `after_seq`.
+    {
+        let mut stmt = db.conn().prepare(
+            "SELECT branch_id, rel_path, kind, size, blake3 FROM tree_entries WHERE updated_seq > ?1",
+        )?;
+        let mut rows = stmt.query(params![after_seq_i64])?;
+        while let Some(row) = rows.next()? {
+            let branch: String = row.get(0)?;
+            let rel_path: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let size_i64: i64 = row.get(3)?;
+            let blake3_hex: Option<String> = row.get(4)?;
+
+            let kind: FileKind = serde_json::from_value(serde_json::Value::String(kind_str))?;
+            let size = u64::try_from(size_i64).map_err(|_| {
+                EpochError::Storage(format!("negative size in tree_entries: {size_i64}"))
+            })?;
+
+            if matches!(kind, FileKind::File | FileKind::Symlink)
+                && (kind == FileKind::Symlink || size <= threshold)
+            {
+                match blake3_hex.as_deref().map(str::parse::<ContentHash>) {
+                    Some(Ok(hash)) => {
+                        ref_map
+                            .entry(hash)
+                            .or_default()
+                            .references
+                            .insert(format!("tree:{branch}:{rel_path}"));
+                    }
+                    Some(Err(err)) => {
+                        errors.push(format!(
+                            "invalid blake3 hash on tree_entries ({branch}:{rel_path}): {err}"
+                        ));
+                    }
+                    None => {
+                        errors.push(format!(
+                            "missing blake3 hash on tree_entries ({branch}:{rel_path})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. New checkpoints created after `after_seq`.
+    for cp in db.list_checkpoints(None)? {
+        if cp.seq <= after_seq {
+            continue;
+        }
+        match db.reconstruct_tree_at_seq(&cp.branch_id, cp.seq) {
+            Ok(entries) => {
+                let computed_root = compute_tree_root_from_entries(&entries);
+                if computed_root != cp.tree_root {
+                    damaged_cps.insert(cp.name.clone());
+                    errors.push(format!(
+                        "checkpoint '{}' on branch '{}' tree_root mismatch: expected {}, got {}",
+                        cp.name, cp.branch_id, cp.tree_root, computed_root
+                    ));
+                }
+                for entry in entries {
+                    if matches!(entry.kind, FileKind::File | FileKind::Symlink)
+                        && (entry.kind == FileKind::Symlink || entry.size <= threshold)
+                    {
+                        match entry.content_hash {
+                            Some(hash) => {
+                                let info = ref_map.entry(hash).or_default();
+                                info.references.insert(format!(
+                                    "checkpoint:{}:{}:{}",
+                                    cp.branch_id, cp.name, entry.rel_path
+                                ));
+                                info.checkpoints.insert(cp.name.clone());
+                            }
+                            None => {
+                                damaged_cps.insert(cp.name.clone());
+                                errors.push(format!(
+                                    "checkpoint '{}' on branch '{}' entry '{}' missing content_hash",
+                                    cp.name, cp.branch_id, entry.rel_path
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                damaged_cps.insert(cp.name.clone());
+                errors.push(format!(
+                    "checkpoint '{}' on branch '{}' failed tree reconstruction: {err}",
+                    cp.name, cp.branch_id
+                ));
+            }
+        }
+    }
+
+    // 3. New events with `seq > after_seq`.
+    let mut cursor_seq = after_seq;
+    loop {
+        let batch = db.events_after(cursor_seq, HISTORY_PAGE_SIZE)?;
+        if batch.is_empty() {
+            break;
+        }
+        for ev in &batch {
+            cursor_seq = ev.seq;
+            collect_event_cas_refs(ev, threshold, &mut ref_map);
+        }
+        if batch.len() < HISTORY_PAGE_SIZE {
+            break;
+        }
+    }
+
+    // 4. All currently `Open` conflicts plus any conflicts created after `after_seq`.
+    for c in db.list_conflicts(None, ConflictStatusFilter::All, None)? {
+        if c.status != "Open" && c.event_seq <= after_seq {
+            continue;
+        }
+        if let Some(h) = c.base_hash
+            && c.base_size.unwrap_or(0) <= threshold
+        {
+            ref_map.entry(h).or_default().references.insert(format!(
+                "conflict:{}:{}:{}:base",
+                c.conflict_id, c.branch_id, c.rel_path
+            ));
+        }
+        if let Some(h) = c.prev_hash
+            && c.prev_size.unwrap_or(0) <= threshold
+        {
+            ref_map.entry(h).or_default().references.insert(format!(
+                "conflict:{}:{}:{}:prev",
+                c.conflict_id, c.branch_id, c.rel_path
+            ));
+        }
+        if let Some(h) = c.curr_hash
+            && c.curr_size.unwrap_or(0) <= threshold
+        {
+            ref_map.entry(h).or_default().references.insert(format!(
+                "conflict:{}:{}:{}:curr",
+                c.conflict_id, c.branch_id, c.rel_path
+            ));
+        }
+    }
+
+    Ok(CollectedCasRefs {
+        ref_map,
+        damaged_checkpoints: damaged_cps,
+        errors,
+    })
+}
+
+fn verify_cas_references_incremental(
+    db: &MetaDb,
+    cas: &CasStore,
+    verify_content: bool,
+    after_seq: Seq,
+) -> Result<CasPhaseResult> {
+    let CollectedCasRefs {
+        ref_map,
+        damaged_checkpoints,
+        errors,
+    } = collect_cas_references_incremental(db, cas.config().large_file_threshold, after_seq)?;
+    if !errors.is_empty() || !damaged_checkpoints.is_empty() {
+        return verify_cas_references(db, cas, verify_content);
+    }
+
+    let tombstones = db.tombstoned_hash_set()?;
+    let mut objects_verified = 0usize;
+    let mut tombstoned_refs = 0usize;
+    let mut found_anomaly = false;
+
+    for hash in ref_map.keys() {
+        if !cas.contains(hash) {
+            if tombstones.contains(hash) {
+                tombstoned_refs += 1;
+            } else {
+                found_anomaly = true;
+                break;
+            }
+        } else if verify_content {
+            objects_verified += 1;
+            match cas.verify(hash) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    found_anomaly = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // When a dangling or corrupt CAS object is detected, resolve full co-references across all
+    // checkpoints/events so `dangling_refs`, `dangling`, `damaged_checkpoints`, and `errors`
+    // match a full `fsck` report 100% identically.
+    if found_anomaly {
+        return verify_cas_references(db, cas, verify_content);
+    }
+
+    Ok(CasPhaseResult {
+        report: CasVerifyReport {
+            referenced_hashes: ref_map.len(),
+            objects_scanned: ref_map.len(),
+            objects_verified,
+            hash_mismatches: 0,
+        },
+        tombstoned_refs,
+        dangling: Vec::new(),
+        damaged_checkpoints: Vec::new(),
+        errors: Vec::new(),
+    })
+}
+
 /// Extracts all CAS [`ContentHash`]es referenced by `ev` within `threshold` (reusable by `fsck` and `gc`).
 pub fn collect_event_cas_hashes(ev: &WorkspaceEvent, threshold: u64) -> Vec<ContentHash> {
     let mut map = BTreeMap::new();
@@ -1823,6 +2371,16 @@ fn plan_lower_sync(
     router: &PathRouter,
     target_entries: &[TreeEntry],
 ) -> Result<LowerSyncPlan> {
+    plan_lower_sync_with_watermark(work_dir, cas, router, target_entries, None)
+}
+
+fn plan_lower_sync_with_watermark(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    watermark_seq: Option<Seq>,
+) -> Result<LowerSyncPlan> {
     let threshold = cas.config().large_file_threshold;
     let mut target_map: BTreeMap<RelPath, &TreeEntry> = BTreeMap::new();
     for entry in target_entries {
@@ -1842,7 +2400,15 @@ fn plan_lower_sync(
 
     let mut disk_map: BTreeMap<RelPath, DiskEntry> = BTreeMap::new();
     if fsutil::is_real_dir(work_dir)? {
-        scan_work_dir_tracked(work_dir, work_dir, "", router, &mut disk_map)?;
+        scan_work_dir_tracked(
+            work_dir,
+            work_dir,
+            "",
+            router,
+            &target_map,
+            watermark_seq,
+            &mut disk_map,
+        )?;
     }
 
     let mut all_paths: BTreeSet<RelPath> = BTreeSet::new();
@@ -1993,6 +2559,8 @@ fn scan_work_dir_tracked(
     dir: &Path,
     rel_prefix: &str,
     router: &PathRouter,
+    target_map: &BTreeMap<RelPath, &TreeEntry>,
+    watermark_seq: Option<Seq>,
     out: &mut BTreeMap<RelPath, DiskEntry>,
 ) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2034,7 +2602,15 @@ fn scan_work_dir_tracked(
                     content_hash: None,
                 },
             );
-            scan_work_dir_tracked(work_dir, &abs, &rel_str, router, out)?;
+            scan_work_dir_tracked(
+                work_dir,
+                &abs,
+                &rel_str,
+                router,
+                target_map,
+                watermark_seq,
+                out,
+            )?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&abs)?;
             let bytes = os_str_bytes(target.as_os_str());
@@ -2048,7 +2624,23 @@ fn scan_work_dir_tracked(
                 },
             );
         } else if ft.is_file() {
-            let (hash, size) = fsutil::hash_path_blake3(&abs)?;
+            let disk_size = meta.len();
+            let fast_cached_hash = match (watermark_seq, target_map.get(&rel_path).copied()) {
+                (Some(wm_seq), Some(target))
+                    if target.kind == FileKind::File
+                        && target.size == disk_size
+                        && (target.mode & 0o7777) == (mode & 0o7777)
+                        && target.updated_seq <= wm_seq
+                        && target.content_hash.is_some() =>
+                {
+                    target.content_hash
+                }
+                _ => None,
+            };
+            let (hash, size) = match fast_cached_hash {
+                Some(h) => (h, disk_size),
+                None => fsutil::hash_path_blake3(&abs)?,
+            };
             out.insert(
                 rel_path,
                 DiskEntry {

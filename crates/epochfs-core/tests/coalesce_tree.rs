@@ -1914,6 +1914,7 @@ mod wht02_deferred_cas_tests {
                 &RecoveryOptions {
                     mode: FsckMode::OfflineRepair,
                     verify_content: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1985,6 +1986,7 @@ mod wht02_deferred_cas_tests {
                 &RecoveryOptions {
                     mode: FsckMode::OfflineRepair,
                     verify_content: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2376,6 +2378,7 @@ mod wht02_deferred_cas_tests {
             &RecoveryOptions {
                 mode: FsckMode::OfflineRepair,
                 verify_content: true,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -100,6 +100,15 @@ pub enum TailState {
     Corrupt { offset: u64, reason: TornReason },
 }
 
+/// Verified WAL boundary cursor persisted inside `fsck_watermark.json` for `O(delta)` incremental WAL scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WalWatermarkCursor {
+    pub valid_len: u64,
+    pub last_frame_offset: Option<u64>,
+    pub last_frame_seq: Option<FrameSeq>,
+    pub max_tx_id: Option<TxId>,
+}
+
 /// Summary produced by [`scan`] and returned by [`WalWriter::open`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
@@ -136,6 +145,40 @@ impl ScanReport {
             .map(|&id| (id, by_tx.remove(&id).unwrap_or_default()))
             .collect()
     }
+
+    /// Computes a [`WalWatermarkCursor`] from this scan report, merging optional prior watermark bounds
+    /// when this report came from a delta scan with zero new frames.
+    #[must_use]
+    pub fn watermark_cursor(&self, prior: Option<WalWatermarkCursor>) -> WalWatermarkCursor {
+        if let Some(last) = self.frames.last() {
+            let last_len = HEADER_LEN as u64 + last.payload.len() as u64;
+            let last_frame_offset = self.valid_len.checked_sub(last_len);
+            let scan_max_tx = self.frames.iter().map(|f| f.tx_id).max();
+            let max_tx_id = match (prior.and_then(|p| p.max_tx_id), scan_max_tx) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            WalWatermarkCursor {
+                valid_len: self.valid_len,
+                last_frame_offset,
+                last_frame_seq: Some(last.seq),
+                max_tx_id,
+            }
+        } else if let Some(p) = prior
+            && p.valid_len == self.valid_len
+        {
+            p
+        } else {
+            WalWatermarkCursor {
+                valid_len: self.valid_len,
+                last_frame_offset: None,
+                last_frame_seq: None,
+                max_tx_id: None,
+            }
+        }
+    }
 }
 
 struct ParsedHeader {
@@ -157,6 +200,17 @@ enum TxPhase {
 /// Scans a WAL file from offset 0 until EOF or the first invalid/torn frame.
 pub fn scan(path: impl AsRef<Path>) -> Result<ScanReport> {
     scan_open_file(&mut File::open(path.as_ref())?)
+}
+
+/// Attempts an `O(delta)` incremental WAL scan starting at `cursor.valid_len`.
+///
+/// Returns `Ok(None)` when `file_len < cursor.valid_len` or when the boundary frame check at
+/// `cursor.valid_len` fails, signaling that the caller must fall back to a full [`scan`].
+pub fn scan_from_watermark(
+    path: impl AsRef<Path>,
+    cursor: WalWatermarkCursor,
+) -> Result<Option<ScanReport>> {
+    scan_open_file_from_watermark(&mut File::open(path.as_ref())?, cursor)
 }
 
 /// Serializes a [`WorkspaceEvent`] into JSON bytes for a WAL `Payload` frame.
@@ -183,6 +237,7 @@ pub struct WalWriter {
     write_offset: u64,
     next_seq: FrameSeq,
     next_tx_id: TxId,
+    last_frame_offset: Option<u64>,
     reserved_tx_ids: BTreeSet<TxId>,
     open_txs: BTreeMap<TxId, FrameSeq>,
     poisoned: AtomicBool,
@@ -192,6 +247,16 @@ impl WalWriter {
     /// Opens or creates a WAL file, repairs a torn tail via truncate + `fsync`, refuses mid-log
     /// corruption without modifying bytes, and returns the writer plus the pre-truncation [`ScanReport`].
     pub fn open(path: impl AsRef<Path>) -> Result<(Self, ScanReport)> {
+        let (writer, report, _) = Self::open_with_watermark(path, None)?;
+        Ok((writer, report))
+    }
+
+    /// Opens or creates a WAL file, optionally accelerating the startup scan from a verified
+    /// [`WalWatermarkCursor`]. Returns `(writer, scan_report, used_watermark)`.
+    pub fn open_with_watermark(
+        path: impl AsRef<Path>,
+        watermark: Option<WalWatermarkCursor>,
+    ) -> Result<(Self, ScanReport, bool)> {
         let path = path.as_ref().to_path_buf();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
@@ -229,7 +294,22 @@ impl WalWriter {
             fsutil::fsync_dir(parent.unwrap_or_else(|| Path::new(".")))?;
         }
 
-        let report = scan_open_file(&mut file)?;
+        let inc_candidate = match watermark {
+            Some(wm) if wm.valid_len == 0
+                || (wm.last_frame_offset.is_some()
+                    && wm.last_frame_seq.is_some()
+                    && wm.max_tx_id.is_some()) =>
+            {
+                scan_open_file_from_watermark(&mut file, wm)?
+            }
+            _ => None,
+        };
+
+        let (report, used_wm, prior_wm) = match (inc_candidate, watermark) {
+            (Some(rep), Some(wm)) => (rep, true, Some(wm)),
+            _ => (scan_open_file(&mut file)?, false, None),
+        };
+
         match report.tail {
             TailState::Clean => {}
             TailState::Torn { .. } => {
@@ -245,11 +325,9 @@ impl WalWriter {
         fsutil::set_file_mode(&file, FILE_MODE)?;
         file.seek(SeekFrom::Start(report.valid_len))?;
 
-        let next_seq = checked_next(report.frames.last().map(|f| f.seq), "frame sequence")?;
-        let next_tx_id = checked_next(
-            report.frames.iter().map(|f| f.tx_id).max(),
-            "transaction id",
-        )?;
+        let cursor = report.watermark_cursor(prior_wm);
+        let next_seq = checked_next(cursor.last_frame_seq, "frame sequence")?;
+        let next_tx_id = checked_next(cursor.max_tx_id, "transaction id")?;
 
         Ok((
             Self {
@@ -258,12 +336,25 @@ impl WalWriter {
                 write_offset: report.valid_len,
                 next_seq,
                 next_tx_id,
+                last_frame_offset: cursor.last_frame_offset,
                 reserved_tx_ids: BTreeSet::new(),
                 open_txs: BTreeMap::new(),
                 poisoned: AtomicBool::new(false),
             },
             report,
+            used_wm,
         ))
+    }
+
+    /// Returns the current [`WalWatermarkCursor`] reflecting all durable frames in this writer.
+    #[must_use]
+    pub fn watermark_cursor(&self) -> WalWatermarkCursor {
+        WalWatermarkCursor {
+            valid_len: self.write_offset,
+            last_frame_offset: self.last_frame_offset,
+            last_frame_seq: (self.next_seq > 1).then(|| self.next_seq - 1),
+            max_tx_id: (self.next_tx_id > 1).then(|| self.next_tx_id - 1),
+        }
     }
 
     /// Returns the filesystem path of the opened WAL file.
@@ -304,6 +395,7 @@ impl WalWriter {
         }
         self.file.seek(SeekFrom::Start(report.valid_len))?;
         self.write_offset = report.valid_len;
+        self.last_frame_offset = report.watermark_cursor(None).last_frame_offset;
         self.next_seq = checked_next(report.frames.last().map(|f| f.seq), "frame sequence")?;
         self.next_tx_id = checked_next(
             report.frames.iter().map(|f| f.tx_id).max(),
@@ -400,9 +492,11 @@ impl WalWriter {
         };
 
         let seq = self.next_seq;
+        let frame_off = self.write_offset;
         let encoded = encode_frame(kind, seq, tx_id, payload);
         self.file.write_all(&encoded)?;
         self.write_offset += encoded.len() as u64;
+        self.last_frame_offset = Some(frame_off);
         self.next_seq = next_seq;
         self.next_tx_id = next_tx_id;
         match kind {
@@ -444,9 +538,11 @@ impl WalWriter {
             .ok_or_else(|| EpochError::Storage("WAL transaction id overflow".into()))?;
 
         let seq = self.next_seq;
+        let frame_off = self.write_offset;
         let encoded = encode_frame(FrameKind::Abort, seq, tx_id, &[]);
         self.file.write_all(&encoded)?;
         self.write_offset += encoded.len() as u64;
+        self.last_frame_offset = Some(frame_off);
         self.next_seq = next_seq;
         self.next_tx_id = self.next_tx_id.max(next_after_tx);
         self.open_txs.remove(&tx_id);
@@ -502,11 +598,103 @@ fn checked_next(max_seen: Option<u64>, label: &str) -> Result<u64> {
 
 fn scan_open_file(file: &mut File) -> Result<ScanReport> {
     let file_len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(0))?;
+    scan_open_file_from(file, file_len, 0, None)
+}
+
+fn verify_single_frame_at(
+    file: &mut File,
+    file_len: u64,
+    frame_offset: u64,
+) -> Result<Option<(ParsedHeader, u64)>> {
+    if frame_offset >= file_len || file_len - frame_offset < HEADER_LEN as u64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(frame_offset))?;
+    let mut hdr = [0u8; HEADER_LEN];
+    if !read_exact_or_eof(file, &mut hdr)? {
+        return Ok(None);
+    }
+    let Ok(parsed) = parse_header(&hdr) else {
+        return Ok(None);
+    };
+    let rem = file_len - frame_offset - HEADER_LEN as u64;
+    if rem < parsed.payload_len as u64 {
+        return Ok(None);
+    }
+    let mut payload = vec![0u8; parsed.payload_len];
+    if !read_exact_or_eof(file, &mut payload)? {
+        return Ok(None);
+    }
+    if compute_frame_crc(&hdr[..CRC_HEADER_LEN], &payload) != parsed.expected_crc {
+        return Ok(None);
+    }
+    let end_offset = frame_offset + HEADER_LEN as u64 + parsed.payload_len as u64;
+    Ok(Some((parsed, end_offset)))
+}
+
+fn scan_open_file_from_watermark(
+    file: &mut File,
+    cursor: WalWatermarkCursor,
+) -> Result<Option<ScanReport>> {
+    let file_len = file.metadata()?.len();
+    if file_len < cursor.valid_len {
+        return Ok(None);
+    }
+    if cursor.valid_len == 0 {
+        return scan_open_file_from(file, file_len, 0, None).map(Some);
+    }
+
+    let prev_seq = if let Some(last_off) = cursor.last_frame_offset {
+        if last_off >= cursor.valid_len {
+            return Ok(None);
+        }
+        let Some((parsed, end_off)) = verify_single_frame_at(file, file_len, last_off)? else {
+            return Ok(None);
+        };
+        if end_off != cursor.valid_len {
+            return Ok(None);
+        }
+        if let Some(exp_seq) = cursor.last_frame_seq
+            && parsed.seq != exp_seq
+        {
+            return Ok(None);
+        }
+        Some(parsed.seq)
+    } else {
+        if file_len > cursor.valid_len && file_len - cursor.valid_len >= HEADER_LEN as u64 {
+            file.seek(SeekFrom::Start(cursor.valid_len))?;
+            let mut hdr = [0u8; HEADER_LEN];
+            if !read_exact_or_eof(file, &mut hdr)? {
+                return Ok(None);
+            }
+            if parse_header(&hdr).is_err() && !hdr.iter().all(|&b| b == 0) {
+                return Ok(None);
+            }
+        } else if cursor.valid_len < HEADER_LEN as u64 {
+            return Ok(None);
+        } else {
+            // Confirm file begins with a valid WAL header when no last_frame_offset was stored.
+            if verify_single_frame_at(file, file_len, 0)?.is_none() {
+                return Ok(None);
+            }
+        }
+        cursor.last_frame_seq
+    };
+
+    scan_open_file_from(file, file_len, cursor.valid_len, prev_seq).map(Some)
+}
+
+fn scan_open_file_from(
+    file: &mut File,
+    file_len: u64,
+    start_offset: u64,
+    initial_prev_seq: Option<FrameSeq>,
+) -> Result<ScanReport> {
+    file.seek(SeekFrom::Start(start_offset))?;
 
     let mut frames = Vec::new();
-    let mut offset: u64 = 0;
-    let mut prev_seq: Option<FrameSeq> = None;
+    let mut offset: u64 = start_offset;
+    let mut prev_seq: Option<FrameSeq> = initial_prev_seq;
     let mut tail = TailState::Clean;
 
     while offset < file_len {

@@ -1480,6 +1480,319 @@ fn format_unified_hunks(ops: &[LineEdit<'_>], context_lines: usize, out: &mut St
     }
 }
 
+/// Maximum byte size (`2 MiB`) per side before [`compute_side_by_side_diff`] truncates input text.
+pub const MAX_SIDE_BY_SIDE_DIFF_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum aligned row count (`4,000`) emitted by [`compute_side_by_side_diff`] before truncation.
+pub const MAX_SIDE_BY_SIDE_DIFF_ROWS: usize = 4_000;
+
+/// Line-level change kind for a single aligned row in [`SideBySideDiff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SideBySideChangeKind {
+    Equal,
+    Modify,
+    Add,
+    Delete,
+}
+
+/// Single aligned row in a side-by-side comparison table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideBySideRow {
+    pub left_lineno: Option<usize>,
+    pub left_text: Option<String>,
+    pub right_lineno: Option<usize>,
+    pub right_text: Option<String>,
+    pub change_kind: SideBySideChangeKind,
+}
+
+/// Structured dual-column line diff returned by [`compute_side_by_side_diff`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SideBySideDiff {
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub left_total_lines: usize,
+    pub right_total_lines: usize,
+    pub added_lines: usize,
+    pub deleted_lines: usize,
+    pub modified_lines: usize,
+    pub rows: Vec<SideBySideRow>,
+}
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+fn split_clean_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.lines().collect()
+    }
+}
+
+/// Computes an aligned left/right side-by-side line diff between `old_bytes` and `new_bytes`.
+///
+/// - Accurately detects binary payloads (NUL bytes or invalid UTF-8) without breaking multi-byte UTF-8 Chinese text.
+/// - Pairs consecutive deletion + insertion runs into [`SideBySideChangeKind::Modify`] rows while keeping
+///   unpaired lines as [`SideBySideChangeKind::Delete`] or [`SideBySideChangeKind::Add`] with exact 1-based line numbers.
+/// - Protects memory and UI rendering latency on huge files via UTF-8-safe byte and row truncation caps.
+#[must_use]
+pub fn compute_side_by_side_diff(old_bytes: &[u8], new_bytes: &[u8]) -> SideBySideDiff {
+    if is_binary_payload(old_bytes) || is_binary_payload(new_bytes) {
+        return SideBySideDiff {
+            is_binary: true,
+            ..SideBySideDiff::default()
+        };
+    }
+
+    let old_full = std::str::from_utf8(old_bytes).unwrap_or("");
+    let new_full = std::str::from_utf8(new_bytes).unwrap_or("");
+    let (old_text, old_trunc) = floor_utf8_boundary(old_full, MAX_SIDE_BY_SIDE_DIFF_BYTES);
+    let (new_text, new_trunc) = floor_utf8_boundary(new_full, MAX_SIDE_BY_SIDE_DIFF_BYTES);
+    let mut truncated = old_trunc || new_trunc;
+
+    let old_lines = split_clean_lines(old_text);
+    let new_lines = split_clean_lines(new_text);
+    let left_total_lines = old_lines.len();
+    let right_total_lines = new_lines.len();
+
+    let ops = myers_diff_lines(&old_lines, &new_lines);
+    let mut rows = Vec::with_capacity(ops.len().min(MAX_SIDE_BY_SIDE_DIFF_ROWS));
+    let mut l_no = 1usize;
+    let mut r_no = 1usize;
+    let mut added_lines = 0usize;
+    let mut deleted_lines = 0usize;
+    let mut modified_lines = 0usize;
+
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        match ops[idx] {
+            LineEdit::Equal(line) => {
+                if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
+                    rows.push(SideBySideRow {
+                        left_lineno: Some(l_no),
+                        left_text: Some(line.to_owned()),
+                        right_lineno: Some(r_no),
+                        right_text: Some(line.to_owned()),
+                        change_kind: SideBySideChangeKind::Equal,
+                    });
+                } else {
+                    truncated = true;
+                }
+                l_no += 1;
+                r_no += 1;
+                idx += 1;
+            }
+            LineEdit::Delete(_) | LineEdit::Insert(_) => {
+                let mut dels = Vec::new();
+                let mut adds = Vec::new();
+                while idx < ops.len() {
+                    match ops[idx] {
+                        LineEdit::Delete(d) => {
+                            dels.push(d);
+                            idx += 1;
+                        }
+                        LineEdit::Insert(a) => {
+                            adds.push(a);
+                            idx += 1;
+                        }
+                        LineEdit::Equal(_) => break,
+                    }
+                }
+                let span = dels.len().max(adds.len());
+                for k in 0..span {
+                    match (dels.get(k).copied(), adds.get(k).copied()) {
+                        (Some(d), Some(a)) => {
+                            modified_lines += 1;
+                            if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
+                                rows.push(SideBySideRow {
+                                    left_lineno: Some(l_no),
+                                    left_text: Some(d.to_owned()),
+                                    right_lineno: Some(r_no),
+                                    right_text: Some(a.to_owned()),
+                                    change_kind: SideBySideChangeKind::Modify,
+                                });
+                            } else {
+                                truncated = true;
+                            }
+                            l_no += 1;
+                            r_no += 1;
+                        }
+                        (Some(d), None) => {
+                            deleted_lines += 1;
+                            if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
+                                rows.push(SideBySideRow {
+                                    left_lineno: Some(l_no),
+                                    left_text: Some(d.to_owned()),
+                                    right_lineno: None,
+                                    right_text: None,
+                                    change_kind: SideBySideChangeKind::Delete,
+                                });
+                            } else {
+                                truncated = true;
+                            }
+                            l_no += 1;
+                        }
+                        (None, Some(a)) => {
+                            added_lines += 1;
+                            if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
+                                rows.push(SideBySideRow {
+                                    left_lineno: None,
+                                    left_text: None,
+                                    right_lineno: Some(r_no),
+                                    right_text: Some(a.to_owned()),
+                                    change_kind: SideBySideChangeKind::Add,
+                                });
+                            } else {
+                                truncated = true;
+                            }
+                            r_no += 1;
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    SideBySideDiff {
+        is_binary: false,
+        truncated,
+        left_total_lines,
+        right_total_lines,
+        added_lines,
+        deleted_lines,
+        modified_lines,
+        rows,
+    }
+}
+
+/// Reads an optional CAS object read-only, substituting `b"[PURGED]\n"` when `hash` is tombstoned.
+pub fn read_cas_or_tombstone_ro(
+    state_dir: &Path,
+    db: &MetaDb,
+    hash: Option<&ContentHash>,
+) -> Result<Vec<u8>> {
+    let Some(h) = hash else {
+        return Ok(Vec::new());
+    };
+    let cas_dir = state_dir.join("cas");
+    match read_cas_object_ro(&cas_dir, h) {
+        Ok(bytes) => Ok(bytes),
+        Err(EpochError::NotFound(_)) if db.is_tombstoned(h)? => Ok(b"[PURGED]\n".to_vec()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Result of comparing two revisions side-by-side for a selected file path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionSideBySideDiff {
+    pub from_rev: String,
+    pub to_rev: String,
+    pub selected_path: Option<RelPath>,
+    pub changed_files: Vec<FileDiff>,
+    pub before_state: FileState,
+    pub after_state: FileState,
+    pub diff: SideBySideDiff,
+}
+
+/// Computes a strictly read-only side-by-side diff between `from_rev` and `to_rev` for
+/// `selected_path` (defaulting to the first changed file when `selected_path` is `None`).
+pub fn diff_revisions_side_by_side(
+    state_dir: &Path,
+    lower_dir: &Path,
+    current_branch: &BranchId,
+    from_rev: &str,
+    to_rev: &str,
+    selected_path: Option<&RelPath>,
+) -> Result<RevisionSideBySideDiff> {
+    let full = diff_revisions(state_dir, lower_dir, current_branch, from_rev, to_rev, &[])?;
+    let target_rel = match selected_path.filter(|p| !p.is_root()) {
+        Some(p) => Some(p.clone()),
+        None => full.files.first().map(|f| f.rel_path.clone()),
+    };
+
+    let Some(rel) = target_rel else {
+        return Ok(RevisionSideBySideDiff {
+            from_rev: from_rev.to_owned(),
+            to_rev: to_rev.to_owned(),
+            selected_path: None,
+            changed_files: full.files,
+            before_state: FileState::default(),
+            after_state: FileState::default(),
+            diff: SideBySideDiff::default(),
+        });
+    };
+
+    let from_spec = RevisionSpec::parse(from_rev)?;
+    let to_spec = RevisionSpec::parse(to_rev)?;
+    let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
+    let tombstones = db.tombstoned_hash_set()?;
+    let cas_dir = state_dir.join("cas");
+
+    let (left_entries, left_src) = resolve_diff_side(
+        &db,
+        state_dir,
+        lower_dir,
+        &cas_dir,
+        &tombstones,
+        current_branch,
+        &from_spec,
+    )?;
+    let (right_entries, right_src) = resolve_diff_side(
+        &db,
+        state_dir,
+        lower_dir,
+        &cas_dir,
+        &tombstones,
+        current_branch,
+        &to_spec,
+    )?;
+
+    let extract_side = |entries: &[TreeEntry], src: &ByteSource<'_>| -> Result<(FileState, Vec<u8>)> {
+        let Some(te) = entries.iter().find(|e| e.rel_path == rel) else {
+            return Ok((FileState::default(), Vec::new()));
+        };
+        let state = FileState {
+            exists: true,
+            kind: Some(te.kind),
+            size: te.size,
+            mode: te.mode,
+            content_hash: te.content_hash,
+        };
+        if te.kind == FileKind::Dir {
+            return Ok((state, Vec::new()));
+        }
+        let bytes = match src.read_entry_payload(te)? {
+            EntryPayload::Bytes(b) => b,
+            EntryPayload::Purged => b"[PURGED]\n".to_vec(),
+        };
+        Ok((state, bytes))
+    };
+
+    let (before_state, old_bytes) = extract_side(&left_entries, &left_src)?;
+    let (after_state, new_bytes) = extract_side(&right_entries, &right_src)?;
+    let diff = compute_side_by_side_diff(&old_bytes, &new_bytes);
+
+    Ok(RevisionSideBySideDiff {
+        from_rev: from_rev.to_owned(),
+        to_rev: to_rev.to_owned(),
+        selected_path: Some(rel),
+        changed_files: full.files,
+        before_state,
+        after_state,
+        diff,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint, Restore / Rollback, Fork, and Atomic Materializer
 // ---------------------------------------------------------------------------
@@ -1994,9 +2307,11 @@ pub(crate) struct MaterializeOutcome {
 }
 
 fn check_git_locks(work_dir: &Path) -> Result<()> {
-    let git_dir = work_dir.join(".git");
+    let Some(dirs) = crate::git_bridge::resolve_git_dirs(work_dir) else {
+        return Ok(());
+    };
     for name in ["index.lock", "HEAD.lock"] {
-        let lock_path = git_dir.join(name);
+        let lock_path = dirs.git_dir.join(name);
         match fs::symlink_metadata(&lock_path) {
             Ok(_) => {
                 return Err(EpochError::Conflict(format!(
@@ -2996,5 +3311,65 @@ mod tests {
         assert_ne!(cas_meta.ino(), safe_meta.ino());
         assert_eq!(cas_meta.nlink(), 2); // did NOT increment to 3
         assert_eq!(safe_meta.nlink(), 1);
+    }
+
+    #[test]
+    fn compute_side_by_side_diff_handles_chinese_utf8_alignment_binary_and_truncation() {
+        use super::{MAX_SIDE_BY_SIDE_DIFF_ROWS, SideBySideChangeKind, compute_side_by_side_diff};
+
+        let before = "# 日志读取配置\nbatch_limit = 100\n旧注释行\ntimeout_sec = 5\n";
+        let after = "# 日志读取配置\nbatch_limit = 200\ntimeout_sec = 5\n新增中文说明 = true\n";
+        let diff = compute_side_by_side_diff(before.as_bytes(), after.as_bytes());
+        assert!(!diff.is_binary);
+        assert!(!diff.truncated);
+        assert_eq!(diff.left_total_lines, 4);
+        assert_eq!(diff.right_total_lines, 4);
+        assert_eq!(diff.modified_lines, 1);
+        assert_eq!(diff.deleted_lines, 1);
+        assert_eq!(diff.added_lines, 1);
+
+        assert_eq!(diff.rows[0].change_kind, SideBySideChangeKind::Equal);
+        assert_eq!(diff.rows[0].left_lineno, Some(1));
+        assert_eq!(diff.rows[0].right_lineno, Some(1));
+
+        assert_eq!(diff.rows[1].change_kind, SideBySideChangeKind::Modify);
+        assert_eq!(diff.rows[1].left_lineno, Some(2));
+        assert_eq!(diff.rows[1].left_text.as_deref(), Some("batch_limit = 100"));
+        assert_eq!(diff.rows[1].right_lineno, Some(2));
+        assert_eq!(
+            diff.rows[1].right_text.as_deref(),
+            Some("batch_limit = 200")
+        );
+
+        assert_eq!(diff.rows[2].change_kind, SideBySideChangeKind::Delete);
+        assert_eq!(diff.rows[2].left_lineno, Some(3));
+        assert_eq!(diff.rows[2].left_text.as_deref(), Some("旧注释行"));
+        assert_eq!(diff.rows[2].right_lineno, None);
+
+        assert_eq!(diff.rows[3].change_kind, SideBySideChangeKind::Equal);
+        assert_eq!(diff.rows[3].left_lineno, Some(4));
+        assert_eq!(diff.rows[3].right_lineno, Some(3));
+
+        assert_eq!(diff.rows[4].change_kind, SideBySideChangeKind::Add);
+        assert_eq!(diff.rows[4].left_lineno, None);
+        assert_eq!(diff.rows[4].right_lineno, Some(4));
+        assert_eq!(
+            diff.rows[4].right_text.as_deref(),
+            Some("新增中文说明 = true")
+        );
+
+        // Binary payload with NUL byte -> `is_binary = true` and empty rows.
+        let bin = compute_side_by_side_diff(b"\x7fELF\x00binary", b"plain");
+        assert!(bin.is_binary);
+        assert!(bin.rows.is_empty());
+
+        // Huge line count triggers row cap truncation safely.
+        let huge: String = (0..(MAX_SIDE_BY_SIDE_DIFF_ROWS + 50))
+            .map(|i| format!("第 {i} 行中文日志记录\n"))
+            .collect();
+        let huge_diff = compute_side_by_side_diff(b"", huge.as_bytes());
+        assert!(!huge_diff.is_binary);
+        assert!(huge_diff.truncated);
+        assert_eq!(huge_diff.rows.len(), MAX_SIDE_BY_SIDE_DIFF_ROWS);
     }
 }

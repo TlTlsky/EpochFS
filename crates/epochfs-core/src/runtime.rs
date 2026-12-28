@@ -21,12 +21,12 @@ use crate::cas::CasStore;
 use crate::coalesce::{CoalescedCommit, DraftEvent, WriteCoalescer};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
-    EpochError, EvidenceSource, FileState, InFlightHandleInfo, ReadSetEntry, RelPath,
-    RestoreReport, Result, Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, ReadSetEntry,
+    RelPath, RestoreReport, Result, Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, KernelCacheInvalidator, NoopCacheInvalidator};
 use crate::staging::DeferredCasBlob;
-use crate::wal_meta::{Journal, MetaDb};
+use crate::wal_meta::{Journal, JournalLockMetrics, MetaDb};
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
 pub const ROOT_INODE_ID: u64 = 1;
@@ -664,6 +664,7 @@ impl EngineInner {
 pub struct EngineState {
     coalesce_window: Duration,
     inner: Mutex<EngineInner>,
+    lock_metrics: Arc<JournalLockMetrics>,
     cv: Condvar,
     pending_readsets: Mutex<PendingReadSetBuffer>,
     enqueued_readset_gen: AtomicU64,
@@ -697,6 +698,7 @@ impl EngineState {
         let initial_last_ns = journal.db().max_readset_last_read_ns().unwrap_or(0);
         let initial_branch_seqs = journal.db().branch_max_seqs().unwrap_or_default();
         let meta_db_path = journal.db().db_path().map(Path::to_path_buf);
+        let lock_metrics = Arc::clone(journal.lock_metrics());
         let readset_flush_interval = if coalesce_window.is_zero() {
             DEFAULT_READSET_FLUSH_INTERVAL
         } else {
@@ -711,6 +713,7 @@ impl EngineState {
                 stop: false,
                 last_error: None,
             }),
+            lock_metrics,
             cv: Condvar::new(),
             pending_readsets: Mutex::new(PendingReadSetBuffer::new(initial_last_ns)),
             enqueued_readset_gen: AtomicU64::new(0),
@@ -722,6 +725,25 @@ impl EngineState {
         });
         register_live_engine(&engine);
         engine
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, EngineInner> {
+        let start = Instant::now();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.lock_metrics.record_wait(start.elapsed());
+        guard
+    }
+
+    /// Returns the shared [`JournalLockMetrics`] accumulator for this engine and its [`Journal`].
+    #[must_use]
+    pub fn lock_metrics(&self) -> &Arc<JournalLockMetrics> {
+        &self.lock_metrics
+    }
+
+    /// Returns a point-in-time [`JournalLockStats`] snapshot for this engine and its [`Journal`].
+    #[must_use]
+    pub fn lock_stats(&self) -> JournalLockStats {
+        self.lock_metrics.snapshot()
     }
 
     /// Constructs a shared [`EngineState`] and spawns the `"epochfs-coalesce"` background flusher thread.
@@ -860,7 +882,7 @@ impl EngineState {
         {
             return Ok(());
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         self.flush_pending_readsets_locked(&mut guard)
@@ -907,20 +929,20 @@ impl EngineState {
     /// Returns `true` if a prior WAL/SQLite commit failed and tripped the circuit breaker.
     #[must_use]
     pub fn has_error(&self) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner();
         guard.last_error.is_some()
     }
 
     /// Returns the error message that tripped the circuit breaker, if any.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner();
         guard.last_error.clone()
     }
 
     /// Synchronously commits `events` through the underlying [`Journal`].
     pub fn commit_events(&self, events: Vec<WorkspaceEvent>) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.commit_checked(events, &self.branch_seqs)
     }
@@ -946,7 +968,7 @@ impl EngineState {
         deferred_cas: Option<DeferredCasBlob>,
         absorb_create_unit: bool,
     ) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let now = Instant::now();
@@ -968,7 +990,7 @@ impl EngineState {
         timestamp_ns: i64,
         matched_rule: &str,
     ) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let immediate = guard.coalescer.record_bypass_write(
@@ -991,7 +1013,7 @@ impl EngineState {
     /// Flushes any buffered coalescer drafts and commits an immediate [`OpKind::GitTransition`]
     /// milestone event.
     pub fn record_git_transition_event(&self, event: WorkspaceEvent) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let mut commits = guard.coalescer.drain_all_commits();
@@ -1007,14 +1029,14 @@ impl EngineState {
     /// Returns `true` if the write coalescer currently buffers a tracked write for `(branch_id, rel_path)`.
     #[must_use]
     pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner();
         guard.coalescer.has_pending_write(branch_id, rel_path)
     }
 
     /// Returns `true` if an unsolidified deferred CAS snapshot is buffered for `(branch_id, rel_path)`.
     #[must_use]
     pub fn has_deferred_cas(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner();
         guard.coalescer.has_deferred_cas(branch_id, rel_path)
     }
 
@@ -1025,7 +1047,7 @@ impl EngineState {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Option<FileState> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner();
         guard
             .coalescer
             .peek_pending_write_state(branch_id, rel_path)
@@ -1039,7 +1061,7 @@ impl EngineState {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Result<bool> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
@@ -1058,7 +1080,7 @@ impl EngineState {
         actor_id: &ActorId,
         session_id: &SessionId,
     ) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
@@ -1069,7 +1091,7 @@ impl EngineState {
 
     /// Flushes and commits all buffered events on `branch_id` matching `prefix` or `prefix/...`.
     pub fn flush_path_or_prefix(&self, branch_id: &BranchId, prefix: &RelPath) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
@@ -1081,7 +1103,7 @@ impl EngineState {
     /// Drains and commits all currently buffered coalescer events and pending ReadSet entries
     /// without stopping the flusher thread.
     pub fn flush_all(&self) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let remaining = guard.coalescer.drain_all_commits();
@@ -1122,7 +1144,7 @@ impl EngineState {
         P: FnOnce(&MetaDb) -> Result<T>,
         C: FnOnce(&mut Journal, T) -> Result<R>,
     {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         if flush_coalescer {
@@ -1161,7 +1183,7 @@ impl EngineState {
         rel_path: &RelPath,
         expected_size: u64,
     ) -> Option<ContentHash> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         if let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
             && entry.size == expected_size
@@ -1184,7 +1206,7 @@ impl EngineState {
     /// Signals the background flusher to exit, drains all remaining buffered events and ReadSet
     /// entries, and commits them.
     pub fn stop_and_drain(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
         guard.stop = true;
         let remaining = guard.coalescer.drain_all_commits();
@@ -1668,6 +1690,7 @@ pub type WireConflictResolveReport = ConflictResolveReport;
 pub enum DaemonRequest {
     Ping,
     ListViews,
+    LockMetrics,
     CreateView {
         view_id: Option<String>,
         mountpoint: PathBuf,
@@ -1714,7 +1737,7 @@ pub enum DaemonRequest {
 }
 
 /// Control response returned over `<state_dir>/daemon.sock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DaemonResponse {
     Pong {
         pid: u32,
@@ -1724,6 +1747,9 @@ pub enum DaemonResponse {
     },
     Views {
         views: Vec<ActiveViewInfo>,
+    },
+    LockMetrics {
+        metrics: JournalLockStats,
     },
     ViewCreated {
         view: ActiveViewInfo,
@@ -2252,6 +2278,7 @@ mod tests {
         let requests = [
             DaemonRequest::Ping,
             DaemonRequest::ListViews,
+            DaemonRequest::LockMetrics,
             DaemonRequest::CreateView {
                 view_id: Some("agy-s1".to_string()),
                 mountpoint: PathBuf::from("/tmp/ws_agy_a"),
@@ -2328,6 +2355,9 @@ mod tests {
             },
             DaemonResponse::Views {
                 views: vec![view.clone()],
+            },
+            DaemonResponse::LockMetrics {
+                metrics: JournalLockStats::from_raw(10, 2, 50_000, 25_000),
             },
             DaemonResponse::ViewCreated { view },
             DaemonResponse::ViewRemoved {

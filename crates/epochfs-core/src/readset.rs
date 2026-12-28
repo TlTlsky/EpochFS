@@ -462,6 +462,63 @@ pub fn list_claims(db: &MetaDb, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>
     db.list_claims_ro(filter)
 }
 
+/// Evaluates all matching claims against the current `tree_entries` without mutating `meta.db`,
+/// populating live [`StaleReason`] attribution (`culprit_seq`, `actor_id`, `session_id`, `tool_name`)
+/// even on read-only connections.
+pub fn evaluate_claims_read_only(db: &MetaDb, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {
+    let raw_claims = list_claims(
+        db,
+        &ClaimFilter {
+            branch_id: filter.branch_id.clone(),
+            session_id: filter.session_id.clone(),
+            ids: filter.ids.clone(),
+            status: None,
+        },
+    )?;
+
+    let mut out = Vec::with_capacity(raw_claims.len());
+    for mut claim in raw_claims {
+        if claim.status == ClaimStatus::Fresh || claim.stale_reasons.is_empty() {
+            let mut live_reasons = Vec::new();
+            for dep in &claim.dependencies {
+                if let Some(reason) = check_dep_against_db(
+                    db,
+                    &claim.branch_id,
+                    &dep.rel_path,
+                    dep.bound_hash,
+                    dep.bound_seq,
+                )? {
+                    live_reasons.push(reason);
+                }
+            }
+            if !live_reasons.is_empty() {
+                claim.status = ClaimStatus::Stale;
+                if claim.stale_seq.is_none() {
+                    claim.stale_seq = live_reasons.iter().filter_map(|r| r.changed_at_seq).max();
+                }
+                if claim.stale_reasons.is_empty() {
+                    claim.stale_reasons = live_reasons;
+                }
+            }
+        }
+
+        claim.summary = redact_str(&claim.summary);
+        for reason in &mut claim.stale_reasons {
+            if let Some(ref mut by) = reason.changed_by {
+                *by = redact_str(by);
+            }
+            if let Some(ref mut tool) = reason.changed_by_tool {
+                *tool = redact_str(tool);
+            }
+        }
+
+        if filter.status.is_none_or(|wanted| claim.status == wanted) {
+            out.push(claim);
+        }
+    }
+    Ok(out)
+}
+
 /// Computes the canonical BLAKE3 hex digest of `bundle` with `bundle_digest` set to `""`.
 #[must_use]
 pub fn compute_bundle_digest(bundle: &HandoffBundle) -> String {

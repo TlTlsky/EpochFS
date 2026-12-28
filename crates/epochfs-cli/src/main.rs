@@ -17,6 +17,7 @@ mod cmd_purge;
 mod cmd_readset;
 mod cmd_restore;
 mod cmd_stats;
+mod cmd_ui;
 mod cmd_view;
 mod cmd_workspace;
 mod launcher;
@@ -174,12 +175,17 @@ enum Command {
         check_only: bool,
         #[arg(long)]
         verify_content: bool,
+        /// Fast incremental consistency check starting from fsck_watermark.json
+        #[arg(long)]
+        incremental: bool,
     },
     /// Start synchronous stdio JSON-RPC 2.0 MCP server
     Mcp {
         #[command(flatten)]
         locator: WorkspaceLocator,
     },
+    /// Launch embedded full-Chinese Web Workbench over local HTTP/1.1
+    Ui(cmd_ui::UiArgs),
     /// Generate MCP configurations and AGENTS.md instructions for coding agent tools
     Agent {
         #[command(subcommand)]
@@ -285,7 +291,15 @@ fn main() -> ExitCode {
             json,
             check_only,
             verify_content,
-        } => match cmd_fsck::run_fsck(locator, branch, json, check_only, verify_content) {
+            incremental,
+        } => match cmd_fsck::run_fsck(
+            locator,
+            branch,
+            json,
+            check_only,
+            verify_content,
+            incremental,
+        ) {
             Ok(true) => return ExitCode::SUCCESS,
             Ok(false) => return ExitCode::from(1),
             Err(err) => Err(err),
@@ -303,6 +317,7 @@ fn main() -> ExitCode {
                     epochfs_mcp::serve_stdio(epochfs_bin, locator_args).map_err(anyhow::Error::from)
                 })
         }
+        Command::Ui(args) => cmd_ui::run_ui(args),
         Command::Agent { action } => cmd_agent::run_agent(action),
         Command::Gc {
             locator,
@@ -334,7 +349,7 @@ mod tests {
 
     #[test]
     fn workspace_locator_allows_omission_and_enforces_four_way_mutual_exclusion() {
-        for sub in ["status", "history", "stats", "branches", "mcp", "fsck"] {
+        for sub in ["status", "history", "stats", "branches", "mcp", "fsck", "ui"] {
             assert!(Cli::try_parse_from(["epochfs", sub]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l"]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s"]).is_ok());

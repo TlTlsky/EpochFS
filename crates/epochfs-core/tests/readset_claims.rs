@@ -3315,6 +3315,7 @@ fn test_wave1_cross_feature_deferred_cas_readset_v2_hardlink_cow_and_lock_free_i
         &RecoveryOptions {
             mode: FsckMode::OnlineVerify,
             verify_content: true,
+            ..Default::default()
         },
     )
     .unwrap();

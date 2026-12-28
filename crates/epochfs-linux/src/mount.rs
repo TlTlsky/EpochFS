@@ -679,6 +679,9 @@ impl DaemonControlState {
                 let views = guard.iter().map(|v| v.info.clone()).collect();
                 Ok(DaemonResponse::Views { views })
             }
+            DaemonRequest::LockMetrics => Ok(DaemonResponse::LockMetrics {
+                metrics: self.shared.engine().lock_stats(),
+            }),
             DaemonRequest::CreateView {
                 view_id,
                 mountpoint,

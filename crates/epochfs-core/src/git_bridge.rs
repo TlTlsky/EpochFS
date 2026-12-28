@@ -2,21 +2,134 @@
 //! milestone anchoring.
 //!
 //! Reads Git repository `HEAD`, loose refs, `packed-refs`, and `logs/HEAD` reflog directly from
-//! `lower_dir/.git` (never through the FUSE mount) so milestone transitions can be emitted without
-//! re-entering intercepted VFS paths.
-//!
-//! Note: `.git` gitdir files used by `git worktree` or submodules (where `.git` is a regular file
-//! containing `gitdir: ...`) are not supported; `read_git_head_state` returns `None` unless
-//! `lower_dir/.git` is a directory.
+//! `lower_dir/.git` (or the resolved `git_dir` / `common_dir` when `lower_dir/.git` is a
+//! `git worktree` / submodule `gitdir:` pointer file, never through the FUSE mount) so milestone
+//! transitions can be emitted without re-entering intercepted VFS paths.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::model::{BranchId, EventMeta, FileState, InodeId, OpKind, RelPath, WorkspaceEvent};
 use crate::platform::AttributedIdentity;
 
+const REBASE_MERGE_NAME: &str = "rebase-merge";
+const REBASE_APPLY_NAME: &str = "rebase-apply";
 const REBASE_MERGE_DIR: &str = ".git/rebase-merge";
 const REBASE_APPLY_DIR: &str = ".git/rebase-apply";
+const MAX_GIT_POINTER_FILE_BYTES: u64 = 64 * 1024;
+
+/// Resolved per-worktree private `git_dir` and shared repository `common_dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGitDirs {
+    /// Worktree-specific Git metadata directory (`HEAD`, `ORIG_HEAD`, `logs/HEAD`, `rebase-*`, `index`).
+    pub git_dir: PathBuf,
+    /// Shared Git repository directory (`refs/heads/*`, `refs/tags/*`, `packed-refs`, `objects/`).
+    pub common_dir: PathBuf,
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves `(git_dir, common_dir)` for `work_dir`:
+/// - Standard repository (`work_dir/.git` is a directory): `git_dir == common_dir == work_dir/.git`.
+/// - Linked `git worktree` or submodule (`work_dir/.git` is a regular file starting with `gitdir: <path>`):
+///   resolves `<path>` relative to `work_dir` (or absolute), then resolves optional `<git_dir>/commondir`
+///   relative to `git_dir`. Returns `None` safely if `.git` is missing, a symlink, malformed, or points
+///   to a non-existent/non-directory target.
+#[must_use]
+pub fn resolve_git_dirs(work_dir: &Path) -> Option<ResolvedGitDirs> {
+    let dot_git = work_dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_dir() {
+        let dir = fs::canonicalize(&dot_git).unwrap_or_else(|_| normalize_lexical_path(&dot_git));
+        return Some(ResolvedGitDirs {
+            git_dir: dir.clone(),
+            common_dir: dir,
+        });
+    }
+    if !meta.is_file() || meta.len() > MAX_GIT_POINTER_FILE_BYTES {
+        return None;
+    }
+
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let trimmed_bom = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let first_line = trimmed_bom.lines().next()?.trim();
+    let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+    if gitdir_raw.is_empty() || gitdir_raw.contains('\0') {
+        return None;
+    }
+
+    let gitdir_candidate = if Path::new(gitdir_raw).is_absolute() {
+        PathBuf::from(gitdir_raw)
+    } else {
+        work_dir.join(gitdir_raw)
+    };
+    let normalized_git_dir = normalize_lexical_path(&gitdir_candidate);
+    if !fs::metadata(&normalized_git_dir)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let git_dir = fs::canonicalize(&normalized_git_dir).unwrap_or(normalized_git_dir);
+
+    let commondir_file = git_dir.join("commondir");
+    let common_dir = match fs::symlink_metadata(&commondir_file) {
+        Ok(cmeta) => {
+            if cmeta.file_type().is_symlink()
+                || !cmeta.is_file()
+                || cmeta.len() > MAX_GIT_POINTER_FILE_BYTES
+            {
+                return None;
+            }
+            let common_raw = fs::read_to_string(&commondir_file).ok()?;
+            let common_target = common_raw.lines().next()?.trim();
+            if common_target.is_empty() || common_target.contains('\0') {
+                return None;
+            }
+            let common_candidate = if Path::new(common_target).is_absolute() {
+                PathBuf::from(common_target)
+            } else {
+                git_dir.join(common_target)
+            };
+            let normalized_common = normalize_lexical_path(&common_candidate);
+            if !fs::metadata(&normalized_common)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            fs::canonicalize(&normalized_common).unwrap_or(normalized_common)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => git_dir.clone(),
+        Err(_) => return None,
+    };
+
+    Some(ResolvedGitDirs {
+        git_dir,
+        common_dir,
+    })
+}
 
 /// Snapshot of the Git `HEAD` state read directly from `lower_dir/.git`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +199,10 @@ pub fn branch_label(state: Option<&GitHeadState>) -> &str {
 #[must_use]
 pub fn is_relevant_git_file(rel_path: &RelPath) -> bool {
     let s = rel_path.as_str();
-    matches!(s, ".git/HEAD" | ".git/packed-refs" | ".git/ORIG_HEAD")
-        || (s.starts_with(".git/refs/heads/") && !s.ends_with(".lock"))
+    matches!(
+        s,
+        ".git" | ".git/HEAD" | ".git/packed-refs" | ".git/ORIG_HEAD"
+    ) || (s.starts_with(".git/refs/heads/") && !s.ends_with(".lock"))
 }
 
 /// Returns `true` if `rel_path` is `.git/rebase-merge` or `.git/rebase-apply`.
@@ -120,11 +235,15 @@ pub fn classify_relevant_git_rename(old_rel: &RelPath, new_rel: &RelPath) -> Opt
     None
 }
 
-/// Returns `true` if `.git/rebase-merge` or `.git/rebase-apply` currently exists under `lower_dir`.
+/// Returns `true` if `rebase-merge` or `rebase-apply` currently exists inside the worktree's
+/// resolved `git_dir`.
 #[must_use]
 pub fn rebase_dir_exists(lower_dir: &Path) -> bool {
-    fs::symlink_metadata(lower_dir.join(REBASE_MERGE_DIR)).is_ok()
-        || fs::symlink_metadata(lower_dir.join(REBASE_APPLY_DIR)).is_ok()
+    let Some(dirs) = resolve_git_dirs(lower_dir) else {
+        return false;
+    };
+    fs::symlink_metadata(dirs.git_dir.join(REBASE_MERGE_NAME)).is_ok()
+        || fs::symlink_metadata(dirs.git_dir.join(REBASE_APPLY_NAME)).is_ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -195,33 +314,57 @@ pub fn lookup_packed_ref(packed_refs_contents: &str, target_ref: &str) -> Option
     None
 }
 
-/// Reads the current [`GitHeadState`] directly from `lower_dir/.git`.
+fn read_loose_sha(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().and_then(|raw| {
+        let s = raw.trim();
+        is_valid_sha1_hex(s).then(|| s.to_ascii_lowercase())
+    })
+}
+
+/// Reads the current [`GitHeadState`] directly from `lower_dir/.git` (supporting both directory
+/// `.git` repositories and `git worktree` / submodule `gitdir:` pointer files).
 ///
-/// Returns `None` if `lower_dir/.git` does not exist, is not a directory (e.g. gitdir file),
-/// or `.git/HEAD` is missing/unparseable.
+/// Returns `None` if `.git` is missing, malformed, points to a non-existent `git_dir`, or `HEAD`
+/// is missing/unparseable.
 #[must_use]
 pub fn read_git_head_state(lower_dir: &Path) -> Option<GitHeadState> {
-    let git_dir = lower_dir.join(".git");
-    if !fs::metadata(&git_dir).map(|m| m.is_dir()).unwrap_or(false) {
-        return None;
-    }
-    let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let dirs = resolve_git_dirs(lower_dir)?;
+    let head_raw = fs::read_to_string(dirs.git_dir.join("HEAD")).ok()?;
     match parse_head_contents(&head_raw)? {
         ParsedHead::Detached { sha } => Some(GitHeadState {
             sha: Some(sha),
             branch: None,
         }),
         ParsedHead::Symref { target_ref, branch } => {
-            let loose_sha = fs::read_to_string(git_dir.join(&target_ref))
-                .ok()
-                .and_then(|raw| {
-                    let s = raw.trim();
-                    is_valid_sha1_hex(s).then(|| s.to_ascii_lowercase())
-                });
+            let is_shared_ref = target_ref.starts_with("refs/heads/")
+                || target_ref.starts_with("refs/tags/")
+                || target_ref.starts_with("refs/remotes/");
+            let loose_sha = if is_shared_ref {
+                read_loose_sha(&dirs.common_dir.join(&target_ref)).or_else(|| {
+                    (dirs.git_dir != dirs.common_dir)
+                        .then(|| read_loose_sha(&dirs.git_dir.join(&target_ref)))
+                        .flatten()
+                })
+            } else {
+                read_loose_sha(&dirs.git_dir.join(&target_ref)).or_else(|| {
+                    (dirs.git_dir != dirs.common_dir)
+                        .then(|| read_loose_sha(&dirs.common_dir.join(&target_ref)))
+                        .flatten()
+                })
+            };
             let resolved_sha = loose_sha.or_else(|| {
-                fs::read_to_string(git_dir.join("packed-refs"))
+                fs::read_to_string(dirs.common_dir.join("packed-refs"))
                     .ok()
                     .and_then(|raw| lookup_packed_ref(&raw, &target_ref))
+                    .or_else(|| {
+                        (dirs.git_dir != dirs.common_dir)
+                            .then(|| {
+                                fs::read_to_string(dirs.git_dir.join("packed-refs"))
+                                    .ok()
+                                    .and_then(|raw| lookup_packed_ref(&raw, &target_ref))
+                            })
+                            .flatten()
+                    })
             });
             match resolved_sha {
                 Some(sha) => Some(GitHeadState {
@@ -272,7 +415,10 @@ fn parse_reflog_line_new_sha(line: &str) -> Option<&str> {
 }
 
 fn read_git_op_from_reflog(lower_dir: &Path, curr_sha: Option<&str>) -> GitOp {
-    let Ok(raw) = fs::read_to_string(lower_dir.join(".git/logs/HEAD")) else {
+    let Some(dirs) = resolve_git_dirs(lower_dir) else {
+        return GitOp::Other;
+    };
+    let Ok(raw) = fs::read_to_string(dirs.git_dir.join("logs/HEAD")) else {
         return GitOp::Other;
     };
     let Some(last_line) = raw.lines().rev().find(|l| !l.trim().is_empty()) else {
@@ -446,7 +592,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(read_git_head_state(dir.path()), None);
 
-        // Gitdir file (worktree/submodule) is not supported and returns None.
+        // Broken / non-existent gitdir pointer file safely returns None.
         fs::write(dir.path().join(".git"), "gitdir: /somewhere/else\n").unwrap();
         assert_eq!(read_git_head_state(dir.path()), None);
         fs::remove_file(dir.path().join(".git")).unwrap();
@@ -733,5 +879,82 @@ mod tests {
         assert_eq!(tr.op, GitOp::Switch);
         assert_eq!(branch_label(tr.before.as_ref()), "main");
         assert_eq!(branch_label(tr.after.as_ref()), "feat");
+    }
+
+    #[test]
+    fn resolve_git_dirs_supports_worktree_relative_and_absolute_gitdir_commondir_and_malformed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let main_git = dir.path().join("main_repo/.git");
+        let wt_git = main_git.join("worktrees/wt-alpha");
+        let wt_work = dir.path().join("trees/wt-alpha");
+        fs::create_dir_all(main_git.join("refs/heads")).unwrap();
+        fs::create_dir_all(wt_git.join("logs")).unwrap();
+        fs::create_dir_all(&wt_work).unwrap();
+
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
+        fs::write(
+            main_git.join("packed-refs"),
+            format!("{SHA_A} refs/heads/wt-branch\n"),
+        )
+        .unwrap();
+
+        // 1. Relative `gitdir:` from work_dir + relative `commondir` from git_dir.
+        fs::write(
+            wt_work.join(".git"),
+            "gitdir: ../../main_repo/.git/worktrees/wt-alpha\r\n",
+        )
+        .unwrap();
+        let resolved = resolve_git_dirs(&wt_work).expect("valid relative worktree gitdir");
+        assert_eq!(resolved.git_dir, fs::canonicalize(&wt_git).unwrap());
+        assert_eq!(resolved.common_dir, fs::canonicalize(&main_git).unwrap());
+        assert_eq!(
+            read_git_head_state(&wt_work),
+            Some(GitHeadState {
+                sha: Some(SHA_A.to_string()),
+                branch: Some("wt-branch".to_string()),
+            })
+        );
+
+        // 2. Shared loose ref in `common_dir` overrides `packed-refs`, and worktree `rebase-merge` is detected.
+        fs::write(
+            main_git.join("refs/heads/wt-branch"),
+            format!("{SHA_B}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            read_git_head_state(&wt_work),
+            Some(GitHeadState {
+                sha: Some(SHA_B.to_string()),
+                branch: Some("wt-branch".to_string()),
+            })
+        );
+        assert!(!rebase_dir_exists(&wt_work));
+        fs::create_dir_all(wt_git.join("rebase-merge")).unwrap();
+        assert!(rebase_dir_exists(&wt_work));
+        fs::remove_dir_all(wt_git.join("rebase-merge")).unwrap();
+
+        // 3. Absolute `gitdir:` path.
+        fs::write(
+            wt_work.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        let resolved_abs = resolve_git_dirs(&wt_work).expect("valid absolute worktree gitdir");
+        assert_eq!(resolved_abs, resolved);
+
+        // 4. Malformed `.git` or broken `commondir` degrades safely to `None`.
+        for bad in ["", "not-a-gitdir-line\n", "gitdir:   \n"] {
+            fs::write(wt_work.join(".git"), bad).unwrap();
+            assert_eq!(resolve_git_dirs(&wt_work), None);
+            assert_eq!(read_git_head_state(&wt_work), None);
+        }
+        fs::write(
+            wt_work.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        fs::write(wt_git.join("commondir"), "/nonexistent/common/dir\n").unwrap();
+        assert_eq!(resolve_git_dirs(&wt_work), None);
     }
 }

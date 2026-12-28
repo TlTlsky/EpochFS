@@ -606,6 +606,49 @@ pub struct BranchRecord {
     pub created_ns: i64,
 }
 
+/// Contention threshold (`10 µs = 10,000 ns`) above which a lock wait is counted as contended.
+pub const LOCK_CONTENTION_THRESHOLD_NS: u64 = 10_000;
+
+/// Serializable snapshot of `Journal` mutex and cross-process `commit.lock` wait latency metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct JournalLockStats {
+    pub acquire_count: u64,
+    pub contended_count: u64,
+    pub wait_ns_total: u64,
+    pub wait_ns_max: u64,
+    pub wait_avg_us: f64,
+    pub wait_max_us: f64,
+    pub wait_avg_ms: f64,
+    pub wait_max_ms: f64,
+}
+
+impl JournalLockStats {
+    /// Computes derived microsecond and millisecond averages/peaks from raw atomic counters.
+    #[must_use]
+    pub fn from_raw(
+        acquire_count: u64,
+        contended_count: u64,
+        wait_ns_total: u64,
+        wait_ns_max: u64,
+    ) -> Self {
+        let wait_avg_ns = if acquire_count > 0 {
+            wait_ns_total as f64 / acquire_count as f64
+        } else {
+            0.0
+        };
+        Self {
+            acquire_count,
+            contended_count,
+            wait_ns_total,
+            wait_ns_max,
+            wait_avg_us: wait_avg_ns / 1_000.0,
+            wait_max_us: wait_ns_max as f64 / 1_000.0,
+            wait_avg_ms: wait_avg_ns / 1_000_000.0,
+            wait_max_ms: wait_ns_max as f64 / 1_000_000.0,
+        }
+    }
+}
+
 /// Summary report returned after restoring or rolling back a workspace working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {

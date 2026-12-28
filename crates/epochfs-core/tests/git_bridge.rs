@@ -949,3 +949,300 @@ fn real_git_workflow_init_commit_switch_rebase_reset_and_fsck() {
         Some("git_op=Merge;branch_before=main;branch_after=main")
     );
 }
+
+#[test]
+fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidation() {
+    use epochfs_core::coalesce::{PathRoute, PathRouter};
+    use epochfs_core::git_bridge::resolve_git_dirs;
+    use epochfs_core::model::{EpochError, RelPath};
+    use epochfs_core::readset::{
+        ClaimFilter, ClaimKind, ClaimStatus, RegisterClaim, register_claim, verify_claims,
+    };
+    use epochfs_core::version::{RestoreOptions, seed_workspace_baseline};
+    use epochfs_core::wal_meta::recovery::{
+        FsckMode, RecoveryOptions, check_offline_read_only_with_options,
+    };
+
+    let root = TempDir::new().unwrap();
+    let main_repo = root.path().join("main_repo");
+    let wt_dir = root.path().join("worktrees/wt_feature");
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+
+    // 1. Create a real Git repository + branch + linked `git worktree`.
+    run_git(&main_repo, &["init", "-b", "main"]);
+    fs::write(main_repo.join("config.toml"), "limit = 100\n").unwrap();
+    run_git(&main_repo, &["add", "config.toml"]);
+    run_git(&main_repo, &["commit", "-m", "init-100"]);
+    let sha_main_1 = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    run_git(&main_repo, &["branch", "wt-alt"]);
+    run_git(&main_repo, &["switch", "wt-alt"]);
+    fs::write(main_repo.join("config.toml"), "limit = 200\n").unwrap();
+    run_git(&main_repo, &["add", "config.toml"]);
+    run_git(&main_repo, &["commit", "-m", "alt-200"]);
+    let sha_alt = run_git(&main_repo, &["rev-parse", "HEAD"]);
+    run_git(&main_repo, &["switch", "main"]);
+
+    // Pack refs in main repo so `wt-feat` / `wt-alt` resolution exercises `<common_dir>/packed-refs`.
+    run_git(&main_repo, &["pack-refs", "--all"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-feat",
+            wt_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let dot_git_path = wt_dir.join(".git");
+    assert!(
+        fs::symlink_metadata(&dot_git_path).unwrap().is_file(),
+        "git worktree must create a file-type .git pointer"
+    );
+    let abs_gitdir_bytes = fs::read(&dot_git_path).unwrap();
+
+    // Verify `resolve_git_dirs` with absolute `gitdir:` AND with relative `gitdir:`.
+    let dirs_abs = resolve_git_dirs(&wt_dir).expect("resolve absolute gitdir");
+    assert_ne!(dirs_abs.git_dir, dirs_abs.common_dir);
+    assert_eq!(
+        dirs_abs.common_dir,
+        fs::canonicalize(main_repo.join(".git")).unwrap()
+    );
+    let rel_gitdir = "gitdir: ../../main_repo/.git/worktrees/wt_feature\n";
+    fs::write(&dot_git_path, rel_gitdir).unwrap();
+    let dirs_rel = resolve_git_dirs(&wt_dir).expect("resolve relative gitdir");
+    assert_eq!(dirs_rel, dirs_abs);
+
+    // 2. Verify `PathRouter::route` and `seed_workspace_baseline` treat file-type `.git` as `GitProtected`.
+    let router = PathRouter::load(&wt_dir).unwrap();
+    assert_eq!(
+        router.route(&RelPath::new(".git").unwrap()),
+        PathRoute::GitProtected
+    );
+
+    let state_dir = root.path().join("epochfs_state");
+    let main_branch = BranchId::new("main");
+    let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let seeded_entries = seed_workspace_baseline(&wt_dir, &cas, &router, &main_branch).unwrap();
+    assert!(
+        seeded_entries.iter().all(|e| e.rel_path.as_str() != ".git"),
+        "file-type .git must never be recorded in controlled tree_entries"
+    );
+    journal
+        .ensure_baseline_seeded(&wt_dir, &cas, &router, &main_branch)
+        .unwrap();
+
+    let shared = SharedInterceptRuntime::new(
+        wt_dir.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: main_branch.clone(),
+            coalesce_window: Duration::from_millis(10),
+        },
+        Arc::new(TestProbe),
+    )
+    .unwrap();
+
+    let mut view_agent = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agent-view");
+    let mut view_git = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "user-view");
+
+    // Create baseline checkpoint `cp-wt-base` while `config.toml` has `limit = 100`.
+    shared
+        .create_checkpoint_live(
+            "cp-wt-base",
+            Some("worktree baseline".into()),
+            Some((ActorId::new("user:local"), SessionId::new("user-view"))),
+        )
+        .unwrap();
+
+    // Agent reads `config.toml` via VFS and registers a Fresh claim `clm-1`.
+    let cfg_ino = view_agent
+        .lookup_op(ROOT_INODE_ID, OsStr::new("config.toml"))
+        .unwrap()
+        .ino;
+    let (r_fh, _) = view_agent
+        .open_existing(202, 1000, cfg_ino, open_flags::O_RDONLY)
+        .unwrap();
+    let read_bytes = view_agent.read_handle(r_fh, 0, 1024).unwrap();
+    assert_eq!(read_bytes, b"limit = 100\n");
+    view_agent.release_handle(202, 1000, r_fh).unwrap();
+
+    // Reading/rewriting file-type `.git` through VFS must not create conflict sidecars or ReadSet entries.
+    let dot_git_ino = view_git
+        .lookup_op(ROOT_INODE_ID, OsStr::new(".git"))
+        .unwrap()
+        .ino;
+    let (g_fh, _) = view_git
+        .open_existing(101, 1000, dot_git_ino, open_flags::O_RDONLY)
+        .unwrap();
+    let g_bytes = view_git.read_handle(g_fh, 0, 1024).unwrap();
+    assert_eq!(g_bytes, rel_gitdir.as_bytes());
+    view_git.release_handle(101, 1000, g_fh).unwrap();
+
+    shared.flush_pending_readsets_sync().unwrap();
+    let mut claim_db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+    let claim = register_claim(
+        &mut claim_db,
+        RegisterClaim {
+            session_id: SessionId::new("agy-s2"),
+            branch_id: main_branch.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::TestResult,
+            summary: "tests pass with limit=100 in worktree".into(),
+            paths: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(claim.status, ClaimStatus::Fresh);
+    assert_eq!(claim.dependencies.len(), 1);
+    assert_eq!(claim.dependencies[0].rel_path.as_str(), "config.toml");
+
+    // 3. Switch worktree branch `wt-feat -> wt-alt` (packed-refs SHA) and replay working-tree
+    //    file checkout through VFS (simulating `git switch` running inside the FUSE mount):
+    //    - `GitTransition` (`Switch`) is captured via worktree `gitdir:` + `commondir/packed-refs`;
+    //    - `clm-1` transitions to `Stale` across the branch switch!
+    run_git(&wt_dir, &["switch", "wt-alt"]);
+    fs::write(wt_dir.join("config.toml"), b"limit = 100\n").unwrap();
+    vfs_write_file_mode(
+        &mut view_git,
+        101,
+        Path::new("config.toml"),
+        b"limit = 200\n",
+        0o644,
+        open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_TRUNC,
+    );
+    let git_ident = shared.resolve_caller("user-view", 101, 1000);
+    shared.observe_git_change(git_ident.clone(), false).unwrap();
+
+    shared.flush_coalescer().unwrap();
+    let verified = verify_claims(
+        &mut claim_db,
+        &ClaimFilter {
+            branch_id: Some(main_branch.clone()),
+            ids: vec![claim.claim_id],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(
+        verified[0].status,
+        ClaimStatus::Stale,
+        "branch switch updating config.toml must invalidate claim"
+    );
+    assert_eq!(verified[0].stale_reasons[0].path.as_str(), "config.toml");
+
+    // 4. Rebase deferral in worktree `<git_dir>/rebase-merge`:
+    fs::create_dir_all(dirs_rel.git_dir.join("rebase-merge")).unwrap();
+    fs::write(dirs_rel.git_dir.join("HEAD"), format!("{sha_main_1}\n")).unwrap();
+    shared.observe_git_change(git_ident.clone(), false).unwrap();
+    let count_during_rebase = query_all_events(&state_dir, &shared)
+        .iter()
+        .filter(|e| e.op == OpKind::GitTransition)
+        .count();
+    assert_eq!(
+        count_during_rebase, 1,
+        "worktree rebase-merge must defer intermediate HEAD transitions"
+    );
+
+    // Commit a new revision on `wt-alt` (creating `extra.txt` through VFS) and complete rebase.
+    fs::remove_dir_all(dirs_rel.git_dir.join("rebase-merge")).unwrap();
+    fs::write(dirs_rel.git_dir.join("HEAD"), "ref: refs/heads/wt-alt\n").unwrap();
+    vfs_write_file_mode(
+        &mut view_git,
+        101,
+        Path::new("extra.txt"),
+        b"rebased\n",
+        0o644,
+        open_flags::O_RDWR | open_flags::O_CREAT | open_flags::O_TRUNC,
+    );
+    run_git(&wt_dir, &["add", "extra.txt"]);
+    run_git(&wt_dir, &["commit", "-m", "rebased-commit"]);
+    let sha_rebased = run_git(&wt_dir, &["rev-parse", "HEAD"]);
+    shared.observe_git_change(git_ident, true).unwrap();
+
+    let transitions: Vec<WorkspaceEvent> = query_all_events(&state_dir, &shared)
+        .into_iter()
+        .filter(|e| e.op == OpKind::GitTransition)
+        .collect();
+    assert_eq!(transitions.len(), 2, "transitions: {transitions:#?}");
+    assert_eq!(
+        transitions[0].meta.git_head_before.as_deref(),
+        Some(sha_main_1.as_str())
+    );
+    assert_eq!(
+        transitions[0].meta.git_head_after.as_deref(),
+        Some(sha_alt.as_str())
+    );
+    assert_eq!(
+        transitions[0].meta.audit_reason.as_deref(),
+        Some("git_op=Switch;branch_before=wt-feat;branch_after=wt-alt")
+    );
+    assert_eq!(
+        transitions[1].meta.git_head_before.as_deref(),
+        Some(sha_alt.as_str())
+    );
+    assert_eq!(
+        transitions[1].meta.git_head_after.as_deref(),
+        Some(sha_rebased.as_str())
+    );
+    assert_eq!(
+        transitions[1].meta.audit_reason.as_deref(),
+        Some("git_op=Rebase;branch_before=wt-alt;branch_after=wt-alt")
+    );
+
+    // 5. Worktree `<git_dir>/index.lock` blocks `restore`, and once unlocked `restore` reverts
+    //    `config.toml` while preserving the file-type `.git` pointer untouched and zero sidecars!
+    let wt_lock = dirs_rel.git_dir.join("index.lock");
+    fs::write(&wt_lock, b"").unwrap();
+    let lock_err = shared
+        .restore_live(RestoreOptions {
+            rev: "cp-wt-base".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(lock_err, EpochError::Conflict(_)),
+        "expected git lock conflict in worktree git_dir, got {lock_err:?}"
+    );
+    fs::remove_file(&wt_lock).unwrap();
+
+    // Restore absolute gitdir text into `.git` file and verify `restore` preserves exact bytes.
+    fs::write(&dot_git_path, &abs_gitdir_bytes).unwrap();
+    let restore_rep = shared
+        .restore_live(RestoreOptions {
+            rev: "cp-wt-base".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(restore_rep.skipped_git);
+    assert_eq!(fs::read(wt_dir.join("config.toml")).unwrap(), b"limit = 100\n");
+    assert!(!wt_dir.join("extra.txt").exists());
+    assert!(fs::symlink_metadata(&dot_git_path).unwrap().is_file());
+    assert_eq!(fs::read(&dot_git_path).unwrap(), abs_gitdir_bytes);
+    assert!(!has_conflict_sidecar(&wt_dir));
+
+    // Offline read-only `fsck` also succeeds cleanly with file-type `.git` present.
+    shared.shutdown();
+    drop(shared);
+    let fsck_rep = check_offline_read_only_with_options(
+        &state_dir,
+        &wt_dir,
+        &main_branch,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            incremental: false,
+        },
+    )
+    .unwrap();
+    assert!(fsck_rep.ok, "worktree fsck errors: {:?}", fsck_rep.errors);
+    assert_eq!(fs::read(&dot_git_path).unwrap(), abs_gitdir_bytes);
+}

@@ -6,8 +6,11 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,11 +18,15 @@ use crate::cas::CasStore;
 use crate::coalesce::PathRouter;
 use crate::failpoint;
 use crate::fsutil;
-use crate::model::{BranchId, EpochError, OpKind, RelPath, Result, Seq, TxId, WorkspaceEvent};
+use crate::model::{
+    BranchId, EpochError, JournalLockStats, LOCK_CONTENTION_THRESHOLD_NS, OpKind, RelPath, Result,
+    Seq, TxId, WorkspaceEvent,
+};
 use crate::runtime::validate_ws_id;
 use crate::version::seed_workspace_baseline;
 use crate::wal_meta::frame::{
-    FrameKind, ScanReport, TailState, WalWriter, decode_event, encode_event, scan,
+    FrameKind, ScanReport, TailState, WalWatermarkCursor, WalWriter, decode_event, encode_event,
+    scan,
 };
 use crate::wal_meta::sqlite::MetaDb;
 
@@ -29,6 +36,55 @@ const LOCK_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const LOCK_CONFLICT_MSG: &str =
     "workspace state dir is locked by another epochfs process (already mounted?)";
+
+/// Lock-free atomic accumulator tracking `Journal` mutex and `commit.lock` wait times.
+#[derive(Debug, Default)]
+pub struct JournalLockMetrics {
+    pub acquire_count: AtomicU64,
+    /// Number of lock acquisitions whose wait exceeded [`LOCK_CONTENTION_THRESHOLD_NS`] (`10 µs`).
+    pub contended_count: AtomicU64,
+    pub wait_ns_total: AtomicU64,
+    pub wait_ns_max: AtomicU64,
+}
+
+impl JournalLockMetrics {
+    /// Creates a zeroed [`JournalLockMetrics`] instance.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            acquire_count: AtomicU64::new(0),
+            contended_count: AtomicU64::new(0),
+            wait_ns_total: AtomicU64::new(0),
+            wait_ns_max: AtomicU64::new(0),
+        }
+    }
+
+    /// Records a single lock acquisition wait duration.
+    pub fn record_wait(&self, elapsed: Duration) {
+        let wait_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.record_wait_ns(wait_ns);
+    }
+
+    /// Records a single lock acquisition wait duration in nanoseconds.
+    pub fn record_wait_ns(&self, wait_ns: u64) {
+        self.acquire_count.fetch_add(1, Ordering::Relaxed);
+        if wait_ns > LOCK_CONTENTION_THRESHOLD_NS {
+            self.contended_count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.wait_ns_total.fetch_add(wait_ns, Ordering::Relaxed);
+        self.wait_ns_max.fetch_max(wait_ns, Ordering::Relaxed);
+    }
+
+    /// Captures a point-in-time [`JournalLockStats`] snapshot with microsecond and millisecond stats.
+    #[must_use]
+    pub fn snapshot(&self) -> JournalLockStats {
+        let acquire_count = self.acquire_count.load(Ordering::Relaxed);
+        let contended_count = self.contended_count.load(Ordering::Relaxed);
+        let wait_ns_total = self.wait_ns_total.load(Ordering::Relaxed);
+        let wait_ns_max = self.wait_ns_max.load(Ordering::Relaxed);
+        JournalLockStats::from_raw(acquire_count, contended_count, wait_ns_total, wait_ns_max)
+    }
+}
 
 /// Summary produced when opening a [`Journal`] and replaying any un-materialized committed WAL txs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -83,6 +139,7 @@ pub struct Journal {
     db: MetaDb,
     next_seq: Seq,
     pending: VecDeque<(TxId, Vec<WorkspaceEvent>)>,
+    lock_metrics: Arc<JournalLockMetrics>,
     #[cfg(unix)]
     _lock_file: Option<File>,
 }
@@ -99,6 +156,17 @@ impl Journal {
         state_dir: impl AsRef<Path>,
         branch_id: &BranchId,
     ) -> Result<(Self, JournalOpenReport)> {
+        let (journal, report, _) = Self::open_for_branch_with_watermark(state_dir, branch_id, None)?;
+        Ok((journal, report))
+    }
+
+    /// Acquires the branch-scoped exclusive lock and opens WAL + `meta.db`, optionally using a
+    /// verified [`WalWatermarkCursor`] to avoid rescanning pre-watermark WAL frames.
+    pub fn open_for_branch_with_watermark(
+        state_dir: impl AsRef<Path>,
+        branch_id: &BranchId,
+        watermark: Option<WalWatermarkCursor>,
+    ) -> Result<(Self, JournalOpenReport, bool)> {
         let state_dir = state_dir.as_ref();
         fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
         if branch_id.as_str() != "main" {
@@ -117,6 +185,7 @@ impl Journal {
 
         Self::open_inner(
             state_dir,
+            watermark,
             #[cfg(unix)]
             Some(lock_file),
         )
@@ -128,20 +197,25 @@ impl Journal {
     pub fn open_shared_writer(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
         let state_dir = state_dir.as_ref();
         fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
-        Self::open_inner(
+        let (journal, report, _) = Self::open_inner(
             state_dir,
+            None,
             #[cfg(unix)]
             None,
-        )
+        )?;
+        Ok((journal, report))
     }
 
     fn open_inner(
         state_dir: &Path,
+        watermark: Option<WalWatermarkCursor>,
         #[cfg(unix)] lock_file: Option<File>,
-    ) -> Result<(Self, JournalOpenReport)> {
-        let _commit_lock = acquire_commit_lock(state_dir)?;
+    ) -> Result<(Self, JournalOpenReport, bool)> {
+        let lock_metrics = Arc::new(JournalLockMetrics::new());
+        let _commit_lock = acquire_commit_lock_with_metrics(state_dir, Some(&lock_metrics))?;
 
-        let (wal, scan_report) = WalWriter::open(state_dir.join("wal").join("wal.log"))?;
+        let (wal, scan_report, used_wm) =
+            WalWriter::open_with_watermark(state_dir.join("wal").join("wal.log"), watermark)?;
         let mut db = MetaDb::open(state_dir.join("meta.db"))?;
         let replayed_txs = db.apply_committed(&scan_report)?;
 
@@ -163,10 +237,12 @@ impl Journal {
                 db,
                 next_seq,
                 pending: VecDeque::new(),
+                lock_metrics,
                 #[cfg(unix)]
                 _lock_file: lock_file,
             },
             report,
+            used_wm,
         ))
     }
 
@@ -186,7 +262,7 @@ impl Journal {
             ));
         }
 
-        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        let _commit_lock = acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
         let new_next_seq = self
@@ -240,7 +316,7 @@ impl Journal {
             ));
         }
 
-        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        let _commit_lock = acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
         let audit_seq = self.next_seq;
@@ -318,7 +394,7 @@ impl Journal {
             ));
         }
 
-        let _commit_lock = acquire_commit_lock(&self.state_dir)?;
+        let _commit_lock = acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
         if self.db.get_branch(&fork_event.branch_id)?.is_some() {
@@ -388,6 +464,24 @@ impl Journal {
 
     pub(crate) fn wal_mut(&mut self) -> &mut WalWriter {
         &mut self.wal
+    }
+
+    /// Returns the current [`WalWatermarkCursor`] of the underlying WAL writer.
+    #[must_use]
+    pub fn wal_watermark_cursor(&self) -> WalWatermarkCursor {
+        self.wal.watermark_cursor()
+    }
+
+    /// Returns the shared [`JournalLockMetrics`] accumulator for this journal.
+    #[must_use]
+    pub fn lock_metrics(&self) -> &Arc<JournalLockMetrics> {
+        &self.lock_metrics
+    }
+
+    /// Returns a point-in-time [`JournalLockStats`] snapshot for this journal.
+    #[must_use]
+    pub fn lock_stats(&self) -> JournalLockStats {
+        self.lock_metrics.snapshot()
     }
 
     fn materialize_committed_tx(&mut self, tx_id: TxId, events: Vec<WorkspaceEvent>) -> bool {
@@ -683,6 +777,14 @@ impl Drop for CommitLockGuard {
 
 #[cfg(not(unix))]
 pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+    acquire_commit_lock_with_metrics(state_dir, None)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn acquire_commit_lock_with_metrics(
+    state_dir: &Path,
+    metrics: Option<&JournalLockMetrics>,
+) -> Result<CommitLockGuard> {
     let wal_dir = state_dir.join("wal");
     fsutil::ensure_private_dir(&wal_dir, DIR_MODE)?;
     let lock_path = wal_dir.join("commit.lock");
@@ -710,12 +812,24 @@ pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
             lock_path.display()
         )));
     }
+    let wait_start = Instant::now();
     file.lock().map_err(EpochError::Io)?;
+    if let Some(m) = metrics {
+        m.record_wait(wait_start.elapsed());
+    }
     Ok(CommitLockGuard { _file: file })
 }
 
 #[cfg(unix)]
 pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
+    acquire_commit_lock_with_metrics(state_dir, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn acquire_commit_lock_with_metrics(
+    state_dir: &Path,
+    metrics: Option<&JournalLockMetrics>,
+) -> Result<CommitLockGuard> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let wal_dir = state_dir.join("wal");
@@ -775,7 +889,9 @@ pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
         (key.0, key.1, mutex)
     };
 
+    let in_proc_start = Instant::now();
     let in_proc_guard = inode_mutex.lock_arc();
+    let in_proc_wait = in_proc_start.elapsed();
 
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
@@ -789,7 +905,12 @@ pub(crate) fn acquire_commit_lock(state_dir: &Path) -> Result<CommitLockGuard> {
         )));
     }
     fsutil::set_file_mode(&file, LOCK_FILE_MODE)?;
+    let fcntl_start = Instant::now();
     fcntl_lock(&file, libc::F_SETLKW, libc::F_WRLCK as libc::c_short)?;
+    let total_wait = in_proc_wait.saturating_add(fcntl_start.elapsed());
+    if let Some(m) = metrics {
+        m.record_wait(total_wait);
+    }
 
     Ok(CommitLockGuard {
         file: Some(file),

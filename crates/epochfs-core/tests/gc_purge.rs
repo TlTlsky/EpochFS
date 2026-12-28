@@ -557,6 +557,7 @@ fn gc_keep_events_prunes_old_event_only_objects_and_fsck_clean() {
         &RecoveryOptions {
             mode: FsckMode::OfflineCheck,
             verify_content: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -758,6 +759,7 @@ fn purge_preserves_shared_objects_kept_by_other_paths() {
         &RecoveryOptions {
             mode: FsckMode::OfflineCheck,
             verify_content: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -957,6 +959,7 @@ fn purge_secret_wipes_entire_state_dir_and_integrates_with_fsck_restore_diff_his
             &RecoveryOptions {
                 mode: FsckMode::OfflineCheck,
                 verify_content: true,
+                ..Default::default()
             },
         )
         .unwrap();

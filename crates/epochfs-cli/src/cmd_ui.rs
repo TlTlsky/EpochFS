@@ -1,0 +1,2050 @@
+//! Embedded zero-dependency HTTP/1.1 Chinese Web Workbench (`epochfs ui`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use epochfs_core::cas::{CasConfig, CasStore};
+use epochfs_core::coalesce::PathRouter;
+use epochfs_core::concurrency::resolve_conflict_with_journal;
+use epochfs_core::model::{
+    BranchId, ConflictKeepStrategy, ConflictStatus, ConflictStatusFilter, ContentHash, EpochError,
+    EvidenceSource, FileKind, FileState, OpKind, RelPath, Seq, SessionId, TreeItemSnapshot,
+    TrustLevel,
+};
+use epochfs_core::readset::{
+    ClaimFilter, ClaimKind, ClaimStatus, StaleCause, StaleReason, evaluate_claims_read_only,
+    readset_status,
+};
+use epochfs_core::runtime::{ActiveViewInfo, DaemonRequest, DaemonResponse};
+use epochfs_core::security_gc::redact::redact_str;
+use epochfs_core::version::{
+    CheckpointOptions, DiffChangeKind, HistoryFilterExt, RestoreOptions, RevisionSpec,
+    RevisionTarget, collect_workspace_stats, compute_side_by_side_diff,
+    create_checkpoint_with_journal, diff_revisions, diff_revisions_side_by_side,
+    read_cas_or_tombstone_ro, restore_with_journal, validate_checkpoint_name,
+};
+use epochfs_core::wal_meta::MetaDb;
+use epochfs_core::workspace::WorkspaceMeta;
+use serde_json::{Value, json};
+
+use crate::cmd_fsck::execute_fsck_with_options;
+use crate::cmd_history::parse_op_kind;
+use crate::cmd_stats::{dedup_metrics, query_branch_lock_stats};
+use crate::cmd_workspace::{
+    BranchDaemonCall, WorkspaceLocator, branch_work_dir, parse_rel_paths, resolve_workspace,
+    run_branch_daemon_or_offline, try_flush_all_reachable_daemons, try_flush_branch_daemon,
+    try_send_branch_daemon_request, validate_ws_name,
+};
+
+const EMBEDDED_INDEX_HTML: &str = include_str!("../assets/ui/index.html");
+const EMBEDDED_STYLES_CSS: &str = include_str!("../assets/ui/styles.css");
+const EMBEDDED_APP_JS: &str = include_str!("../assets/ui/app.js");
+const EMBEDDED_FAVICON_SVG: &str = "<svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\"><rect x=\"2\" y=\"2\" width=\"20\" height=\"20\" rx=\"5\" fill=\"#0f766e\"/><path d=\"M7 8h10M7 12h7M7 16h10\" stroke=\"#ffffff\" stroke-width=\"2.2\" stroke-linecap=\"round\"/></svg>";
+
+const WORKER_THREADS: usize = 8;
+const ACCEPT_QUEUE_CAPACITY: usize = 64;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Args)]
+pub struct UiArgs {
+    #[command(flatten)]
+    pub locator: WorkspaceLocator,
+    /// Default branch displayed in the Web UI (defaults to mounted branch or "main")
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// TCP port to listen on (pass 0 to bind an ephemeral free port)
+    #[arg(long, default_value_t = 7878)]
+    pub port: u16,
+    /// Bind host address (defaults to loopback 127.0.0.1)
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// Serve index.html / styles.css / app.js directly from a local directory on each request
+    #[arg(long, value_name = "DIR")]
+    pub dev_assets: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct UiAppState {
+    state_dir: PathBuf,
+    meta: WorkspaceMeta,
+    default_branch: String,
+    csrf_token: String,
+    dev_assets: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(status: u16, payload: &Value) -> Self {
+        let body = serde_json::to_vec(payload)
+            .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"json encode error\"}".to_vec());
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body,
+        }
+    }
+
+    fn json_error(status: u16, message: impl Into<String>) -> Self {
+        Self::json(
+            status,
+            &json!({
+                "ok": false,
+                "error": message.into(),
+            }),
+        )
+    }
+
+    fn text(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type,
+            body: body.into(),
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+        }
+    }
+}
+
+pub fn run_ui(args: UiArgs) -> Result<()> {
+    let ws = resolve_workspace(&args.locator)?;
+    let default_branch = ws.target_branch(args.branch.clone())?;
+
+    let dev_assets = match args.dev_assets {
+        Some(dir) => {
+            let meta = fs::metadata(&dir).with_context(|| {
+                format!("invalid --dev-assets directory '{}'", dir.display())
+            })?;
+            if !meta.is_dir() {
+                bail!("--dev-assets '{}' must be a directory", dir.display());
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+
+    let listener = TcpListener::bind((args.host.as_str(), args.port)).with_context(|| {
+        format!(
+            "failed to bind EpochFS Web UI on '{}:{}'",
+            args.host, args.port
+        )
+    })?;
+    let local_addr = listener
+        .local_addr()
+        .context("failed to query bound local socket address")?;
+
+    if !local_addr.ip().is_loopback() {
+        localized!(
+            eprintln,
+            "warning: binding EpochFS Web UI to non-loopback address {local_addr} exposes workspace metadata over the network; keep it on 127.0.0.1 unless strictly intended.",
+            "安全警告：当前将 EpochFS 图形工作台绑定到非环回地址 {local_addr}，工作区状态将暴露到局域网/公网；建议仅绑定本机 127.0.0.1。"
+        );
+    }
+
+    let csrf_token = generate_csrf_token();
+    let app = Arc::new(UiAppState {
+        state_dir: ws.state_dir,
+        meta: ws.meta,
+        default_branch: default_branch.clone(),
+        csrf_token,
+        dev_assets,
+    });
+
+    localized!(
+        println,
+        "EpochFS Web Workbench listening on http://{local_addr} (workspace: {}, branch: {default_branch})",
+        "EpochFS 图形工作台已启动：http://{local_addr}（工作区：{}，分支：{default_branch}）",
+        app.meta.ws_id
+    );
+    let _ = io::stdout().flush();
+
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(ACCEPT_QUEUE_CAPACITY);
+    let shared_rx: Arc<Mutex<Receiver<TcpStream>>> = Arc::new(Mutex::new(rx));
+
+    for idx in 0..WORKER_THREADS {
+        let rx_clone = Arc::clone(&shared_rx);
+        let app_clone = Arc::clone(&app);
+        thread::Builder::new()
+            .name(format!("epochfs-ui-w{idx}"))
+            .spawn(move || worker_loop(rx_clone, app_clone))
+            .context("failed to spawn EpochFS UI worker thread")?;
+    }
+
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                localized!(
+                    eprintln,
+                    "warning: UI accept error: {err}",
+                    "警告：UI 连接接收异常：{err}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn worker_loop(rx: Arc<Mutex<Receiver<TcpStream>>>, app: Arc<UiAppState>) {
+    loop {
+        let stream = {
+            let Ok(guard) = rx.lock() else {
+                break;
+            };
+            match guard.recv() {
+                Ok(s) => s,
+                Err(_) => break,
+            }
+        };
+        let _ = handle_connection(stream, &app);
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, app: &UiAppState) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
+
+    let resp = match read_http_request(&mut stream) {
+        Ok(Some(req)) => {
+            let is_head = req.method == "HEAD";
+            let mut r = dispatch_request(&req, app);
+            if is_head {
+                r.body.clear();
+            }
+            r
+        }
+        Ok(None) => return Ok(()),
+        Err(resp) => resp,
+    };
+
+    write_http_response(&mut stream, &resp)
+}
+
+fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::json_error(400, "不完整的 HTTP 请求头"));
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_header_terminator(&buf) {
+                    header_end = pos;
+                    break;
+                }
+                if buf.len() > MAX_HTTP_HEADER_BYTES {
+                    return Err(HttpResponse::json_error(431, "HTTP 请求头超出大小上限"));
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::json_error(408, "读取 HTTP 请求超时"));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+
+    parse_http_request_from_buffer(buf, header_end, stream)
+}
+
+fn parse_http_request_from_buffer<R: Read>(
+    mut buf: Vec<u8>,
+    header_end: usize,
+    reader: &mut R,
+) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
+    let header_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| HttpResponse::json_error(400, "HTTP 请求头不是合法 UTF-8"))?;
+    let mut lines = header_str.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or_else(|| HttpResponse::json_error(400, "缺少 HTTP 请求起始行"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpResponse::json_error(400, "缺少 HTTP 方法"))?
+        .to_ascii_uppercase();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| HttpResponse::json_error(400, "缺少请求 URL 路径"))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| HttpResponse::json_error(400, "缺少 HTTP 协议版本"))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(HttpResponse::json_error(505, "仅支持 HTTP/1.1 或 HTTP/1.0"));
+    }
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HttpResponse::json_error(400, "格式错误的 HTTP 请求头字段"));
+        };
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+
+    let content_length = match headers.get("content-length") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| HttpResponse::json_error(400, "非法的 Content-Length"))?,
+        None => 0,
+    };
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return Err(HttpResponse::json_error(413, "请求体超出 1 MiB 大小限制"));
+    }
+
+    let (raw_path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
+    let path = percent_decode(raw_path)
+        .map_err(|_| HttpResponse::json_error(400, "请求路径包含非法百分号编码"))?;
+    let query = raw_query.map(parse_query_string).unwrap_or_default();
+
+    let body_start = header_end + 4;
+    let already_read = buf.len().saturating_sub(body_start);
+    let mut body = Vec::with_capacity(content_length);
+    if already_read > 0 {
+        let take = already_read.min(content_length);
+        body.extend_from_slice(&buf[body_start..body_start + take]);
+    }
+    buf.clear();
+
+    while body.len() < content_length {
+        let mut rest = vec![0u8; (content_length - body.len()).min(8192)];
+        match reader.read(&mut rest) {
+            Ok(0) => return Err(HttpResponse::json_error(400, "HTTP 请求体意外提前结束")),
+            Ok(n) => body.extend_from_slice(&rest[..n]),
+            Err(_) => return Err(HttpResponse::json_error(408, "读取 HTTP 请求体超时")),
+        }
+    }
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    }))
+}
+
+fn find_header_terminator(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
+    let reason = match resp.status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        505 => "HTTP Version Not Supported",
+        _ => "Response",
+    };
+
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        resp.status,
+        reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    if !resp.body.is_empty() {
+        stream.write_all(&resp.body)?;
+    }
+    stream.flush()
+}
+
+fn percent_decode(input: &str) -> std::result::Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hi = hex_nibble(bytes[i + 1]).ok_or(())?;
+                let lo = hex_nibble(bytes[i + 2]).ok_or(())?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_query_string(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if let (Ok(dk), Ok(dv)) = (percent_decode(k), percent_decode(v)) {
+            map.insert(dk, dv);
+        }
+    }
+    map
+}
+
+fn generate_csrf_token() -> String {
+    let mut random_bytes = [0u8; 32];
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random_bytes))
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let seed = format!(
+            "epochfs-ui-csrf:{}:{}:{:p}",
+            std::process::id(),
+            nanos,
+            &random_bytes
+        );
+        let digest = ContentHash::of(seed.as_bytes());
+        return digest.to_hex();
+    }
+    let mut hex = String::with_capacity(64);
+    for b in random_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn dispatch_request(req: &HttpRequest, app: &UiAppState) -> HttpResponse {
+    let method = req.method.as_str();
+    if !matches!(method, "GET" | "HEAD" | "POST") {
+        return HttpResponse::json_error(405, format!("不支持的 HTTP 方法：{method}"));
+    }
+
+    if req.path.starts_with("/api/") {
+        if method == "POST" {
+            let provided = req
+                .headers
+                .get("x-epochfs-ui-token")
+                .map(String::as_str)
+                .unwrap_or("");
+            if !constant_time_eq(provided.as_bytes(), app.csrf_token.as_bytes()) {
+                return HttpResponse::json_error(
+                    403,
+                    "CSRF 安全令牌缺失或校验失败（X-EpochFS-UI-Token 无效），已拦截修改操作",
+                );
+            }
+        }
+
+        return match (method, req.path.as_str()) {
+            ("GET" | "HEAD", "/api/overview") => wrap_api_result(api_overview(app, &req.query)),
+            ("GET" | "HEAD", "/api/history") => wrap_api_result(api_history(app, &req.query)),
+            ("GET" | "HEAD", "/api/diff") => wrap_api_result(api_diff(app, &req.query)),
+            ("GET" | "HEAD", "/api/claims") => wrap_api_result(api_claims(app, &req.query)),
+            ("GET" | "HEAD", "/api/readsets") => wrap_api_result(api_readsets(app, &req.query)),
+            ("GET" | "HEAD", "/api/conflicts") => wrap_api_result(api_conflicts(app, &req.query)),
+            ("GET" | "HEAD", "/api/checkpoints") => {
+                wrap_api_result(api_checkpoints_get(app, &req.query))
+            }
+            ("GET" | "HEAD", "/api/branches") => wrap_api_result(api_branches(app)),
+            ("POST", "/api/checkpoints") => wrap_api_result(api_checkpoints_post(app, &req.body)),
+            ("POST", "/api/restore") => wrap_api_result(api_restore_post(app, &req.body)),
+            ("POST", "/api/conflicts/resolve") => {
+                wrap_api_result(api_conflicts_resolve_post(app, &req.body))
+            }
+            ("POST", "/api/fsck") => wrap_api_result(api_fsck_post(app, &req.body)),
+            _ => HttpResponse::json_error(404, format!("未找到 API 路由：{} {}", method, req.path)),
+        };
+    }
+
+    if !matches!(method, "GET" | "HEAD") {
+        return HttpResponse::json_error(405, "静态资源仅支持 GET 或 HEAD 请求");
+    }
+
+    serve_static_asset(app, &req.path)
+}
+
+fn serve_static_asset(app: &UiAppState, path: &str) -> HttpResponse {
+    match path {
+        "/" | "/index.html" => {
+            let raw_html = match &app.dev_assets {
+                Some(dir) => match fs::read_to_string(dir.join("index.html")) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return HttpResponse::json_error(
+                            500,
+                            format!("读取 --dev-assets index.html 失败：{e}"),
+                        );
+                    }
+                },
+                None => EMBEDDED_INDEX_HTML.to_string(),
+            };
+            let rendered = inject_ui_bootstrap_html(&raw_html, &app.csrf_token, &app.default_branch);
+            HttpResponse::text(200, "text/html; charset=utf-8", rendered.into_bytes())
+        }
+        "/styles.css" => {
+            let css = match &app.dev_assets {
+                Some(dir) => match fs::read(dir.join("styles.css")) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return HttpResponse::json_error(
+                            500,
+                            format!("读取 --dev-assets styles.css 失败：{e}"),
+                        );
+                    }
+                },
+                None => EMBEDDED_STYLES_CSS.as_bytes().to_vec(),
+            };
+            HttpResponse::text(200, "text/css; charset=utf-8", css)
+        }
+        "/app.js" => {
+            let js = match &app.dev_assets {
+                Some(dir) => match fs::read(dir.join("app.js")) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return HttpResponse::json_error(
+                            500,
+                            format!("读取 --dev-assets app.js 失败：{e}"),
+                        );
+                    }
+                },
+                None => EMBEDDED_APP_JS.as_bytes().to_vec(),
+            };
+            HttpResponse::text(200, "application/javascript; charset=utf-8", js)
+        }
+        "/favicon.svg" => HttpResponse::text(
+            200,
+            "image/svg+xml",
+            EMBEDDED_FAVICON_SVG.as_bytes().to_vec(),
+        ),
+        "/favicon.ico" => HttpResponse::empty(204),
+        _ => HttpResponse::json_error(404, format!("未找到页面资源：{path}")),
+    }
+}
+
+fn inject_ui_bootstrap_html(raw_html: &str, csrf_token: &str, default_branch: &str) -> String {
+    let esc_token = escape_html_attr(csrf_token);
+    let esc_branch = escape_html_attr(default_branch);
+    let mut html = raw_html
+        .replace("{{EPOCHFS_UI_TOKEN}}", &esc_token)
+        .replace("{{EPOCHFS_DEFAULT_BRANCH}}", &esc_branch);
+
+    if !html.contains("epochfs-ui-token")
+        && let Some(pos) = html.find("</head>")
+    {
+        let meta_tags = format!(
+            "  <meta name=\"epochfs-ui-token\" content=\"{esc_token}\">\n  <meta name=\"epochfs-default-branch\" content=\"{esc_branch}\">\n"
+        );
+        html.insert_str(pos, &meta_tags);
+    }
+    html
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: u16,
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl ApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            message: msg.into(),
+            code: None,
+        }
+    }
+
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: 404,
+            message: msg.into(),
+            code: None,
+        }
+    }
+
+    fn from_anyhow(err: anyhow::Error) -> Self {
+        classify_anyhow_error(err, false)
+    }
+
+    fn from_restore_anyhow(err: anyhow::Error) -> Self {
+        classify_anyhow_error(err, true)
+    }
+}
+
+fn classify_anyhow_error(err: anyhow::Error, is_restore: bool) -> ApiError {
+    if let Some(epoch_err) = err.downcast_ref::<EpochError>() {
+        return match epoch_err {
+            EpochError::NotFound(m) => ApiError::not_found(m.clone()),
+            EpochError::InvalidArgument(m) | EpochError::InvalidHash(m) => {
+                ApiError::bad_request(m.clone())
+            }
+            EpochError::InvalidPath { path, reason } => {
+                ApiError::bad_request(format!("非法路径 '{path}': {reason}"))
+            }
+            EpochError::Conflict(m) => format_conflict_api_error(m, is_restore),
+            other => ApiError {
+                status: 500,
+                message: other.to_string(),
+                code: None,
+            },
+        };
+    }
+
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("conflict:")
+        || lower.contains("writable handle")
+        || lower.contains("already exists")
+        || lower.contains("already resolved")
+        || lower.contains("git lock")
+    {
+        return format_conflict_api_error(&raw, is_restore);
+    }
+    if lower.starts_with("not found:")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+    {
+        return ApiError::not_found(raw);
+    }
+    if lower.starts_with("invalid ")
+        || lower.contains("cannot restore working tree to @work")
+        || lower.contains("must not be empty")
+        || lower.contains("unknown operation kind")
+    {
+        return ApiError::bad_request(raw);
+    }
+
+    ApiError {
+        status: 500,
+        message: raw,
+        code: None,
+    }
+}
+
+fn format_conflict_api_error(raw_msg: &str, is_restore: bool) -> ApiError {
+    let lower = raw_msg.to_ascii_lowercase();
+    if is_restore && (lower.contains("writable handle") || lower.contains("--force")) {
+        return ApiError {
+            status: 409,
+            message: format!(
+                "工作区存在未关闭的写入文件句柄，为防止并发写损坏已安全拦截恢复；请先关闭占用文件的进程，或勾选强制分离句柄（--force）后重试。（详情：{raw_msg}）"
+            ),
+            code: Some("ACTIVE_WRITABLE_HANDLES"),
+        };
+    }
+    ApiError {
+        status: 409,
+        message: raw_msg.to_string(),
+        code: Some("CONFLICT"),
+    }
+}
+
+fn wrap_api_result(res: std::result::Result<Value, ApiError>) -> HttpResponse {
+    match res {
+        Ok(payload) => HttpResponse::json(200, &payload),
+        Err(err) => {
+            let mut body = json!({
+                "ok": false,
+                "error": err.message,
+            });
+            if let Some(code) = err.code
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("code".to_string(), Value::String(code.to_string()));
+            }
+            HttpResponse::json(err.status, &body)
+        }
+    }
+}
+
+fn resolve_query_branch(app: &UiAppState, query: &BTreeMap<String, String>) -> std::result::Result<String, ApiError> {
+    match query.get("branch").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            validate_ws_name(b).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            Ok(b.to_string())
+        }
+        None => Ok(app.default_branch.clone()),
+    }
+}
+
+fn resolve_json_branch(app: &UiAppState, body: &Value) -> std::result::Result<String, ApiError> {
+    match body
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(b) => {
+            validate_ws_name(b).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            Ok(b.to_string())
+        }
+        None => Ok(app.default_branch.clone()),
+    }
+}
+
+fn parse_json_body(raw: &[u8]) -> std::result::Result<Value, ApiError> {
+    if raw.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(raw)
+        .map_err(|e| ApiError::bad_request(format!("无效的 JSON 请求体：{e}")))
+}
+
+/// Checks if the branch daemon is mounted and forces both `FlushReadSets` and `Flush` barriers
+/// so all buffered ReadSet v2 records, coalesced writes, and deferred CAS commits hit SQLite/CAS.
+fn flush_branch_online_barriers(state_dir: &Path, branch: &str) -> Result<bool> {
+    let online = matches!(
+        try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::Ping)?,
+        BranchDaemonCall::Responded(DaemonResponse::Pong { .. })
+    );
+    if online {
+        let _ = try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::FlushReadSets)?;
+        try_flush_branch_daemon(state_dir, branch)?;
+    }
+    Ok(online)
+}
+
+fn query_branch_views(state_dir: &Path, branch: &str) -> Vec<ActiveViewInfo> {
+    match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::ListViews) {
+        Ok(BranchDaemonCall::Responded(DaemonResponse::Views { views })) => views,
+        _ => Vec::new(),
+    }
+}
+
+fn open_meta_db_ro(state_dir: &Path) -> std::result::Result<MetaDb, ApiError> {
+    MetaDb::open_read_only(state_dir.join("meta.db"))
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))
+}
+
+fn op_label_zh(op: OpKind) -> &'static str {
+    match op {
+        OpKind::Create => "新建文件",
+        OpKind::Write => "修改写入",
+        OpKind::Truncate => "截断文件",
+        OpKind::Unlink => "删除文件",
+        OpKind::Rename => "重命名/移动",
+        OpKind::Mkdir => "新建目录",
+        OpKind::Rmdir => "删除目录",
+        OpKind::Symlink => "符号链接",
+        OpKind::Chmod => "权限变更",
+        OpKind::Read => "读取访问",
+        OpKind::Checkpoint => "创建检查点",
+        OpKind::Restore => "版本恢复/裁决",
+        OpKind::Fork => "派生新分支",
+        OpKind::GitTransition => "Git 状态演进",
+        OpKind::BypassWrite => "旁路直通写入",
+        OpKind::RecoverySync => "崩溃自愈同步",
+        OpKind::Purge => "敏感路径清洗",
+    }
+}
+
+fn trust_label_zh(level: TrustLevel) -> &'static str {
+    match level {
+        TrustLevel::L3 => "L3 视图级强隔离",
+        TrustLevel::L2 => "L2 进程谱系级",
+        TrustLevel::L1 => "L1 尽力推断级",
+    }
+}
+
+fn evidence_label_zh(ev: EvidenceSource) -> &'static str {
+    match ev {
+        EvidenceSource::MountView => "独立挂载视图",
+        EvidenceSource::CgroupScope => "Cgroup 进程组",
+        EvidenceSource::ProcLineage => "进程父子谱系",
+        EvidenceSource::PidCache => "PID 短时缓存",
+        EvidenceSource::SessionToken => "会话环境令牌",
+        EvidenceSource::UntrackedUid => "系统用户 UID",
+        EvidenceSource::OpenHandle => "已打开文件句柄",
+    }
+}
+
+fn claim_kind_zh(kind: ClaimKind) -> &'static str {
+    match kind {
+        ClaimKind::TestResult => "测试结果",
+        ClaimKind::Summary => "内容摘要",
+        ClaimKind::RiskAnalysis => "风险分析",
+        ClaimKind::CodeReview => "代码审查",
+    }
+}
+
+fn stale_cause_zh(r: &StaleReason) -> String {
+    let action_zh = match r.reason {
+        StaleCause::Modified => "修改",
+        StaleCause::Deleted => "删除",
+        StaleCause::NotAFile => "变更为非普通文件",
+    };
+    if let Some(seq) = r.changed_at_seq {
+        let session = r
+            .changed_by_session
+            .as_ref()
+            .map_or("-", SessionId::as_str);
+        let actor = r.changed_by_actor.as_ref().map_or("-", |a| a.as_str());
+        let tool = r.changed_by_tool.as_deref().unwrap_or("-");
+        format!(
+            "依赖文件 {} 已被会话 {}（主体 {}，工具 {}）在事件 #{} 中{}",
+            r.path, session, actor, tool, seq, action_zh
+        )
+    } else {
+        format!(
+            "依赖文件 {} 当前内容与登记结论时的绑定哈希不一致（状态：{}）",
+            r.path, action_zh
+        )
+    }
+}
+
+fn file_state_json(st: &FileState) -> Value {
+    json!({
+        "exists": st.exists,
+        "kind": st.kind,
+        "size": st.size,
+        "mode": st.mode,
+        "hash": st.content_hash.map(|h| h.to_hex()),
+    })
+}
+
+fn snapshot_to_file_state(snap: Option<&TreeItemSnapshot>) -> FileState {
+    match snap {
+        Some(s) => FileState {
+            exists: true,
+            kind: Some(s.kind),
+            size: s.size,
+            mode: s.mode,
+            content_hash: s.content_hash,
+        },
+        None => FileState::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12 JSON API Endpoints
+// ---------------------------------------------------------------------------
+
+fn api_overview(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    let daemon_online =
+        flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let views = if daemon_online {
+        query_branch_views(&app.state_dir, &branch)
+    } else {
+        Vec::new()
+    };
+    let lock_stats = if daemon_online {
+        query_branch_lock_stats(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?
+    } else {
+        None
+    };
+
+    let branch_id = BranchId::new(&branch);
+    let work_dir =
+        branch_work_dir(&app.state_dir, &app.meta, &branch).map_err(ApiError::from_anyhow)?;
+    let ws_stats = collect_workspace_stats(&app.state_dir, &branch_id)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    let dedup =
+        dedup_metrics(&app.state_dir, ws_stats.cas_physical_bytes).map_err(ApiError::from_anyhow)?;
+
+    let dedup_total_pct = dedup["dedup_saving_total_pct"].as_f64();
+    let dedup_delta_pct = dedup["dedup_saving_delta_pct"].as_f64();
+    let dedup_saving_pct = dedup_total_pct.or_else(|| {
+        (ws_stats.cas_logical_bytes > 0).then(|| {
+            ((1.0 - ws_stats.cas_physical_bytes as f64 / ws_stats.cas_logical_bytes as f64) * 100.0)
+                .max(0.0)
+        })
+    });
+
+    let (open_conflicts, stale_claims, total_claims, checkpoints_count) =
+        match MetaDb::open_read_only(app.state_dir.join("meta.db")) {
+            Ok(db) => {
+                let open_cfl = db
+                    .list_conflicts(Some(&branch_id), ConflictStatusFilter::Open, None)
+                    .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
+                    .len();
+                let claims = evaluate_claims_read_only(
+                    &db,
+                    &ClaimFilter {
+                        branch_id: Some(branch_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+                let total_clm = claims.len();
+                let stale_clm = claims
+                    .iter()
+                    .filter(|c| c.status == ClaimStatus::Stale)
+                    .count();
+                let cps = db
+                    .list_checkpoints(Some(&branch_id))
+                    .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
+                    .len();
+                (open_cfl, stale_clm, total_clm, cps)
+            }
+            Err(EpochError::NotFound(_)) => (0, 0, 0, 0),
+            Err(err) => return Err(ApiError::from_anyhow(anyhow::Error::from(err))),
+        };
+
+    let server_time_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_millis() as u64);
+
+    Ok(json!({
+        "workspace_id": app.meta.ws_id,
+        "lower_dir": app.meta.lower_dir,
+        "work_dir": work_dir,
+        "state_dir": app.state_dir,
+        "branch": branch,
+        "daemon_online": daemon_online,
+        "server_time_ms": server_time_ms,
+        "views": views,
+        "stats": {
+            "total_events": ws_stats.total_events,
+            "write_events": ws_stats.write_events,
+            "raw_write_ops": ws_stats.raw_write_ops,
+            "coalescing_ratio": ws_stats.coalescing_ratio,
+            "cas_objects": ws_stats.cas_objects,
+            "cas_logical_bytes": ws_stats.cas_logical_bytes,
+            "cas_physical_bytes": ws_stats.cas_physical_bytes,
+            "dedup_saving_pct": dedup_saving_pct,
+            "dedup_saving_total_pct": dedup_total_pct,
+            "dedup_saving_delta_pct": dedup_delta_pct,
+            "lock_acquire_count": lock_stats.map_or(0, |m| m.acquire_count),
+            "lock_contended_count": lock_stats.map_or(0, |m| m.contended_count),
+            "lock_wait_avg_us": lock_stats.map(|m| m.wait_avg_us),
+            "lock_wait_max_us": lock_stats.map(|m| m.wait_max_us),
+            "lock_wait_avg_ms": lock_stats.map(|m| m.wait_avg_ms),
+            "lock_wait_max_ms": lock_stats.map(|m| m.wait_max_ms),
+        },
+        "open_conflicts": open_conflicts,
+        "stale_claims": stale_claims,
+        "total_claims": total_claims,
+        "checkpoints_count": checkpoints_count,
+    }))
+}
+
+fn api_history(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+
+    let actor_filter = query
+        .get("actor")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let session_filter = query
+        .get("session")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let path_sub = query
+        .get("path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let op_filter = match query.get("op").map(String::as_str).map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(parse_op_kind(raw).map_err(ApiError::bad_request)?),
+        _ => None,
+    };
+    let before_seq = match query.get("before_seq").map(String::as_str).map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(
+            raw.parse::<Seq>()
+                .map_err(|_| ApiError::bad_request(format!("非法的 before_seq '{raw}'")))?,
+        ),
+        _ => None,
+    };
+    let limit = match query.get("limit").map(String::as_str).map(str::trim) {
+        Some(raw) if !raw.is_empty() => raw
+            .parse::<usize>()
+            .map_err(|_| ApiError::bad_request(format!("非法的 limit '{raw}'")))?
+            .clamp(1, 2000),
+        _ => 100,
+    };
+
+    let all_branch_events = db
+        .query_history_ext(&HistoryFilterExt {
+            branch: Some(branch.clone()),
+            limit: 2000,
+            ..Default::default()
+        })
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let mut actors = BTreeSet::new();
+    let mut sessions = BTreeSet::new();
+    for ev in &all_branch_events {
+        actors.insert(ev.actor_id.as_str().to_string());
+        sessions.insert(ev.session_id.as_str().to_string());
+    }
+
+    if let Some(0) = before_seq {
+        return Ok(json!({
+            "branch": branch,
+            "events": [],
+            "actors": actors,
+            "sessions": sessions,
+        }));
+    }
+
+    let raw_events = db
+        .query_history_ext(&HistoryFilterExt {
+            branch: Some(branch.clone()),
+            path: None,
+            actor: actor_filter,
+            session: session_filter,
+            op: op_filter,
+            since_seq: None,
+            until_seq: before_seq.map(|b| b.saturating_sub(1)),
+            limit: if path_sub.is_some() { 5000 } else { limit },
+        })
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let mut events_json = Vec::with_capacity(raw_events.len().min(limit));
+    for ev in raw_events {
+        if let Some(ref needle) = path_sub {
+            let matches_rel = ev.rel_path.as_str().contains(needle);
+            let matches_dst = ev
+                .dst_path
+                .as_ref()
+                .is_some_and(|d| d.as_str().contains(needle));
+            let matches_restore = ev.meta.restore.as_ref().is_some_and(|r| {
+                r.deltas
+                    .iter()
+                    .any(|d| d.rel_path.as_str().contains(needle))
+            });
+            if !matches_rel && !matches_dst && !matches_restore {
+                continue;
+            }
+        }
+
+        let has_conflict = matches!(
+            ev.meta.conflict_status,
+            ConflictStatus::WriteWriteConflict { .. }
+        );
+        let audit_reason = ev
+            .meta
+            .audit_reason
+            .as_deref()
+            .map(redact_str)
+            .or_else(|| {
+                ev.meta
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|c| c.note.as_deref())
+                    .map(redact_str)
+            });
+
+        events_json.push(json!({
+            "seq": ev.seq,
+            "tx_id": ev.tx_id,
+            "timestamp_ns": ev.timestamp_ns,
+            "branch_id": ev.branch_id,
+            "op": ev.op,
+            "op_label_zh": op_label_zh(ev.op),
+            "rel_path": ev.rel_path,
+            "dst_path": ev.dst_path,
+            "actor_id": ev.actor_id,
+            "session_id": ev.session_id,
+            "tool_name": ev.tool.tool_name,
+            "exe_basename": ev.tool.exe_basename,
+            "pid": ev.tool.pid,
+            "ppid": ev.tool.ppid,
+            "trust_level": ev.trust_level,
+            "trust_label_zh": trust_label_zh(ev.trust_level),
+            "evidence": ev.evidence,
+            "evidence_label_zh": evidence_label_zh(ev.evidence),
+            "coalesced_count": ev.meta.coalesced_count.max(1),
+            "before_hash": ev.before_state.content_hash.map(|h| h.to_hex()),
+            "after_hash": ev.after_state.content_hash.map(|h| h.to_hex()),
+            "before_size": ev.before_state.size,
+            "after_size": ev.after_state.size,
+            "has_conflict": has_conflict,
+            "conflict_status": ev.meta.conflict_status,
+            "audit_reason": audit_reason,
+        }));
+        if events_json.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(json!({
+        "branch": branch,
+        "events": events_json,
+        "actors": actors,
+        "sessions": sessions,
+    }))
+}
+
+fn api_diff(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    if let Some(raw_seq) = query
+        .get("seq")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let seq = raw_seq
+            .parse::<Seq>()
+            .map_err(|_| ApiError::bad_request(format!("非法的事件序号 seq='{raw_seq}'")))?;
+        flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+        let db = open_meta_db_ro(&app.state_dir)?;
+        let mut found = db
+            .query_history_ext(&HistoryFilterExt {
+                since_seq: Some(seq),
+                until_seq: Some(seq),
+                limit: 1,
+                ..Default::default()
+            })
+            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+        let Some(ev) = found.pop() else {
+            return Err(ApiError::not_found(format!("未找到事件 #{seq}")));
+        };
+
+        let requested_path = query
+            .get("path")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut restore_deltas = Vec::new();
+        let (selected_path, before_state, after_state) = if ev.op == OpKind::Restore
+            && let Some(ref restore_meta) = ev.meta.restore
+            && !restore_meta.deltas.is_empty()
+        {
+            restore_deltas = restore_meta
+                .deltas
+                .iter()
+                .map(|d| d.rel_path.as_str().to_string())
+                .collect();
+            let chosen = requested_path
+                .and_then(|req_p| {
+                    restore_meta
+                        .deltas
+                        .iter()
+                        .find(|d| d.rel_path.as_str() == req_p)
+                })
+                .unwrap_or(&restore_meta.deltas[0]);
+            (
+                chosen.rel_path.as_str().to_string(),
+                snapshot_to_file_state(chosen.before.as_ref()),
+                snapshot_to_file_state(chosen.after.as_ref()),
+            )
+        } else {
+            let p = ev
+                .dst_path
+                .as_ref()
+                .unwrap_or(&ev.rel_path)
+                .as_str()
+                .to_string();
+            (p, ev.before_state.clone(), ev.after_state.clone())
+        };
+
+        let old_bytes = if before_state.exists && before_state.kind != Some(FileKind::Dir) {
+            read_cas_or_tombstone_ro(&app.state_dir, &db, before_state.content_hash.as_ref())
+                .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
+        } else {
+            Vec::new()
+        };
+        let new_bytes = if after_state.exists && after_state.kind != Some(FileKind::Dir) {
+            read_cas_or_tombstone_ro(&app.state_dir, &db, after_state.content_hash.as_ref())
+                .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
+        } else {
+            Vec::new()
+        };
+
+        let sbs = compute_side_by_side_diff(&old_bytes, &new_bytes);
+        let audit_reason = ev
+            .meta
+            .audit_reason
+            .as_deref()
+            .map(redact_str)
+            .or_else(|| {
+                ev.meta
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|c| c.note.as_deref())
+                    .map(redact_str)
+            });
+
+        return Ok(json!({
+            "seq": ev.seq,
+            "selected_path": selected_path,
+            "restore_deltas": restore_deltas,
+            "is_binary": sbs.is_binary,
+            "truncated": sbs.truncated,
+            "left_total_lines": sbs.left_total_lines,
+            "right_total_lines": sbs.right_total_lines,
+            "added_lines": sbs.added_lines,
+            "deleted_lines": sbs.deleted_lines,
+            "modified_lines": sbs.modified_lines,
+            "before_meta": file_state_json(&before_state),
+            "after_meta": file_state_json(&after_state),
+            "attribution": {
+                "seq": ev.seq,
+                "timestamp_ns": ev.timestamp_ns,
+                "op": ev.op,
+                "op_label_zh": op_label_zh(ev.op),
+                "rel_path": ev.rel_path,
+                "dst_path": ev.dst_path,
+                "pid": ev.tool.pid,
+                "ppid": ev.tool.ppid,
+                "actor_id": ev.actor_id,
+                "session_id": ev.session_id,
+                "tool_name": ev.tool.tool_name,
+                "exe_basename": ev.tool.exe_basename,
+                "trust_level": ev.trust_level,
+                "trust_label_zh": trust_label_zh(ev.trust_level),
+                "evidence": ev.evidence,
+                "evidence_label_zh": evidence_label_zh(ev.evidence),
+                "coalesced_count": ev.meta.coalesced_count.max(1),
+                "audit_reason": audit_reason,
+            },
+            "rows": sbs.rows,
+        }));
+    }
+
+    let Some(from_rev) = query
+        .get("from")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ApiError::bad_request(
+            "请提供 ?seq=<事件序号> 或 ?from=<起始版本>&to=<目标版本>",
+        ));
+    };
+    let to_rev = query
+        .get("to")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("@work");
+
+    let current_branch_id = BranchId::new(&branch);
+    let from_spec =
+        RevisionSpec::parse(from_rev).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let to_spec = RevisionSpec::parse(to_rev).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let b1 = from_spec
+        .branch
+        .as_ref()
+        .unwrap_or(&current_branch_id)
+        .as_str();
+    let b2 = to_spec
+        .branch
+        .as_ref()
+        .unwrap_or(&current_branch_id)
+        .as_str();
+    flush_branch_online_barriers(&app.state_dir, b1).map_err(ApiError::from_anyhow)?;
+    if b2 != b1 {
+        flush_branch_online_barriers(&app.state_dir, b2).map_err(ApiError::from_anyhow)?;
+    }
+
+    let selected_rel = match query
+        .get("path")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(RelPath::new(raw).map_err(|e| ApiError::bad_request(e.to_string()))?),
+        None => None,
+    };
+
+    let rev_diff = diff_revisions_side_by_side(
+        &app.state_dir,
+        &app.meta.lower_dir,
+        &current_branch_id,
+        from_rev,
+        to_rev,
+        selected_rel.as_ref(),
+    )
+    .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let changed_files: Vec<String> = rev_diff
+        .changed_files
+        .iter()
+        .map(|f| f.rel_path.as_str().to_string())
+        .collect();
+
+    Ok(json!({
+        "from_rev": rev_diff.from_rev,
+        "to_rev": rev_diff.to_rev,
+        "selected_path": rev_diff.selected_path,
+        "changed_files": changed_files,
+        "files": rev_diff.changed_files,
+        "is_binary": rev_diff.diff.is_binary,
+        "truncated": rev_diff.diff.truncated,
+        "left_total_lines": rev_diff.diff.left_total_lines,
+        "right_total_lines": rev_diff.diff.right_total_lines,
+        "added_lines": rev_diff.diff.added_lines,
+        "deleted_lines": rev_diff.diff.deleted_lines,
+        "modified_lines": rev_diff.diff.modified_lines,
+        "before_meta": file_state_json(&rev_diff.before_state),
+        "after_meta": file_state_json(&rev_diff.after_state),
+        "attribution": Value::Null,
+        "rows": rev_diff.diff.rows,
+    }))
+}
+
+fn api_claims(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+
+    let session_id = query
+        .get("session")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(SessionId::new);
+    let status = match query
+        .get("status")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(ClaimStatus::from_str(raw).map_err(|e| ApiError::bad_request(e.to_string()))?),
+        None => None,
+    };
+
+    let branch_id = BranchId::new(&branch);
+    let claims = evaluate_claims_read_only(
+        &db,
+        &ClaimFilter {
+            branch_id: Some(branch_id),
+            session_id,
+            ids: Vec::new(),
+            status,
+        },
+    )
+    .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let mut claims_json = Vec::with_capacity(claims.len());
+    for c in claims {
+        let mut deps_json = Vec::with_capacity(c.dependencies.len());
+        for dep in &c.dependencies {
+            let live = db
+                .get_tree_entry(&c.branch_id, &dep.rel_path)
+                .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+            let current_hash = live.as_ref().and_then(|te| te.content_hash);
+            let is_stale = !live
+                .as_ref()
+                .is_some_and(|te| te.kind == FileKind::File && te.content_hash == Some(dep.bound_hash));
+            deps_json.push(json!({
+                "rel_path": dep.rel_path,
+                "bound_hash": dep.bound_hash.to_hex(),
+                "bound_seq": dep.bound_seq,
+                "current_hash": current_hash.map(|h| h.to_hex()),
+                "is_stale": is_stale,
+            }));
+        }
+
+        let reasons_json: Vec<Value> = c
+            .stale_reasons
+            .iter()
+            .map(|r| {
+                json!({
+                    "path": r.path,
+                    "reason": r.reason,
+                    "culprit_seq": r.changed_at_seq,
+                    "culprit_actor": r.changed_by_actor,
+                    "culprit_session": r.changed_by_session,
+                    "culprit_tool": r.changed_by_tool,
+                    "op": r.op,
+                    "bound_hash": r.bound_hash.to_hex(),
+                    "current_hash": r.current_hash.map(|h| h.to_hex()),
+                    "cause_zh": stale_cause_zh(r),
+                })
+            })
+            .collect();
+        let primary_reason = reasons_json.first().cloned().unwrap_or(Value::Null);
+        let status_zh = match c.status {
+            ClaimStatus::Fresh => "有效",
+            ClaimStatus::Stale => "已过期",
+        };
+
+        claims_json.push(json!({
+            "claim_id": c.display_id,
+            "raw_claim_id": c.claim_id,
+            "kind": c.kind,
+            "kind_zh": claim_kind_zh(c.kind),
+            "summary": c.summary,
+            "status": c.status,
+            "status_zh": status_zh,
+            "session_id": c.session_id,
+            "actor_id": c.actor_id,
+            "branch_id": c.branch_id,
+            "created_seq": c.created_seq,
+            "created_ns": c.created_ns,
+            "stale_seq": c.stale_seq,
+            "deps": deps_json,
+            "stale_reason": primary_reason,
+            "stale_reasons": reasons_json,
+        }));
+    }
+
+    Ok(json!({
+        "branch": branch,
+        "claims": claims_json,
+    }))
+}
+
+fn api_readsets(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+
+    let session_id = query
+        .get("session")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(SessionId::new);
+    let branch_id = BranchId::new(&branch);
+    let entries = readset_status(&db, session_id.as_ref(), &branch_id, false)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    Ok(json!({
+        "branch": branch,
+        "entries": entries,
+    }))
+}
+
+fn api_conflicts(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+
+    let status_filter = match query
+        .get("status")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            ConflictStatusFilter::from_str(raw).map_err(|e| ApiError::bad_request(e.to_string()))?
+        }
+        None => ConflictStatusFilter::All,
+    };
+    let conflict_id_filter = query
+        .get("conflict_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let branch_id = BranchId::new(&branch);
+    let work_dir =
+        branch_work_dir(&app.state_dir, &app.meta, &branch).map_err(ApiError::from_anyhow)?;
+    let records = db
+        .list_conflicts(Some(&branch_id), status_filter, None)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let bytes_to_utf8_text = |present: bool, bytes: &[u8]| -> Option<String> {
+        if !present || bytes.contains(&0) {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    };
+
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        if let Some(wanted) = conflict_id_filter
+            && rec.conflict_id != wanted
+        {
+            continue;
+        }
+        let sidecar_exists_on_disk = rec
+            .sidecar_path
+            .as_ref()
+            .is_some_and(|sp| fs::symlink_metadata(work_dir.join(sp.as_str())).is_ok());
+
+        let base_bytes = read_cas_or_tombstone_ro(&app.state_dir, &db, rec.base_hash.as_ref())
+            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+        let prev_bytes = read_cas_or_tombstone_ro(&app.state_dir, &db, rec.prev_hash.as_ref())
+            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+        let curr_bytes = read_cas_or_tombstone_ro(&app.state_dir, &db, rec.curr_hash.as_ref())
+            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+        let sbs = compute_side_by_side_diff(&prev_bytes, &curr_bytes);
+        let base_text = bytes_to_utf8_text(rec.base_hash.is_some(), &base_bytes);
+        let prev_text = bytes_to_utf8_text(rec.prev_hash.is_some(), &prev_bytes);
+        let curr_text = bytes_to_utf8_text(rec.curr_hash.is_some(), &curr_bytes);
+
+        out.push(json!({
+            "conflict_id": rec.conflict_id,
+            "branch_id": rec.branch_id,
+            "event_seq": rec.event_seq,
+            "rel_path": rec.rel_path,
+            "status": rec.status,
+            "prev_actor": rec.prev_actor,
+            "prev_session": rec.prev_session,
+            "curr_actor": rec.curr_actor,
+            "curr_session": rec.curr_session,
+            "base_hash": rec.base_hash.map(|h| h.to_hex()),
+            "prev_hash": rec.prev_hash.map(|h| h.to_hex()),
+            "curr_hash": rec.curr_hash.map(|h| h.to_hex()),
+            "sidecar_path": rec.sidecar_path,
+            "sidecar_exists_on_disk": sidecar_exists_on_disk,
+            "created_ns": rec.created_ns,
+            "resolved_seq": rec.resolved_seq,
+            "resolved_strategy": rec.resolved_strategy,
+            "resolved_ns": rec.resolved_ns,
+            "is_binary": sbs.is_binary,
+            "base_text": base_text,
+            "prev_text": prev_text,
+            "curr_text": curr_text,
+            "sidecar_diff_rows": sbs.rows,
+        }));
+    }
+
+    Ok(json!({
+        "branch": branch,
+        "conflicts": out,
+    }))
+}
+
+fn api_checkpoints_get(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<Value, ApiError> {
+    let branch = resolve_query_branch(app, query)?;
+    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+    let branch_id = BranchId::new(&branch);
+
+    let mut checkpoints = db
+        .list_checkpoints(Some(&branch_id))
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    for cp in &mut checkpoints {
+        if let Some(ref mut note) = cp.note {
+            *note = redact_str(note);
+        }
+    }
+
+    let preview_cp = query
+        .get("preview_cp")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut affected_files = Vec::new();
+    if let Some(cp_name) = preview_cp {
+        validate_checkpoint_name(cp_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        if db
+            .resolve_checkpoint_with_ancestors(&branch_id, cp_name)
+            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!(
+                "未找到检查点 '{cp_name}'（分支 '{branch}'）"
+            )));
+        }
+
+        let diff = diff_revisions(
+            &app.state_dir,
+            &app.meta.lower_dir,
+            &branch_id,
+            "@work",
+            &format!("@cp:{cp_name}"),
+            &[],
+        )
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+        for f in diff.files {
+            let (delta_kind, delta_kind_zh) = match f.change {
+                DiffChangeKind::Added => ("RestoreDeleted", "还原已删文件"),
+                DiffChangeKind::Deleted => ("DeleteExtra", "删除新增多余文件"),
+                DiffChangeKind::Modified => ("Modified", "内容回退至检查点版本"),
+                DiffChangeKind::ModeChanged => ("ModeChanged", "权限回退至检查点版本"),
+                DiffChangeKind::TypeChanged => ("TypeChanged", "文件类型还原"),
+            };
+            affected_files.push(json!({
+                "rel_path": f.rel_path,
+                "delta_kind": delta_kind,
+                "delta_kind_zh": delta_kind_zh,
+                "before_size": f.old_size,
+                "after_size": f.new_size,
+                "before_hash": f.old_hash.map(|h| h.to_hex()),
+                "after_hash": f.new_hash.map(|h| h.to_hex()),
+            }));
+        }
+    }
+
+    Ok(json!({
+        "branch": branch,
+        "checkpoints": checkpoints,
+        "preview_cp": preview_cp,
+        "affected_files": affected_files,
+    }))
+}
+
+fn api_branches(app: &UiAppState) -> std::result::Result<Value, ApiError> {
+    try_flush_all_reachable_daemons(&app.state_dir).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+    let branches = db
+        .list_branches()
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let mut out = Vec::with_capacity(branches.len());
+    for b in branches {
+        let b_name = b.branch_id.as_str();
+        let is_mounted = matches!(
+            try_send_branch_daemon_request(&app.state_dir, b_name, &DaemonRequest::Ping),
+            Ok(BranchDaemonCall::Responded(DaemonResponse::Pong { .. }))
+        );
+        let active_views_count = if is_mounted {
+            query_branch_views(&app.state_dir, b_name).len()
+        } else {
+            0
+        };
+        out.push(json!({
+            "branch_id": b.branch_id,
+            "parent_branch": b.parent_branch,
+            "parent_seq": b.parent_seq,
+            "fork_event_seq": b.fork_event_seq,
+            "head_tree_root": b.head_tree_root.to_hex(),
+            "created_ns": b.created_ns,
+            "is_mounted": is_mounted,
+            "active_views_count": active_views_count,
+        }));
+    }
+
+    Ok(json!({ "branches": out }))
+}
+
+fn api_checkpoints_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Value, ApiError> {
+    let body = parse_json_body(raw_body)?;
+    let branch = resolve_json_branch(app, &body)?;
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("缺少检查点名称字段 'name'"))?
+        .to_string();
+    validate_checkpoint_name(&name).map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let note = body
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let branch_id = BranchId::new(&branch);
+    let req = DaemonRequest::CheckpointCreate {
+        name: name.clone(),
+        note: note.clone(),
+        actor_id: None,
+        session_id: None,
+    };
+    let cp = run_branch_daemon_or_offline(
+        &app.state_dir,
+        &branch_id,
+        &req,
+        |resp| match resp {
+            DaemonResponse::CheckpointCreated { checkpoint } => Ok(checkpoint),
+            other => bail!("unexpected daemon response to CheckpointCreate: {other:?}"),
+        },
+        |journal| {
+            let opts = CheckpointOptions {
+                name,
+                note,
+                ..Default::default()
+            };
+            Ok(create_checkpoint_with_journal(journal, &branch_id, &opts)?)
+        },
+    )
+    .map_err(ApiError::from_anyhow)?;
+
+    Ok(json!({
+        "ok": true,
+        "checkpoint": cp,
+    }))
+}
+
+fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Value, ApiError> {
+    let body = parse_json_body(raw_body)?;
+    let branch = resolve_json_branch(app, &body)?;
+    let rev = body
+        .get("rev")
+        .or_else(|| body.get("target"))
+        .or_else(|| body.get("checkpoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("缺少恢复目标版本字段 'rev'"))?
+        .to_string();
+
+    let spec = RevisionSpec::parse(&rev).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if spec.target == RevisionTarget::Work {
+        return Err(ApiError::bad_request("不能将工作目录恢复到 @work 自身"));
+    }
+
+    let raw_paths: Vec<String> = match body.get("paths") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let parsed_paths =
+        parse_rel_paths(&raw_paths).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+
+    let branch_id = BranchId::new(&branch);
+    let req = DaemonRequest::Restore {
+        rev: rev.clone(),
+        paths: parsed_paths.clone(),
+        force,
+        is_rollback: false,
+        actor_id: None,
+        session_id: None,
+    };
+
+    let report = run_branch_daemon_or_offline(
+        &app.state_dir,
+        &branch_id,
+        &req,
+        |resp| match resp {
+            DaemonResponse::Restored { report } => Ok(report),
+            other => bail!("unexpected daemon response to Restore: {other:?}"),
+        },
+        |journal| {
+            let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)?;
+            let cas = CasStore::open(&app.state_dir, CasConfig::default())?;
+            let router = PathRouter::load(&work_dir)?;
+            let opts = RestoreOptions {
+                rev,
+                paths: parsed_paths,
+                force,
+                is_rollback: false,
+                actor_id: None,
+                session_id: None,
+                ..Default::default()
+            };
+            Ok(restore_with_journal(
+                journal, &work_dir, &branch_id, &cas, &router, &opts,
+            )?)
+        },
+    )
+    .map_err(ApiError::from_restore_anyhow)?;
+
+    let mut payload = serde_json::to_value(&report)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+        obj.insert("restore_event_seq".to_string(), json!(report.audit_seq));
+    }
+    Ok(payload)
+}
+
+fn api_conflicts_resolve_post(
+    app: &UiAppState,
+    raw_body: &[u8],
+) -> std::result::Result<Value, ApiError> {
+    let body = parse_json_body(raw_body)?;
+    let branch = resolve_json_branch(app, &body)?;
+    let target = body
+        .get("target")
+        .or_else(|| body.get("conflict_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("缺少冲突标识字段 'target' 或 'conflict_id'"))?
+        .to_string();
+    let keep_raw = body
+        .get("keep")
+        .or_else(|| body.get("strategy"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("缺少裁决策略字段 'keep'（prev / curr / base）"))?;
+    let keep =
+        ConflictKeepStrategy::from_str(keep_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+
+    let branch_id = BranchId::new(&branch);
+    let req = DaemonRequest::ResolveConflict {
+        conflict: target.clone(),
+        strategy: keep,
+        force,
+        actor_id: None,
+        session_id: None,
+    };
+
+    let report = run_branch_daemon_or_offline(
+        &app.state_dir,
+        &branch_id,
+        &req,
+        |resp| match resp {
+            DaemonResponse::ConflictResolved { report } => Ok(report),
+            other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
+        },
+        |journal| {
+            let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)?;
+            let cas = CasStore::open(&app.state_dir, CasConfig::default())?;
+            Ok(resolve_conflict_with_journal(
+                journal, &work_dir, &branch_id, &cas, &target, keep, None,
+            )?)
+        },
+    )
+    .map_err(ApiError::from_anyhow)?;
+
+    let mut payload = serde_json::to_value(&report)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    Ok(payload)
+}
+
+fn api_fsck_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Value, ApiError> {
+    let body = parse_json_body(raw_body)?;
+    let branch = resolve_json_branch(app, &body)?;
+    let incremental = body
+        .get("incremental")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let verify_content = body
+        .get("verify_content")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let check_only = body
+        .get("check_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let branch_id = BranchId::new(&branch);
+    let work_dir =
+        branch_work_dir(&app.state_dir, &app.meta, &branch).map_err(ApiError::from_anyhow)?;
+    let (mut report, online_mounted) = execute_fsck_with_options(
+        &app.state_dir,
+        &work_dir,
+        &branch_id,
+        check_only,
+        verify_content,
+        incremental,
+    )
+    .map_err(ApiError::from_anyhow)?;
+
+    if report.ws_id.is_none() {
+        report.ws_id = Some(app.meta.ws_id.clone());
+    }
+
+    let mut payload = serde_json::to_value(&report)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("online_mounted".to_string(), Value::Bool(online_mounted));
+        obj.insert("elapsed_ms".to_string(), json!(report.duration_ms));
+        obj.insert(
+            "wal_report".to_string(),
+            serde_json::to_value(&report.wal)
+                .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?,
+        );
+        obj.insert(
+            "cas_report".to_string(),
+            serde_json::to_value(&report.cas)
+                .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?,
+        );
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn percent_decode_and_query_parser_handle_utf8_chinese_and_plus() {
+        let q = parse_query_string("branch=main&path=src%2F%E4%B8%AD%E6%96%87+file.rs&limit=50");
+        assert_eq!(q.get("branch").map(String::as_str), Some("main"));
+        assert_eq!(
+            q.get("path").map(String::as_str),
+            Some("src/中文 file.rs")
+        );
+        assert_eq!(q.get("limit").map(String::as_str), Some("50"));
+        assert!(percent_decode("%ZZ").is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_and_csrf_token_generation_are_well_formed() {
+        let t1 = generate_csrf_token();
+        let t2 = generate_csrf_token();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn http_request_parser_extracts_headers_query_and_post_body() {
+        let raw = b"POST /api/checkpoints?branch=main HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nX-EpochFS-UI-Token: abc123\r\nContent-Length: 17\r\n\r\n{\"name\":\"cp-one\"}";
+        let end = find_header_terminator(raw).unwrap();
+        let mut rest = Cursor::new(Vec::<u8>::new());
+        let req = parse_http_request_from_buffer(raw.to_vec(), end, &mut rest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/checkpoints");
+        assert_eq!(req.query.get("branch").map(String::as_str), Some("main"));
+        assert_eq!(
+            req.headers.get("x-epochfs-ui-token").map(String::as_str),
+            Some("abc123")
+        );
+        assert_eq!(req.body, b"{\"name\":\"cp-one\"}");
+    }
+
+    #[test]
+    fn embedded_static_assets_contain_zero_external_http_urls() {
+        for (name, content) in [
+            ("index.html", EMBEDDED_INDEX_HTML),
+            ("styles.css", EMBEDDED_STYLES_CSS),
+            ("app.js", EMBEDDED_APP_JS),
+            ("favicon.svg", EMBEDDED_FAVICON_SVG),
+        ] {
+            assert!(
+                !content.contains("http://") && !content.contains("https://"),
+                "embedded asset '{name}' must not contain any external http(s) URL"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_writable_handle_conflict_maps_to_409_with_chinese_prompt() {
+        let err = anyhow::anyhow!(
+            "conflict: cannot restore while 1 active in-flight writable handle(s) exist; close writers or pass --force"
+        );
+        let api_err = ApiError::from_restore_anyhow(err);
+        assert_eq!(api_err.status, 409);
+        assert_eq!(api_err.code, Some("ACTIVE_WRITABLE_HANDLES"));
+        assert!(api_err.message.contains("未关闭的写入文件句柄"));
+    }
+}

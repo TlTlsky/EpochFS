@@ -4,8 +4,8 @@ use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::{BranchId, EpochError};
 use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::{
-    FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions, check_offline_read_only,
-    recover_branch, verify_online,
+    FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions,
+    check_offline_read_only_with_options, read_fsck_watermark, recover_branch, verify_online,
 };
 
 use crate::cmd_workspace::{
@@ -20,18 +20,20 @@ pub fn run_fsck(
     json_out: bool,
     check_only: bool,
     verify_content: bool,
+    incremental: bool,
 ) -> Result<bool> {
     let ws = resolve_workspace(&locator)?;
     let target_branch = ws.target_branch(branch)?;
     let branch_id = BranchId::new(&target_branch);
     let work_dir = ws.work_dir(&target_branch)?;
 
-    let (mut report, online_mounted) = execute_fsck(
+    let (mut report, online_mounted) = execute_fsck_with_options(
         &ws.state_dir,
         &work_dir,
         &branch_id,
         check_only,
         verify_content,
+        incremental,
     )?;
 
     if report.ws_id.is_none() {
@@ -60,12 +62,31 @@ pub fn run_fsck(
     Ok(report.ok)
 }
 
+#[cfg(test)]
 fn execute_fsck(
     state_dir: &std::path::Path,
     work_dir: &std::path::Path,
     branch_id: &BranchId,
     check_only: bool,
     verify_content: bool,
+) -> Result<(FsckReport, bool)> {
+    execute_fsck_with_options(
+        state_dir,
+        work_dir,
+        branch_id,
+        check_only,
+        verify_content,
+        false,
+    )
+}
+
+pub(crate) fn execute_fsck_with_options(
+    state_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    branch_id: &BranchId,
+    check_only: bool,
+    verify_content: bool,
+    incremental: bool,
 ) -> Result<(FsckReport, bool)> {
     let daemon_alive = matches!(
         try_send_branch_daemon_request(state_dir, branch_id.as_str(), &DaemonRequest::Ping)?,
@@ -81,6 +102,7 @@ fn execute_fsck(
             &RecoveryOptions {
                 mode: FsckMode::OnlineVerify,
                 verify_content,
+                incremental,
             },
         )?;
         return Ok((report, true));
@@ -105,16 +127,32 @@ fn execute_fsck(
                 &RecoveryOptions {
                     mode: FsckMode::OnlineVerify,
                     verify_content,
+                    incremental,
                 },
             )?;
             return Ok((report, true));
         }
-        let report = check_offline_read_only(state_dir, work_dir, branch_id, verify_content)?;
+        let report = check_offline_read_only_with_options(
+            state_dir,
+            work_dir,
+            branch_id,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineCheck,
+                verify_content,
+                incremental,
+            },
+        )?;
         return Ok((report, false));
     }
 
-    match Journal::open_for_branch(state_dir, branch_id) {
-        Ok((mut journal, open_report)) => {
+    let wm_cursor = if incremental {
+        read_fsck_watermark(state_dir, branch_id).map(|wm| wm.wal_cursor())
+    } else {
+        None
+    };
+
+    match Journal::open_for_branch_with_watermark(state_dir, branch_id, wm_cursor) {
+        Ok((mut journal, open_report, _)) => {
             if branch_id.as_str() != "main" && journal.db().get_branch(branch_id)?.is_none() {
                 bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
             }
@@ -131,6 +169,7 @@ fn execute_fsck(
                 &RecoveryOptions {
                     mode: FsckMode::OfflineRepair,
                     verify_content,
+                    incremental,
                 },
             )?;
             Ok((report, false))
@@ -149,6 +188,7 @@ fn execute_fsck(
                 &RecoveryOptions {
                     mode: FsckMode::OnlineVerify,
                     verify_content,
+                    incremental,
                 },
             )?;
             Ok((report, true))
