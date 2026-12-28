@@ -810,6 +810,15 @@ pub fn view_mode_label(view: &ActiveViewInfo) -> &'static str {
     }
 }
 
+pub fn localized_view_mode_label(view: &ActiveViewInfo) -> &'static str {
+    match (crate::i18n::chinese(), is_isolated_view(view)) {
+        (true, true) => "隔离",
+        (true, false) => "共享",
+        (false, true) => "isolated",
+        (false, false) => "shared",
+    }
+}
+
 pub fn view_to_json(view: &ActiveViewInfo) -> Value {
     json!({
         "view_id": view.view_id,
@@ -915,13 +924,18 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
+        let none_label = if crate::i18n::chinese() {
+            "无"
+        } else {
+            "(none)"
+        };
         localized!(
             println,
             "ws_id: {ws_id}\nlower: {lower_str}\nstate_dir: {}\nlocked: {}\nschema_version: {}\nwal_frames: {} (valid_len={}, file_len={}, tail={})\ntxs: committed={}, unmaterialized={}, incomplete={}, invalid={}\nevents: {} (max_seq={:?})\nmounts: {}",
             "工作区：{ws_id}\n底层目录：{lower_str}\n状态目录：{}\n锁定状态：{}\n数据库版本：{}\nWAL 帧数：{}（有效长度={}，文件长度={}，尾部状态={}）\n事务：已提交={}，未写入数据库={}，未完成={}，无效={}\n事件：{}（最大序号={:?}）\n挂载点：{}",
             state_dir.display(),
             status.locked,
-            status.schema_version.as_deref().unwrap_or("(none)"),
+            status.schema_version.as_deref().unwrap_or(none_label),
             status.wal_frames,
             status.wal_valid_len,
             status.wal_file_len,
@@ -933,7 +947,7 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
             status.event_count,
             status.max_seq,
             if mounts.is_empty() {
-                "(none)".to_string()
+                none_label.to_string()
             } else {
                 mounts.join(", ")
             }
@@ -954,7 +968,7 @@ pub fn run_status(locator: WorkspaceLocator, security: bool, json_out: bool) -> 
                     "  - {} [主视图={}，模式={}] 操作者={} 会话={} 可信度={:?} 挂载点={}",
                     v.view_id,
                     v.is_primary,
-                    view_mode_label(v),
+                    localized_view_mode_label(v),
                     v.actor_id,
                     v.session_id,
                     v.trust_level,

@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use crate::cmd_workspace::WorkspaceLocator;
 #[cfg(target_os = "linux")]
 use crate::cmd_workspace::{
-    detect_mounted_branch, resolve_workspace, validate_identity_flag, validate_ws_name,
-    view_mode_label, view_to_json,
+    detect_mounted_branch, localized_view_mode_label, resolve_workspace, validate_identity_flag,
+    validate_ws_name, view_to_json,
 };
 
 #[derive(Debug, Subcommand)]
@@ -142,7 +142,7 @@ fn print_views_output(views: &[ActiveViewInfo], json_out: bool) -> Result<()> {
                 "视图 {} 主视图={} 模式={} 操作者={} 会话={} 可信度={:?} 挂载点={}",
                 v.view_id,
                 v.is_primary,
-                view_mode_label(v),
+                localized_view_mode_label(v),
                 v.actor_id,
                 v.session_id,
                 v.trust_level,
@@ -193,7 +193,7 @@ pub fn run_view(cmd: ViewCommand) -> Result<()> {
                             target_branch,
                             view.view_id,
                             view.is_primary,
-                            view_mode_label(&view),
+                            localized_view_mode_label(&view),
                             view.actor_id,
                             view.session_id,
                             view.trust_level,

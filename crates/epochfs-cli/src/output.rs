@@ -3,16 +3,17 @@
 use std::path::Path;
 
 use epochfs_core::model::{
-    ActorId, BranchRecord, CheckpointRecord, ConflictRecord, ConflictResolveReport, ConflictStatus,
-    ContentHash, FileState, RestoreReport, SessionId, WorkspaceEvent,
+    ActorId, BranchRecord, CheckpointRecord, ConflictKeepStrategy, ConflictRecord,
+    ConflictResolveReport, ConflictStatus, ContentHash, EvidenceSource, FileKind, FileState,
+    OpKind, RestoreReport, SessionId, WorkspaceEvent,
 };
 use epochfs_core::readset::{
-    ClaimRecord, ClaimStatus, ClaimVerifyReport, HandoffBundle, HandoffVerifyReport,
-    ReadSetStatusEntry, StaleReason,
+    ClaimKind, ClaimRecord, ClaimStatus, ClaimVerifyReport, HandoffBundle, HandoffVerdict,
+    HandoffVerifyReport, ReadSetStatusEntry, StaleCause, StaleReason,
 };
 use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::WorkspaceStats;
-use epochfs_core::wal_meta::FsckReport;
+use epochfs_core::wal_meta::{FsckMode, FsckReport};
 use epochfs_core::workspace::serde::{self, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,19 +54,213 @@ pub fn print_security_status(report: &SecurityStatusReport) {
     );
 }
 
+fn none_label() -> &'static str {
+    if crate::i18n::chinese() {
+        "无"
+    } else {
+        "(none)"
+    }
+}
+
+fn unknown_label() -> &'static str {
+    if crate::i18n::chinese() {
+        "未知"
+    } else {
+        "(unknown)"
+    }
+}
+
+fn root_branch_label() -> &'static str {
+    if crate::i18n::chinese() {
+        "根分支"
+    } else {
+        "(root)"
+    }
+}
+
+pub fn op_kind_zh(op: OpKind) -> &'static str {
+    match op {
+        OpKind::Create => "新建文件",
+        OpKind::Write => "修改写入",
+        OpKind::Truncate => "截断文件",
+        OpKind::Unlink => "删除文件",
+        OpKind::Rename => "重命名",
+        OpKind::Mkdir => "新建目录",
+        OpKind::Rmdir => "删除目录",
+        OpKind::Symlink => "符号链接",
+        OpKind::Chmod => "修改权限",
+        OpKind::Read => "读取访问",
+        OpKind::Checkpoint => "创建检查点",
+        OpKind::Restore => "恢复检查点",
+        OpKind::Fork => "派生分支",
+        OpKind::GitTransition => "Git状态变更",
+        OpKind::BypassWrite => "旁路写入",
+        OpKind::RecoverySync => "崩溃恢复同步",
+        OpKind::Purge => "敏感历史清洗",
+    }
+}
+
+fn op_kind_label(op: OpKind) -> String {
+    if crate::i18n::chinese() {
+        op_kind_zh(op).to_string()
+    } else {
+        format!("{op:?}")
+    }
+}
+
+pub fn evidence_source_zh(ev: EvidenceSource) -> &'static str {
+    match ev {
+        EvidenceSource::MountView => "独立挂载视图",
+        EvidenceSource::CgroupScope => "Cgroup进程组",
+        EvidenceSource::ProcLineage => "进程父子谱系",
+        EvidenceSource::PidCache => "PID缓存",
+        EvidenceSource::SessionToken => "会话令牌",
+        EvidenceSource::UntrackedUid => "系统UID",
+        EvidenceSource::OpenHandle => "已打开句柄",
+    }
+}
+
+fn evidence_source_label(ev: EvidenceSource) -> String {
+    if crate::i18n::chinese() {
+        evidence_source_zh(ev).to_string()
+    } else {
+        format!("{ev:?}")
+    }
+}
+
+pub fn claim_kind_zh(kind: ClaimKind) -> &'static str {
+    match kind {
+        ClaimKind::TestResult => "测试结果",
+        ClaimKind::Summary => "内容摘要",
+        ClaimKind::RiskAnalysis => "风险分析",
+        ClaimKind::CodeReview => "代码审查",
+    }
+}
+
+fn claim_kind_label(kind: ClaimKind) -> String {
+    if crate::i18n::chinese() {
+        claim_kind_zh(kind).to_string()
+    } else {
+        format!("{kind:?}")
+    }
+}
+
+pub fn conflict_status_zh(status: &ConflictStatus) -> &'static str {
+    match status {
+        ConflictStatus::None => "无冲突",
+        ConflictStatus::WriteWriteConflict { .. } => "写入冲突",
+    }
+}
+
+fn conflict_status_label(status: &ConflictStatus) -> &'static str {
+    if crate::i18n::chinese() {
+        conflict_status_zh(status)
+    } else {
+        match status {
+            ConflictStatus::None => "NONE",
+            ConflictStatus::WriteWriteConflict { .. } => "CONFLICT",
+        }
+    }
+}
+
+pub fn conflict_record_status_zh(status: &str) -> &str {
+    match status {
+        "Open" | "open" => "待裁决",
+        "Resolved" | "resolved" => "已裁决",
+        other => other,
+    }
+}
+
+fn conflict_record_status_label(status: &str) -> &str {
+    if crate::i18n::chinese() {
+        conflict_record_status_zh(status)
+    } else {
+        status
+    }
+}
+
+fn conflict_strategy_label(strategy: ConflictKeepStrategy) -> String {
+    if crate::i18n::chinese() {
+        match strategy {
+            ConflictKeepStrategy::Prev => "前一版".to_string(),
+            ConflictKeepStrategy::Curr => "当前版".to_string(),
+            ConflictKeepStrategy::Base => "基线".to_string(),
+        }
+    } else {
+        strategy.to_string()
+    }
+}
+
+pub fn stale_cause_zh(cause: StaleCause) -> &'static str {
+    match cause {
+        StaleCause::Modified => "已修改",
+        StaleCause::Deleted => "已删除",
+        StaleCause::NotAFile => "非普通文件",
+    }
+}
+
+fn stale_cause_label(cause: StaleCause) -> String {
+    if crate::i18n::chinese() {
+        stale_cause_zh(cause).to_string()
+    } else {
+        format!("{cause:?}")
+    }
+}
+
+pub fn fsck_mode_zh(mode: FsckMode) -> &'static str {
+    match mode {
+        FsckMode::OfflineCheck => "离线只读检查",
+        FsckMode::OfflineRepair => "离线检查与自愈",
+        FsckMode::OnlineVerify => "在线只读核验",
+    }
+}
+
+fn fsck_mode_label(mode: FsckMode) -> String {
+    if crate::i18n::chinese() {
+        fsck_mode_zh(mode).to_string()
+    } else {
+        mode.to_string()
+    }
+}
+
+fn handoff_verdict_label(verdict: HandoffVerdict) -> String {
+    if crate::i18n::chinese() {
+        match verdict {
+            HandoffVerdict::Accept => "通过".to_string(),
+            HandoffVerdict::Reject => "拒收".to_string(),
+        }
+    } else {
+        format!("{verdict:?}")
+    }
+}
+
 fn short_hash(state: &FileState) -> String {
     if !state.exists {
         return match &state.content_hash {
-            Some(h) => format!("orphan:{}", short_digest(h)),
+            Some(h) => {
+                if crate::i18n::chinese() {
+                    format!("孤立:{}", short_digest(h))
+                } else {
+                    format!("orphan:{}", short_digest(h))
+                }
+            }
             None => "-".to_string(),
         };
     }
     match &state.content_hash {
         Some(h) => short_digest(h),
-        None => format!(
-            "{:?}",
-            state.kind.unwrap_or(epochfs_core::model::FileKind::Dir)
-        ),
+        None => {
+            let kind = state.kind.unwrap_or(FileKind::Dir);
+            if crate::i18n::chinese() {
+                match kind {
+                    FileKind::File => "文件".to_string(),
+                    FileKind::Dir => "目录".to_string(),
+                    FileKind::Symlink => "符号链接".to_string(),
+                }
+            } else {
+                format!("{kind:?}")
+            }
+        }
     }
 }
 
@@ -93,8 +288,9 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
         ConflictStatus::None => String::new(),
         ConflictStatus::WriteWriteConflict { base, prev, curr } => localized!(
             format,
-            " CONFLICT(base={},prev={},curr={})",
-            " 写入冲突（基线={}，前一版={}，当前版={}）",
+            " {}(base={},prev={},curr={})",
+            " {}（基线={}，前一版={}，当前版={}）",
+            conflict_status_label(&ev.meta.conflict_status),
             opt_short_digest(base.as_ref()),
             opt_short_digest(prev.as_ref()),
             opt_short_digest(curr.as_ref()),
@@ -125,10 +321,10 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
         .unwrap_or_default();
     localized!(
         format,
-        "#{:<5} {:?} branch={} path={} actor={}/{} tool={}({}) trust={:?}({:?}) {}..{} ops={}{}{}{}",
-        "#{:<5} {:?} 分支={} 路径={} 操作者={}/{} 工具={}({}) 可信度={:?}({:?}) {}..{} 操作次数={}{}{}{}",
+        "#{:<5} {} branch={} path={} actor={}/{} tool={}({}) trust={:?}({}) {}..{} ops={}{}{}{}",
+        "#{:<5} {} 分支={} 路径={} 操作者={}/{} 工具={}({}) 可信度={:?}({}) {}..{} 操作次数={}{}{}{}",
         ev.seq,
-        ev.op,
+        op_kind_label(ev.op),
         ev.branch_id,
         path_disp,
         ev.actor_id,
@@ -136,7 +332,7 @@ pub fn format_history_line(ev: &WorkspaceEvent) -> String {
         ev.tool.tool_name,
         ev.tool.pid,
         ev.trust_level,
-        ev.evidence,
+        evidence_source_label(ev.evidence),
         short_hash(&ev.before_state),
         short_hash(&ev.after_state),
         ev.meta.coalesced_count.max(1),
@@ -189,7 +385,7 @@ pub fn print_checkpoint_record(cp: &CheckpointRecord, show_handles: bool) {
         cp.branch_id,
         cp.seq,
         cp.tree_root,
-        cp.note.as_deref().unwrap_or("(none)"),
+        cp.note.as_deref().unwrap_or(none_label()),
         cp.created_ns,
         cp.in_flight_handles.len(),
     );
@@ -268,7 +464,7 @@ pub fn print_branch_record(b: &BranchRecord) {
     let parent = match (&b.parent_branch, b.parent_seq) {
         (Some(pb), Some(pseq)) => format!("{pb}@seq:{pseq}"),
         (Some(pb), None) => pb.to_string(),
-        _ => "(root)".to_string(),
+        _ => root_branch_label().to_string(),
     };
     localized!(
         println,
@@ -316,8 +512,9 @@ pub fn format_conflict_list_line(c: &ConflictRecord) -> String {
     let resolved = match (c.resolved_seq, c.resolved_strategy) {
         (Some(seq), Some(strategy)) => localized!(
             format,
-            " resolved=@seq:{seq}({strategy})",
-            " 已裁决=@seq:{seq}({strategy})"
+            " resolved=@seq:{seq}({})",
+            " 已裁决=@seq:{seq}({})",
+            conflict_strategy_label(strategy),
         ),
         _ => String::new(),
     };
@@ -326,7 +523,7 @@ pub fn format_conflict_list_line(c: &ConflictRecord) -> String {
         "{} [{}] branch={} seq={} path={} base={} prev={}/{}({}) curr={}/{}({}){}{}",
         "冲突 {} [{}] 分支={} 序号={} 路径={} 基线={} 前一版={}/{}({}) 当前版={}/{}({}){}{}",
         c.conflict_id,
-        c.status,
+        conflict_record_status_label(&c.status),
         c.branch_id,
         c.event_seq,
         c.rel_path,
@@ -357,27 +554,28 @@ pub fn print_conflict_record(c: &ConflictRecord) {
         (Some(a), Some(s)) => format!("{a}/{s}"),
         (Some(a), None) => a.to_string(),
         (None, Some(s)) => s.to_string(),
-        (None, None) => "(unknown)".to_string(),
+        (None, None) => unknown_label().to_string(),
     };
+    let none = none_label();
     localized!(
         println,
         "conflict_id: {}\nstatus: {}\nbranch: {}\nevent_seq: {}\npath: {}\nbase: {} (mode={}, size={})\nprev: {} ({}, mode={}, size={})\ncurr: {}/{} ({}, mode={}, size={})\nsidecar_path: {}\ncreated_ns: {}\nresolved_seq: {}\nresolved_strategy: {}\nresolved_ns: {}",
         "冲突编号：{}\n状态：{}\n分支：{}\n事件序号：{}\n路径：{}\n基线：{}（权限={}，大小={}）\n前一版：{}（{}，权限={}，大小={}）\n当前版：{}/{}（{}，权限={}，大小={}）\n冲突副本：{}\n创建时间（纳秒）：{}\n裁决序号：{}\n裁决策略：{}\n裁决时间（纳秒）：{}",
         c.conflict_id,
-        c.status,
+        conflict_record_status_label(&c.status),
         c.branch_id,
         c.event_seq,
         c.rel_path,
         c.base_hash
             .as_ref()
-            .map_or_else(|| "(none)".to_string(), ContentHash::to_hex),
+            .map_or_else(|| none.to_string(), ContentHash::to_hex),
         c.base_mode
             .map_or_else(|| "-".to_string(), |m| format!("{m:#o}")),
         c.base_size
             .map_or_else(|| "-".to_string(), |s| s.to_string()),
         c.prev_hash
             .as_ref()
-            .map_or_else(|| "(none)".to_string(), ContentHash::to_hex),
+            .map_or_else(|| none.to_string(), ContentHash::to_hex),
         prev_who,
         c.prev_mode
             .map_or_else(|| "-".to_string(), |m| format!("{m:#o}")),
@@ -387,25 +585,26 @@ pub fn print_conflict_record(c: &ConflictRecord) {
         c.curr_session,
         c.curr_hash
             .as_ref()
-            .map_or_else(|| "(none)".to_string(), ContentHash::to_hex),
+            .map_or_else(|| none.to_string(), ContentHash::to_hex),
         c.curr_mode
             .map_or_else(|| "-".to_string(), |m| format!("{m:#o}")),
         c.curr_size
             .map_or_else(|| "-".to_string(), |s| s.to_string()),
         c.sidecar_path
             .as_ref()
-            .map_or_else(|| "(none)".to_string(), |p| p.to_string()),
+            .map_or_else(|| none.to_string(), |p| p.to_string()),
         c.created_ns,
         c.resolved_seq
-            .map_or_else(|| "(none)".to_string(), |s| s.to_string()),
+            .map_or_else(|| none.to_string(), |s| s.to_string()),
         c.resolved_strategy
-            .map_or_else(|| "(none)".to_string(), |s| s.to_string()),
+            .map_or_else(|| none.to_string(), conflict_strategy_label),
         c.resolved_ns
-            .map_or_else(|| "(none)".to_string(), |n| n.to_string()),
+            .map_or_else(|| none.to_string(), |n| n.to_string()),
     );
 }
 
 pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool) {
+    let none = none_label();
     localized!(
         println,
         "conflict_id: {}\nbranch: {}\nevent_seq: {}\npath: {}\nstrategy: {}\naudit_seq: {}\nkept_hash: {}\nremoved_sidecar: {}\ndeleted_target: {}",
@@ -414,16 +613,16 @@ pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool
         report.branch_id,
         report.event_seq,
         report.rel_path,
-        report.strategy,
+        conflict_strategy_label(report.strategy),
         report.audit_seq,
         report
             .kept_hash
             .as_ref()
-            .map_or_else(|| "(none)".to_string(), ContentHash::to_hex),
+            .map_or_else(|| none.to_string(), ContentHash::to_hex),
         report
             .removed_sidecar
             .as_ref()
-            .map_or_else(|| "(none)".to_string(), |p| p.to_string()),
+            .map_or_else(|| none.to_string(), |p| p.to_string()),
         report.deleted_target,
     );
     if force || report.detached_handles > 0 {
@@ -437,7 +636,7 @@ pub fn print_conflict_resolve_report(report: &ConflictResolveReport, force: bool
 }
 
 pub fn print_fsck_report(report: &FsckReport) {
-    let ws = report.ws_id.as_deref().unwrap_or("(unknown)");
+    let ws = report.ws_id.as_deref().unwrap_or(unknown_label());
     let status = match (crate::i18n::chinese(), report.ok) {
         (true, true) => "通过",
         (true, false) => "未通过",
@@ -448,7 +647,7 @@ pub fn print_fsck_report(report: &FsckReport) {
         println,
         "fsck: {status} (mode={}, ws_id={ws}, branch={}, duration_ms={})\nstate_dir: {}\nwal: frames={} valid_len={} torn_tail_repaired={} committed={} replayed={} incomplete={} aborted={} invalid={}\ntemp: cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} skipped_live={} residue_remaining={}\ncas: referenced={} scanned={} verified={} mismatches={} dangling_refs={} tombstoned_refs={}\nlower_sync: triggered={} reason={} checked={} drifted={} reverted={} quarantined={} lost_found={} recovery_seq={}",
         "一致性检查：{status}（模式={}，工作区={ws}，分支={}，耗时={} 毫秒）\n状态目录：{}\nWAL：帧数={} 有效长度={} 已修复破损尾部={} 已提交={} 已重放={} 未完成={} 已中止={} 无效={}\n临时文件：已移除 CAS 临时文件={} 已隔离暂存文件={} 已隔离替换文件={} 已移除状态临时文件={} 跳过使用中={} 残留={}\nCAS：被引用={} 已扫描={} 已核验={} 哈希不符={} 悬空引用={} 已标记删除的引用={}\n底层目录同步：已触发={} 原因={} 已检查={} 偏离={} 已还原={} 已隔离={} 隔离目录={} 恢复序号={}",
-        report.mode,
+        fsck_mode_label(report.mode),
         report.branch,
         report.duration_ms,
         report.state_dir,
@@ -528,15 +727,13 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
     let seq = reason
         .changed_at_seq
         .map_or_else(|| "-".to_string(), |s| format!("@seq:{s}"));
-    let op = reason
-        .op
-        .map_or_else(|| "-".to_string(), |o| format!("{o:?}"));
+    let op = reason.op.map_or_else(|| "-".to_string(), op_kind_label);
     localized!(
         format,
-        "{} ({:?}: bound={} curr={} by={} {} op={})",
-        "{}（{:?}：绑定版本={} 当前版本={} 修改者={} {} 操作={}）",
+        "{} ({}: bound={} curr={} by={} {} op={})",
+        "{}（{}：绑定版本={} 当前版本={} 修改者={} {} 操作={}）",
         reason.path,
-        reason.reason,
+        stale_cause_label(reason.reason),
         short_digest(&reason.bound_hash),
         curr,
         culprit,
@@ -599,14 +796,14 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
 }
 
 pub fn print_claim_record(rec: &ClaimRecord) {
-    let actor = rec.actor_id.as_ref().map_or("(none)", ActorId::as_str);
+    let actor = rec.actor_id.as_ref().map_or(none_label(), ActorId::as_str);
     localized!(
         println,
-        "claim_id: {}\nstatus: {}\nkind: {:?}\nbranch: {}\nsession: {}\nactor: {}\ncreated_seq: {}\ncreated_ns: {}\nsummary: {}\ndependencies: {}",
-        "结论编号：{}\n适用状态：{}\n类别：{:?}\n分支：{}\n会话：{}\n操作者：{}\n创建序号：{}\n创建时间（纳秒）：{}\n摘要：{}\n依赖数：{}",
+        "claim_id: {}\nstatus: {}\nkind: {}\nbranch: {}\nsession: {}\nactor: {}\ncreated_seq: {}\ncreated_ns: {}\nsummary: {}\ndependencies: {}",
+        "结论编号：{}\n适用状态：{}\n类别：{}\n分支：{}\n会话：{}\n操作者：{}\n创建序号：{}\n创建时间（纳秒）：{}\n摘要：{}\n依赖数：{}",
         rec.display_id,
         claim_status(rec.status),
-        rec.kind,
+        claim_kind_label(rec.kind),
         rec.branch_id,
         rec.session_id,
         actor,
@@ -650,11 +847,11 @@ pub fn print_claims_list(claims: &[ClaimRecord]) {
         });
         localized!(
             println,
-            "{} [{}] kind={:?} branch={} session={} actor={} deps={} seq={}{} summary={:?}",
-            "{} [{}] 类别={:?} 分支={} 会话={} 操作者={} 依赖数={} 序号={}{} 摘要={:?}",
+            "{} [{}] kind={} branch={} session={} actor={} deps={} seq={}{} summary={:?}",
+            "{} [{}] 类别={} 分支={} 会话={} 操作者={} 依赖数={} 序号={}{} 摘要={:?}",
             rec.display_id,
             claim_status(rec.status),
-            rec.kind,
+            claim_kind_label(rec.kind),
             rec.branch_id,
             rec.session_id,
             actor,
@@ -682,12 +879,12 @@ pub fn print_claim_verify_reports(reports: &[ClaimVerifyReport], overall_status:
     for rep in reports {
         localized!(
             println,
-            "  {} [{}] (stored={}) kind={:?} branch={} session={} deps={} summary={:?}",
-            "  {} [{}]（记录状态={}）类别={:?} 分支={} 会话={} 依赖数={} 摘要={:?}",
+            "  {} [{}] (stored={}) kind={} branch={} session={} deps={} summary={:?}",
+            "  {} [{}]（记录状态={}）类别={} 分支={} 会话={} 依赖数={} 摘要={:?}",
             rep.display_id,
             claim_status(rep.status),
             claim_status(rep.stored_status),
-            rep.kind,
+            claim_kind_label(rep.kind),
             rep.branch_id,
             rep.session_id,
             rep.covered_dependencies_count,
@@ -733,7 +930,7 @@ pub fn print_handoff_export_summary(out_path: &Path, bundle: &HandoffBundle) {
         bundle.claims.len(),
         bundle.readset.len(),
         if excluded.is_empty() {
-            "(none)".to_string()
+            none_label().to_string()
         } else {
             excluded.join(", ")
         },
@@ -763,9 +960,9 @@ pub fn print_handoff_verify_report(report: &HandoffVerifyReport) {
     }
     localized!(
         println,
-        "verdict: {:?}\nstatus: {}\nintegrity_ok: {}\nworkspace_match: {}\nbranch: {}\ntree_root_match: {} (bundle={}, current={})\ncheckpoint_present: {}\ncovered_dependencies_count: {}\nclaims: {}\nreadset_changes: {}",
-        "核验结果：{:?}\n适用状态：{}\n完整性通过：{}\n工作区匹配：{}\n分支：{}\n文件树根哈希匹配：{}（交接包={}，当前={}）\n存在检查点：{}\n已覆盖依赖数：{}\n结论数：{}\n读取依赖变化数：{}",
-        report.verdict,
+        "verdict: {}\nstatus: {}\nintegrity_ok: {}\nworkspace_match: {}\nbranch: {}\ntree_root_match: {} (bundle={}, current={})\ncheckpoint_present: {}\ncovered_dependencies_count: {}\nclaims: {}\nreadset_changes: {}",
+        "核验结果：{}\n适用状态：{}\n完整性通过：{}\n工作区匹配：{}\n分支：{}\n文件树根哈希匹配：{}（交接包={}，当前={}）\n存在检查点：{}\n已覆盖依赖数：{}\n结论数：{}\n读取依赖变化数：{}",
+        handoff_verdict_label(report.verdict),
         claim_status(report.status),
         report.integrity_ok,
         report.workspace_match,
@@ -775,7 +972,7 @@ pub fn print_handoff_verify_report(report: &HandoffVerifyReport) {
         short_digest(&report.current_tree_root),
         report
             .checkpoint_present
-            .map_or_else(|| "(none)".to_string(), |b| b.to_string()),
+            .map_or_else(|| none_label().to_string(), |b| b.to_string()),
         report.covered_dependencies_count,
         report.claims.len(),
         report.readset_changes.len(),
@@ -783,11 +980,11 @@ pub fn print_handoff_verify_report(report: &HandoffVerifyReport) {
     for claim in &report.claims {
         localized!(
             println,
-            "  claim {} [{}] kind={:?} deps={} summary={:?}",
-            "  结论 {} [{}] 类别={:?} 依赖数={} 摘要={:?}",
+            "  claim {} [{}] kind={} deps={} summary={:?}",
+            "  结论 {} [{}] 类别={} 依赖数={} 摘要={:?}",
             claim.display_id,
             claim_status(claim.status),
-            claim.kind,
+            claim_kind_label(claim.kind),
             claim.covered_dependencies_count,
             claim.summary,
         );
@@ -1208,5 +1405,14 @@ mod tests {
             coverage_note: COVERAGE_NOTE.to_string(),
         };
         print_handoff_verify_report(&hv_rep);
+
+        assert_eq!(op_kind_zh(OpKind::Write), "修改写入");
+        assert_eq!(evidence_source_zh(EvidenceSource::MountView), "独立挂载视图");
+        assert_eq!(claim_kind_zh(ClaimKind::TestResult), "测试结果");
+        assert_eq!(conflict_status_zh(&ConflictStatus::None), "无冲突");
+        assert_eq!(conflict_record_status_zh("Open"), "待裁决");
+        assert_eq!(conflict_record_status_zh("Resolved"), "已裁决");
+        assert_eq!(stale_cause_zh(StaleCause::Modified), "已修改");
+        assert_eq!(fsck_mode_zh(FsckMode::OfflineCheck), "离线只读检查");
     }
 }

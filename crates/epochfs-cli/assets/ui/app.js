@@ -4,6 +4,7 @@
 
   const POLL_INTERVAL_MS = 2000;
   const FETCH_TIMEOUT_MS = 4500;
+  const TIMELINE_PAGE_SIZE = 250;
 
   const csrfMeta = document.querySelector('meta[name="epochfs-ui-token"]');
   const defaultBranchMeta = document.querySelector('meta[name="epochfs-default-branch"]');
@@ -15,6 +16,9 @@
     connected: true,
     lastSuccessTimeStr: "--:--:--",
     events: [],
+    timelineHasMore: false,
+    timelineOldestSeq: null,
+    timelineLoadingMore: false,
     selectedSeq: null,
     highlightedCulpritSeq: null,
     conflicts: [],
@@ -334,10 +338,10 @@
     fill("tl-filter-session", sessions, "全部会话");
   }
 
-  async function loadTimeline(targetSeqToSelect) {
+  function buildTimelineQueryParams(beforeSeq) {
     const params = new URLSearchParams();
     params.set("branch", state.branch);
-    params.set("limit", "250");
+    params.set("limit", String(TIMELINE_PAGE_SIZE));
     const p = $("tl-filter-path").value.trim();
     const s = $("tl-filter-session").value.trim();
     const a = $("tl-filter-actor").value.trim();
@@ -346,28 +350,109 @@
     if (s) params.set("session", s);
     if (a) params.set("actor", a);
     if (op) params.set("op", op);
+    if (beforeSeq !== undefined && beforeSeq !== null) {
+      params.set("before_seq", String(beforeSeq));
+    }
+    return params;
+  }
+
+  function minEventSeq(list) {
+    if (!list || !list.length) return null;
+    let min = Number(list[0].seq);
+    for (let i = 1; i < list.length; i += 1) {
+      const s = Number(list[i].seq);
+      if (s < min) min = s;
+    }
+    return min;
+  }
+
+  function applyTimelineEventsState(rawList, hasMore) {
+    const bySeq = new Map();
+    (rawList || []).forEach((ev) => {
+      bySeq.set(Number(ev.seq), ev);
+    });
+    const deduped = Array.from(bySeq.values());
+    state.timelineOldestSeq = minEventSeq(deduped);
+    state.timelineHasMore = Boolean(hasMore && state.timelineOldestSeq !== null && state.timelineOldestSeq > 1);
+
+    if ($("tl-sort-order").value === "asc") {
+      deduped.sort((x, y) => x.seq - y.seq);
+    } else {
+      deduped.sort((x, y) => y.seq - x.seq);
+    }
+    state.events = deduped;
+
+    const countLabel = state.timelineHasMore ? `${deduped.length}+ 条记录` : `${deduped.length} 条记录`;
+    $("tl-count-label").textContent = countLabel;
+    const moreWrap = $("timeline-load-more-wrap");
+    if (moreWrap) {
+      moreWrap.hidden = !state.timelineHasMore;
+    }
+  }
+
+  async function loadTimeline(targetSeqToSelect) {
+    const params = buildTimelineQueryParams(null);
 
     try {
       const data = await apiRequest("/api/history?" + params.toString());
-      let events = (data && data.events) || [];
-      if ($("tl-sort-order").value === "asc") {
-        events = events.slice().sort((x, y) => x.seq - y.seq);
-      } else {
-        events = events.slice().sort((x, y) => y.seq - x.seq);
-      }
-      state.events = events;
+      let accumulated = ((data && data.events) || []).slice();
+      let oldest = minEventSeq(accumulated);
+      let hasMore = accumulated.length >= TIMELINE_PAGE_SIZE && oldest !== null && oldest > 1;
+
       if (data.actors || data.sessions) {
         populateTimelineFilterDropdowns(data.actors, data.sessions);
       }
-      $("tl-count-label").textContent = `${events.length} 条记录`;
+
+      const targetSeq =
+        targetSeqToSelect !== undefined && targetSeqToSelect !== null ? Number(targetSeqToSelect) : null;
+      if (targetSeq && !accumulated.some((e) => Number(e.seq) === targetSeq)) {
+        let pagesFetched = 0;
+        while (
+          hasMore &&
+          oldest !== null &&
+          oldest > 1 &&
+          !accumulated.some((e) => Number(e.seq) === targetSeq) &&
+          pagesFetched < 4
+        ) {
+          const olderData = await apiRequest(
+            "/api/history?" + buildTimelineQueryParams(oldest).toString()
+          );
+          const olderEvents = (olderData && olderData.events) || [];
+          pagesFetched += 1;
+          if (!olderEvents.length) {
+            hasMore = false;
+            break;
+          }
+          accumulated = accumulated.concat(olderEvents);
+          oldest = minEventSeq(accumulated);
+          hasMore = olderEvents.length >= TIMELINE_PAGE_SIZE && oldest !== null && oldest > 1;
+        }
+
+        if (!accumulated.some((e) => Number(e.seq) === targetSeq) && targetSeq >= 1) {
+          const targetedData = await apiRequest(
+            "/api/history?" + buildTimelineQueryParams(targetSeq + 1).toString()
+          );
+          const targetedEvents = (targetedData && targetedData.events) || [];
+          if (targetedEvents.length) {
+            accumulated = accumulated.concat(targetedEvents);
+            oldest = minEventSeq(accumulated);
+            hasMore =
+              (hasMore || targetedEvents.length >= TIMELINE_PAGE_SIZE) &&
+              oldest !== null &&
+              oldest > 1;
+          }
+        }
+      }
+
+      applyTimelineEventsState(accumulated, hasMore);
       renderTimelineList();
 
-      if (targetSeqToSelect !== undefined && targetSeqToSelect !== null) {
-        await selectTimelineEvent(targetSeqToSelect, "");
-      } else if (state.selectedSeq && events.some((e) => e.seq === state.selectedSeq)) {
+      if (targetSeq !== null) {
+        await selectTimelineEvent(targetSeq, "");
+      } else if (state.selectedSeq && state.events.some((e) => e.seq === state.selectedSeq)) {
         await selectTimelineEvent(state.selectedSeq, "");
-      } else if (events.length > 0) {
-        await selectTimelineEvent(events[0].seq, "");
+      } else if (state.events.length > 0) {
+        await selectTimelineEvent(state.events[0].seq, "");
       } else {
         $("diff-attribution-card").innerHTML = '<div class="empty-placeholder">当前筛选条件下无历史事件</div>';
         $("diff-sbs-container").innerHTML = '<div class="empty-placeholder">无差异可显示</div>';
@@ -375,6 +460,42 @@
       }
     } catch (err) {
       showToast("加载历史时间线失败：" + err.message, true);
+    }
+  }
+
+  async function loadMoreTimeline() {
+    if (
+      state.timelineLoadingMore ||
+      !state.timelineHasMore ||
+      state.timelineOldestSeq === null ||
+      state.timelineOldestSeq <= 1
+    ) {
+      return;
+    }
+    const btn = $("btn-tl-load-more");
+    state.timelineLoadingMore = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在加载...";
+    }
+    try {
+      const data = await apiRequest(
+        "/api/history?" + buildTimelineQueryParams(state.timelineOldestSeq).toString()
+      );
+      const olderEvents = (data && data.events) || [];
+      const merged = state.events.concat(olderEvents);
+      const oldest = minEventSeq(merged);
+      const hasMore = olderEvents.length >= TIMELINE_PAGE_SIZE && oldest !== null && oldest > 1;
+      applyTimelineEventsState(merged, hasMore);
+      renderTimelineList();
+    } catch (err) {
+      showToast("加载更早历史事件失败：" + err.message, true);
+    } finally {
+      state.timelineLoadingMore = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "加载更多历史";
+      }
     }
   }
 
@@ -1048,10 +1169,38 @@
   }
 
   function bindEvents() {
-    document.querySelectorAll(".main-tab-btn").forEach((btn) => {
+    const tabButtons = Array.from(document.querySelectorAll(".main-tab-btn"));
+    tabButtons.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         state.highlightedCulpritSeq = null;
         switchTab(btn.getAttribute("data-tab"), true);
+      });
+      btn.addEventListener("keydown", (e) => {
+        if (
+          e.key !== "ArrowRight" &&
+          e.key !== "ArrowLeft" &&
+          e.key !== "Home" &&
+          e.key !== "End"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        let nextIdx = idx;
+        if (e.key === "ArrowRight") {
+          nextIdx = (idx + 1) % tabButtons.length;
+        } else if (e.key === "ArrowLeft") {
+          nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+        } else if (e.key === "Home") {
+          nextIdx = 0;
+        } else if (e.key === "End") {
+          nextIdx = tabButtons.length - 1;
+        }
+        const targetBtn = tabButtons[nextIdx];
+        if (targetBtn) {
+          state.highlightedCulpritSeq = null;
+          switchTab(targetBtn.getAttribute("data-tab"), true);
+          targetBtn.focus();
+        }
       });
     });
 
@@ -1080,7 +1229,18 @@
 
     // 视图 2 事件
     $("btn-tl-apply").addEventListener("click", () => loadTimeline());
-    $("tl-sort-order").addEventListener("change", () => loadTimeline());
+    $("tl-sort-order").addEventListener("change", () => {
+      if (state.events.length > 0) {
+        applyTimelineEventsState(state.events, state.timelineHasMore);
+        renderTimelineList();
+      } else {
+        loadTimeline();
+      }
+    });
+    const loadMoreBtn = $("btn-tl-load-more");
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener("click", loadMoreTimeline);
+    }
     $("btn-tl-reset").addEventListener("click", () => {
       $("tl-filter-path").value = "";
       $("tl-filter-session").value = "";

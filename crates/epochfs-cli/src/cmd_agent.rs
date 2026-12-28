@@ -34,6 +34,7 @@ pub struct AgentTargetInfo {
     pub format: &'static str,
     pub default_path: &'static str,
     pub description: &'static str,
+    pub description_zh: &'static str,
 }
 
 const fn row(
@@ -43,6 +44,7 @@ const fn row(
     format: &'static str,
     default_path: &'static str,
     description: &'static str,
+    description_zh: &'static str,
 ) -> AgentTargetInfo {
     AgentTargetInfo {
         target,
@@ -51,6 +53,7 @@ const fn row(
         format,
         default_path,
         description,
+        description_zh,
     }
 }
 
@@ -62,6 +65,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         ".mcp.json",
         "Anthropic Claude Code project MCP config (`mcpServers`)",
+        "Anthropic Claude Code 项目级 MCP 配置（`mcpServers`）",
     ),
     row(
         AgentTarget::Cursor,
@@ -70,6 +74,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         ".cursor/mcp.json",
         "Cursor IDE project MCP config (`mcpServers`)",
+        "Cursor IDE 项目级 MCP 配置（`mcpServers`）",
     ),
     row(
         AgentTarget::Windsurf,
@@ -78,6 +83,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         "~/.codeium/windsurf/mcp_config.json",
         "Windsurf IDE MCP config (`mcpServers`)",
+        "Windsurf IDE 全局 MCP 配置（`mcpServers`）",
     ),
     row(
         AgentTarget::Antigravity,
@@ -86,6 +92,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         "~/.gemini/antigravity/mcp_config.json",
         "Google Antigravity MCP config (`mcpServers`)",
+        "Google Antigravity MCP 配置（`mcpServers`）",
     ),
     row(
         AgentTarget::GeminiCli,
@@ -94,6 +101,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         ".gemini/settings.json",
         "Gemini CLI project settings (`mcpServers`)",
+        "Gemini CLI 项目级 MCP 设置（`mcpServers`）",
     ),
     row(
         AgentTarget::Cline,
@@ -102,6 +110,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         "cline_mcp_settings.json",
         "Cline VS Code extension MCP settings (`mcpServers`)",
+        "Cline VS Code 扩展 MCP 设置（`mcpServers`）",
     ),
     row(
         AgentTarget::Roo,
@@ -110,6 +119,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         ".roo/mcp.json",
         "Roo Code project MCP config (`mcpServers`)",
+        "Roo Code 项目级 MCP 配置（`mcpServers`）",
     ),
     row(
         AgentTarget::Codex,
@@ -118,6 +128,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "toml",
         ".codex/config.toml",
         "OpenAI Codex CLI TOML config (`[mcp_servers.epochfs]`)",
+        "OpenAI Codex CLI TOML 配置（`[mcp_servers.epochfs]`）",
     ),
     row(
         AgentTarget::OpenCode,
@@ -126,6 +137,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         "opencode.json",
         "OpenCode local MCP config (`mcp.epochfs`)",
+        "OpenCode 本地 MCP 配置（`mcp.epochfs`）",
     ),
     row(
         AgentTarget::VsCode,
@@ -134,6 +146,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         ".vscode/mcp.json",
         "VS Code / GitHub Copilot MCP config (`servers.epochfs`)",
+        "VS Code / GitHub Copilot MCP 配置（`servers.epochfs`）",
     ),
     row(
         AgentTarget::Zed,
@@ -142,6 +155,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "json",
         ".zed/settings.json",
         "Zed editor context server settings (`context_servers.epochfs`)",
+        "Zed 编辑器上下文服务配置（`context_servers.epochfs`）",
     ),
     row(
         AgentTarget::Continue,
@@ -150,6 +164,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "yaml",
         ".continue/mcpServers/epochfs.yaml",
         "Continue.dev YAML MCP server block",
+        "Continue.dev YAML 格式 MCP 服务配置",
     ),
     row(
         AgentTarget::AgentsMd,
@@ -158,6 +173,7 @@ pub const AGENT_TARGETS: &[AgentTargetInfo] = &[
         "markdown",
         "AGENTS.md",
         "Universal AGENTS.md workflow guide (Aider, Codex, Claude Code, Cursor, OpenCode, Gemini CLI, Antigravity, Zed)",
+        "通用 AGENTS.md 智能体工作流指南（适用于 Aider、Codex、Claude Code、Cursor 等）",
     ),
 ];
 
@@ -252,6 +268,17 @@ fn run_agent_list(json_out: bool) -> Result<()> {
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if crate::i18n::chinese() {
+        println!(
+            "{:<10} {:<6} {:<34} 说明",
+            "目标标识", "配置格式", "默认配置路径"
+        );
+        for i in AGENT_TARGETS {
+            println!(
+                "{:<14} {:<8} {:<40} {}",
+                i.id, i.format, i.default_path, i.description_zh
+            );
+        }
     } else {
         for i in AGENT_TARGETS {
             println!(

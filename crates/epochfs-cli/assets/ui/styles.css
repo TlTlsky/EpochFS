@@ -4,8 +4,9 @@
 
 /* === [WHL-01 模块 A] 设计令牌与纯本地中文字体栈 === */
 :root {
-  --font-sans: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "WenQuanYi Micro Hei", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", "DejaVu Sans Mono", "Ubuntu Mono", "Liberation Mono", "Consolas", ui-monospace, monospace;
+  color-scheme: light;
+  --font-sans: "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "SimHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "DejaVu Sans Mono", "Ubuntu Mono", "Liberation Mono", "Consolas", "Noto Sans Mono CJK SC", ui-monospace, monospace;
 
   --bg-page: #f1f5f9;
   --bg-surface: #ffffff;
@@ -82,9 +83,28 @@ button, select, input {
   font-size: 13px;
 }
 
-button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible {
+button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent-focus);
   outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  left: -999px;
+  top: 8px;
+  z-index: 100;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  color: var(--accent-primary);
+  border: 1px solid var(--accent-primary);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: var(--shadow-sm);
+}
+
+.skip-link:focus {
+  left: 12px;
 }
 
 .sr-only {
@@ -325,7 +345,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 .status-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 2px 9px;
   border-radius: 999px;
   font-size: 12px;
@@ -333,6 +353,16 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   line-height: 1.4;
   white-space: nowrap;
   border: 1px solid transparent;
+}
+
+.status-badge::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.85;
 }
 
 .status-badge-online,
@@ -706,6 +736,18 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   padding: 0;
   max-height: 700px;
   overflow-y: auto;
+}
+
+.timeline-more-bar {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+  text-align: center;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.timeline-more-bar[hidden] {
+  display: none !important;
 }
 
 .timeline-item {
@@ -1126,11 +1168,25 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   .whl-metric-value {
     color: #000000;
   }
+  .skip-link,
+  .main-tabs-bar,
   .btn,
   .filter-toolbar,
+  .inline-controls,
+  .conflict-actions-bar,
+  .cp-create-form,
+  .fsck-actions-row,
+  .restore-confirm-bar,
+  .timeline-more-bar,
   .rev-compare-bar,
   .toast-container {
     display: none !important;
+  }
+  .tab-panel[hidden] {
+    display: block !important;
+  }
+  .tab-panel + .tab-panel {
+    break-before: page;
   }
   .split-workspace,
   .two-col-grid {

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
   <meta name="epochfs-ui-token" content="{{EPOCHFS_UI_TOKEN}}">
   <meta name="epochfs-default-branch" content="{{EPOCHFS_DEFAULT_BRANCH}}">
   <title>EpochFS 中文图形工作台 · 面向智能体的版本化文件系统</title>
@@ -10,6 +11,7 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#workbench-main">跳到主要内容</a>
   <!-- ===================================================================== -->
   <!-- 视图 1（兼容 WHL-01 独立样式分区）：顶部工作区概览与断线重连监控栏      -->
   <!-- ===================================================================== -->
@@ -130,7 +132,7 @@
     </button>
   </nav>
 
-  <main class="workbench-main">
+  <main id="workbench-main" class="workbench-main">
     <!-- =================================================================== -->
     <!-- 视图 2：修改时间线与左右并排差异页                                  -->
     <!-- =================================================================== -->
@@ -203,6 +205,9 @@
           <ul id="timeline-list" class="timeline-list">
             <li class="empty-placeholder">暂无匹配的历史事件</li>
           </ul>
+          <div id="timeline-load-more-wrap" class="timeline-more-bar" hidden>
+            <button id="btn-tl-load-more" type="button" class="btn btn-secondary btn-sm">加载更多历史</button>
+          </div>
         </aside>
 
         <div class="diff-viewer-pane" aria-label="事件六要素归因与左右并排差异对照">

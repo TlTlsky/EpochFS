@@ -28,10 +28,11 @@ use epochfs_core::readset::{
 use epochfs_core::runtime::{ActiveViewInfo, DaemonRequest, DaemonResponse};
 use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::{
-    CheckpointOptions, DiffChangeKind, HistoryFilterExt, RestoreOptions, RevisionSpec,
-    RevisionTarget, collect_workspace_stats, compute_side_by_side_diff,
-    create_checkpoint_with_journal, diff_revisions, diff_revisions_side_by_side,
-    read_cas_or_tombstone_ro, restore_with_journal, validate_checkpoint_name,
+    CheckpointOptions, DiffChangeKind, HistoryFilterExt, MAX_SIDE_BY_SIDE_DIFF_BYTES,
+    RestoreOptions, RevisionSpec, RevisionTarget, collect_workspace_stats,
+    compute_side_by_side_diff, create_checkpoint_with_journal, diff_revisions,
+    diff_revisions_side_by_side, read_cas_or_tombstone_ro, restore_with_journal,
+    validate_checkpoint_name,
 };
 use epochfs_core::wal_meta::MetaDb;
 use epochfs_core::workspace::WorkspaceMeta;
@@ -42,8 +43,8 @@ use crate::cmd_history::parse_op_kind;
 use crate::cmd_stats::{dedup_metrics, query_branch_lock_stats};
 use crate::cmd_workspace::{
     BranchDaemonCall, WorkspaceLocator, branch_work_dir, parse_rel_paths, resolve_workspace,
-    run_branch_daemon_or_offline, try_flush_all_reachable_daemons, try_flush_branch_daemon,
-    try_send_branch_daemon_request, validate_ws_name,
+    run_branch_daemon_or_offline, try_flush_all_reachable_daemons, try_send_branch_daemon_request,
+    validate_ws_name,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../assets/ui/index.html");
@@ -282,6 +283,7 @@ fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpR
                     return Err(HttpResponse::json_error(431, "HTTP 请求头超出大小上限"));
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -327,6 +329,7 @@ fn parse_http_request_from_buffer<R: Read>(
     }
 
     let mut headers = BTreeMap::new();
+    let mut seen_content_length: Option<usize> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -334,15 +337,42 @@ fn parse_http_request_from_buffer<R: Read>(
         let Some((name, value)) = line.split_once(':') else {
             return Err(HttpResponse::json_error(400, "格式错误的 HTTP 请求头字段"));
         };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        let key = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        if key == "transfer-encoding" {
+            return Err(HttpResponse::json_error(
+                400,
+                "不支持 Transfer-Encoding 请求头",
+            ));
+        }
+        if key == "content-length" {
+            if val.is_empty() {
+                return Err(HttpResponse::json_error(400, "非法的 Content-Length"));
+            }
+            for part in val.split(',') {
+                let p = part.trim();
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpResponse::json_error(400, "非法的 Content-Length"));
+                }
+                let parsed = p
+                    .parse::<usize>()
+                    .map_err(|_| HttpResponse::json_error(400, "非法的 Content-Length"))?;
+                if let Some(prev) = seen_content_length {
+                    if prev != parsed {
+                        return Err(HttpResponse::json_error(
+                            400,
+                            "重复且不一致的 Content-Length 请求头",
+                        ));
+                    }
+                } else {
+                    seen_content_length = Some(parsed);
+                }
+            }
+        }
+        headers.insert(key, val.to_string());
     }
 
-    let content_length = match headers.get("content-length") {
-        Some(v) => v
-            .parse::<usize>()
-            .map_err(|_| HttpResponse::json_error(400, "非法的 Content-Length"))?,
-        None => 0,
-    };
+    let content_length = seen_content_length.unwrap_or(0);
     if content_length > MAX_HTTP_BODY_BYTES {
         return Err(HttpResponse::json_error(413, "请求体超出 1 MiB 大小限制"));
     }
@@ -351,7 +381,7 @@ fn parse_http_request_from_buffer<R: Read>(
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
-    let path = percent_decode(raw_path)
+    let path = percent_decode_path(raw_path)
         .map_err(|_| HttpResponse::json_error(400, "请求路径包含非法百分号编码"))?;
     let query = raw_query.map(parse_query_string).unwrap_or_default();
 
@@ -369,6 +399,7 @@ fn parse_http_request_from_buffer<R: Read>(
         match reader.read(&mut rest) {
             Ok(0) => return Err(HttpResponse::json_error(400, "HTTP 请求体意外提前结束")),
             Ok(n) => body.extend_from_slice(&rest[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(HttpResponse::json_error(408, "读取 HTTP 请求体超时")),
         }
     }
@@ -417,13 +448,13 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Resul
     stream.flush()
 }
 
-fn percent_decode(input: &str) -> std::result::Result<String, ()> {
+fn percent_decode_inner(input: &str, plus_as_space: bool) -> std::result::Result<String, ()> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -445,6 +476,14 @@ fn percent_decode(input: &str) -> std::result::Result<String, ()> {
     String::from_utf8(out).map_err(|_| ())
 }
 
+fn percent_decode_path(input: &str) -> std::result::Result<String, ()> {
+    percent_decode_inner(input, false)
+}
+
+fn percent_decode_query(input: &str) -> std::result::Result<String, ()> {
+    percent_decode_inner(input, true)
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -464,7 +503,7 @@ fn parse_query_string(raw: &str) -> BTreeMap<String, String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        if let (Ok(dk), Ok(dv)) = (percent_decode(k), percent_decode(v)) {
+        if let (Ok(dk), Ok(dv)) = (percent_decode_query(k), percent_decode_query(v)) {
             map.insert(dk, dv);
         }
     }
@@ -800,18 +839,38 @@ fn parse_json_body(raw: &[u8]) -> std::result::Result<Value, ApiError> {
         .map_err(|e| ApiError::bad_request(format!("无效的 JSON 请求体：{e}")))
 }
 
-/// Checks if the branch daemon is mounted and forces both `FlushReadSets` and `Flush` barriers
-/// so all buffered ReadSet v2 records, coalesced writes, and deferred CAS commits hit SQLite/CAS.
-fn flush_branch_online_barriers(state_dir: &Path, branch: &str) -> Result<bool> {
-    let online = matches!(
-        try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::Ping)?,
-        BranchDaemonCall::Responded(DaemonResponse::Pong { .. })
-    );
-    if online {
-        let _ = try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::FlushReadSets)?;
-        try_flush_branch_daemon(state_dir, branch)?;
+/// Lightweight online ReadSet barrier for high-frequency polling (`GET /api/overview` and
+/// `GET /api/readsets`): sends a single `DaemonRequest::FlushReadSets` so buffered ReadSet v2
+/// entries hit SQLite and `daemon_online` is determined in one round-trip, WITHOUT draining
+/// `WriteCoalescer` or breaking active 200 ms write-coalescing windows.
+fn flush_branch_readsets_online(state_dir: &Path, branch: &str) -> Result<bool> {
+    match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::FlushReadSets)? {
+        BranchDaemonCall::Responded(DaemonResponse::Flushed) => Ok(true),
+        BranchDaemonCall::Unreachable => Ok(false),
+        BranchDaemonCall::Responded(DaemonResponse::Error { message }) => {
+            bail!("daemon FlushReadSets failed on branch '{branch}': {message}")
+        }
+        BranchDaemonCall::Responded(other) => {
+            bail!("unexpected daemon response to FlushReadSets: {other:?}")
+        }
     }
-    Ok(online)
+}
+
+/// Full online barrier for endpoints that inspect committed write events (`GET /api/history`,
+/// `GET /api/diff`, `GET /api/claims`, `GET /api/conflicts`, `GET /api/checkpoints`): sends a
+/// single `DaemonRequest::Flush`, which drains both `WriteCoalescer` and `PendingReadSetBuffer`
+/// inside the daemon without redundant `Ping` or `FlushReadSets` round-trips.
+fn flush_branch_online_barriers(state_dir: &Path, branch: &str) -> Result<bool> {
+    match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::Flush)? {
+        BranchDaemonCall::Responded(DaemonResponse::Flushed) => Ok(true),
+        BranchDaemonCall::Unreachable => Ok(false),
+        BranchDaemonCall::Responded(DaemonResponse::Error { message }) => {
+            bail!("daemon flush failed on branch '{branch}': {message}")
+        }
+        BranchDaemonCall::Responded(other) => {
+            bail!("unexpected daemon response to Flush: {other:?}")
+        }
+    }
 }
 
 fn query_branch_views(state_dir: &Path, branch: &str) -> Vec<ActiveViewInfo> {
@@ -935,7 +994,7 @@ fn api_overview(
 ) -> std::result::Result<Value, ApiError> {
     let branch = resolve_query_branch(app, query)?;
     let daemon_online =
-        flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+        flush_branch_readsets_online(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
     let views = if daemon_online {
         query_branch_views(&app.state_dir, &branch)
     } else {
@@ -1508,7 +1567,7 @@ fn api_readsets(
     query: &BTreeMap<String, String>,
 ) -> std::result::Result<Value, ApiError> {
     let branch = resolve_query_branch(app, query)?;
-    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    flush_branch_readsets_online(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
     let db = open_meta_db_ro(&app.state_dir)?;
 
     let session_id = query
@@ -1525,6 +1584,25 @@ fn api_readsets(
         "branch": branch,
         "entries": entries,
     }))
+}
+
+fn truncate_inline_conflict_utf8(
+    present: bool,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Option<String> {
+    if !present || bytes.contains(&0) {
+        return None;
+    }
+    let full = std::str::from_utf8(bytes).ok()?;
+    if full.len() <= max_bytes {
+        return Some(full.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(full[..end].to_owned())
 }
 
 fn api_conflicts(
@@ -1559,13 +1637,6 @@ fn api_conflicts(
         .list_conflicts(Some(&branch_id), status_filter, None)
         .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
 
-    let bytes_to_utf8_text = |present: bool, bytes: &[u8]| -> Option<String> {
-        if !present || bytes.contains(&0) {
-            return None;
-        }
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
-    };
-
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
         if let Some(wanted) = conflict_id_filter
@@ -1586,9 +1657,21 @@ fn api_conflicts(
             .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
 
         let sbs = compute_side_by_side_diff(&prev_bytes, &curr_bytes);
-        let base_text = bytes_to_utf8_text(rec.base_hash.is_some(), &base_bytes);
-        let prev_text = bytes_to_utf8_text(rec.prev_hash.is_some(), &prev_bytes);
-        let curr_text = bytes_to_utf8_text(rec.curr_hash.is_some(), &curr_bytes);
+        let base_text = truncate_inline_conflict_utf8(
+            rec.base_hash.is_some(),
+            &base_bytes,
+            MAX_SIDE_BY_SIDE_DIFF_BYTES,
+        );
+        let prev_text = truncate_inline_conflict_utf8(
+            rec.prev_hash.is_some(),
+            &prev_bytes,
+            MAX_SIDE_BY_SIDE_DIFF_BYTES,
+        );
+        let curr_text = truncate_inline_conflict_utf8(
+            rec.curr_hash.is_some(),
+            &curr_bytes,
+            MAX_SIDE_BY_SIDE_DIFF_BYTES,
+        );
 
         out.push(json!({
             "conflict_id": rec.conflict_id,
@@ -1912,7 +1995,7 @@ fn api_conflicts_resolve_post(
             )?)
         },
     )
-    .map_err(ApiError::from_anyhow)?;
+    .map_err(ApiError::from_restore_anyhow)?;
 
     let mut payload = serde_json::to_value(&report)
         .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
@@ -1981,15 +2064,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_decode_and_query_parser_handle_utf8_chinese_and_plus() {
-        let q = parse_query_string("branch=main&path=src%2F%E4%B8%AD%E6%96%87+file.rs&limit=50");
+    fn percent_decode_path_and_query_distinguish_plus_handling() {
+        let q =
+            parse_query_string("branch=main&path=src%2F%E4%B8%AD%E6%96%87+file%2B1.rs&limit=50");
         assert_eq!(q.get("branch").map(String::as_str), Some("main"));
         assert_eq!(
             q.get("path").map(String::as_str),
-            Some("src/中文 file.rs")
+            Some("src/中文 file+1.rs")
         );
         assert_eq!(q.get("limit").map(String::as_str), Some("50"));
-        assert!(percent_decode("%ZZ").is_err());
+        assert_eq!(
+            percent_decode_path("/api/files/c++20%20guide").unwrap(),
+            "/api/files/c++20 guide"
+        );
+        assert_eq!(
+            percent_decode_query("c++20%20guide").unwrap(),
+            "c  20 guide"
+        );
+        assert!(percent_decode_path("%ZZ").is_err());
+        assert!(percent_decode_query("%ZZ").is_err());
+    }
+
+    #[test]
+    fn http_parser_rejects_transfer_encoding_inconsistent_content_length_and_retries_eintr() {
+        let smuggle_te =
+            b"POST /api/checkpoints HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}";
+        let end_te = find_header_terminator(smuggle_te).unwrap();
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        let err_te =
+            parse_http_request_from_buffer(smuggle_te.to_vec(), end_te, &mut empty).unwrap_err();
+        assert_eq!(err_te.status, 400);
+
+        let dup_cl =
+            b"POST /api/checkpoints HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}";
+        let end_cl = find_header_terminator(dup_cl).unwrap();
+        let err_cl =
+            parse_http_request_from_buffer(dup_cl.to_vec(), end_cl, &mut empty).unwrap_err();
+        assert_eq!(err_cl.status, 400);
+
+        let comma_cl =
+            b"POST /api/checkpoints HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2, 5\r\n\r\n{}";
+        let end_c = find_header_terminator(comma_cl).unwrap();
+        let err_c =
+            parse_http_request_from_buffer(comma_cl.to_vec(), end_c, &mut empty).unwrap_err();
+        assert_eq!(err_c.status, 400);
+
+        // Reader that yields EINTR once before returning the remaining body bytes.
+        struct EintrOnceReader {
+            interrupted: bool,
+            payload: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for EintrOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                let rem = &self.payload[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let hdr = b"POST /api/c++path?q=a+b HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 15\r\n\r\n{\"name\":";
+        let end_hdr = find_header_terminator(hdr).unwrap();
+        let mut reader = EintrOnceReader {
+            interrupted: false,
+            payload: b"\"cp-1\"}".to_vec(),
+            pos: 0,
+        };
+        let parsed = parse_http_request_from_buffer(hdr.to_vec(), end_hdr, &mut reader)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.path, "/api/c++path");
+        assert_eq!(parsed.query.get("q").map(String::as_str), Some("a b"));
+        assert_eq!(parsed.body, b"{\"name\":\"cp-1\"}");
+    }
+
+    #[test]
+    fn conflict_inline_text_truncates_on_utf8_char_boundary_at_max_limit() {
+        // Each '中' is 3 UTF-8 bytes; 2 MiB (2,097,152) is not divisible by 3 (2097152 % 3 == 2).
+        let repeated_zh = "中".repeat((MAX_SIDE_BY_SIDE_DIFF_BYTES / 3) + 32);
+        assert!(repeated_zh.len() > MAX_SIDE_BY_SIDE_DIFF_BYTES);
+        let truncated = truncate_inline_conflict_utf8(
+            true,
+            repeated_zh.as_bytes(),
+            MAX_SIDE_BY_SIDE_DIFF_BYTES,
+        )
+        .expect("valid UTF-8 text");
+        assert!(truncated.len() <= MAX_SIDE_BY_SIDE_DIFF_BYTES);
+        assert_eq!(truncated.len() % 3, 0);
+        assert_eq!(truncated.len(), (MAX_SIDE_BY_SIDE_DIFF_BYTES / 3) * 3);
+        assert!(truncate_inline_conflict_utf8(false, b"abc", 10).is_none());
+        assert!(truncate_inline_conflict_utf8(true, b"ab\0cd", 10).is_none());
     }
 
     #[test]

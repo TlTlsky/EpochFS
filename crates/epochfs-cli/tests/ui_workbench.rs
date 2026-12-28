@@ -307,12 +307,21 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     let env = UiTestEnv::new("offline_all_12_apis");
     let ui = env.spawn_ui(&[]);
 
-    // 1. Static assets: HTTP 200, Chinese UI, WHL-01 modular IDs, 64-hex CSRF token, ZERO external URLs.
+    // 1. Static assets: HTTP 200, Chinese UI, WHL-01 modular IDs + merged accessibility/print/font features, 64-hex CSRF token, ZERO external URLs.
     assert_eq!(ui.csrf_token.len(), 64);
     assert!(!ui.startup_html.contains("{{EPOCHFS_UI_TOKEN}}"));
     assert!(ui.startup_html.contains("id=\"workspace-overview-bar\""));
     assert!(ui.startup_html.contains("id=\"disconnect-banner\""));
+    assert!(ui.startup_html.contains("id=\"workbench-main\""));
+    assert!(ui.startup_html.contains("class=\"skip-link\" href=\"#workbench-main\""));
+    assert!(ui.startup_html.contains("<meta name=\"color-scheme\" content=\"light\">"));
+    assert!(ui.startup_html.contains("id=\"btn-tl-load-more\""));
     assert!(ui.startup_html.contains("EpochFS 中文图形工作台"));
+    assert!(
+        !ui.startup_html.contains("addEventListener(\"offline\"")
+            && !ui.startup_html.contains("addEventListener('offline'"),
+        "index.html must not register window offline listener"
+    );
     assert!(
         !ui.startup_html.contains("http://") && !ui.startup_html.contains("https://"),
         "index.html must not reference any external http(s) URL"
@@ -331,6 +340,36 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
             !text.contains("http://") && !text.contains("https://"),
             "asset {asset_path} must not contain any external URL"
         );
+        if asset_path == "/styles.css" {
+            for needle in [
+                "\"Noto Sans SC\"",
+                "\"WenQuanYi Zen Hei\"",
+                "\"SimHei\"",
+                "\"Noto Sans Mono CJK SC\"",
+                ".skip-link",
+                ".status-badge::before",
+                ".tab-panel[hidden]",
+                "break-before: page",
+            ] {
+                assert!(
+                    text.contains(needle),
+                    "styles.css missing merged WHL-01 rule '{needle}'"
+                );
+            }
+        }
+        if asset_path == "/app.js" {
+            for needle in ["ArrowLeft", "ArrowRight", "before_seq", "loadMoreTimeline"] {
+                assert!(
+                    text.contains(needle),
+                    "app.js missing keyboard tab nav or timeline before_seq pagination '{needle}'"
+                );
+            }
+            assert!(
+                !text.contains("addEventListener(\"offline\"")
+                    && !text.contains("addEventListener('offline'"),
+                "app.js must not register window offline listener"
+            );
+        }
     }
     let (ico_st, _, _) = http_raw_request(&ui.addr, "GET", "/favicon.ico", None, None);
     assert_eq!(ico_st, 204);
@@ -763,6 +802,24 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
             .any(|e| e["actor_id"] == "system:epochfs" && e["op_label_zh"] == "版本恢复/裁决")
     );
 
+    // Verify `before_seq` pagination contract used by "加载更多历史" and cross-page culprit jump.
+    let (st_page1, page1) = ui.get_json("/api/history?branch=main&limit=2");
+    assert_eq!(st_page1, 200);
+    let p1_events = page1["events"].as_array().unwrap();
+    assert_eq!(p1_events.len(), 2);
+    let oldest_p1 = p1_events.last().unwrap()["seq"].as_u64().unwrap();
+    let (st_page2, page2) =
+        ui.get_json(&format!("/api/history?branch=main&limit=2&before_seq={oldest_p1}"));
+    assert_eq!(st_page2, 200);
+    let p2_events = page2["events"].as_array().unwrap();
+    assert!(!p2_events.is_empty());
+    assert!(
+        p2_events
+            .iter()
+            .all(|ev| ev["seq"].as_u64().unwrap() < oldest_p1),
+        "before_seq must return strictly older events: {p2_events:?}"
+    );
+
     // Fork a branch and verify /api/branches returns topology.
     env.run_cli(
         &["fork", "--workspace", "ui-demo", "cp-safe", "--name", "feat-ui"],
@@ -867,6 +924,8 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
             mnt.to_str().unwrap(),
             "--ready-file",
             ready_file.to_str().unwrap(),
+            "--coalesce-ms",
+            "2500",
             "--attr-ttl-ms",
             "1000",
         ])
@@ -934,6 +993,55 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
     assert_eq!(ov["views"].as_array().unwrap().len(), 3);
     assert!(ov["stats"]["lock_wait_avg_us"].is_number());
     assert!(ov["stats"]["lock_wait_max_us"].is_number());
+    let events_before_coalesce_test = ov["stats"]["total_events"].as_u64().unwrap();
+
+    // Verify 2s `/api/overview` and `/api/readsets` polling uses `FlushReadSets` ONLY and does NOT
+    // prematurely drain an active write-coalescing window (`--coalesce-ms 2500`)!
+    let _ = fs::read_to_string(view_b.join("src/calc.py")).unwrap();
+    fs::write(
+        view_a.join("src/coalesce_probe.py"),
+        b"probe = 1\n",
+    )
+    .unwrap();
+
+    let (st_ov_poll, ov_poll) = ui.get_json("/api/overview?branch=main");
+    assert_eq!(st_ov_poll, 200);
+    assert_eq!(ov_poll["daemon_online"], true);
+    assert_eq!(
+        ov_poll["stats"]["total_events"].as_u64().unwrap(),
+        events_before_coalesce_test,
+        "/api/overview must NOT flush pending WriteCoalescer drafts"
+    );
+
+    let (st_rs_poll, rs_poll) = ui.get_json("/api/readsets?branch=main&session=agy-s2");
+    assert_eq!(st_rs_poll, 200);
+    assert!(
+        rs_poll["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["rel_path"] == "src/calc.py"),
+        "/api/readsets must flush pending ReadSet entries via FlushReadSets: {rs_poll}"
+    );
+    let (_, ov_after_rs) = ui.get_json("/api/overview?branch=main");
+    assert_eq!(
+        ov_after_rs["stats"]["total_events"].as_u64().unwrap(),
+        events_before_coalesce_test,
+        "/api/readsets must NOT flush pending WriteCoalescer drafts"
+    );
+
+    // Calling `/api/history` issues a single `DaemonRequest::Flush`, draining the coalesced write immediately.
+    let (st_hist_flush, hist_flush) = ui.get_json("/api/history?branch=main");
+    assert_eq!(st_hist_flush, 200);
+    assert!(
+        hist_flush["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["rel_path"] == "src/coalesce_probe.py"),
+        "/api/history must flush WriteCoalescer so newly written file appears: {hist_flush}"
+    );
+    fs::remove_file(view_a.join("src/coalesce_probe.py")).unwrap();
 
     // Create checkpoint online through daemon.sock via POST /api/checkpoints.
     let (st_cp, _) = ui.post_json(
@@ -986,4 +1094,169 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         "def limit():\n    return 100\n",
         "view_b kernel cache must be invalidated immediately by online daemon restore"
     );
+
+    // Trigger a live concurrent write-write conflict between view_a and view_b on `src/shared.py`,
+    // then verify `POST /api/conflicts/resolve` ALSO returns HTTP 409 `ACTIVE_WRITABLE_HANDLES`
+    // with the Chinese prompt when an open writable handle blocks conflict resolution!
+    {
+        let mut w1 = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(view_a.join("src/shared.py"))
+            .unwrap();
+        let mut w2 = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(view_b.join("src/shared.py"))
+            .unwrap();
+        w1.write_all(b"x = 10 # s1\n").unwrap();
+        drop(w1);
+        w2.write_all(b"x = 20 # s2\n").unwrap();
+        drop(w2);
+    }
+    let (st_cfl_live, cfl_live) = ui.get_json("/api/conflicts?branch=main&status=open");
+    assert_eq!(st_cfl_live, 200);
+    let live_cfl_id = cfl_live["conflicts"][0]["conflict_id"]
+        .as_str()
+        .expect("expected live open conflict")
+        .to_string();
+
+    let blocking_cfl_writer = OpenOptions::new()
+        .write(true)
+        .open(view_a.join("src/shared.py"))
+        .unwrap();
+    let (st_cfl_409, err_cfl_409) = ui.post_json(
+        "/api/conflicts/resolve",
+        Some(&ui.csrf_token),
+        &json!({
+            "branch": "main",
+            "target": live_cfl_id,
+            "keep": "curr",
+            "force": false,
+        }),
+    );
+    assert_eq!(
+        st_cfl_409, 409,
+        "expected 409 on conflict resolve with open writable handle: {err_cfl_409}"
+    );
+    assert_eq!(err_cfl_409["code"], "ACTIVE_WRITABLE_HANDLES");
+    assert!(
+        err_cfl_409["error"]
+            .as_str()
+            .unwrap()
+            .contains("未关闭的写入文件句柄")
+    );
+    drop(blocking_cfl_writer);
+
+    let (st_cfl_ok, rep_cfl_ok) = ui.post_json(
+        "/api/conflicts/resolve",
+        Some(&ui.csrf_token),
+        &json!({
+            "branch": "main",
+            "target": live_cfl_id,
+            "keep": "prev",
+            "force": false,
+        }),
+    );
+    assert_eq!(st_cfl_ok, 200, "conflict resolve after closing handle failed: {rep_cfl_ok}");
+}
+
+#[test]
+fn ui_daemon_socket_barrier_protocol_avoids_ping_and_flush_on_overview_polling() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    use epochfs_core::model::JournalLockStats;
+    use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
+    use epochfs_linux::mount::daemon_socket_for_branch;
+
+    let env = UiTestEnv::new("mock_daemon_barriers");
+    let sock_path = daemon_socket_for_branch(&env.state_dir, "main");
+    if let Some(parent) = sock_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock daemon.sock");
+    listener.set_nonblocking(true).unwrap();
+
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rec_clone = Arc::clone(&recorded);
+    let stop_clone = Arc::clone(&stop);
+
+    let server_thread = thread::spawn(move || {
+        while !stop_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: DaemonRequest = serde_json::from_str(line.trim_end()).unwrap();
+                    let (tag, resp) = match req {
+                        DaemonRequest::Ping => (
+                            "Ping",
+                            DaemonResponse::Pong {
+                                pid: 1234,
+                                ws_id: "ui-demo".into(),
+                                lower_dir: PathBuf::from("/tmp"),
+                                branch: "main".into(),
+                            },
+                        ),
+                        DaemonRequest::FlushReadSets => ("FlushReadSets", DaemonResponse::Flushed),
+                        DaemonRequest::Flush => ("Flush", DaemonResponse::Flushed),
+                        DaemonRequest::ListViews => (
+                            "ListViews",
+                            DaemonResponse::Views { views: Vec::new() },
+                        ),
+                        DaemonRequest::LockMetrics => (
+                            "LockMetrics",
+                            DaemonResponse::LockMetrics {
+                                metrics: JournalLockStats::default(),
+                            },
+                        ),
+                        other => panic!("unexpected DaemonRequest: {other:?}"),
+                    };
+                    rec_clone.lock().unwrap().push(tag.to_string());
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = stream.write_all(out.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let ui = env.spawn_ui(&[]);
+
+    // 1. `GET /api/overview` must send FlushReadSets -> ListViews -> LockMetrics (NO Ping, NO Flush!).
+    recorded.lock().unwrap().clear();
+    let (st_ov, ov) = ui.get_json("/api/overview?branch=main");
+    assert_eq!(st_ov, 200);
+    assert_eq!(ov["daemon_online"], true);
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec!["FlushReadSets", "ListViews", "LockMetrics"]
+    );
+
+    // 2. `GET /api/readsets` must send ONLY FlushReadSets (NO Ping, NO Flush!).
+    recorded.lock().unwrap().clear();
+    let (st_rs, _) = ui.get_json("/api/readsets?branch=main");
+    assert_eq!(st_rs, 200);
+    assert_eq!(*recorded.lock().unwrap(), vec!["FlushReadSets"]);
+
+    // 3. `GET /api/history` must send a SINGLE Flush (NO redundant Ping or FlushReadSets!).
+    recorded.lock().unwrap().clear();
+    let (st_hist, _) = ui.get_json("/api/history?branch=main");
+    assert_eq!(st_hist, 200);
+    assert_eq!(*recorded.lock().unwrap(), vec!["Flush"]);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+    let _ = fs::remove_file(&sock_path);
 }

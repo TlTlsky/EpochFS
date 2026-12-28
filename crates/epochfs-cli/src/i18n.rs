@@ -77,9 +77,15 @@ fn linux_errno(err: &anyhow::Error) -> Option<i32> {
         || msg.contains("lock is held")
         || msg.contains("git lock present at")
         || msg.contains("workspace state dir is locked by another epochfs process")
+        || msg.contains("Device or resource busy")
+        || msg.contains("cannot remove busy view")
+        || msg.contains("open file handles remain active")
     {
         Some(16)
-    } else if msg.starts_with("not found: ")
+    } else if msg.contains("No such file or directory")
+        || msg.contains("failed to chdir to")
+        || msg.contains("bad mount point")
+        || msg.starts_with("not found: ")
         || msg.contains("not found")
         || msg.contains("no matching claims")
         || msg.starts_with("no EpochFS workspace found")
@@ -103,7 +109,14 @@ fn chinese_error(err: &anyhow::Error) -> String {
         let msg = err.root_cause().to_string();
         let (name, reason) = match code {
             1 => ("EPERM", "当前用户无权执行此操作"),
-            2 if msg.contains("invalid mountpoint") => ("ENOENT", "指定的挂载目录不存在"),
+            2 if msg.contains("invalid mountpoint")
+                || msg.contains("bad mount point")
+                || msg.contains("failed to chdir to")
+                || (msg.contains("No such file or directory") && !msg.contains("(os error "))
+                || (msg.contains("fusermount3") && msg.contains("not found in /etc/mtab")) =>
+            {
+                ("ENOENT", "指定的挂载目录不存在")
+            }
             2 if msg.contains("is not currently mounted") => {
                 ("ENOENT", "分支尚未挂载，请先运行 epochfs mount")
             }
@@ -189,5 +202,28 @@ mod tests {
             ))
             .contains("EBUSY, errno=16")
         );
+        assert!(
+            chinese_error(&anyhow::anyhow!(
+                "platform error: fusermount3 -u '/tmp/mnt' failed: fusermount3: failed to unmount /tmp/mnt: Device or resource busy"
+            ))
+            .contains("（系统错误码: EBUSY, errno=16）")
+        );
+        assert!(
+            chinese_error(&anyhow::anyhow!(
+                "cannot remove busy view 'v-s1' at '/tmp/v-s1': platform error: fusermount3 -u '/tmp/v-s1' failed"
+            ))
+            .contains("（系统错误码: EBUSY, errno=16）")
+        );
+        for missing_msg in [
+            "platform error: fusermount3 -u '/tmp/missing' failed: fusermount3: failed to chdir to /tmp/missing: No such file or directory",
+            "platform error: fusermount3 -u '/tmp/missing/leaf' failed: fusermount3: bad mount point /tmp/missing/leaf: No such file or directory",
+            "platform error: fusermount3 -u '/tmp/missing' failed: fusermount3: entry for /tmp/missing not found in /etc/mtab",
+        ] {
+            let rendered = chinese_error(&anyhow::anyhow!(missing_msg));
+            assert!(
+                rendered.contains("指定的挂载目录不存在（系统错误码: ENOENT, errno=2）"),
+                "{rendered}"
+            );
+        }
     }
 }
