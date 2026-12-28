@@ -8,7 +8,7 @@ pub mod ops;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,13 +19,15 @@ use crate::coalesce::{DraftEvent, PathRoute, PathRouter};
 use crate::concurrency::{
     ConcurrencyManager, commit_prepared_conflict_resolve, prepare_conflict_resolve,
 };
-use crate::git_bridge::{GitHeadTracker, build_git_transition_event};
+use crate::git_bridge::{GitHeadTracker, build_git_transition_event, is_linked_worktree_dot_git};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
     ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport,
     Result as CoreResult, SessionId, WorkspaceEvent,
 };
-use crate::platform::{AttributedIdentity, AttributionProbe, BackingIo, KernelCacheInvalidator};
+use crate::platform::{
+    AttributedIdentity, AttributionProbe, BackingIo, CacheInvalidationOp, KernelCacheInvalidator,
+};
 use crate::runtime::{EngineState, ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{DeferredCasBlob, StagingManager};
 use crate::version::{
@@ -54,9 +56,11 @@ pub struct InterceptConfig {
 }
 
 #[derive(Debug, Clone)]
-struct GitPassthroughHandle {
-    dirty: bool,
-    open_identity: AttributedIdentity,
+pub(crate) struct GitPassthroughHandle {
+    pub(crate) dirty: bool,
+    pub(crate) poll_worktree_on_release: bool,
+    pub(crate) virtual_bytes: Option<Arc<[u8]>>,
+    pub(crate) open_identity: AttributedIdentity,
 }
 
 /// Shared multi-view interception runtime hosting shared logical inodes, CAS, staging, router,
@@ -76,6 +80,9 @@ pub struct SharedInterceptRuntime {
     pub(crate) concurrency: Arc<ConcurrencyManager>,
     git_tracker: Mutex<GitHeadTracker>,
     git_passthrough_handles: Mutex<HashMap<u64, GitPassthroughHandle>>,
+    linked_worktree_mode: AtomicBool,
+    virtual_git_handle_count: AtomicUsize,
+    last_worktree_git_identity: Mutex<Option<AttributedIdentity>>,
     restore_barrier: RwLock<()>,
     flusher: Mutex<Option<JoinHandle<()>>>,
 }
@@ -125,6 +132,7 @@ impl SharedInterceptRuntime {
             &cfg.branch_id,
         )?);
         let router = RwLock::new(PathRouter::load(&lower_dir)?);
+        let linked_worktree = is_linked_worktree_dot_git(&lower_dir);
         let git_tracker = Mutex::new(GitHeadTracker::new(&lower_dir));
         let (engine, flusher) =
             EngineState::spawn_with_cas(journal, cas.clone(), cfg.coalesce_window)?;
@@ -144,6 +152,9 @@ impl SharedInterceptRuntime {
             concurrency: Arc::new(ConcurrencyManager::default()),
             git_tracker,
             git_passthrough_handles: Mutex::new(HashMap::new()),
+            linked_worktree_mode: AtomicBool::new(linked_worktree),
+            virtual_git_handle_count: AtomicUsize::new(0),
+            last_worktree_git_identity: Mutex::new(None),
             restore_barrier: RwLock::new(()),
             flusher: Mutex::new(Some(flusher)),
         }))
@@ -193,6 +204,10 @@ impl SharedInterceptRuntime {
 
     /// Synchronously drains [`crate::runtime::PendingReadSetBuffer`] into `meta.db`.
     pub fn flush_pending_readsets_sync(&self) -> CoreResult<()> {
+        if !self.is_linked_worktree_mode() {
+            let _ = self.refresh_linked_worktree_mode();
+        }
+        self.poll_linked_worktree_git_change(None)?;
         self.engine.flush_pending_readsets_sync()
     }
 
@@ -286,6 +301,10 @@ impl SharedInterceptRuntime {
 
     /// Drains and commits all buffered write-coalescer events into the WAL/SQLite journal.
     pub fn flush_coalescer(&self) -> CoreResult<()> {
+        if !self.is_linked_worktree_mode() {
+            let _ = self.refresh_linked_worktree_mode();
+        }
+        self.poll_linked_worktree_git_change(None)?;
         self.engine.flush_all()
     }
 
@@ -445,6 +464,10 @@ impl SharedInterceptRuntime {
             if !overlapping.is_empty() && !opts.force {
                 return Err(EpochError::Conflict(format_blocking_handles(&overlapping)));
             }
+            if !self.is_linked_worktree_mode() {
+                let _ = self.refresh_linked_worktree_mode();
+            }
+            self.poll_linked_worktree_git_change(None)?;
 
             let router = self
                 .router
@@ -644,23 +667,159 @@ impl SharedInterceptRuntime {
             .map_err(|_| errno::EIO)
     }
 
+    #[must_use]
+    pub(crate) fn is_linked_worktree_mode(&self) -> bool {
+        self.linked_worktree_mode.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_linked_worktree_mode(&self, enabled: bool) {
+        self.linked_worktree_mode.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn refresh_linked_worktree_mode(&self) -> bool {
+        let is_wt = is_linked_worktree_dot_git(&self.lower_dir);
+        self.linked_worktree_mode.store(is_wt, Ordering::Release);
+        is_wt
+    }
+
+    pub(crate) fn record_worktree_git_accessor(&self, ident: AttributedIdentity) {
+        *self
+            .last_worktree_git_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ident);
+    }
+
+    /// Probes external Git metadata when `lower_dir/.git` is a linked-worktree pointer file,
+    /// emitting [`OpKind::GitTransition`] only when a milestone transition has completed.
+    pub(crate) fn poll_linked_worktree_git_change(
+        &self,
+        fallback_ident: Option<AttributedIdentity>,
+    ) -> CoreResult<()> {
+        self.poll_linked_worktree_git_change_inner(|| fallback_ident)
+    }
+
+    pub(crate) fn poll_linked_worktree_git_change_with(
+        &self,
+        fallback_fn: impl FnOnce() -> AttributedIdentity,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.poll_linked_worktree_git_change_inner(|| Some(fallback_fn()))
+            .map_err(|_| errno::EIO)
+    }
+
+    fn poll_linked_worktree_git_change_inner(
+        &self,
+        fallback_fn: impl FnOnce() -> Option<AttributedIdentity>,
+    ) -> CoreResult<()> {
+        if !self.is_linked_worktree_mode() {
+            return Ok(());
+        }
+        let mut guard = self.git_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(transition) = guard.check_transition(false) else {
+            return Ok(());
+        };
+        let ident = self.resolve_worktree_git_identity_with(fallback_fn);
+        let after = transition.after.clone();
+        let ev =
+            build_git_transition_event(self.branch_id.clone(), ident, now_unix_ns(), &transition);
+        self.engine.record_git_transition_event(ev)?;
+        guard.mark_committed(after);
+        Ok(())
+    }
+
+    fn resolve_worktree_git_identity_with(
+        &self,
+        fallback_fn: impl FnOnce() -> Option<AttributedIdentity>,
+    ) -> AttributedIdentity {
+        if let Some(saved) = self
+            .last_worktree_git_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return saved;
+        }
+        if let Some(fb) = fallback_fn() {
+            return fb;
+        }
+        #[cfg(unix)]
+        // SAFETY: `geteuid()` has no preconditions and is thread-safe on POSIX.
+        let uid = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let uid = 0;
+        self.resolve_caller("primary", 0, uid)
+    }
+
+    pub(crate) fn poll_linked_worktree_git_change_errno(
+        &self,
+        fallback_ident: Option<AttributedIdentity>,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.poll_linked_worktree_git_change(fallback_ident)
+            .map_err(|_| errno::EIO)
+    }
+
     pub(crate) fn register_git_passthrough(
         &self,
         fh: u64,
         dirty: bool,
         open_identity: AttributedIdentity,
     ) {
+        self.register_git_passthrough_full(
+            fh,
+            dirty,
+            self.is_linked_worktree_mode(),
+            None,
+            open_identity,
+        );
+    }
+
+    pub(crate) fn register_git_passthrough_full(
+        &self,
+        fh: u64,
+        dirty: bool,
+        poll_worktree_on_release: bool,
+        virtual_bytes: Option<Arc<[u8]>>,
+        open_identity: AttributedIdentity,
+    ) {
+        let has_virtual = virtual_bytes.is_some();
         let mut guard = self
             .git_passthrough_handles
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.insert(
+        let prev = guard.insert(
             fh,
             GitPassthroughHandle {
                 dirty,
+                poll_worktree_on_release,
+                virtual_bytes,
                 open_identity,
             },
         );
+        if let Some(old) = prev
+            && old.virtual_bytes.is_some()
+        {
+            self.virtual_git_handle_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        if has_virtual {
+            self.virtual_git_handle_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn virtual_git_passthrough_bytes(&self, fh: u64) -> Option<Arc<[u8]>> {
+        if self.virtual_git_handle_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let guard = self
+            .git_passthrough_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&fh).and_then(|entry| entry.virtual_bytes.clone())
+    }
+
+    #[must_use]
+    pub(crate) fn virtual_git_passthrough_len(&self, fh: u64) -> Option<u64> {
+        self.virtual_git_passthrough_bytes(fh)
+            .map(|b| b.len() as u64)
     }
 
     pub(crate) fn mark_git_passthrough_dirty(&self, fh: u64) {
@@ -687,12 +846,18 @@ impl SharedInterceptRuntime {
         }
     }
 
-    pub(crate) fn unregister_git_passthrough(&self, fh: u64) {
+    pub(crate) fn unregister_git_passthrough(&self, fh: u64) -> Option<GitPassthroughHandle> {
         let mut guard = self
             .git_passthrough_handles
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.remove(&fh);
+        let removed = guard.remove(&fh);
+        if let Some(ref entry) = removed
+            && entry.virtual_bytes.is_some()
+        {
+            self.virtual_git_handle_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        removed
     }
 
     /// Checks `lower_dir/.git` under the shared tracker lock and emits an
@@ -718,6 +883,7 @@ impl SharedInterceptRuntime {
 
     /// Idempotently stops the background coalescer flusher and commits all buffered events to WAL/SQLite.
     pub fn shutdown(&self) {
+        let _ = self.poll_linked_worktree_git_change(None);
         let handle = {
             let mut flusher_guard = self.flusher.lock().unwrap_or_else(|e| e.into_inner());
             flusher_guard.take()
@@ -922,10 +1088,22 @@ fn dispatch_control_plane_invalidations(
     entries: &[(u64, OsString)],
     inos: &[u64],
 ) {
+    if entries.is_empty() && inos.is_empty() {
+        return;
+    }
+    let mut ops = Vec::with_capacity(entries.len() + inos.len());
     for (parent_ino, name) in entries {
-        invalidator.invalidate_entry(None, *parent_ino, name);
+        ops.push(CacheInvalidationOp::Entry {
+            exclude_view: None,
+            parent_ino: *parent_ino,
+            name: name.clone(),
+        });
     }
     for &ino in inos {
-        invalidator.invalidate_inode(None, ino);
+        ops.push(CacheInvalidationOp::Inode {
+            exclude_view: None,
+            ino,
+        });
     }
+    invalidator.invalidate_batch(&ops);
 }

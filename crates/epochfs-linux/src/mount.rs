@@ -1126,7 +1126,7 @@ impl DaemonControlState {
             }
         }
 
-        let _ = self.shared.engine().flush_all();
+        let _ = self.shared.flush_coalescer();
     }
 }
 

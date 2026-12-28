@@ -1,5 +1,6 @@
 //! Platform-independent adapter trait boundaries.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,23 @@ pub trait LauncherRuntime: Send + Sync {
     fn spawn_session(&self, spec: &LaunchSpec) -> Result<i32>;
 }
 
+/// Single inode or directory-entry kernel cache invalidation item for
+/// [`KernelCacheInvalidator::invalidate_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheInvalidationOp {
+    /// Invalidates cached attributes and pages for `ino` (skipping `exclude_view` when `Some`).
+    Inode {
+        exclude_view: Option<String>,
+        ino: u64,
+    },
+    /// Invalidates cached directory entry `name` under `parent_ino` (and parent attributes).
+    Entry {
+        exclude_view: Option<String>,
+        parent_ino: u64,
+        name: OsString,
+    },
+}
+
 /// Cross-platform kernel metadata and page-cache invalidation callback interface.
 pub trait KernelCacheInvalidator: Send + Sync {
     /// Invalidates cached attributes and pages for `ino` across active views on the branch.
@@ -102,7 +120,28 @@ pub trait KernelCacheInvalidator: Send + Sync {
 
     /// Invalidates cached directory entry `name` under `parent_ino` (including negative dentries)
     /// across active views on the branch.
-    fn invalidate_entry(&self, exclude_view: Option<&str>, parent_ino: u64, name: &std::ffi::OsStr);
+    fn invalidate_entry(&self, exclude_view: Option<&str>, parent_ino: u64, name: &OsStr);
+
+    /// Invalidates a batch of directory entries and inodes across active views on the branch.
+    ///
+    /// Implementations may coalesce the entire slice into a single asynchronous notification
+    /// batch. The default implementation dispatches each operation sequentially.
+    fn invalidate_batch(&self, ops: &[CacheInvalidationOp]) {
+        for op in ops {
+            match op {
+                CacheInvalidationOp::Inode { exclude_view, ino } => {
+                    self.invalidate_inode(exclude_view.as_deref(), *ino);
+                }
+                CacheInvalidationOp::Entry {
+                    exclude_view,
+                    parent_ino,
+                    name,
+                } => {
+                    self.invalidate_entry(exclude_view.as_deref(), *parent_ino, name);
+                }
+            }
+        }
+    }
 }
 
 /// Default no-op [`KernelCacheInvalidator`] implementation.
@@ -112,11 +151,7 @@ pub struct NoopCacheInvalidator;
 impl KernelCacheInvalidator for NoopCacheInvalidator {
     fn invalidate_inode(&self, _exclude_view: Option<&str>, _ino: u64) {}
 
-    fn invalidate_entry(
-        &self,
-        _exclude_view: Option<&str>,
-        _parent_ino: u64,
-        _name: &std::ffi::OsStr,
-    ) {
-    }
+    fn invalidate_entry(&self, _exclude_view: Option<&str>, _parent_ino: u64, _name: &OsStr) {}
+
+    fn invalidate_batch(&self, _ops: &[CacheInvalidationOp]) {}
 }
