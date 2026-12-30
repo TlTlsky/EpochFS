@@ -187,6 +187,7 @@ dependencies = [
  "epochfs-core",
  "epochfs-linux",
  "epochfs-mcp",
+ "epochfs-win",
  "serde_json",
 ]
 

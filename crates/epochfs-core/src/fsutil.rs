@@ -396,7 +396,8 @@ pub(crate) fn open_nofollow(opts: &mut OpenOptions) {
     let _ = opts;
 }
 
-/// Returns the hardlink count (`st_nlink`) of `meta` on Unix, or `1` on non-Unix.
+/// Returns the hardlink count (`st_nlink`) of `meta` on Unix, or `1` on non-Unix
+/// (where branch forks materialize physical CAS copies instead of shared hardlinks).
 #[must_use]
 pub(crate) fn metadata_nlink(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
@@ -586,7 +587,7 @@ impl TempWritableDirGuard {
 
 impl Drop for TempWritableDirGuard {
     fn drop(&mut self) {
-        if let Some((dir, orig_mode, atime, mtime)) = self.restore.take() {
+        if let Some((dir, orig_mode, _atime, _mtime)) = self.restore.take() {
             #[cfg(unix)]
             if let Ok(dir_fd) = {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -595,7 +596,7 @@ impl Drop for TempWritableDirGuard {
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                     .open(&dir)
             } {
-                let _ = crate::staging::apply_file_times(&dir_fd, atime, mtime);
+                let _ = crate::staging::apply_file_times(&dir_fd, _atime, _mtime);
             }
             let _ = set_path_mode(&dir, orig_mode);
         }
@@ -604,6 +605,7 @@ impl Drop for TempWritableDirGuard {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

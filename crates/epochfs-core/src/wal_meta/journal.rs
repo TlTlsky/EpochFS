@@ -33,7 +33,6 @@ use crate::wal_meta::sqlite::MetaDb;
 const DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
 const LOCK_FILE_MODE: u32 = 0o600;
-#[cfg(unix)]
 const LOCK_CONFLICT_MSG: &str =
     "workspace state dir is locked by another epochfs process (already mounted?)";
 
@@ -140,7 +139,6 @@ pub struct Journal {
     next_seq: Seq,
     pending: VecDeque<(TxId, Vec<WorkspaceEvent>)>,
     lock_metrics: Arc<JournalLockMetrics>,
-    #[cfg(unix)]
     _lock_file: Option<File>,
 }
 
@@ -174,7 +172,6 @@ impl Journal {
             validate_ws_id(branch_id.as_str())?;
         }
 
-        #[cfg(unix)]
         let lock_file = if branch_id.as_str() == "main" {
             acquire_state_lock(&state_dir.join("lock"), state_dir)?
         } else {
@@ -184,12 +181,7 @@ impl Journal {
             acquire_state_lock(&lock_path, &locks_dir)?
         };
 
-        Self::open_inner(
-            state_dir,
-            watermark,
-            #[cfg(unix)]
-            Some(lock_file),
-        )
+        Self::open_inner(state_dir, watermark, Some(lock_file))
     }
 
     /// Opens a shared writer without acquiring a long-lived branch lock (used by `fork` and shared ops).
@@ -198,19 +190,14 @@ impl Journal {
     pub fn open_shared_writer(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
         let state_dir = state_dir.as_ref();
         fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
-        let (journal, report, _) = Self::open_inner(
-            state_dir,
-            None,
-            #[cfg(unix)]
-            None,
-        )?;
+        let (journal, report, _) = Self::open_inner(state_dir, None, None)?;
         Ok((journal, report))
     }
 
     fn open_inner(
         state_dir: &Path,
         watermark: Option<WalWatermarkCursor>,
-        #[cfg(unix)] lock_file: Option<File>,
+        lock_file: Option<File>,
     ) -> Result<(Self, JournalOpenReport, bool)> {
         let lock_metrics = Arc::new(JournalLockMetrics::new());
         let _commit_lock = acquire_commit_lock_with_metrics(state_dir, Some(&lock_metrics))?;
@@ -239,7 +226,6 @@ impl Journal {
                 next_seq,
                 pending: VecDeque::new(),
                 lock_metrics,
-                #[cfg(unix)]
                 _lock_file: lock_file,
             },
             report,
@@ -1106,6 +1092,39 @@ fn acquire_state_lock(lock_path: &Path, state_dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(not(unix))]
+fn acquire_state_lock(lock_path: &Path, _state_dir: &Path) -> Result<File> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(EpochError::Storage(format!(
+                "lock path must be a regular non-symlink file: {}",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(EpochError::Storage(format!(
+            "lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(EpochError::Conflict(LOCK_CONFLICT_MSG.into())),
+        Err(fs::TryLockError::Error(err)) => Err(EpochError::Io(err)),
+    }
+}
+
 fn probe_state_lock(lock_path: &Path) -> Result<bool> {
     #[cfg(unix)]
     {
@@ -1148,8 +1167,40 @@ fn probe_state_lock(lock_path: &Path) -> Result<bool> {
     }
     #[cfg(not(unix))]
     {
-        let _ = lock_path;
-        Ok(false)
+        match fs::symlink_metadata(lock_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "lock path must be a regular non-symlink file: {}",
+                    lock_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+
+        let file = match OpenOptions::new().read(true).open(lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(EpochError::Storage(format!(
+                "lock path is not a regular file: {}",
+                lock_path.display()
+            )));
+        }
+
+        // Probing with a shared lock never requires write access and still conflicts with the
+        // exclusive lock held by `acquire_state_lock`.
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                Ok(false)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(err)) => Err(EpochError::Io(err)),
+        }
     }
 }
 
@@ -1245,5 +1296,43 @@ mod tests {
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&wal_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn branch_state_lock_blocks_concurrent_open_and_probes_locked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let main = BranchId::new("main");
+        let feat = BranchId::new("feat");
+
+        assert!(!Journal::is_branch_locked(&state_dir, &main).unwrap());
+        assert!(!Journal::is_branch_locked(&state_dir, &feat).unwrap());
+
+        let (j_main, _) = Journal::open(&state_dir).unwrap();
+        assert!(Journal::is_branch_locked(&state_dir, &main).unwrap());
+        assert!(!Journal::is_branch_locked(&state_dir, &feat).unwrap());
+        assert!(Journal::inspect(&state_dir).unwrap().locked);
+        assert!(matches!(
+            Journal::open(&state_dir),
+            Err(EpochError::Conflict(_))
+        ));
+
+        let (j_feat, _) = Journal::open_for_branch(&state_dir, &feat).unwrap();
+        assert!(Journal::is_branch_locked(&state_dir, &feat).unwrap());
+        assert!(matches!(
+            Journal::open_for_branch(&state_dir, &feat),
+            Err(EpochError::Conflict(_))
+        ));
+
+        drop(j_main);
+        assert!(!Journal::is_branch_locked(&state_dir, &main).unwrap());
+        assert!(Journal::is_branch_locked(&state_dir, &feat).unwrap());
+        assert!(Journal::inspect(&state_dir).unwrap().locked);
+
+        drop(j_feat);
+        assert!(!Journal::is_branch_locked(&state_dir, &feat).unwrap());
+        assert!(!Journal::inspect(&state_dir).unwrap().locked);
+
+        let (_reopened, _) = Journal::open(&state_dir).unwrap();
     }
 }

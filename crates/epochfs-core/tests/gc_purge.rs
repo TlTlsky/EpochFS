@@ -88,6 +88,24 @@ fn set_mtime_past(path: &Path, ago: Duration) {
         drop(file);
         fs::set_permissions(path, fs::Permissions::from_mode(orig_mode)).unwrap();
     }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::metadata(path).unwrap();
+        let was_ro = meta.permissions().readonly();
+        if was_ro {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - ago).unwrap();
+        drop(file);
+        if was_ro {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
 }
 
 fn scan_bytes_recursive(path: &Path, needle: &[u8], hits: &mut Vec<String>) {

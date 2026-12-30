@@ -189,19 +189,83 @@ pub struct VfsAttr {
     pub flags: u32,
 }
 
-/// Maps [`io::Error`] into a deterministic [`VfsErrno`].
+/// Maps [`io::Error`] into a deterministic POSIX-compatible [`VfsErrno`].
 #[must_use]
 pub fn io_errno(err: &io::Error) -> VfsErrno {
+    #[cfg(unix)]
     if let Some(raw) = err.raw_os_error() {
         return raw;
     }
-    match err.kind() {
-        io::ErrorKind::InvalidInput => errno::EINVAL,
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        return match code {
+            2 | 3 | 15 => errno::ENOENT,
+            5 | 19 | 32 | 33 => errno::EACCES,
+            6 => errno::EBADF,
+            17 => errno::EXDEV,
+            50 => errno::EOPNOTSUPP,
+            80 | 183 => errno::EEXIST,
+            87 | 123 | 161 => errno::EINVAL,
+            145 => errno::ENOTEMPTY,
+            267 => errno::ENOTDIR,
+            1314 => errno::EPERM,
+            1921 => errno::ELOOP,
+            _ => io_error_kind_errno(err.kind()),
+        };
+    }
+    io_error_kind_errno(err.kind())
+}
+
+fn io_error_kind_errno(kind: io::ErrorKind) -> VfsErrno {
+    match kind {
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidFilename => errno::EINVAL,
         io::ErrorKind::AlreadyExists => errno::EEXIST,
         io::ErrorKind::NotFound => errno::ENOENT,
         io::ErrorKind::PermissionDenied => errno::EACCES,
+        io::ErrorKind::DirectoryNotEmpty => errno::ENOTEMPTY,
+        io::ErrorKind::NotADirectory => errno::ENOTDIR,
+        io::ErrorKind::IsADirectory => errno::EISDIR,
+        io::ErrorKind::CrossesDevices => errno::EXDEV,
         io::ErrorKind::Unsupported => errno::EOPNOTSUPP,
         _ => errno::EIO,
+    }
+}
+
+/// Flushes file data/metadata to disk, transparently handling read-only handles on Windows
+/// where Win32 `FlushFileBuffers` requires `GENERIC_WRITE` (`ERROR_ACCESS_DENIED`).
+pub(crate) fn sync_file_compat(
+    file: &File,
+    abs: Option<&Path>,
+    datasync: bool,
+) -> io::Result<()> {
+    let res = if datasync {
+        file.sync_data()
+    } else {
+        file.sync_all()
+    };
+    #[cfg(unix)]
+    {
+        let _ = abs;
+        res
+    }
+    #[cfg(not(unix))]
+    {
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                if let Some(path) = abs
+                    && let Ok(rw) = OpenOptions::new().write(true).open(path)
+                {
+                    let _ = if datasync {
+                        rw.sync_data()
+                    } else {
+                        rw.sync_all()
+                    };
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -395,7 +459,7 @@ impl BackingIo for LocalBackingIo {
             #[cfg(unix)]
             return Err(EpochError::Io(io::Error::from_raw_os_error(libc::EISDIR)));
             #[cfg(not(unix))]
-            return Err(EpochError::Io(io::Error::other("is a directory")));
+            return Err(EpochError::Io(io::Error::from(io::ErrorKind::IsADirectory)));
         }
         fs::remove_file(path).map_err(EpochError::Io)
     }
@@ -412,7 +476,10 @@ impl BackingIo for LocalBackingIo {
                     meta.is_dir()
                 };
                 if !is_dir {
+                    #[cfg(unix)]
                     return Err(EpochError::Io(io::Error::from_raw_os_error(errno::EEXIST)));
+                    #[cfg(not(unix))]
+                    return Err(EpochError::Io(io::Error::from(io::ErrorKind::AlreadyExists)));
                 }
                 Ok(())
             }
@@ -978,10 +1045,24 @@ mod tests {
 
     #[test]
     fn io_errno_maps_expected_kinds() {
+        #[cfg(unix)]
         assert_eq!(
             io_errno(&io::Error::from_raw_os_error(errno::ENOTEMPTY)),
             errno::ENOTEMPTY
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(2)), errno::ENOENT);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(3)), errno::ENOENT);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(5)), errno::EACCES);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(32)), errno::EACCES);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(33)), errno::EACCES);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(145)), errno::ENOTEMPTY);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(183)), errno::EEXIST);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(267)), errno::ENOTDIR);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(1314)), errno::EPERM);
+            assert_eq!(io_errno(&io::Error::from_raw_os_error(123)), errno::EINVAL);
+        }
         assert_eq!(
             io_errno(&io::Error::new(io::ErrorKind::InvalidInput, "bad")),
             errno::EINVAL

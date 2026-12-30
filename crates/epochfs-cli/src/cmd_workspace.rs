@@ -6,12 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use epochfs_core::cas::DEFAULT_LARGE_FILE_THRESHOLD;
-#[cfg(any(target_os = "linux", test))]
-use epochfs_core::cas::{CasConfig, CasStore};
-#[cfg(any(target_os = "linux", test))]
+use epochfs_core::cas::{CasConfig, CasStore, DEFAULT_LARGE_FILE_THRESHOLD};
 use epochfs_core::coalesce::PathRouter;
-#[cfg(any(target_os = "linux", test))]
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{ActorId, BranchId, EpochError, RelPath, SessionId, TrustLevel};
 use epochfs_core::runtime::{
@@ -22,19 +18,22 @@ use epochfs_core::security_gc::{
 };
 use epochfs_core::wal_meta::{Journal, JournalStatus};
 use epochfs_core::workspace as ws_core;
+#[cfg(target_os = "linux")]
+pub use epochfs_core::workspace::{discover_state_dir, register_workspace};
 pub use epochfs_core::workspace::{
-    WorkspaceMeta, discover_state_dir, load_workspace_meta, register_workspace, validate_ws_name,
-    verify_workspace_lower,
+    WorkspaceMeta, load_workspace_meta, validate_ws_name, verify_workspace_lower,
 };
 use epochfs_core::workspace::{
     default_state_dir_in, default_ws_id, derive_state_dir_aliases, discover_state_dir_in,
-    register_workspace_in, resolve_init_ws_id, state_base_dir, verify_reinit_ws_name,
-    write_workspace_json,
+    register_workspace_in, resolve_init_ws_id, state_base_dir, validate_state_dir_placement,
+    verify_reinit_ws_name, write_workspace_json,
 };
+#[cfg(not(target_os = "linux"))]
+use epochfs_core::workspace::validate_lower_dir_basic;
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
     daemon_socket_for_branch, discover_mounted_branch_for_mountpoint, query_daemon_views,
-    send_branch_daemon_request, validate_lower_dir, validate_state_dir_placement,
+    send_branch_daemon_request, validate_lower_dir,
 };
 use serde_json::{Value, json};
 
@@ -128,10 +127,12 @@ impl ResolvedWorkspace {
 }
 
 /// Resolves a workspace `state_dir` by `ws_id` or alias.
+#[cfg(any(target_os = "linux", test))]
 pub fn resolve_state_dir_by_ws_id(ws_id_or_alias: &str) -> Result<PathBuf> {
     Ok(ws_core::resolve_state_dir_by_ws_id(ws_id_or_alias, false)?)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_ws_id_from_mountinfo(mountinfo: &str, canon_mnt: &Path) -> Option<String> {
     parse_epochfs_mountinfo(mountinfo, None)
         .into_iter()
@@ -208,7 +209,6 @@ fn resolve_state_dir_by_mount_in(
     bail!("locating workspace by active mount (`--mount`) is only supported on Linux")
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn resolve_init_state_dir_in(
     base_dir: &Path,
     canon_lower: &Path,
@@ -239,7 +239,6 @@ fn resolve_init_state_dir_in(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn init_workspace_in(
     base_dir: &Path,
     canon_lower: &Path,
@@ -279,7 +278,6 @@ fn init_workspace_in(
     Ok((final_ws_id, seeded))
 }
 
-#[cfg(target_os = "linux")]
 fn run_init_in(
     base_dir: &Path,
     lower: PathBuf,
@@ -289,7 +287,10 @@ fn run_init_in(
     if let Some(ref n) = name {
         validate_ws_name(n)?;
     }
+    #[cfg(target_os = "linux")]
     let canon_lower = validate_lower_dir(&lower)?;
+    #[cfg(not(target_os = "linux"))]
+    let canon_lower = validate_lower_dir_basic(&lower)?;
     let (state_dir, explicit_state_dir) =
         resolve_init_state_dir_in(base_dir, &canon_lower, state_dir, name.as_deref())?;
     let state_dir = validate_state_dir_placement(&state_dir, &canon_lower, None)?;
@@ -303,7 +304,6 @@ fn run_init_in(
     Ok((final_ws_id, state_dir, seeded))
 }
 
-#[cfg(target_os = "linux")]
 pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
     let base_dir = state_base_dir()?;
     let (final_ws_id, state_dir, seeded) = run_init_in(&base_dir, lower, state_dir, name)?;
@@ -314,12 +314,6 @@ pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>
         state_dir.display()
     );
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn run_init(lower: PathBuf, state_dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
-    let _ = (lower, state_dir, name);
-    bail!("workspace initialization (`epochfs init`) is only supported on Linux")
 }
 
 /// Pure, testable workspace resolution supporting explicit flags and deterministic env/mount/CWD fallback.
@@ -555,6 +549,7 @@ pub fn detect_mounted_branch(_state_dir: &Path, _mnt: &Path) -> Option<String> {
 }
 
 pub enum BranchDaemonCall {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Responded(DaemonResponse),
     Unreachable,
 }
@@ -1537,7 +1532,7 @@ mod tests {
 
         let fake_mountinfo = format!(
             "91 28 0:55 / {} rw,nosuid,nodev - fuse.epochfs epochfs:ws-mnt rw\n",
-            canon_mnt.display()
+            canon_mnt.display().to_string().replace(' ', r"\040")
         );
         let empty_loc = WorkspaceLocator::default();
 

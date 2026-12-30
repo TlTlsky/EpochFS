@@ -32,7 +32,6 @@ pub(crate) fn query_branch_lock_stats(
 }
 
 /// Only the initial seed is a valid reference. Never take a new snapshot on re-init.
-#[cfg(any(target_os = "linux", test))]
 pub fn record_baseline(state_dir: &Path, db: &MetaDb) -> Result<()> {
     let stats = collect_workspace_stats(state_dir, &BranchId::new("main"))?;
     if stats.total_events != 0 {

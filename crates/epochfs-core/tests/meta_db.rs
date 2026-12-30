@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{
@@ -774,7 +776,11 @@ fn legacy_legacy_v1_meta_db_read_only_compat() {
 #[test]
 fn open_read_only_offline_handles_uri_special_chars_and_creates_no_sidecars() {
     let tmp = tempdir().unwrap();
-    let dir = tmp.path().join("we?ird #dir %41 &mode=rw ü");
+    #[cfg(unix)]
+    let dir_name = "we?ird #dir %41 &mode=rw ü";
+    #[cfg(not(unix))]
+    let dir_name = "weird #dir %41 &mode=rw ü";
+    let dir = tmp.path().join(dir_name);
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("meta.db");
     {

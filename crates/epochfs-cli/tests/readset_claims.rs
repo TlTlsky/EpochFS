@@ -1,4 +1,5 @@
 //! Real-FUSE E2E Integration Suite (`T1`..`T7`,).
+#![cfg(target_os = "linux")]
 //!
 //! Spawns the real `epochfs` binary (`CARGO_BIN_EXE_epochfs`) with real FUSE mounts
 //! (main mount + isolated L3 views `agy-s1` and `agy-s2` under `agent:antigravity`)

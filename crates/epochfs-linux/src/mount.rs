@@ -28,7 +28,10 @@ pub use epochfs_core::runtime::{
 };
 use epochfs_core::version::RestoreOptions;
 use epochfs_core::wal_meta::Journal;
-use epochfs_core::workspace::{canonicalize_maybe_missing, paths_overlap};
+use epochfs_core::workspace::{
+    paths_overlap, validate_lower_dir_basic,
+    validate_state_dir_placement_for_branch as core_validate_state_dir_placement_for_branch,
+};
 use fuser::{Session, SessionUnmounter};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
@@ -375,15 +378,7 @@ impl VfsSessionHost for LinuxVfsHost {
 
 /// Validates that `lower` is an existing directory on native Linux `ext4` (not under `/mnt/<letter>/`).
 pub fn validate_lower_dir(lower: &Path) -> Result<PathBuf> {
-    let canon = fs::canonicalize(lower).map_err(|e| {
-        EpochError::InvalidArgument(format!("invalid lower dir '{}': {e}", lower.display()))
-    })?;
-    if !canon.is_dir() {
-        return Err(EpochError::InvalidArgument(format!(
-            "not a directory: {}",
-            canon.display()
-        )));
-    }
+    let canon = validate_lower_dir_basic(lower)?;
     if is_wsl_drvfs_path(&canon) {
         return Err(EpochError::InvalidArgument(format!(
             "lower dir '{}' must not be under /mnt/<letter>/ (must use native ext4)",
@@ -451,31 +446,11 @@ pub fn validate_state_dir_placement_for_branch(
     mnt: Option<&Path>,
     branch: &str,
 ) -> Result<PathBuf> {
-    validate_ws_id(branch)?;
-    let canon_state = canonicalize_maybe_missing(state_dir)?;
-    let canon_lower = fs::canonicalize(lower).map_err(|e| {
-        EpochError::InvalidArgument(format!("invalid lower dir '{}': {e}", lower.display()))
-    })?;
-    let allow_fork_lower =
-        branch != "main" && canon_lower == canon_state.join("forks").join(branch);
-    if !allow_fork_lower && paths_overlap(&canon_state, &canon_lower) {
-        return Err(EpochError::InvalidArgument(format!(
-            "state dir '{}' must not equal, be inside, or contain lower dir '{}'",
-            canon_state.display(),
-            canon_lower.display()
-        )));
-    }
-    if let Some(m) = mnt {
-        let canon_mnt = with_stale_recovery(m, || fs::canonicalize(m))?;
-        if paths_overlap(&canon_state, &canon_mnt) {
-            return Err(EpochError::InvalidArgument(format!(
-                "state dir '{}' must not equal, be inside, or contain mountpoint '{}'",
-                canon_state.display(),
-                canon_mnt.display()
-            )));
-        }
-    }
-    Ok(canon_state)
+    let canon_mnt = match mnt {
+        Some(m) => Some(with_stale_recovery(m, || fs::canonicalize(m))?),
+        None => None,
+    };
+    core_validate_state_dir_placement_for_branch(state_dir, lower, canon_mnt.as_deref(), branch)
 }
 
 /// Mounts pass-through `EpochFuseFs` at `mnt`, handles `SIGINT`/`SIGTERM`, writes `ready_file`, and runs until unmounted.

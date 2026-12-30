@@ -512,9 +512,7 @@ fn parse_query_string(raw: &str) -> BTreeMap<String, String> {
 
 fn generate_csrf_token() -> String {
     let mut random_bytes = [0u8; 32];
-    let filled = fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut random_bytes))
-        .is_ok();
+    let filled = epochfs_core::attribution::fill_os_random_bytes(&mut random_bytes);
     if !filled {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

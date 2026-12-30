@@ -64,11 +64,14 @@ OS inspection is abstracted behind `epochfs_win::attribution::ProcessInspector`:
 
 | Capability | Status | Details & Evidence |
 | :--- | :--- | :--- |
-| **Cross-compilation (`x86_64-pc-windows-gnu`)** | **Verified** | `cargo zigbuild -p epochfs-core -p epochfs-win --target x86_64-pc-windows-gnu --locked` compiles `rusqlite` (bundled SQLite C), `blake3`, `epochfs-core`, and `epochfs-win.exe` using `zig` (`0.17.1`) + `cargo-zigbuild` (`0.24.1`) with **0 compiler warnings**. |
-| **Linux workspace build, tests, clippy** | **Verified** | `cargo build --workspace --locked`, `cargo test -p epochfs-win -p epochfs-core --locked` (`201/201` passing), and `cargo clippy -p epochfs-win --all-targets -- -D warnings` pass. |
-| **Windows WAL commit locking** | **Verified** | `epochfs-core::wal_meta::acquire_commit_lock` locks `<state_dir>/wal/commit.lock` on Windows via stdlib `File::lock()` (Win32 `LockFileEx` exclusive handle lock, zero `unsafe`), verified for both multi-thread (`windows_ntfs_concurrent_journal_commit_lock`) and real cross-process child-process contention (`windows_ntfs_cross_process_commit_lock_exclusion`). |
+| **Cross-compilation (`x86_64-pc-windows-gnu`, 0 warnings)** | **Verified** | `RUSTFLAGS="-D warnings" cargo zigbuild -p epochfs-core -p epochfs-win -p epochfs-cli -p epochfs-mcp --target x86_64-pc-windows-gnu --locked` compiles `rusqlite` (bundled SQLite C), `blake3`, `epochfs-core`, `epochfs-win.exe`, `epochfs.exe`, and `epochfs-mcp.exe` using `rustc 1.100.0` + `zig 0.17.1` + `cargo-zigbuild 0.24.1` with **0 compiler warnings** across all libraries, binaries, and tests. |
+| **Linux workspace build, clippy & regression suite** | **Verified** | `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings) and `./scripts/test_all.sh --quick` (`450/450` Rust tests across 33 binaries, `45/45` Python unit tests, E1.1 compatibility + Git coexistence, E5.1 CONC-1..5, E5.2 FI-1..5) pass with zero regressions. |
+| **Windows OS file locks (`commit.lock`, branch locks, `registry.lock`)** | **Verified** | All three OS locks use Rust stdlib `File::lock()` / `File::try_lock()` / `File::try_lock_shared()` (Win32 `LockFileEx`, zero `unsafe`): `<state_dir>/wal/commit.lock` (multi-thread `windows_ntfs_concurrent_journal_commit_lock` + real cross-process `windows_ntfs_cross_process_commit_lock_exclusion`), per-branch `<state_dir>/lock` & `<state_dir>/locks/<branch>.lock` (`branch_state_lock_blocks_concurrent_open_and_probes_locked`, `live_read_only_history_and_stats_while_journal_holds_lock`), and `<state_base_dir>/registry.lock` (`concurrent_8_thread_register_workspace_in_preserves_all_entries_without_clobbering`). |
+| **Windows NTFS core correctness (CAS, CoW isolation, `fsync`/`fsyncdir`, `VfsErrno`)** | **Verified** | `epochfs-core` passes **210/210** real Windows 11 NTFS tests (89 lib + 121 across all 10 integration suites): NTFS hardlink-based atomic CAS 8-thread dedup, transparent CAS physical copy isolation on `fork_branch` preventing cross-branch NTFS write pollution, Windows read-only handle `fsync` compatibility (`sync_file_compat`) and `fsyncdir_op` flush barriers, Win32 -> POSIX `VfsErrno` normalization in `io_errno`, and 100ns `FILETIME` timestamp round-trips. |
+| **Wave 1 / 2 / 3 capabilities on real Windows NTFS** | **Verified** | Verified in `crates/epochfs-win/tests/windows_ntfs.rs` (`windows_ntfs_wave123_coalesce_readset_v2_fork_incremental_fsck_and_lock_metrics` and `windows_ntfs_git_worktree_pointer_resolution_and_verbatim_stripping`) and `epochfs-core` suites: non-zero `coalesce_window` deferred write folding & flush, `ReadSet v2` 3-column attribution (`actor_id`, `last_tool_name`, `trust_level`) + `flush_pending_readsets_sync`, `fork` cross-branch NTFS write isolation, incremental `fsck --incremental` with `fsck_watermark.json`, `JournalLockMetrics`, and `git worktree` relative `gitdir:`/`commondir` pointer resolution with `\\?\` verbatim prefix stripping. |
+| **Windows CLI (`epochfs.exe`) non-FUSE control plane & `epochfs-mcp.exe`** | **Verified** | `epochfs-cli` (**58/58** Windows NTFS tests: 54 unit + 3 `mcp_stdio_entry` + `windows_cli` E2E) and `epochfs-mcp` (**1/1** cross-platform stdio JSON-RPC unit test) verify `epochfs.exe init`, `stats`, `history`, `fsck --incremental`, offline `ui` (embedded Chinese Web Workbench with Windows `BCryptGenRandom` CSRF CSPRNG), `run` (delegated to `WinJobLauncher` with inherited stdio), `--lang zh` Win32/Chinese diagnostics, and explicit Linux-only guardrails on FUSE commands (`mount`/`unmount`/`view`/`--mount`). |
 | **In-process `WinFsDispatcher` on real NTFS** | **Verified** | Executed on Windows 11 NTFS (`10.0.22631.6199`) via WSL2 interop (`scripts/win_runner.sh`): multi-view (`view-a`, `view-b`) writes, case-insensitive lookup (`\SRC\HELLO.TXT`), `FILE_SHARE_*` sharing violation (`STATUS_SHARING_VIOLATION`), directory rename same-view subtree migration & cross-view/dirty subtree rejection + reopen rollback, read-only deletion refusal (`STATUS_CANNOT_DELETE`), delete-pending (`STATUS_DELETE_PENDING` + unlink on last close), safe `demo --root` `.epochfs-win-demo` marker guard, and checkpoint & restore round-trip (`eval/raw_results/windows_ntfs/demo.json`, `ok: true`). |
-| **Windows Job Object launch & attribution** | **Verified** | `WinJobLauncher` spawns `cmd.exe /c` suspended, assigns to Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), resumes main thread, passes `EPOCHFS_ACTOR`/`EPOCHFS_SESSION`, verifies 3-level grandchild Job inheritance (`cmd.exe -> cmd.exe -> ping.exe`), and `WinAttributionProbe` resolves `TrustLevel::L3` + `tool: "cmd"` via `IsProcessInJob` + `QueryFullProcessImageNameW` (`25/25` Windows tests passing in `eval/raw_results/windows_ntfs/windows_test_output.txt`: `15` lib + `2` `main.rs` + `8` `windows_ntfs.rs`). **Honest I/O dispatch disclosure**: because the WinFsp kernel drive is not installed, `demo` drives `\job_child.txt` through `WinFsDispatcher` in-process using `WinCallerContext::new(child_pid)` (`caller_pid_injected: true`, `io_dispatch_mode: "in_process_dispatcher_with_live_job_pid"` in `demo.json`). |
+| **Windows Job Object launch & attribution** | **Verified** | `WinJobLauncher` spawns `cmd.exe /c` suspended, assigns to Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), resumes main thread, passes `EPOCHFS_ACTOR`/`EPOCHFS_SESSION`, verifies 3-level grandchild Job inheritance (`cmd.exe -> cmd.exe -> ping.exe`), and `WinAttributionProbe` resolves `TrustLevel::L3` + `tool: "cmd"` via `IsProcessInJob` + `QueryFullProcessImageNameW` (`27/27` `epochfs-win` tests passing in `eval/raw_results/windows_ntfs/windows_test_output.txt`: `15` lib + `2` `main.rs` + `10` `windows_ntfs.rs`; **296/296** total Windows NTFS tests passing across `epochfs-win` + `epochfs-core` + `epochfs-cli` + `epochfs-mcp`). **Honest I/O dispatch disclosure**: because the WinFsp kernel drive is not installed, `demo` drives `\job_child.txt` through `WinFsDispatcher` in-process using `WinCallerContext::new(child_pid)` (`caller_pid_injected: true`, `io_dispatch_mode: "in_process_dispatcher_with_live_job_pid"` in `demo.json`). |
 | **WinFsp absence guard (`WinFspSessionHost`)** | **Verified** | Probes `C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll` (and sibling paths); returns `io::ErrorKind::Unsupported` pointing to `docs/WINDOWS.md` when absent. |
 | **Kernel-mounted WinFsp drive letter (`Z:\`)** | **Not Verified** | WinFsp MSI kernel driver requires Windows Administrator privileges and is **not installed** in this environment; live Explorer/Win32 kernel drive mounting over `winfsp-x64.dll` FFI is therefore unverified and intentionally omitted. |
 
@@ -86,24 +89,25 @@ cargo install cargo-zigbuild
 
 ### Linux Checks
 ```bash
-cargo build --workspace --locked
-cargo test -p epochfs-win -p epochfs-core --locked
-cargo clippy -p epochfs-win --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+./scripts/test_all.sh --quick
 ```
 
-### Windows Cross-Build, NTFS Tests, and Demo (via WSL2 Interop)
+### Windows Cross-Build, Full NTFS Tests, and Demo (via WSL2 Interop)
 ```bash
-# Check toolchain & cross-compile epochfs-core + epochfs-win
-./scripts/build_win.sh --check
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-# Run epochfs-win unit + Windows NTFS integration tests via scripts/win_runner.sh
-./scripts/build_win.sh --test
+# 0-warning cross-compilation for all Windows crates
+RUSTFLAGS="-D warnings" cargo zigbuild -p epochfs-core -p epochfs-win -p epochfs-cli -p epochfs-mcp \
+  --target x86_64-pc-windows-gnu --locked
 
-# Run selftest + end-to-end NTFS demo and save artifacts to eval/raw_results/windows_ntfs/
-./scripts/build_win.sh --demo
-
-# Or run all three stages in one invocation:
+# Check toolchain, run epochfs-win NTFS tests, and refresh selftest + demo artifacts
 ./scripts/build_win.sh --check --test --demo
+
+# Run full Windows NTFS test suite for epochfs-core, epochfs-cli, and epochfs-mcp
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="$PWD/scripts/win_runner.sh" \
+  cargo-zigbuild test -p epochfs-core -p epochfs-cli -p epochfs-mcp \
+  --target x86_64-pc-windows-gnu --locked -- --test-threads=1
 ```
 
 Generated artifacts live in `eval/raw_results/windows_ntfs/`:
@@ -119,9 +123,9 @@ Measured across production Rust source lines (lines before `#[cfg(test)]`, exclu
 
 | Component | Production LOC | Total LOC (incl. inline tests) | Role |
 | :--- | ---: | ---: | :--- |
-| `crates/epochfs-core/src/**` | 26,565 | 30,923 | Shared platform-independent engine (CAS, WAL, SQLite, coalescer, ReadSet, concurrency, Git bridge, `ViewSessionCore`) |
-| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 3,228 | 4,549 | Windows thin VFS/Job/Win32 adapter library |
-| `crates/epochfs-win/src/main.rs` | 828 | 921 | `selftest` & `demo` CLI runner |
+| `crates/epochfs-core/src/**` | 33,211 | 39,681 | Shared platform-independent engine (CAS, WAL, SQLite, coalescer, ReadSet v2, incremental fsck, concurrency, Git bridge, workspace registry, `ViewSessionCore`) |
+| `crates/epochfs-win/src/{lib,path,dispatcher,attribution,launcher,host}.rs` | 3,268 | 4,627 | Windows thin VFS/Job/Win32 adapter library |
+| `crates/epochfs-win/src/main.rs` | 781 | 874 | `selftest` & `demo` CLI runner |
 
-- **Core reuse ratio (shared core vs. Windows adapter library)**: `26,565 / (26,565 + 3,228) = 89.17%` (`10.83%` Windows-specific adapter).
-- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `26,565 / (26,565 + 3,228 + 828) = 86.75%`.
+- **Core reuse ratio (shared core vs. Windows adapter library)**: `33,211 / (33,211 + 3,268) = 91.04%` (`8.96%` Windows-specific adapter).
+- **Core reuse ratio (including `epochfs-win` demo/selftest CLI binary)**: `33,211 / (33,211 + 3,268 + 781) = 89.13%`.

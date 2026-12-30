@@ -1161,3 +1161,43 @@ fn format_tool_result(
         build_tool_response(msg, structured, true, include_structured)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn cross_platform_stdio_protocol_initialize_ping_tools_list_and_locator() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"win-test","version":"1"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"unknown/method"}"#,
+            "\n"
+        );
+        let mut out = Vec::new();
+        serve_stdio_with_io(
+            Cursor::new(input.as_bytes()),
+            &mut out,
+            PathBuf::from("epochfs"),
+            build_locator_args(None, Some(Path::new("state")), None, None),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(lines[1]["result"], json!({}));
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(lines[3]["error"]["code"], METHOD_NOT_FOUND);
+    }
+}

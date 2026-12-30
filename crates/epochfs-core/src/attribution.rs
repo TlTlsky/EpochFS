@@ -118,7 +118,11 @@ pub fn generate_session_token() -> String {
     out
 }
 
-fn fill_os_random_bytes(bytes: &mut [u8]) -> bool {
+/// Fills `bytes` from the operating system's cryptographic random number generator
+/// (`getrandom` / `/dev/urandom` on Unix, `BCryptGenRandom` on Windows).
+///
+/// Returns `true` when all bytes were filled from the OS CSPRNG.
+pub fn fill_os_random_bytes(bytes: &mut [u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
         let mut filled = 0usize;
@@ -150,10 +154,40 @@ fn fill_os_random_bytes(bytes: &mut [u8]) -> bool {
         {
             return true;
         }
+        false
     }
-    #[cfg(not(unix))]
-    let _ = bytes;
-    false
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        // SAFETY: `bytes` is a valid writable buffer of `len` bytes; passing NULL algorithm handle
+        // with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` queries the OS system-preferred CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        return status >= 0;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3485,5 +3519,15 @@ mod tests {
         }
         assert_eq!(strip_win_exe_ext("编辑器.EXE"), "编辑器");
         assert_eq!(strip_win_exe_ext("C 程序"), "C 程序");
+    }
+
+    #[test]
+    fn fill_os_random_bytes_returns_true_with_non_repeating_entropy() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        assert!(fill_os_random_bytes(&mut a));
+        assert!(fill_os_random_bytes(&mut b));
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
     }
 }

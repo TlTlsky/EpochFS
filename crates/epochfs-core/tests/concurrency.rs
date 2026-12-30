@@ -401,8 +401,13 @@ fn conc2_sidecar_vs_reject_same_session_linearity_and_conflict_resolution() {
     v1.write_handle(102, fh_r1, 0, b"winner-v3").unwrap();
     v1.release_handle(102, 1000, fh_r1).unwrap();
 
+    #[cfg(unix)]
+    const EAGAIN_ERRNO: i32 = libc::EAGAIN;
+    #[cfg(not(unix))]
+    const EAGAIN_ERRNO: i32 = 11;
+
     v2.write_handle(202, fh_r2, 0, b"loser-v4").unwrap();
-    assert_eq!(v2.flush_handle(202, 1000, fh_r2), Err(libc::EAGAIN));
+    assert_eq!(v2.flush_handle(202, 1000, fh_r2), Err(EAGAIN_ERRNO));
     assert_eq!(fs::read(lower_dir.join("shared.rs")).unwrap(), b"winner-v3");
     v2.release_handle(202, 1000, fh_r2).unwrap();
     assert_eq!(fs::read(lower_dir.join("shared.rs")).unwrap(), b"winner-v3");
@@ -417,7 +422,7 @@ fn conc2_sidecar_vs_reject_same_session_linearity_and_conflict_resolution() {
     v1.write_handle(103, fh_r3, 0, b"winner-v5").unwrap();
     v1.release_handle(103, 1000, fh_r3).unwrap();
     v2.write_handle(203, fh_r4, 0, b"loser-v6").unwrap();
-    assert_eq!(v2.release_handle(203, 1000, fh_r4), Err(libc::EAGAIN));
+    assert_eq!(v2.release_handle(203, 1000, fh_r4), Err(EAGAIN_ERRNO));
     assert_eq!(fs::read(lower_dir.join("shared.rs")).unwrap(), b"winner-v5");
 
     // 4. Same-session concurrent writes stay linear (`before_state == prev_state`) with no conflict.
@@ -1640,6 +1645,7 @@ fn resolve_conflict_rejects_symlink_ancestor_and_invalid_targets_with_zero_mutat
     assert_eq!(restored_mode, 0o555);
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_create_mkdir_symlink_with_parent_rename_no_lost_or_phantom_events() {
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
@@ -3397,6 +3403,7 @@ fn unlinked_existing_writable_handle_ftruncate_emits_orphaned_write_after_unlink
     assert_eq!(orphan_ev2.after_state.content_hash, Some(expected_hash2));
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_tracked_readonly_fchmod_alongside_rename_and_unlink() {
     use epochfs_core::intercept::SetattrSpec;

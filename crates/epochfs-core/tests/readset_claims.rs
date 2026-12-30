@@ -2720,23 +2720,33 @@ fn test_kernel_cache_invalidator_fires_outside_locks_across_all_six_mutation_cla
         }]
     );
 
-    let sym_attr = view_a
-        .symlink_op(
-            101,
-            1000,
-            dir_attr.ino,
-            OsStr::new("link.txt"),
-            Path::new("target.txt"),
-        )
-        .unwrap();
-    assert_eq!(
-        recorder.take(),
-        vec![RecordedInvalidation::Entry {
-            exclude_view: Some("view-a".into()),
-            parent_ino: dir_attr.ino,
-            name: OsString::from("link.txt"),
-        }]
-    );
+    let sym_attr = match view_a.symlink_op(
+        101,
+        1000,
+        dir_attr.ino,
+        OsStr::new("link.txt"),
+        Path::new("target.txt"),
+    ) {
+        Ok(attr) => {
+            assert_eq!(
+                recorder.take(),
+                vec![RecordedInvalidation::Entry {
+                    exclude_view: Some("view-a".into()),
+                    parent_ino: dir_attr.ino,
+                    name: OsString::from("link.txt"),
+                }]
+            );
+            Some(attr)
+        }
+        #[cfg(windows)]
+        Err(err) if err == epochfs_core::intercept::errno::EPERM => {
+            // Unprivileged Windows NTFS cannot create symlinks (ERROR_PRIVILEGE_NOT_HELD -> EPERM);
+            // degrade only the symlink sub-assertion while still verifying all remaining classes.
+            assert!(recorder.take().is_empty());
+            None
+        }
+        Err(err) => panic!("symlink_op failed unexpectedly with errno {err}"),
+    };
 
     let (file_attr, fh_create, _) = view_a
         .create_file(
@@ -2864,8 +2874,26 @@ fn test_kernel_cache_invalidator_fires_outside_locks_across_all_six_mutation_cla
     }));
 
     // 5. Class: Unlink / Rmdir -> `invalidate_entry` + `invalidate_inode`
+    let (unlink_name, unlink_ino) = if let Some(attr) = sym_attr {
+        (OsString::from("link.txt"), attr.ino)
+    } else {
+        let (tmp_attr, tmp_fh, _) = view_a
+            .create_file(
+                101,
+                1000,
+                dir_attr.ino,
+                OsStr::new("unlink_target.txt"),
+                0o644,
+                0,
+                open_flags::O_WRONLY,
+            )
+            .unwrap();
+        view_a.release_handle(101, 1000, tmp_fh).unwrap();
+        let _ = recorder.take();
+        (OsString::from("unlink_target.txt"), tmp_attr.ino)
+    };
     view_a
-        .remove_entry_op(101, 1000, dir_attr.ino, OsStr::new("link.txt"), false)
+        .remove_entry_op(101, 1000, dir_attr.ino, &unlink_name, false)
         .unwrap();
     assert_eq!(
         recorder.take(),
@@ -2873,11 +2901,11 @@ fn test_kernel_cache_invalidator_fires_outside_locks_across_all_six_mutation_cla
             RecordedInvalidation::Entry {
                 exclude_view: Some("view-a".into()),
                 parent_ino: dir_attr.ino,
-                name: OsString::from("link.txt"),
+                name: unlink_name,
             },
             RecordedInvalidation::Inode {
                 exclude_view: Some("view-a".into()),
-                ino: sym_attr.ino,
+                ino: unlink_ino,
             },
         ]
     );
@@ -3260,6 +3288,8 @@ fn test_wave1_cross_feature_deferred_cas_readset_v2_hardlink_cow_and_lock_free_i
 
     let fork_cfg_path = state_dir.join("forks/feat-cow/config.toml");
     let src_cfg_path = lower_dir.join("config.toml");
+    assert_eq!(fs::read(&fork_cfg_path).unwrap(), b"v3-before-fork\n");
+    assert_eq!(fs::read(&src_cfg_path).unwrap(), b"v3-before-fork\n");
     #[cfg(unix)]
     {
         let src_meta = fs::symlink_metadata(&src_cfg_path).unwrap();

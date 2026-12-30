@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};

@@ -348,15 +348,40 @@ impl CasStore {
         }
         #[cfg(not(unix))]
         {
-            match fs::rename(tmp_path, &obj_path) {
+            match fs::hard_link(tmp_path, &obj_path) {
                 Ok(()) => {
-                    guard.disarm();
                     fsutil::fsync_dir(shard_dir)?;
+                    guard.remove_now()?;
                     Ok(false)
                 }
-                Err(_) if fsutil::is_regular_file(&obj_path)? => {
-                    guard.remove_now()?;
-                    Ok(true)
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if fsutil::is_regular_file(&obj_path)? {
+                        guard.remove_now()?;
+                        Ok(true)
+                    } else {
+                        Err(EpochError::Storage(format!(
+                            "CAS object path is not a regular file: {}",
+                            obj_path.display()
+                        )))
+                    }
+                }
+                // Fallback to atomic rename only on filesystems without hardlink support (e.g. FAT/exFAT).
+                Err(err)
+                    if err.kind() == io::ErrorKind::Unsupported
+                        || matches!(err.raw_os_error(), Some(1 | 50)) =>
+                {
+                    match fs::rename(tmp_path, &obj_path) {
+                        Ok(()) => {
+                            guard.disarm();
+                            fsutil::fsync_dir(shard_dir)?;
+                            Ok(false)
+                        }
+                        Err(_) if fsutil::is_regular_file(&obj_path)? => {
+                            guard.remove_now()?;
+                            Ok(true)
+                        }
+                        Err(rerr) => Err(EpochError::Io(rerr)),
+                    }
                 }
                 Err(err) => Err(EpochError::Io(err)),
             }

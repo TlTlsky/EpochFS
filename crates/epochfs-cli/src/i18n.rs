@@ -103,7 +103,71 @@ fn linux_errno(err: &anyhow::Error) -> Option<i32> {
     }
 }
 
+#[cfg(windows)]
+fn windows_chinese_error(err: &anyhow::Error) -> Option<String> {
+    use std::io::ErrorKind;
+
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if let Some(code) = io_err.raw_os_error() {
+                let reason = match code {
+                    2 | 3 | 15 => "找不到指定的文件或路径",
+                    5 | 19 => "访问被拒绝，请检查文件权限或只读属性",
+                    32 | 33 => "文件或锁正被其他进程占用，请关闭占用程序后重试",
+                    112 => "磁盘空间不足",
+                    123 | 161 => "文件名、目录名或路径格式无效",
+                    145 => "目录非空",
+                    183 | 80 => "指定的目标已存在",
+                    206 => "文件名或路径过长",
+                    267 => "指定路径不是目录",
+                    1314 => "权限不足（在 Windows 上创建符号链接需管理员权限或开启开发者模式）",
+                    _ => "",
+                };
+                if !reason.is_empty() {
+                    return Some(format!(
+                        "错误：{reason}（Windows 错误码: {code}）\n{err:#}"
+                    ));
+                }
+            }
+            let kind_reason = match io_err.kind() {
+                ErrorKind::NotFound => Some("找不到指定的文件或路径"),
+                ErrorKind::PermissionDenied => Some("访问被拒绝，请检查文件权限"),
+                ErrorKind::AlreadyExists => Some("指定的目标已存在"),
+                ErrorKind::DirectoryNotEmpty => Some("目录非空"),
+                ErrorKind::NotADirectory => Some("指定路径不是目录"),
+                ErrorKind::IsADirectory => Some("指定路径是目录"),
+                ErrorKind::InvalidInput | ErrorKind::InvalidFilename => Some("参数或文件名无效"),
+                ErrorKind::Unsupported => Some("当前平台暂不支持此操作"),
+                _ => None,
+            };
+            if let Some(reason) = kind_reason {
+                return Some(format!("错误：{reason}，详细信息如下\n{err:#}"));
+            }
+        }
+    }
+
+    let msg = err.root_cause().to_string();
+    if msg.contains("is only supported on Linux") || msg.contains("are only supported on Linux") {
+        return Some(format!(
+            "错误：此 FUSE 挂载相关子命令仅支持 Linux 平台（Windows 离线控制面命令可直接运行）\n{err:#}"
+        ));
+    }
+    if msg.contains("workspace state dir is locked")
+        || msg.contains("lock is held")
+        || msg.contains("active in-flight writable handle")
+    {
+        return Some(format!(
+            "错误：工作区锁正被占用或存在未关闭写入句柄，请稍后重试\n{err:#}"
+        ));
+    }
+    None
+}
+
 fn chinese_error(err: &anyhow::Error) -> String {
+    #[cfg(windows)]
+    if let Some(msg) = windows_chinese_error(err) {
+        return msg;
+    }
     #[cfg(target_os = "linux")]
     if let Some(code) = linux_errno(err) {
         let msg = err.root_cause().to_string();
@@ -225,5 +289,28 @@ mod tests {
                 "{rendered}"
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_chinese_error_maps_win32_codes_kinds_and_linux_only_commands() {
+        let access = anyhow::Error::new(EpochError::Io(std::io::Error::from_raw_os_error(5)));
+        assert!(chinese_error(&access).contains("Windows 错误码: 5"));
+
+        let sharing = anyhow::Error::new(EpochError::Io(std::io::Error::from_raw_os_error(32)));
+        assert!(chinese_error(&sharing).contains("正被其他进程占用"));
+
+        let priv_err = anyhow::Error::new(EpochError::Io(std::io::Error::from_raw_os_error(1314)));
+        assert!(chinese_error(&priv_err).contains("开发者模式"));
+
+        let not_found = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(chinese_error(&not_found).contains("找不到指定的文件或路径"));
+
+        let linux_only = anyhow::anyhow!("FUSE mount (`epochfs mount`) is only supported on Linux");
+        assert!(chinese_error(&linux_only).contains("仅支持 Linux 平台"));
     }
 }

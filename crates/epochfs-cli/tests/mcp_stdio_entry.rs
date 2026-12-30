@@ -34,7 +34,12 @@ impl Drop for TempDir {
     }
 }
 
-/// Seeds a workspace whose `first` session ReadSet contains dash-leading and whitespace-only paths.
+#[cfg(unix)]
+const SPACE_PATH: &str = "  ";
+#[cfg(not(unix))]
+const SPACE_PATH: &str = "  spaced.txt";
+
+/// Seeds a workspace whose `first` session ReadSet contains dash-leading and whitespace-leading paths.
 fn seed_state(root: &Path) -> PathBuf {
     let lower = root.join("lower");
     let state = root.join("state");
@@ -42,7 +47,7 @@ fn seed_state(root: &Path) -> PathBuf {
     let files: [(&str, &[u8]); 3] = [
         ("-draft.txt", b"draft\n"),
         ("-draft,old.txt", b"old\n"),
-        ("  ", b"two spaces\n"),
+        (SPACE_PATH, b"two spaces\n"),
     ];
     for (name, data) in files {
         fs::write(lower.join(name), data).unwrap();
@@ -72,8 +77,14 @@ fn seed_state(root: &Path) -> PathBuf {
     state
 }
 
+fn epochfs_bin() -> PathBuf {
+    std::env::var_os("EPOCHFS_BIN_OVERRIDE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_epochfs")))
+}
+
 fn run_epochfs_mcp(state: &Path, lines: &[String]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_epochfs"))
+    let mut child = Command::new(epochfs_bin())
         .arg("mcp")
         .arg("--state-dir")
         .arg(state)
@@ -218,7 +229,7 @@ fn epochfs_mcp_entry_claim_register_binds_dash_leading_readset_paths() {
         .iter()
         .map(|e| e["rel_path"].as_str().unwrap().to_string())
         .collect();
-    for expected in ["-draft.txt", "-draft,old.txt", "  "] {
+    for expected in ["-draft.txt", "-draft,old.txt", SPACE_PATH] {
         assert!(
             rel_paths.iter().any(|p| p == expected),
             "missing {expected:?} in readset {rel_paths:?}"
@@ -242,15 +253,15 @@ fn epochfs_mcp_entry_claim_register_binds_dash_leading_readset_paths() {
             call(
                 4,
                 "claim_register",
-                json!({ "session": "first", "kind": "TestResult", "summary": "Read file", "paths": ["  "] }),
+                json!({ "session": "first", "kind": "TestResult", "summary": "Read file", "paths": [SPACE_PATH] }),
             ),
             call(
                 5,
                 "workspace_diff",
-                json!({ "from": "@head", "to": "@work", "path": "  " }),
+                json!({ "from": "@head", "to": "@work", "path": SPACE_PATH }),
             ),
-            call(6, "workspace_history", json!({ "path": "  " })),
-            call(7, "conflicts_list", json!({ "path": "  " })),
+            call(6, "workspace_history", json!({ "path": SPACE_PATH })),
+            call(7, "conflicts_list", json!({ "path": SPACE_PATH })),
             call(
                 8,
                 "claim_register",
@@ -263,7 +274,7 @@ fn epochfs_mcp_entry_claim_register_binds_dash_leading_readset_paths() {
     for (resp, expected) in [
         (&resps[1], "-draft.txt"),
         (&resps[2], "-draft,old.txt"),
-        (&resps[3], "  "),
+        (&resps[3], SPACE_PATH),
     ] {
         assert_eq!(resp["result"]["isError"], false, "claim failed: {resp}");
         let claim = &resp["result"]["structuredContent"];

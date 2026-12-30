@@ -17,6 +17,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 epochfs-core = { path = "crates/epochfs-core" }
 epochfs-linux = { path = "crates/epochfs-linux" }
+epochfs-win = { path = "crates/epochfs-win" }
 epochfs-mcp = { path = "crates/epochfs-mcp" }
 
 fuser = { version = "0.15", default-features = false, features = ["abi-7-31"] }

@@ -6,6 +6,8 @@
 //! `git worktree` / submodule `gitdir:` pointer file, never through the FUSE mount) so milestone
 //! transitions can be emitted without re-entering intercepted VFS paths.
 
+#[cfg(any(not(unix), test))]
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -58,6 +60,32 @@ pub fn is_linked_worktree_dot_git(work_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share\...` -> `\\server\share\...`) returned by `fs::canonicalize`,
+/// leaving device-namespace paths (`\\?\Volume{...}\`) and Unix paths untouched.
+#[cfg(any(not(unix), test))]
+fn strip_windows_verbatim_prefix(path: &str) -> Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if let Some(unc) = rest
+        .strip_prefix(r"UNC\")
+        .or_else(|| rest.strip_prefix(r"unc\"))
+        && !unc.is_empty()
+    {
+        return Cow::Owned(format!(r"\\{unc}"));
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(path)
+}
+
 /// When `work_dir/.git` is a linked-worktree pointer file containing a **relative**
 /// `gitdir: <rel_path>` target that resolves to a valid Git directory, returns synthetic
 /// normalized file bytes `gitdir: <canonical_abs_git_dir>\n` suitable for transparent read-only
@@ -85,7 +113,9 @@ pub fn virtualized_worktree_dot_git_bytes(work_dir: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     let path_bytes = dirs.git_dir.as_os_str().as_bytes();
     #[cfg(not(unix))]
-    let path_bytes = dirs.git_dir.to_str()?.as_bytes();
+    let cleaned = strip_windows_verbatim_prefix(dirs.git_dir.to_str()?);
+    #[cfg(not(unix))]
+    let path_bytes = cleaned.as_bytes();
 
     if path_bytes.is_empty() || path_bytes.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
         return None;
@@ -1183,5 +1213,51 @@ mod tests {
         .unwrap();
         fs::write(wt_git.join("commondir"), "/nonexistent/common/dir\n").unwrap();
         assert_eq!(resolve_git_dirs(&wt_work), None);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_and_virtualized_worktree_dot_git_bytes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\repo\.git\worktrees\wt"),
+            r"C:\repo\.git\worktrees\wt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo\.git"),
+            r"\\server\share\repo\.git"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\Volume{1234-5678}\repo\.git"),
+            r"\\?\Volume{1234-5678}\repo\.git"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/home/user/repo/.git"),
+            "/home/user/repo/.git"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let main_git = dir.path().join("main_repo/.git");
+        let wt_git = main_git.join("worktrees/wt-virt");
+        let wt_work = dir.path().join("trees/wt-virt");
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::create_dir_all(&wt_work).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            wt_work.join(".git"),
+            "gitdir: ../../main_repo/.git/worktrees/wt-virt\n",
+        )
+        .unwrap();
+
+        let bytes = virtualized_worktree_dot_git_bytes(&wt_work)
+            .expect("relative worktree .git should virtualize");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("gitdir: "));
+        assert!(text.ends_with('\n'));
+        let target = text.trim_start_matches("gitdir: ").trim_end_matches('\n');
+        assert!(
+            !target.starts_with(r"\\?\"),
+            "virtualized gitdir must strip Windows verbatim prefix: {target}"
+        );
+        assert!(Path::new(target).is_dir());
     }
 }

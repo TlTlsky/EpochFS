@@ -1,7 +1,15 @@
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
 
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
@@ -245,6 +253,7 @@ fn reconstruct_tree_at_seq_across_all_ops_and_wal_replay() {
     fs::write(lower.join("a.txt"), b"v0\n").unwrap();
     fs::write(lower.join("dir_a/one.txt"), b"one\n").unwrap();
     fs::write(lower.join("dir_b/two.txt"), b"two\n").unwrap();
+    #[cfg(unix)]
     symlink("a.txt", lower.join("link_a")).unwrap();
 
     let cas = CasStore::open(&state, CasConfig::default()).unwrap();
@@ -257,15 +266,18 @@ fn reconstruct_tree_at_seq_across_all_ops_and_wal_replay() {
         .unwrap();
 
     // Baseline symlink target bytes must be persisted in CAS!
-    let link_entry = journal
-        .db()
-        .get_tree_entry(&main, &RelPath::new("link_a").unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        cas.get(&link_entry.content_hash.unwrap()).unwrap(),
-        b"a.txt"
-    );
+    #[cfg(unix)]
+    {
+        let link_entry = journal
+            .db()
+            .get_tree_entry(&main, &RelPath::new("link_a").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cas.get(&link_entry.content_hash.unwrap()).unwrap(),
+            b"a.txt"
+        );
+    }
 
     let mut snapshots: Vec<TreeSnap> = Vec::new();
     snapshots.push(tree_snapshot_map(
@@ -416,7 +428,8 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
     fs::write(lower.join("code.txt"), b"line1\nline2\nline3\n").unwrap();
     fs::write(lower.join("bin.dat"), b"\x00\x01\x02\xff").unwrap();
     fs::write(lower.join("exec.sh"), b"#!/bin/sh\necho hi\n").unwrap();
-    fs::set_permissions(lower.join("exec.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&lower.join("exec.sh"), 0o644);
+    #[cfg(unix)]
     symlink("target_v1", lower.join("sym")).unwrap();
 
     // Large file to trigger Myers D > 2048 fallback.
@@ -459,9 +472,12 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
     )
     .unwrap();
     fs::write(lower.join("bin.dat"), b"\x00\x09\x08").unwrap();
-    fs::set_permissions(lower.join("exec.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::remove_file(lower.join("sym")).unwrap();
-    symlink("target_v2", lower.join("sym")).unwrap();
+    set_mode(&lower.join("exec.sh"), 0o755);
+    #[cfg(unix)]
+    {
+        fs::remove_file(lower.join("sym")).unwrap();
+        symlink("target_v2", lower.join("sym")).unwrap();
+    }
     fs::write(lower.join("added.txt"), b"hello\n").unwrap();
 
     let mut big_v2 = String::new();
@@ -500,8 +516,16 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
     assert_eq!(stats_before.cas_objects, stats_after.cas_objects);
 
     assert_eq!(diff.summary.files_added, 1);
-    assert_eq!(diff.summary.files_modified, 4); // big.txt, bin.dat, code.txt, sym
-    assert_eq!(diff.summary.mode_changes, 1); // exec.sh
+    #[cfg(unix)]
+    {
+        assert_eq!(diff.summary.files_modified, 4); // big.txt, bin.dat, code.txt, sym
+        assert_eq!(diff.summary.mode_changes, 1); // exec.sh
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(diff.summary.files_modified, 3); // big.txt, bin.dat, code.txt
+        assert_eq!(diff.summary.mode_changes, 0);
+    }
 
     let by_path: std::collections::BTreeMap<_, _> = diff
         .files
@@ -516,19 +540,22 @@ fn diff_revisions_readonly_myers_fallback_binary_symlink_and_mode() {
     assert!(by_path["bin.dat"].is_binary);
     assert!(by_path["bin.dat"].patch.contains("Binary files"));
 
-    assert_eq!(by_path["exec.sh"].change, DiffChangeKind::ModeChanged);
-    assert!(by_path["exec.sh"].patch.contains("old mode 100644"));
-    assert!(by_path["exec.sh"].patch.contains("new mode 100755"));
+    #[cfg(unix)]
+    {
+        assert_eq!(by_path["exec.sh"].change, DiffChangeKind::ModeChanged);
+        assert!(by_path["exec.sh"].patch.contains("old mode 100644"));
+        assert!(by_path["exec.sh"].patch.contains("new mode 100755"));
 
-    assert_eq!(by_path["sym"].change, DiffChangeKind::Modified);
-    assert!(
-        by_path["sym"].patch.contains(
-            "@@ -1,1 +1,1 @@\n-target_v1\n\\ No newline at end of file\n+target_v2\n\\ No newline at end of file\n"
-        ),
-        "unexpected symlink patch:\n{}",
-        by_path["sym"].patch
-    );
-    assert!(!by_path["sym"].patch.contains("symlink -> "));
+        assert_eq!(by_path["sym"].change, DiffChangeKind::Modified);
+        assert!(
+            by_path["sym"].patch.contains(
+                "@@ -1,1 +1,1 @@\n-target_v1\n\\ No newline at end of file\n+target_v2\n\\ No newline at end of file\n"
+            ),
+            "unexpected symlink patch:\n{}",
+            by_path["sym"].patch
+        );
+        assert!(!by_path["sym"].patch.contains("symlink -> "));
+    }
 
     assert!(by_path["code.txt"].patch.contains("-line2"));
     assert!(by_path["code.txt"].patch.contains("+line2_changed"));
@@ -564,8 +591,9 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
     fs::write(lower.join("target/debug/app.o"), b"obj").unwrap();
     fs::write(lower.join("ro_dir/keep.txt"), b"v1-keep\n").unwrap();
     fs::write(lower.join("app.txt"), b"app-v1\n").unwrap();
+    #[cfg(unix)]
     symlink("app.txt", lower.join("app_link")).unwrap();
-    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+    set_mode(&lower.join("ro_dir"), 0o555);
 
     let cas = CasStore::open(&state, CasConfig::default()).unwrap();
     let router = PathRouter::load(&lower).unwrap();
@@ -603,49 +631,51 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
 
     fs::write(lower.join("app.txt"), app_v2).unwrap();
     fs::write(lower.join("extra.txt"), extra_bytes).unwrap();
-    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&lower.join("ro_dir"), 0o755);
     fs::write(lower.join("ro_dir/keep.txt"), keep_v2).unwrap();
-    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+    set_mode(&lower.join("ro_dir"), 0o555);
+    #[cfg(unix)]
     fs::remove_file(lower.join("app_link")).unwrap();
 
     {
         let (mut journal, _) = Journal::open(&state).unwrap();
-        journal
-            .commit(vec![
-                make_event(
-                    OpKind::Write,
-                    "main",
-                    "app.txt",
-                    None,
-                    file_state(b"app-v1\n", 0o644),
-                    file_state(app_v2, 0o644),
-                ),
-                make_event(
-                    OpKind::Create,
-                    "main",
-                    "extra.txt",
-                    None,
-                    FileState::default(),
-                    file_state(extra_bytes, 0o644),
-                ),
-                make_event(
-                    OpKind::Write,
-                    "main",
-                    "ro_dir/keep.txt",
-                    None,
-                    file_state(b"v1-keep\n", 0o644),
-                    file_state(keep_v2, 0o644),
-                ),
-                make_event(
-                    OpKind::Unlink,
-                    "main",
-                    "app_link",
-                    None,
-                    sym_state(b"app.txt"),
-                    FileState::default(),
-                ),
-            ])
-            .unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut batch = vec![
+            make_event(
+                OpKind::Write,
+                "main",
+                "app.txt",
+                None,
+                file_state(b"app-v1\n", 0o644),
+                file_state(app_v2, 0o644),
+            ),
+            make_event(
+                OpKind::Create,
+                "main",
+                "extra.txt",
+                None,
+                FileState::default(),
+                file_state(extra_bytes, 0o644),
+            ),
+            make_event(
+                OpKind::Write,
+                "main",
+                "ro_dir/keep.txt",
+                None,
+                file_state(b"v1-keep\n", 0o644),
+                file_state(keep_v2, 0o644),
+            ),
+        ];
+        #[cfg(unix)]
+        batch.push(make_event(
+            OpKind::Unlink,
+            "main",
+            "app_link",
+            None,
+            sym_state(b"app.txt"),
+            FileState::default(),
+        ));
+        journal.commit(batch).unwrap();
     }
 
     // 1. Pre-flight .git/index.lock check must abort with ZERO side effects.
@@ -728,6 +758,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         fs::read(lower.join("ro_dir/keep.txt")).unwrap(),
         b"v1-keep\n"
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(lower.join("ro_dir"))
             .unwrap()
@@ -737,6 +768,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         0o555
     );
     assert!(!lower.join("extra.txt").exists());
+    #[cfg(unix)]
     assert_eq!(
         fs::read_link(lower.join("app_link")).unwrap(),
         Path::new("app.txt")
@@ -746,11 +778,14 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
 
     // Verify materialized file is NOT hard-linked to 0400 CAS object!
     let cas_obj = cas.object_path(&ContentHash::of(b"app-v1\n"));
-    let cas_meta = fs::metadata(&cas_obj).unwrap();
-    let work_meta = fs::metadata(lower.join("app.txt")).unwrap();
-    assert_ne!(cas_meta.ino(), work_meta.ino());
-    assert_eq!(cas_meta.permissions().mode() & 0o777, 0o400);
-    assert_eq!(work_meta.permissions().mode() & 0o777, 0o644);
+    #[cfg(unix)]
+    {
+        let cas_meta = fs::metadata(&cas_obj).unwrap();
+        let work_meta = fs::metadata(lower.join("app.txt")).unwrap();
+        assert_ne!(cas_meta.ino(), work_meta.ino());
+        assert_eq!(cas_meta.permissions().mode() & 0o777, 0o400);
+        assert_eq!(work_meta.permissions().mode() & 0o777, 0o644);
+    }
 
     // Check audit event metadata & history_ext query.
     let ro_db = MetaDb::open_read_only(state.join("meta.db")).unwrap();
@@ -773,7 +808,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
     );
 
     // Pre-flight CAS corruption check: missing CAS object must abort without mutating work_dir.
-    let _ = fs::set_permissions(&cas_obj, fs::Permissions::from_mode(0o600));
+    set_mode(&cas_obj, 0o600);
     fs::remove_file(&cas_obj).unwrap();
     fs::write(lower.join("app.txt"), b"dirty\n").unwrap();
     let cas_err = restore_workspace(
@@ -790,7 +825,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
     assert_eq!(fs::read(lower.join("app.txt")).unwrap(), b"dirty\n");
 
     // Make ro_dir writable so tempdir cleanup succeeds cleanly.
-    fs::set_permissions(lower.join("ro_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&lower.join("ro_dir"), 0o755);
 }
 
 #[test]
@@ -1294,11 +1329,15 @@ static SUBPROCESS_SPAWN_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(())
 fn init_hermetic_git_repo(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let _guard = SUBPROCESS_SPAWN_LOCK.write().unwrap();
+    #[cfg(unix)]
+    let null_cfg = "/dev/null";
+    #[cfg(not(unix))]
+    let null_cfg = "NUL";
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["init", "-q"])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("invoke git init");
@@ -1314,12 +1353,29 @@ fn run_git_apply(repo_dir: &Path, patch_text: &str) -> std::process::Output {
     let patch_path = repo_dir.join(".epochfs_test_change.patch");
     fs::write(&patch_path, patch_text.as_bytes()).unwrap();
     let _guard = SUBPROCESS_SPAWN_LOCK.write().unwrap();
+    #[cfg(unix)]
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg("umask 022 && exec git -C \"$1\" -c core.autocrlf=false -c core.filemode=true apply .epochfs_test_change.patch")
         .arg("sh")
         .arg(repo_dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("invoke git apply");
+    #[cfg(not(unix))]
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.filemode=false",
+            "apply",
+            ".epochfs_test_change.patch",
+        ])
+        .env("GIT_CONFIG_GLOBAL", "NUL")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("invoke git apply");
@@ -1335,6 +1391,7 @@ fn run_git_apply(repo_dir: &Path, patch_text: &str) -> std::process::Output {
     out
 }
 
+#[cfg(unix)]
 #[test]
 fn diff_file_modes_apply_cleanly_with_git_apply() {
     let tmp = tempdir().unwrap();
@@ -1980,6 +2037,7 @@ fn diff_preserves_line_endings_and_trailing_newline_markers_under_git_apply() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn diff_symlinks_and_type_changes_apply_cleanly_with_git_apply() {
     let tmp = tempdir().unwrap();
@@ -2558,6 +2616,7 @@ fn diff_symlinks_and_type_changes_apply_cleanly_with_git_apply() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn diff_special_and_tab_paths_quote_headers_and_apply_cleanly_with_git_apply() {
     let tmp = tempdir().unwrap();
@@ -2896,6 +2955,7 @@ fn diff_special_and_tab_paths_quote_headers_and_apply_cleanly_with_git_apply() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn fork_branch_hardlink_cow_cas_isolation_checkpoint_divergence_and_cross_fs_fallback() {
     let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
@@ -3265,6 +3325,7 @@ fn fork_branch_hardlink_cow_cas_isolation_checkpoint_divergence_and_cross_fs_fal
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakage() {
     use std::ffi::OsStr;
@@ -3768,7 +3829,10 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
 #[test]
 fn fork_branch_rejects_same_size_dirty_hardlink_and_uses_snapshot_ignore_rules() {
     let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    #[cfg(unix)]
     let tmp = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    #[cfg(not(unix))]
+    let tmp = tempdir().unwrap();
     let lower_main = tmp.path().join("lower_main");
     let state = tmp.path().join("state");
     fs::create_dir_all(&lower_main).unwrap();
@@ -3832,6 +3896,7 @@ fn fork_branch_rejects_same_size_dirty_hardlink_and_uses_snapshot_ignore_rules()
         limit_v100,
         "fork_branch must verify BLAKE3 content hash before keeping hardlinked file"
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::symlink_metadata(fork_dir.join("limit.conf"))
             .unwrap()
@@ -3845,6 +3910,7 @@ fn fork_branch_rejects_same_size_dirty_hardlink_and_uses_snapshot_ignore_rules()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn fork_break_link_cow_succeeds_inside_readonly_parent_dir() {
     use std::ffi::OsStr;

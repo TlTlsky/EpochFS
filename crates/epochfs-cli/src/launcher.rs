@@ -6,8 +6,12 @@ use anyhow::{Context, Result, bail};
 use epochfs_core::attribution::{classify_agent_process, generate_session_token};
 use epochfs_core::model::{ActorId, SessionId};
 use epochfs_core::platform::LaunchSpec;
+#[cfg(windows)]
+use epochfs_core::platform::LauncherRuntime;
 #[cfg(target_os = "linux")]
 use epochfs_linux::proc_probe::{LaunchOptions, LinuxSessionLauncher};
+#[cfg(windows)]
+use epochfs_win::WinJobLauncher;
 
 use crate::cmd_workspace::validate_identity_flag;
 
@@ -121,10 +125,19 @@ pub fn run_session(
         Ok(code)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let _ = no_cgroup;
+        let code = WinJobLauncher::default()
+            .with_inherit_stdio(true)
+            .spawn_session(&spec)?;
+        Ok(code)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (spec, no_cgroup);
-        bail!("controlled session launcher (`epochfs run`) is only supported on Linux")
+        bail!("controlled session launcher (`epochfs run`) is only supported on Linux and Windows")
     }
 }
 

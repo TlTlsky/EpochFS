@@ -331,6 +331,70 @@ pub fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// Validates that `lower` exists and is a directory, returning its canonicalized path.
+pub fn validate_lower_dir_basic(lower: &Path) -> Result<PathBuf> {
+    let canon = fs::canonicalize(lower).map_err(|e| {
+        EpochError::InvalidArgument(format!("invalid lower dir '{}': {e}", lower.display()))
+    })?;
+    if !canon.is_dir() {
+        return Err(EpochError::InvalidArgument(format!(
+            "not a directory: {}",
+            canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+/// Canonicalizes `state_dir` (even if missing) and rejects overlap with `lower` or `mnt`.
+pub fn validate_state_dir_placement(
+    state_dir: &Path,
+    lower: &Path,
+    mnt: Option<&Path>,
+) -> Result<PathBuf> {
+    validate_state_dir_placement_for_branch(state_dir, lower, mnt, "main")
+}
+
+/// Branch-aware variant of [`validate_state_dir_placement`].
+///
+/// For `"main"`, rejects any overlap between `state_dir` and `lower` or `mnt`.
+/// For a forked branch (`branch != "main"`), permits `lower` to be the branch's own
+/// materialized fork directory `<state_dir>/forks/<branch>` while still rejecting any
+/// other overlap with `lower` or any overlap with `mnt`.
+pub fn validate_state_dir_placement_for_branch(
+    state_dir: &Path,
+    lower: &Path,
+    mnt: Option<&Path>,
+    branch: &str,
+) -> Result<PathBuf> {
+    validate_ws_id(branch)?;
+    let canon_state = canonicalize_maybe_missing(state_dir)?;
+    let canon_lower = fs::canonicalize(lower).map_err(|e| {
+        EpochError::InvalidArgument(format!("invalid lower dir '{}': {e}", lower.display()))
+    })?;
+    let allow_fork_lower =
+        branch != "main" && canon_lower == canon_state.join("forks").join(branch);
+    if !allow_fork_lower && paths_overlap(&canon_state, &canon_lower) {
+        return Err(EpochError::InvalidArgument(format!(
+            "state dir '{}' must not equal, be inside, or contain lower dir '{}'",
+            canon_state.display(),
+            canon_lower.display()
+        )));
+    }
+    if let Some(m) = mnt {
+        let canon_mnt = fs::canonicalize(m).map_err(|e| {
+            EpochError::InvalidArgument(format!("invalid mountpoint '{}': {e}", m.display()))
+        })?;
+        if paths_overlap(&canon_state, &canon_mnt) {
+            return Err(EpochError::InvalidArgument(format!(
+                "state dir '{}' must not equal, be inside, or contain mountpoint '{}'",
+                canon_state.display(),
+                canon_mnt.display()
+            )));
+        }
+    }
+    Ok(canon_state)
+}
+
 /// Canonicalizes `path` even when one or more leaf components do not yet exist on disk,
 /// canonicalizing the deepest existing ancestor via [`fs::symlink_metadata`] + [`fs::canonicalize`]
 /// and appending normalized remaining segments.
@@ -540,6 +604,10 @@ fn acquire_registry_lock(base_dir: &Path) -> Result<fs::File> {
         if (meta.permissions().mode() & 0o7777) != 0o600 {
             fsutil::set_file_mode(&file, 0o600)?;
         }
+    }
+    #[cfg(not(unix))]
+    {
+        file.lock().map_err(EpochError::Io)?;
     }
     Ok(file)
 }

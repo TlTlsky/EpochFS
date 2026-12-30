@@ -2385,6 +2385,7 @@ pub(crate) fn materialize_tree_for_recovery(
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct CowHardlinkSource<'a, F> {
     source_dir: &'a Path,
     head_entries: BTreeMap<RelPath, &'a TreeEntry>,
@@ -2921,95 +2922,116 @@ fn try_cow_hardlink_entry<F>(
 where
     F: Fn(&Path, &Path) -> io::Result<()>,
 {
-    let Some(head_entry) = cow.head_entries.get(&entry.rel_path) else {
-        return false;
-    };
-    let target_mode = entry.mode & 0o7777;
-    if head_entry.kind != FileKind::File
-        || head_entry.content_hash.as_ref() != Some(expected_hash)
-        || (head_entry.mode & 0o7777) != target_mode
-        || head_entry.size != entry.size
+    // On non-Unix platforms (including Windows NTFS), `metadata_nlink` cannot inspect true link
+    // counts without platform FFI and unmounted direct edits would mutate hardlinked parents;
+    // fall back to physical CAS byte copies so forked branches are strictly isolated.
+    #[cfg(not(unix))]
     {
-        return false;
+        let _ = (
+            cow,
+            cas,
+            entry,
+            expected_hash,
+            dst_parent,
+            dst_abs,
+            verified_cow_dirs,
+        );
+        false
     }
-
-    for anc in ancestor_rel_paths(&entry.rel_path) {
-        let anc_abs = cow.source_dir.join(anc.as_str());
-        let is_real = *verified_cow_dirs
-            .entry(anc_abs.clone())
-            .or_insert_with(|| fsutil::is_real_dir(&anc_abs).unwrap_or(false));
-        if !is_real {
-            return false;
-        }
-    }
-
-    let src_file = cow.source_dir.join(entry.rel_path.as_str());
-    if src_file.starts_with(cas.cas_dir()) {
-        return false;
-    }
-    let Ok(src_meta) = fs::symlink_metadata(&src_file) else {
-        return false;
-    };
-    if src_meta.file_type().is_symlink()
-        || !src_meta.is_file()
-        || src_meta.len() != entry.size
-        || metadata_mode(&src_meta) != target_mode
-    {
-        return false;
-    }
-
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(cas_meta) = fs::symlink_metadata(cas.object_path(expected_hash))
-            && (src_meta.dev(), src_meta.ino()) == (cas_meta.dev(), cas_meta.ino())
+        let Some(head_entry) = cow.head_entries.get(&entry.rel_path) else {
+            return false;
+        };
+        let target_mode = entry.mode & 0o7777;
+        if head_entry.kind != FileKind::File
+            || head_entry.content_hash.as_ref() != Some(expected_hash)
+            || (head_entry.mode & 0o7777) != target_mode
+            || head_entry.size != entry.size
         {
             return false;
         }
-    }
 
-    let linked = match (cow.hard_link_fn)(&src_file, dst_abs) {
-        Ok(()) => true,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_path =
-                dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
-            if (cow.hard_link_fn)(&src_file, &tmp_path).is_err() {
-                let _ = fs::remove_file(&tmp_path);
+        for anc in ancestor_rel_paths(&entry.rel_path) {
+            let anc_abs = cow.source_dir.join(anc.as_str());
+            let is_real = *verified_cow_dirs
+                .entry(anc_abs.clone())
+                .or_insert_with(|| fsutil::is_real_dir(&anc_abs).unwrap_or(false));
+            if !is_real {
                 return false;
             }
-            match fs::rename(&tmp_path, dst_abs) {
-                Ok(()) => true,
-                Err(_) => {
+        }
+
+        let src_file = cow.source_dir.join(entry.rel_path.as_str());
+        if src_file.starts_with(cas.cas_dir()) {
+            return false;
+        }
+        let Ok(src_meta) = fs::symlink_metadata(&src_file) else {
+            return false;
+        };
+        if src_meta.file_type().is_symlink()
+            || !src_meta.is_file()
+            || src_meta.len() != entry.size
+            || metadata_mode(&src_meta) != target_mode
+        {
+            return false;
+        }
+
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(cas_meta) = fs::symlink_metadata(cas.object_path(expected_hash))
+                && (src_meta.dev(), src_meta.ino()) == (cas_meta.dev(), cas_meta.ino())
+            {
+                return false;
+            }
+        }
+
+        let linked = match (cow.hard_link_fn)(&src_file, dst_abs) {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_path =
+                    dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
+                if (cow.hard_link_fn)(&src_file, &tmp_path).is_err() {
                     let _ = fs::remove_file(&tmp_path);
-                    false
+                    return false;
+                }
+                match fs::rename(&tmp_path, dst_abs) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        false
+                    }
                 }
             }
-        }
-        Err(_) => false,
-    };
-    if !linked {
-        return false;
-    }
-    let verified = if entry.size == 0 {
-        fs::symlink_metadata(dst_abs).is_ok_and(|m| m.is_file() && m.len() == 0)
-    } else {
-        match hash_cow_hardlink_noatime(dst_abs) {
-            Ok(actual) => actual == *expected_hash,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied && (target_mode & 0o400) == 0 => {
-                !has_any_deferred_snapshots(cas.cas_dir().parent())
-            }
             Err(_) => false,
+        };
+        if !linked {
+            return false;
         }
-    };
-    if verified {
-        true
-    } else {
-        let _ = fs::remove_file(dst_abs);
-        false
+        let verified = if entry.size == 0 {
+            fs::symlink_metadata(dst_abs).is_ok_and(|m| m.is_file() && m.len() == 0)
+        } else {
+            match hash_cow_hardlink_noatime(dst_abs) {
+                Ok(actual) => actual == *expected_hash,
+                Err(err)
+                    if err.kind() == ErrorKind::PermissionDenied && (target_mode & 0o400) == 0 =>
+                {
+                    !has_any_deferred_snapshots(cas.cas_dir().parent())
+                }
+                Err(_) => false,
+            }
+        };
+        if verified {
+            true
+        } else {
+            let _ = fs::remove_file(dst_abs);
+            false
+        }
     }
 }
 
+#[cfg(unix)]
 fn hash_cow_hardlink_noatime(path: &Path) -> io::Result<ContentHash> {
     let open_src = |noatime: bool| -> io::Result<fs::File> {
         let mut opts = OpenOptions::new();
@@ -3033,6 +3055,7 @@ fn hash_cow_hardlink_noatime(path: &Path) -> io::Result<ContentHash> {
     Ok(hash)
 }
 
+#[cfg(unix)]
 fn has_any_deferred_snapshots(state_dir: Option<&Path>) -> bool {
     let Some(sd) = state_dir else {
         return false;
@@ -3486,5 +3509,61 @@ mod tests {
                     && r.left_text.as_deref() == Some("line-84")
                     && r.right_text.as_deref() == Some("replaced-85"))
         );
+    }
+
+    #[test]
+    fn fork_branch_isolates_writes_between_parent_and_child() {
+        use super::*;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        let parent_file = lower_dir.join("shared.txt");
+        fs::write(&parent_file, b"parent-original\n").unwrap();
+
+        let main = BranchId::new("main");
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        {
+            let (mut journal, _) = Journal::open(&state_dir).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower_dir, &cas, &router, &main)
+                .unwrap();
+        }
+
+        fork_branch(
+            &state_dir,
+            &lower_dir,
+            &main,
+            &ForkOptions {
+                new_branch: "child".to_string(),
+                source_rev: "@head".to_string(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+
+        let child_file = state_dir.join("forks").join("child").join("shared.txt");
+        assert_eq!(fs::read(&child_file).unwrap(), b"parent-original\n");
+
+        // On Unix, CoW hardlinks are broken by `break_hardlink_if_shared` before mutating.
+        // On Windows/non-Unix, fork materializes a private copy so even direct in-place writes
+        // or metadata changes on the child branch can never pollute the parent branch.
+        #[cfg(unix)]
+        {
+            assert!(fsutil::break_hardlink_if_shared(&child_file).unwrap());
+        }
+        fs::write(&child_file, b"child-mutated\n").unwrap();
+
+        assert_eq!(
+            fs::read(&parent_file).unwrap(),
+            b"parent-original\n",
+            "modifying forked child branch file must not pollute parent branch"
+        );
+        assert_eq!(fs::read(&child_file).unwrap(), b"child-mutated\n");
     }
 }

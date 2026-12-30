@@ -8,7 +8,9 @@ use epochfs_core::model::{
     OpKind, RelPath, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use epochfs_core::version::{HistoryFilter, collect_workspace_stats, seed_workspace_baseline};
-use epochfs_core::wal_meta::{Journal, MetaDb, WalWriter, encode_event};
+use epochfs_core::wal_meta::{Journal, MetaDb};
+#[cfg(unix)]
+use epochfs_core::wal_meta::{WalWriter, encode_event};
 use rusqlite::Connection;
 use tempfile::tempdir;
 

@@ -1,4 +1,5 @@
 //! Real-FUSE E2E Tests for `--passthrough`, default `target/` bypass, and `--no-bypass`.
+#![cfg(target_os = "linux")]
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};

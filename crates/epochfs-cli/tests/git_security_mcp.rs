@@ -1,4 +1,5 @@
 //! Real-FUSE E2E Integration Suite (`G1`..`G3`, `S1`..`S4`, `M1`,-).
+#![cfg(target_os = "linux")]
 //!
 //! Exercises real `epochfs` mounts, isolated views, Git coexistence, sensitive-path bypass &
 //! secret redaction, physical `purge` & `gc`, and live `epochfs mcp` stdio JSON-RPC 2.0 tools.

@@ -1268,13 +1268,20 @@ mod tests {
         assert_eq!(staged.read_at(0, 16).unwrap(), b"abc\0\0");
 
         let post_epoch = UNIX_EPOCH + Duration::new(1_700_000_333, 123_456_789);
+        // Windows `SystemTime` stores 100ns FILETIME ticks, truncating sub-100ns digits.
+        #[cfg(windows)]
+        let expected_post_nsecs = 123_456_700;
+        #[cfg(not(windows))]
+        let expected_post_nsecs = 123_456_789;
+        let post_pft = PendingFileTime::from_system_time(post_epoch);
         assert_eq!(
-            PendingFileTime::from_system_time(post_epoch),
+            post_pft,
             PendingFileTime::Exact {
                 secs: 1_700_000_333,
-                nsecs: 123_456_789,
+                nsecs: expected_post_nsecs,
             }
         );
+        assert_eq!(post_pft.to_system_time(), Some(post_epoch));
         let pre_epoch = UNIX_EPOCH - Duration::new(5, 250_000_000);
         let pft = PendingFileTime::from_system_time(pre_epoch);
         assert_eq!(

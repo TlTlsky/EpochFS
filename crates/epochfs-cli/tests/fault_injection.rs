@@ -1,4 +1,5 @@
 //! Real-FUSE Fault-Injection Integration Suite (`FI-1`..`FI-5`,,).
+#![cfg(target_os = "linux")]
 //!
 //! Spawns the real `epochfs` binary (`CARGO_BIN_EXE_epochfs`) with real FUSE mounts,
 //! sets `EPOCHFS_FAILPOINT` strictly in the spawned daemon's environment (never in-process),

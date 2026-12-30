@@ -32,7 +32,7 @@ use super::backing::{
     check_chown_noop, create_exclusive_with_mode, create_lower_dir_with_mode, epoch_err_errno,
     errno, execute_lower_rename, io_errno, map_vfs_entry_kind, metadata_to_vfs_attr,
     metadata_uid_gid, open_flags, open_or_create_untracked, open_with_raw_flags, read_up_to_at,
-    remove_lower_entry, validate_rename_flags, write_all_at,
+    remove_lower_entry, sync_file_compat, validate_rename_flags, write_all_at,
 };
 use super::handles::{
     DirEntryInfo, HandleEntry, HandleKind, OpenHandle, SessionInodeGuard, SetattrSpec,
@@ -763,10 +763,11 @@ impl ViewSessionCore {
         };
         let ino = handle.ino;
 
+        let live_abs = inodes.get_live_rel(ino).map(|rel| shared.lower_dir.join(rel));
         let action = match &mut handle.kind {
             HandleKind::Passthrough { file, dirty } => {
                 if fsync_requested {
-                    file.sync_all().map_err(|e| io_errno(&e))?;
+                    sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
                 }
                 let was_dirty = std::mem::take(dirty);
                 if let Some(open_identity) = shared.take_dirty_git_passthrough(fh) {
@@ -781,7 +782,7 @@ impl ViewSessionCore {
             }
             HandleKind::TrackedReadOnly { file, .. } => {
                 if fsync_requested {
-                    file.sync_all().map_err(|e| io_errno(&e))?;
+                    sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
                     if let Some(rel) = inodes.get_live_rel(ino)
                         && let Ok(rel_path) = path_to_relpath(&rel)
                     {
@@ -792,7 +793,7 @@ impl ViewSessionCore {
                             None,
                             open_flags::O_NOFOLLOW,
                         ) {
-                            let _ = live_f.sync_all();
+                            let _ = sync_file_compat(&live_f, Some(&live_abs), false);
                         }
                         if let Some(parent) = live_abs.parent() {
                             let _ = crate::fsutil::fsync_dir(parent);
@@ -814,7 +815,7 @@ impl ViewSessionCore {
                 ..
             } => {
                 if fsync_requested {
-                    file.sync_all().map_err(|e| io_errno(&e))?;
+                    sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
                 }
                 if *dirty {
                     *dirty = false;
@@ -2589,14 +2590,14 @@ impl ViewSessionCore {
             let Some(HandleEntry::Local(handle)) = self.handles.get_entry(fh) else {
                 return Err(errno::EBADF);
             };
+            let live_abs = self
+                .inodes
+                .get_live_rel(handle.ino)
+                .map(|r| self.lower_dir.join(r));
             let Some(file) = handle.raw_lower_file() else {
                 return Err(errno::EBADF);
             };
-            if datasync {
-                file.sync_data().map_err(|e| io_errno(&e))
-            } else {
-                file.sync_all().map_err(|e| io_errno(&e))
-            }
+            sync_file_compat(file, live_abs.as_deref(), datasync).map_err(|e| io_errno(&e))
         })();
         if let Some(ref shared) = barrier {
             inval.dispatch(shared);
@@ -2627,12 +2628,24 @@ impl ViewSessionCore {
                 .flush_pending_readsets_sync()
                 .map_err(|_| errno::EIO)?;
         }
-        let dir_file =
-            open_with_raw_flags(&abs, open_flags::O_RDONLY, None, 0).map_err(|e| io_errno(&e))?;
-        if datasync {
-            dir_file.sync_data().map_err(|e| io_errno(&e))?;
-        } else {
-            dir_file.sync_all().map_err(|e| io_errno(&e))?;
+        #[cfg(unix)]
+        {
+            let dir_file =
+                open_with_raw_flags(&abs, open_flags::O_RDONLY, None, 0).map_err(|e| io_errno(&e))?;
+            if datasync {
+                dir_file.sync_data().map_err(|e| io_errno(&e))?;
+            } else {
+                dir_file.sync_all().map_err(|e| io_errno(&e))?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = datasync;
+            let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+            if !meta.is_dir() {
+                return Err(errno::ENOTDIR);
+            }
+            crate::fsutil::fsync_dir(&abs).map_err(|e| epoch_err_errno(&e))?;
         }
         Ok(())
     }
@@ -3939,7 +3952,8 @@ fn seal_clean_tracked_handle(
     if fsync_requested {
         tw.explicit_fsynced = true;
         if let Some(ref lf) = tw.lower_file {
-            lf.sync_all().map_err(|e| io_errno(&e))?;
+            let live_abs = rel_opt.as_ref().map(|r| lower_dir.join(r));
+            sync_file_compat(lf, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
         }
         if tw.pending_parent_fsync {
             if let Some(ref rel) = rel_opt

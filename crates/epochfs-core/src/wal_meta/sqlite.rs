@@ -145,6 +145,7 @@ impl EphemeralDbGuard {
             let seq = EPHEMERAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ns = fsutil::now_unix_ns();
             let cand = base.join(format!("epochfs-fsck-ephemeral-{pid}-{ns}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

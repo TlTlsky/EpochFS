@@ -225,7 +225,6 @@ struct TreeEntrySnapshot {
 }
 
 fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntrySnapshot> {
-    use std::os::unix::fs::MetadataExt;
     let mut out = BTreeMap::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
@@ -238,7 +237,19 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntrySnapshot> {
             let entry = entry.unwrap();
             let child_rel = rel.join(entry.file_name());
             let meta = fs::symlink_metadata(entry.path()).unwrap();
-            let mode = meta.mode() & 0o7777;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::MetadataExt;
+                meta.mode() & 0o7777
+            };
+            #[cfg(not(unix))]
+            let mode = if meta.is_dir() {
+                0o755
+            } else if meta.permissions().readonly() {
+                0o444
+            } else {
+                0o644
+            };
             if meta.is_dir() {
                 out.insert(
                     child_rel.clone(),
@@ -264,6 +275,10 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntrySnapshot> {
     out
 }
 
+fn rel_slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 /// Applies the exact delta from `prev_snap` to `next_snap` onto `lower_dir` exclusively through
 /// `ViewSessionCore` VFS operations, using `.lock` -> target atomic renames for `.git` refs/HEAD.
 fn apply_snapshot_delta_via_vfs(
@@ -273,17 +288,18 @@ fn apply_snapshot_delta_via_vfs(
     prev_snap: &BTreeMap<PathBuf, TreeEntrySnapshot>,
     next_snap: &BTreeMap<PathBuf, TreeEntrySnapshot>,
 ) {
+    let packed_key = Path::new(".git").join("packed-refs");
     // 1. Write .git/packed-refs before removing loose refs (matching real `git pack-refs`),
     // and remove other deleted files first.
-    if let Some(packed_entry) = next_snap.get(Path::new(".git/packed-refs")) {
+    if let Some(packed_entry) = next_snap.get(&packed_key) {
         let should_write_packed = prev_snap
-            .get(Path::new(".git/packed-refs"))
+            .get(&packed_key)
             .is_none_or(|old| old.is_dir || old.bytes != packed_entry.bytes);
         if should_write_packed {
             vfs_atomic_write_via_lock(
                 view,
                 pid,
-                Path::new(".git/packed-refs"),
+                &packed_key,
                 &packed_entry.bytes,
             );
         }
@@ -309,7 +325,7 @@ fn apply_snapshot_delta_via_vfs(
     removed_dirs.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
     let mut deferred_rebase_dirs = Vec::new();
     for d in removed_dirs {
-        let s = d.to_string_lossy();
+        let s = rel_slash(d);
         if s == ".git/rebase-merge" || s == ".git/rebase-apply" {
             deferred_rebase_dirs.push(d);
             continue;
@@ -339,14 +355,14 @@ fn apply_snapshot_delta_via_vfs(
         .iter()
         .filter(|(p, e)| {
             !e.is_dir
-                && p.as_path() != Path::new(".git/packed-refs")
+                && p.as_path() != packed_key.as_path()
                 && prev_snap
                     .get(*p)
                     .is_none_or(|old| old.is_dir || old.bytes != e.bytes)
         })
         .collect();
     files_to_write.sort_by_key(|(p, _)| {
-        let s = p.to_string_lossy();
+        let s = rel_slash(p);
         if s == ".git/HEAD" {
             2u8
         } else if s.starts_with(".git/refs/heads/") {
@@ -357,7 +373,7 @@ fn apply_snapshot_delta_via_vfs(
     });
 
     for (p, entry) in files_to_write {
-        let s = p.to_string_lossy();
+        let s = rel_slash(p);
         if s == ".git/HEAD"
             || s == ".git/packed-refs"
             || s == ".git/ORIG_HEAD"
@@ -392,8 +408,10 @@ fn apply_snapshot_delta_via_vfs(
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", "tester@example.com")
         .env("GIT_COMMITTER_NAME", "Tester")
@@ -426,8 +444,6 @@ fn query_all_events(state_dir: &Path, shared: &SharedInterceptRuntime) -> Vec<Wo
 
 #[test]
 fn git_protected_passthrough_invariants() {
-    use std::os::unix::fs::MetadataExt;
-
     let (_dir, state_dir, lower_dir, shared) = setup_runtime(|lower| {
         fs::create_dir_all(lower.join(".git/objects")).unwrap();
         fs::create_dir_all(lower.join(".git/refs/heads")).unwrap();
@@ -520,11 +536,19 @@ fn git_protected_passthrough_invariants() {
             0,
         )
         .unwrap();
-    let obj_mode = fs::symlink_metadata(lower_dir.join(".git/objects/ab/cdef0123"))
-        .unwrap()
-        .mode()
-        & 0o777;
-    assert_eq!(obj_mode, 0o444, "loose git object must remain 0444");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let obj_mode = fs::symlink_metadata(lower_dir.join(".git/objects/ab/cdef0123"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(obj_mode, 0o444, "loose git object must remain 0444");
+    }
+    assert_eq!(
+        fs::read(lower_dir.join(".git/objects/ab/cdef0123")).unwrap(),
+        b"compressed-obj"
+    );
 
     // 3. Zero CAS writes and zero sidecars for all .git/** ops, and zero spurious GitTransition.
     assert_eq!(count_files_recursive(shared.cas().cas_dir()), 0);
@@ -1075,9 +1099,14 @@ fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidati
     view_agent.release_handle(202, 1000, r_fh).unwrap();
 
     // Reading file-type `.git` with relative `gitdir:` through VFS transparently presents the
-    // canonicalized absolute `gitdir: <abs_git_dir>\n` (with matching `lookup_op`/`getattr_op`
-    // `st_size`) without modifying `lower_dir/.git` on disk, creating sidecars, or recording ReadSets.
-    let expected_virtual_gitdir = format!("gitdir: {}\n", dirs_rel.git_dir.display());
+    // canonicalized absolute `gitdir: <abs_git_dir>\n` (with Windows `\\?\` verbatim prefix
+    // stripped and matching `lookup_op`/`getattr_op` `st_size`) without modifying `lower_dir/.git`
+    // on disk, creating sidecars, or recording ReadSets.
+    let expected_virtual_gitdir_raw = dirs_rel.git_dir.display().to_string();
+    let expected_virtual_gitdir_path = expected_virtual_gitdir_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&expected_virtual_gitdir_raw);
+    let expected_virtual_gitdir = format!("gitdir: {expected_virtual_gitdir_path}\n");
     let dot_git_attr = view_git
         .lookup_op(ROOT_INODE_ID, OsStr::new(".git"))
         .unwrap();

@@ -10,6 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::coalesce::PathRouter;
+use epochfs_core::git_bridge::{
+    GitHeadTracker, GitOp, read_git_head_state, resolve_git_dirs,
+    virtualized_worktree_dot_git_bytes,
+};
 use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime};
 use epochfs_core::model::{
     ActorId, BranchId, ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId,
@@ -17,8 +21,13 @@ use epochfs_core::model::{
 };
 use epochfs_core::platform::{AttributionProbe, LaunchSpec, LauncherRuntime};
 use epochfs_core::runtime::{ViewKind, ViewRegistration};
-use epochfs_core::version::HistoryFilter;
-use epochfs_core::wal_meta::{Journal, MetaDb, RestoreIntent};
+use epochfs_core::version::{
+    ForkOptions, HistoryFilter, collect_workspace_stats, fork_branch,
+};
+use epochfs_core::wal_meta::{
+    FSCK_WATERMARK_FILE, FsckMode, Journal, MetaDb, RecoveryOptions, RestoreIntent,
+    check_offline_read_only_with_options, read_fsck_watermark, recover_branch,
+};
 
 use epochfs_win::attribution::{
     ProcessInspector, Win32ProcessInspector, WinAttributionProbe, WinJobRegistry,
@@ -981,4 +990,290 @@ fn windows_ntfs_cross_process_commit_lock_exclusion() {
             .iter()
             .any(|e| e.seq == 2 && e.rel_path.as_str() == "xproc/from_child.txt")
     );
+}
+
+#[test]
+fn windows_ntfs_wave123_coalesce_readset_v2_fork_incremental_fsck_and_lock_metrics() {
+    let guard = TempDirGuard::new("wave123");
+    let dir = guard.path();
+    let lower_dir = dir.join("lower");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&lower_dir).unwrap();
+
+    let branch_main = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+    let router = PathRouter::load(&lower_dir).unwrap();
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    journal
+        .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_main)
+        .unwrap();
+
+    // 1. JournalLockMetrics records lock acquisitions on real NTFS commits.
+    let lock_metrics = Arc::clone(journal.lock_metrics());
+
+    let jobs = Arc::new(WinJobRegistry::new());
+    let inspector = Arc::new(Win32ProcessInspector);
+    let probe = Arc::new(WinAttributionProbe::new(inspector, jobs));
+    probe.register_view(ViewRegistration {
+        view_id: "writer-view".into(),
+        mount_point: PathBuf::from(r"X:\"),
+        kind: ViewKind::IsolatedSession,
+        default_actor: ActorId::new("agent:writer"),
+        default_session: SessionId::new("sess-writer"),
+    });
+    probe.register_view(ViewRegistration {
+        view_id: "reader-view".into(),
+        mount_point: PathBuf::from(r"Y:\"),
+        kind: ViewKind::IsolatedSession,
+        default_actor: ActorId::new("agent:reader"),
+        default_session: SessionId::new("sess-reader"),
+    });
+
+    // 2. Non-zero coalesce_window: rapid burst of writes coalesces and flushes cleanly to CAS/WAL/SQLite.
+    let shared = SharedInterceptRuntime::new(
+        lower_dir.clone(),
+        journal,
+        cas.clone(),
+        InterceptConfig {
+            state_dir: state_dir.clone(),
+            branch_id: branch_main.clone(),
+            coalesce_window: Duration::from_millis(80),
+        },
+        probe,
+    )
+    .unwrap();
+
+    let locks = Arc::new(WinLockTable::new());
+    let opts = WinPathOptions {
+        case_insensitive: true,
+    };
+    let mut writer_disp = WinFsDispatcher::with_shared_runtime(
+        Arc::clone(&shared),
+        "writer-view",
+        opts,
+        Arc::clone(&locks),
+    );
+    let mut reader_disp = WinFsDispatcher::with_shared_runtime(
+        Arc::clone(&shared),
+        "reader-view",
+        opts,
+        Arc::clone(&locks),
+    );
+
+    let caller = WinCallerContext::new(std::process::id());
+    let src_dir = writer_disp
+        .create(
+            caller,
+            r"\src",
+            CreateDisposition::Create,
+            create_options::FILE_DIRECTORY_FILE,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+            create_options::FILE_ATTRIBUTE_DIRECTORY,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    writer_disp.close(caller, src_dir.fh).unwrap();
+
+    for step in 1..=5u32 {
+        let h = writer_disp
+            .create(
+                caller,
+                r"\src\coalesce.txt",
+                CreateDisposition::OverwriteIf,
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                create_options::FILE_ATTRIBUTE_NORMAL,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        let body = format!("burst-v{step}\n");
+        writer_disp
+            .write(caller, h.fh, 0, body.as_bytes(), false, false)
+            .unwrap();
+        writer_disp.cleanup(caller, h.fh, 0).unwrap();
+        writer_disp.close(caller, h.fh).unwrap();
+    }
+
+    // Flush coalesced deferred writes and confirm coalescing metrics + final bytes.
+    shared.flush_coalescer().unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("src").join("coalesce.txt")).unwrap(),
+        b"burst-v5\n"
+    );
+    assert!(cas.contains(&ContentHash::of(b"burst-v5\n")));
+
+    let stats_main = collect_workspace_stats(&state_dir, &branch_main).unwrap();
+    assert!(
+        stats_main.raw_write_ops >= 5,
+        "expected >=5 raw write ops, got {:?}",
+        stats_main
+    );
+    assert!(
+        stats_main.write_events < stats_main.raw_write_ops,
+        "non-zero coalesce_window should fold burst writes (write_events={}, raw_write_ops={})",
+        stats_main.write_events,
+        stats_main.raw_write_ops
+    );
+    assert!(
+        lock_metrics.snapshot().acquire_count > 0,
+        "JournalLockMetrics must record commit.lock acquisitions on NTFS"
+    );
+
+    // 3. ReadSet v2 three-column attribution + `flush_pending_readsets_sync`.
+    let read_h = reader_disp
+        .open(
+            caller,
+            r"\src\coalesce.txt",
+            create_options::FILE_NON_DIRECTORY_FILE,
+            access_mask::GENERIC_READ,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap();
+    assert_eq!(reader_disp.read(read_h.fh, 0, 64).unwrap(), b"burst-v5\n");
+    reader_disp.cleanup(caller, read_h.fh, 0).unwrap();
+    reader_disp.close(caller, read_h.fh).unwrap();
+
+    shared.flush_pending_readsets_sync().unwrap();
+    assert_eq!(shared.engine().pending_readset_len(), 0);
+    {
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let entries = db
+            .list_readset(Some(&SessionId::new("sess-reader")), Some(&branch_main))
+            .unwrap();
+        let rs = entries
+            .iter()
+            .find(|e| e.rel_path.as_str() == "src/coalesce.txt")
+            .expect("expected ReadSet v2 entry for src/coalesce.txt");
+        assert_eq!(rs.content_hash, ContentHash::of(b"burst-v5\n"));
+        assert_eq!(rs.actor_id.as_str(), "agent:reader");
+        assert!(!rs.last_tool_name.is_empty());
+        assert_eq!(rs.trust_level, TrustLevel::L3);
+    }
+
+    drop(writer_disp);
+    drop(reader_disp);
+    shared.shutdown();
+    drop(shared);
+
+    // 4. Fork cross-branch isolation on Windows NTFS (direct + dispatcher edits on child do not pollute main).
+    fork_branch(
+        &state_dir,
+        &lower_dir,
+        &branch_main,
+        &ForkOptions {
+            new_branch: "feat-win".to_string(),
+            source_rev: "@head".to_string(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let fork_dir = state_dir.join("forks").join("feat-win");
+    let fork_file = fork_dir.join("src").join("coalesce.txt");
+    assert_eq!(fs::read(&fork_file).unwrap(), b"burst-v5\n");
+    fs::write(&fork_file, b"child-branch-direct-edit\n").unwrap();
+    assert_eq!(
+        fs::read(lower_dir.join("src").join("coalesce.txt")).unwrap(),
+        b"burst-v5\n",
+        "child branch write must never pollute parent branch on NTFS"
+    );
+
+    // 5. Incremental `fsck --incremental` + `fsck_watermark.json` round-trip.
+    {
+        let (mut j, open_rep) = Journal::open(&state_dir).unwrap();
+        let rep1 = recover_branch(
+            &mut j,
+            &open_rep,
+            &state_dir,
+            &lower_dir,
+            &branch_main,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineRepair,
+                verify_content: true,
+                incremental: true,
+            },
+        )
+        .unwrap();
+        assert!(rep1.ok, "first fsck repair failed: {:?}", rep1.errors);
+        assert!(rep1.incremental_requested);
+        assert!(state_dir.join(FSCK_WATERMARK_FILE).is_file());
+        let wm = read_fsck_watermark(&state_dir, &branch_main)
+            .expect("fsck_watermark.json must persist main branch watermark");
+        assert!(wm.verified_seq > 0);
+    }
+
+    let rep2 = check_offline_read_only_with_options(
+        &state_dir,
+        &lower_dir,
+        &branch_main,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            incremental: true,
+        },
+    )
+    .unwrap();
+    assert!(rep2.ok, "incremental check_only failed: {:?}", rep2.errors);
+    assert!(rep2.incremental_requested);
+    assert!(rep2.incremental_used);
+}
+
+#[test]
+fn windows_ntfs_git_worktree_pointer_resolution_and_verbatim_stripping() {
+    let guard = TempDirGuard::new("git-worktree");
+    let dir = guard.path();
+    let main_git = dir.join("main_repo").join(".git");
+    let wt_git = main_git.join("worktrees").join("wt-ntfs");
+    let wt_work = dir.join("trees").join("wt-ntfs");
+    fs::create_dir_all(main_git.join("refs").join("heads")).unwrap();
+    fs::create_dir_all(wt_git.join("logs")).unwrap();
+    fs::create_dir_all(&wt_work).unwrap();
+
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    fs::write(wt_git.join("HEAD"), "ref: refs/heads/win-wt\n").unwrap();
+    fs::write(main_git.join("refs").join("heads").join("win-wt"), format!("{sha1}\n")).unwrap();
+    fs::write(
+        wt_work.join(".git"),
+        "gitdir: ../../main_repo/.git/worktrees/wt-ntfs\r\n",
+    )
+    .unwrap();
+
+    let resolved = resolve_git_dirs(&wt_work).expect("worktree .git must resolve on NTFS");
+    assert_eq!(resolved.git_dir, fs::canonicalize(&wt_git).unwrap());
+    assert_eq!(resolved.common_dir, fs::canonicalize(&main_git).unwrap());
+
+    let virt = virtualized_worktree_dot_git_bytes(&wt_work)
+        .expect("relative gitdir pointer should virtualize");
+    let virt_text = String::from_utf8(virt).unwrap();
+    assert!(virt_text.starts_with("gitdir: "));
+    let virt_path = virt_text.trim_start_matches("gitdir: ").trim();
+    assert!(
+        !virt_path.starts_with(r"\\?\"),
+        "virtualized gitdir must not contain Windows verbatim prefix: {virt_path}"
+    );
+    assert!(Path::new(virt_path).is_dir());
+
+    let head = read_git_head_state(&wt_work).expect("HEAD must resolve via common_dir");
+    assert_eq!(head.sha.as_deref(), Some(sha1));
+    assert_eq!(head.branch.as_deref(), Some("win-wt"));
+
+    let mut tracker = GitHeadTracker::new(&wt_work);
+    fs::write(
+        wt_git.join("logs").join("HEAD"),
+        format!("{sha1} {sha2} Win User <w@e.com> 1700000000 +0000\tcommit: advance on ntfs\n"),
+    )
+    .unwrap();
+    fs::write(main_git.join("refs").join("heads").join("win-wt"), format!("{sha2}\n")).unwrap();
+    let tr = tracker
+        .check_transition(false)
+        .expect("GitHeadTracker must detect commit transition in NTFS worktree");
+    assert_eq!(tr.op, GitOp::Commit);
+    assert_eq!(tr.after.as_ref().and_then(|s| s.sha.as_deref()), Some(sha2));
 }

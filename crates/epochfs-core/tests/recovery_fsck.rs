@@ -1,6 +1,17 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
 
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
@@ -88,7 +99,7 @@ fn write_and_commit_file(
         FileState::default()
     };
     fs::write(&abs, bytes).unwrap();
-    fs::set_permissions(&abs, fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&abs, 0o644);
     cas.put_bytes(bytes).unwrap();
     let op = if before.exists {
         OpKind::Write
@@ -106,7 +117,7 @@ fn prepare_only_wal_tx_is_aborted_lower_reverted_and_second_recovery_is_noop() {
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("a.txt"), b"v1").unwrap();
-    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("a.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -404,12 +415,16 @@ fn stale_temp_files_cleaned_quarantined_and_live_cas_part_skipped() {
         .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
         .unwrap();
 
-    // Fabricate stale temp files + live parent-pid .part + protected .git/bypass files.
+    // Fabricate stale temp files + live parent-pid .part (Unix) + protected .git/bypass files.
     let dead_part = cas.tmp_dir().join("999999999-123-1.part");
     fs::write(&dead_part, b"partial-cas").unwrap();
-    let parent_pid = unsafe { libc::getppid() as u32 };
-    let live_part = cas.tmp_dir().join(format!("{parent_pid}-123-2.part"));
-    fs::write(&live_part, b"live-cas").unwrap();
+    #[cfg(unix)]
+    let live_part = {
+        let parent_pid = unsafe { libc::getppid() as u32 };
+        let p = cas.tmp_dir().join(format!("{parent_pid}-123-2.part"));
+        fs::write(&p, b"live-cas").unwrap();
+        p
+    };
 
     let stage_dir = state_dir.join("staging").join("main");
     fs::create_dir_all(&stage_dir).unwrap();
@@ -450,11 +465,13 @@ fn stale_temp_files_cleaned_quarantined_and_live_cas_part_skipped() {
 
     assert!(report.ok, "errors: {:?}", report.errors);
     assert_eq!(report.temp.cas_tmp_removed, 1);
+    #[cfg(unix)]
     assert_eq!(report.temp.skipped_live, 1);
     assert_eq!(report.temp.staging_quarantined, 1);
     assert_eq!(report.temp.promote_quarantined, 2);
     assert_eq!(report.temp.state_tmp_removed, 3);
     assert!(!dead_part.exists());
+    #[cfg(unix)]
     assert!(live_part.exists());
     assert!(!stage_dir.join("77.stage").exists());
     assert!(!work_dir.join(".epochfs-promote.999999999.1").exists());
@@ -479,18 +496,22 @@ fn stale_temp_files_cleaned_quarantined_and_live_cas_part_skipped() {
     let manifest: LostFoundManifest =
         serde_json::from_slice(&fs::read(lf_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest.items.len(), 3);
-    assert_eq!(
-        fs::metadata(lf_dir).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(
-        fs::metadata(lf_dir.join("manifest.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(lf_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(lf_dir.join("manifest.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 }
 
 #[test]
@@ -502,7 +523,7 @@ fn leftover_mounted_marker_offline_check_vs_repair_and_bypass_preservation() {
     fs::write(work_dir.join(".epochfsignore"), b"*.tmp\n").unwrap();
     fs::write(work_dir.join("a.txt"), b"v1").unwrap();
     fs::write(work_dir.join("mode.sh"), b"echo hi").unwrap();
-    fs::set_permissions(work_dir.join("mode.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("mode.sh"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -516,7 +537,7 @@ fn leftover_mounted_marker_offline_check_vs_repair_and_bypass_preservation() {
     // Simulate active mount then kill -9 with coalesce-buffered dirty changes.
     mark_mounted(&state_dir, &main_branch).unwrap();
     fs::write(work_dir.join("a.txt"), b"coalesced-dirty").unwrap();
-    fs::set_permissions(work_dir.join("mode.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&work_dir.join("mode.sh"), 0o755);
     fs::create_dir_all(work_dir.join("untracked_dir")).unwrap();
     fs::write(work_dir.join("untracked_dir/new.txt"), b"extra").unwrap();
     fs::create_dir_all(work_dir.join("bypass_dir")).unwrap();
@@ -575,16 +596,23 @@ fn leftover_mounted_marker_offline_check_vs_repair_and_bypass_preservation() {
         Some("unclean_shutdown")
     );
     assert_eq!(repair_report.lower_sync.quarantined_paths, 2);
+    #[cfg(unix)]
     assert!(repair_report.lower_sync.reverted_paths >= 3);
+    #[cfg(not(unix))]
+    assert!(repair_report.lower_sync.reverted_paths >= 2);
     assert_eq!(fs::read(work_dir.join("a.txt")).unwrap(), b"v1");
-    assert_eq!(
-        fs::metadata(work_dir.join("mode.sh"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o644
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(work_dir.join("mode.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
     assert!(!work_dir.join("untracked_dir").exists());
     assert_eq!(
         fs::read(work_dir.join("bypass_dir/scratch.tmp")).unwrap(),
@@ -603,7 +631,7 @@ fn deleted_and_corrupt_cas_object_detected_and_bypass_ignored() {
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("a.txt"), b"alpha").unwrap();
-    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("a.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -663,7 +691,7 @@ fn deleted_and_corrupt_cas_object_detected_and_bypass_ignored() {
 
     // Delete alpha object from CAS.
     let alpha_obj = cas.object_path(&alpha_hash);
-    fs::set_permissions(&alpha_obj, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&alpha_obj, 0o600);
     fs::remove_file(&alpha_obj).unwrap();
 
     let (mut journal, open_report) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
@@ -699,7 +727,7 @@ fn deleted_and_corrupt_cas_object_detected_and_bypass_ignored() {
     // Restore alpha, then corrupt beta bytes in CAS to test verify_content.
     cas.put_bytes(b"alpha").unwrap();
     let beta_obj = cas.object_path(&beta_hash);
-    fs::set_permissions(&beta_obj, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&beta_obj, 0o600);
     fs::write(&beta_obj, b"corrupted").unwrap();
 
     let fast_ok = recover_branch(
@@ -907,7 +935,7 @@ fn check_offline_read_only_detects_missing_cas_in_unreplayed_committed_wal_witho
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("a.txt"), b"v1").unwrap();
-    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("a.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -1028,7 +1056,7 @@ fn check_offline_read_only_catches_corrupt_cas_and_undecodable_wal_and_projects_
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("a.txt"), b"v1").unwrap();
-    fs::set_permissions(work_dir.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("a.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -1046,11 +1074,7 @@ fn check_offline_read_only_catches_corrupt_cas_and_undecodable_wal_and_projects_
     let pending_hash = ContentHash::of(pending_bytes);
     cas.put_bytes(pending_bytes).unwrap();
     fs::write(work_dir.join("pending.txt"), pending_bytes).unwrap();
-    fs::set_permissions(
-        work_dir.join("pending.txt"),
-        fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
+    set_mode(&work_dir.join("pending.txt"), 0o644);
 
     let wal_path = state_dir.join("wal").join("wal.log");
     let db_path = state_dir.join("meta.db");
@@ -1080,7 +1104,7 @@ fn check_offline_read_only_catches_corrupt_cas_and_undecodable_wal_and_projects_
 
     // Corrupt the CAS blob referenced solely by the unreplayed committed WAL tx.
     let pending_obj = cas.object_path(&pending_hash);
-    fs::set_permissions(&pending_obj, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&pending_obj, 0o600);
     fs::write(&pending_obj, b"corrupted-wal-only-blob").unwrap();
 
     let db_before = fs::read(&db_path).unwrap();
@@ -1135,7 +1159,19 @@ fn snapshot_dir(root: &Path) -> std::collections::BTreeMap<String, (u32, Option<
             let path = entry.unwrap().path();
             let meta = fs::symlink_metadata(&path).unwrap();
             let rel = path.strip_prefix(root).unwrap().display().to_string();
-            let mode = meta.permissions().mode();
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode()
+            };
+            #[cfg(not(unix))]
+            let mode = if meta.is_dir() {
+                0o755
+            } else if meta.permissions().readonly() {
+                0o444
+            } else {
+                0o644
+            };
             if meta.is_dir() {
                 out.insert(rel, (mode, None));
                 walk(root, &path, out);
@@ -1168,14 +1204,20 @@ struct ReadOnlyDirGuard<'a>(&'a Path);
 
 impl<'a> ReadOnlyDirGuard<'a> {
     fn new(dir: &'a Path) -> Self {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        set_mode(dir, 0o500);
         Self(dir)
     }
 }
 
 impl Drop for ReadOnlyDirGuard<'_> {
     fn drop(&mut self) {
-        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        let _ = self.0;
     }
 }
 
@@ -1347,7 +1389,7 @@ fn deferred_cas_window_sigkill_quarantines_lower_cleans_pending_and_leaves_zero_
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("doc.txt"), b"committed-A\n").unwrap();
-    fs::set_permissions(work_dir.join("doc.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("doc.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -1501,7 +1543,7 @@ fn incremental_fsck_watermark_speedup_readonly_zero_side_effects_and_fault_parit
     for i in 0..60 {
         let p = work_dir.join(format!("file_{i:03}.txt"));
         fs::write(&p, format!("seed-content-{i:03}-{}", "x".repeat(512))).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        set_mode(&p, 0o644);
     }
 
     let main_branch = BranchId::new("main");
@@ -1755,7 +1797,7 @@ fn incremental_fsck_watermark_speedup_readonly_zero_side_effects_and_fault_parit
     // (3a) Delete 1 newly referenced CAS object (`delta_hash_2`): `--incremental` and full `fsck`
     // must report the EXACT same `dangling_refs`, `dangling`, and `errors`!
     let obj_2 = cas.object_path(&delta_hash_2);
-    fs::set_permissions(&obj_2, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&obj_2, 0o600);
     fs::remove_file(&obj_2).unwrap();
 
     let inc_dangling = check_offline_read_only_with_options(
@@ -1959,7 +2001,7 @@ fn verify_online_readonly_0500_zero_side_effects_and_unreplayed_committed_wal_ch
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("base.txt"), b"seeded-v1\n").unwrap();
-    fs::set_permissions(work_dir.join("base.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("base.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -2038,7 +2080,7 @@ fn verify_online_readonly_0500_zero_side_effects_and_unreplayed_committed_wal_ch
         assert_eq!(tx_id, 1);
     }
     fs::write(&commit_lock_path, b"").unwrap();
-    fs::set_permissions(&commit_lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+    set_mode(&commit_lock_path, 0o400);
 
     let before_with_pending = snapshot_dir(&state_dir);
     {
@@ -2081,7 +2123,7 @@ fn verify_online_readonly_0500_zero_side_effects_and_unreplayed_committed_wal_ch
         }
     }
     assert_dir_unchanged(&state_dir, &before_with_pending);
-    let _ = fs::set_permissions(&commit_lock_path, fs::Permissions::from_mode(0o600));
+    set_mode(&commit_lock_path, 0o600);
 }
 
 #[test]
@@ -2137,7 +2179,7 @@ fn equal_length_lower_drift_blocks_watermark_advance_and_keeps_full_vs_increment
         write_and_commit_file(&mut journal, &cas, &work_dir, "main", "b.txt", b"1111");
     }
     fs::write(work_dir.join("b.txt"), b"2222").unwrap();
-    fs::set_permissions(work_dir.join("b.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("b.txt"), 0o644);
 
     // Clean-offline full OfflineCheck and `--incremental` OfflineCheck must have identical lower_sync findings.
     let full_check = check_offline_read_only_with_options(
@@ -2216,7 +2258,7 @@ fn equal_length_lower_drift_blocks_watermark_advance_and_keeps_full_vs_increment
 
     // Restoring `b.txt` to committed bytes allows `OfflineRepair --incremental` to advance watermark to 2.
     fs::write(work_dir.join("b.txt"), b"1111").unwrap();
-    fs::set_permissions(work_dir.join("b.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("b.txt"), 0o644);
     {
         let wm_cursor = read_fsck_watermark(&state_dir, &main_branch).map(|w| w.wal_cursor());
         let (mut journal, open_rep, _) =
@@ -2317,7 +2359,7 @@ fn multi_branch_watermark_concurrent_persistence_and_sibling_writer_isolation() 
     let work_dir = tmp.path().join("lower");
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("seed.txt"), b"initial-seed\n").unwrap();
-    fs::set_permissions(work_dir.join("seed.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(&work_dir.join("seed.txt"), 0o644);
 
     let main_branch = BranchId::new("main");
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -2416,7 +2458,7 @@ fn multi_branch_watermark_concurrent_persistence_and_sibling_writer_isolation() 
                 let rel = format!("live_{step}.txt");
                 let abs = wd.join(&rel);
                 fs::write(&abs, body.as_bytes()).unwrap();
-                fs::set_permissions(&abs, fs::Permissions::from_mode(0o644)).unwrap();
+                set_mode(&abs, 0o644);
                 let ev = make_event(
                     OpKind::Create,
                     "main",
