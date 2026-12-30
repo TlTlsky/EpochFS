@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver};
@@ -28,7 +28,7 @@ use epochfs_core::readset::{
 use epochfs_core::runtime::{ActiveViewInfo, DaemonRequest, DaemonResponse};
 use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::{
-    CheckpointOptions, DiffChangeKind, HistoryFilterExt, MAX_SIDE_BY_SIDE_DIFF_BYTES,
+    CheckpointOptions, DiffChangeKind, FileDiff, HistoryFilterExt, MAX_SIDE_BY_SIDE_DIFF_BYTES,
     RestoreOptions, RevisionSpec, RevisionTarget, collect_workspace_stats,
     compute_side_by_side_diff, create_checkpoint_with_journal, diff_revisions,
     diff_revisions_side_by_side, read_cas_or_tombstone_ro, restore_with_journal,
@@ -84,6 +84,8 @@ struct UiAppState {
     default_branch: String,
     csrf_token: String,
     dev_assets: Option<PathBuf>,
+    /// `--host` exactly as configured, accepted as a `Host` name besides loopback names.
+    bind_host: String,
 }
 
 #[derive(Debug)]
@@ -181,6 +183,7 @@ pub fn run_ui(args: UiArgs) -> Result<()> {
         default_branch: default_branch.clone(),
         csrf_token,
         dev_assets,
+        bind_host: args.host,
     });
 
     localized!(
@@ -243,10 +246,12 @@ fn handle_connection(mut stream: TcpStream, app: &UiAppState) -> io::Result<()> 
     let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
 
+    let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
+
     let resp = match read_http_request(&mut stream) {
         Ok(Some(req)) => {
             let is_head = req.method == "HEAD";
-            let mut r = dispatch_request(&req, app);
+            let mut r = dispatch_request(&req, app, local_ip);
             if is_head {
                 r.body.clear();
             }
@@ -345,6 +350,9 @@ fn parse_http_request_from_buffer<R: Read>(
                 400,
                 "不支持 Transfer-Encoding 请求头",
             ));
+        }
+        if key == "host" && headers.contains_key("host") {
+            return Err(HttpResponse::json_error(400, "重复的 Host 请求头"));
         }
         if key == "content-length" {
             if val.is_empty() {
@@ -561,7 +569,84 @@ fn escape_html_attr(s: &str) -> String {
     out
 }
 
-fn dispatch_request(req: &HttpRequest, app: &UiAppState) -> HttpResponse {
+/// Extracts the host part of a `Host` header (`name`, `name:port`, `[v6]` or `[v6]:port`).
+fn host_without_port(authority: &str) -> Option<&str> {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (host, tail) = rest.split_once(']')?;
+            (
+                host,
+                if tail.is_empty() {
+                    None
+                } else {
+                    Some(tail.strip_prefix(':')?)
+                },
+            )
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok());
+    (port_ok && !host.is_empty()).then_some(host)
+}
+
+/// Whether `authority` names this server: a loopback name, the address the connection actually
+/// arrived on, or the configured `--host`.
+///
+/// A page that rebinds its own domain to 127.0.0.1 still sends that domain as `Host`, so it is
+/// refused. The port is deliberately not compared: port forwarding changes it, rebinding does not
+/// depend on it.
+fn is_own_host(authority: &str, bind_host: &str, local_ip: Option<IpAddr>) -> bool {
+    let Some(host) = host_without_port(authority) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case(bind_host) {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| {
+        let ip = ip.to_canonical();
+        ip.is_loopback() || local_ip.is_some_and(|local| local.to_canonical() == ip)
+    })
+}
+
+/// Refuses requests addressed to a foreign `Host` (DNS rebinding) and cross-origin `POST`s.
+/// Returns the response to send when the request is refused.
+fn reject_foreign_request(
+    req: &HttpRequest,
+    bind_host: &str,
+    local_ip: Option<IpAddr>,
+) -> Option<HttpResponse> {
+    let Some(host) = req.headers.get("host") else {
+        return Some(HttpResponse::json_error(400, "缺少 Host 请求头"));
+    };
+    if !is_own_host(host, bind_host, local_ip) {
+        return Some(HttpResponse::json_error(
+            403,
+            "Host 不是本工作台的地址，已拒绝访问；请使用启动时显示的地址或 localhost 打开",
+        ));
+    }
+    if req.method == "POST"
+        && let Some(origin) = req.headers.get("origin")
+    {
+        let same_origin = origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host));
+        if !same_origin {
+            return Some(HttpResponse::json_error(
+                403,
+                "请求来自其他网站（Origin 与 Host 不一致），已拦截修改操作",
+            ));
+        }
+    }
+    None
+}
+
+fn dispatch_request(req: &HttpRequest, app: &UiAppState, local_ip: Option<IpAddr>) -> HttpResponse {
+    if let Some(refused) = reject_foreign_request(req, &app.bind_host, local_ip) {
+        return refused;
+    }
     let method = req.method.as_str();
     if !matches!(method, "GET" | "HEAD" | "POST") {
         return HttpResponse::json_error(405, format!("不支持的 HTTP 方法：{method}"));
@@ -884,6 +969,21 @@ fn query_branch_views(state_dir: &Path, branch: &str) -> Vec<ActiveViewInfo> {
     match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::ListViews) {
         Ok(BranchDaemonCall::Responded(DaemonResponse::Views { views })) => views,
         _ => Vec::new(),
+    }
+}
+
+/// Waits until every live view of `branch` has processed the file closes that already returned.
+///
+/// The kernel sends `FUSE_RELEASE` asynchronously: `close()` returns once the request is queued,
+/// not once the daemon has dropped the handle. A restore arriving on `daemon.sock` could overtake
+/// it and be refused with 409 for a file nobody has open. Each view serves its queue in order on a
+/// single thread, so when a synchronous request (`FUSE_OPENDIR` on the root) sent now is answered,
+/// the releases queued before it are done. Handles that are really open still block the restore.
+///
+/// Errors are ignored: the daemon's own handle check stays authoritative.
+fn wait_for_queued_releases(state_dir: &Path, branch: &str) {
+    for view in query_branch_views(state_dir, branch) {
+        let _ = fs::read_dir(&view.mountpoint);
     }
 }
 
@@ -1698,6 +1798,90 @@ fn api_conflicts(
     }))
 }
 
+struct RestorePreview {
+    files: Vec<FileDiff>,
+    /// Digest of everything the preview depends on; see [`ensure_preview_is_current`].
+    token: String,
+}
+
+/// Computes what restoring `branch_id` to checkpoint `cp_name` would change right now.
+fn compute_restore_preview(
+    app: &UiAppState,
+    db: &MetaDb,
+    branch_id: &BranchId,
+    cp_name: &str,
+) -> std::result::Result<RestorePreview, ApiError> {
+    let checkpoint = db
+        .resolve_checkpoint_with_ancestors(branch_id, cp_name)
+        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("未找到检查点 '{cp_name}'（分支 '{branch_id}'）"))
+        })?;
+    let diff = diff_revisions(
+        &app.state_dir,
+        &app.meta.lower_dir,
+        branch_id,
+        "@work",
+        &format!("@cp:{cp_name}"),
+        &[],
+    )
+    .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+
+    let changes: Vec<Value> = diff
+        .files
+        .iter()
+        .map(|f| {
+            json!([
+                f.rel_path, f.old_kind, f.new_kind, f.old_mode, f.new_mode, f.old_size, f.new_size,
+                f.old_hash, f.new_hash
+            ])
+        })
+        .collect();
+    let identity = json!([
+        branch_id,
+        cp_name,
+        checkpoint.branch_id,
+        checkpoint.seq,
+        changes
+    ]);
+    Ok(RestorePreview {
+        token: ContentHash::of(identity.to_string().as_bytes()).to_hex(),
+        files: diff.files,
+    })
+}
+
+/// Refuses a restore whose confirmed preview no longer describes what the restore would do:
+/// the checkpoint name resolves elsewhere, or the affected files changed since.
+fn ensure_preview_is_current(
+    app: &UiAppState,
+    branch: &str,
+    spec: &RevisionSpec,
+    paths: &[RelPath],
+    token: &str,
+) -> std::result::Result<(), ApiError> {
+    let RevisionTarget::Checkpoint(cp_name) = &spec.target else {
+        return Err(ApiError::bad_request("preview_token 仅适用于恢复到检查点"));
+    };
+    if spec.branch.as_ref().is_some_and(|b| b.as_str() != branch) || !paths.is_empty() {
+        return Err(ApiError::bad_request(
+            "preview_token 仅适用于在当前分支上整体恢复",
+        ));
+    }
+    flush_branch_online_barriers(&app.state_dir, branch).map_err(ApiError::from_anyhow)?;
+    let db = open_meta_db_ro(&app.state_dir)?;
+    let current = compute_restore_preview(app, &db, &BranchId::new(branch), cp_name)?;
+    if current.token != token {
+        return Err(ApiError {
+            status: 409,
+            message: format!(
+                "预览之后，检查点 '{cp_name}' 的恢复内容已发生变化，未执行恢复；请重新预览并核对后再确认"
+            ),
+            code: Some("PREVIEW_STALE"),
+        });
+    }
+    Ok(())
+}
+
 fn api_checkpoints_get(
     app: &UiAppState,
     query: &BTreeMap<String, String>,
@@ -1723,29 +1907,13 @@ fn api_checkpoints_get(
         .filter(|s| !s.is_empty());
 
     let mut affected_files = Vec::new();
+    let mut preview_token = None;
     if let Some(cp_name) = preview_cp {
         validate_checkpoint_name(cp_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-        if db
-            .resolve_checkpoint_with_ancestors(&branch_id, cp_name)
-            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
-            .is_none()
-        {
-            return Err(ApiError::not_found(format!(
-                "未找到检查点 '{cp_name}'（分支 '{branch}'）"
-            )));
-        }
+        let preview = compute_restore_preview(app, &db, &branch_id, cp_name)?;
+        preview_token = Some(preview.token);
 
-        let diff = diff_revisions(
-            &app.state_dir,
-            &app.meta.lower_dir,
-            &branch_id,
-            "@work",
-            &format!("@cp:{cp_name}"),
-            &[],
-        )
-        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
-
-        for f in diff.files {
+        for f in preview.files {
             let (delta_kind, delta_kind_zh) = match f.change {
                 DiffChangeKind::Added => ("RestoreDeleted", "还原已删文件"),
                 DiffChangeKind::Deleted => ("DeleteExtra", "删除新增多余文件"),
@@ -1769,6 +1937,7 @@ fn api_checkpoints_get(
         "branch": branch,
         "checkpoints": checkpoints,
         "preview_cp": preview_cp,
+        "preview_token": preview_token,
         "affected_files": affected_files,
     }))
 }
@@ -1889,6 +2058,16 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
     let parsed_paths =
         parse_rel_paths(&raw_paths).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let preview_token = match body.get("preview_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(token)) => Some(token.as_str()),
+        Some(_) => return Err(ApiError::bad_request("preview_token 必须是字符串")),
+    };
+
+    wait_for_queued_releases(&app.state_dir, &branch);
+    if let Some(token) = preview_token {
+        ensure_preview_is_current(app, &branch, &spec, &parsed_paths, token)?;
+    }
 
     let branch_id = BranchId::new(&branch);
     let req = DaemonRequest::Restore {
@@ -1961,6 +2140,8 @@ fn api_conflicts_resolve_post(
     let keep = ConflictKeepStrategy::from_str(keep_raw)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+
+    wait_for_queued_releases(&app.state_dir, &branch);
 
     let branch_id = BranchId::new(&branch);
     let req = DaemonRequest::ResolveConflict {
@@ -2185,6 +2366,57 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(req.body, b"{\"name\":\"cp-one\"}");
+    }
+
+    #[test]
+    fn host_check_accepts_only_this_servers_own_names() {
+        let lan: IpAddr = "192.168.1.5".parse().unwrap();
+        let own = |host: &str, bind: &str, local: IpAddr| is_own_host(host, bind, Some(local));
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        for host in [
+            "127.0.0.1:7878",
+            "127.0.0.1",
+            "localhost:7878",
+            "LOCALHOST",
+            "localhost:9000", // through a port forward
+            "[::1]:7878",
+            "[::1]",
+        ] {
+            assert!(own(host, "127.0.0.1", loopback), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:7878",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example:7878",
+            "127.0.0.1@evil.example",
+            "192.168.1.5:7878", // not the address this connection arrived on
+            "",
+            ":7878",
+            "localhost:port",
+            "[::1",
+            "[::1]evil",
+        ] {
+            assert!(!own(host, "127.0.0.1", loopback), "{host}");
+        }
+
+        // Bound to every interface: the address the connection arrived on is legitimate.
+        assert!(own("192.168.1.5:7878", "0.0.0.0", lan));
+        let mapped: IpAddr = "::ffff:192.168.1.5".parse().unwrap();
+        assert!(own("192.168.1.5:7878", "::", mapped));
+        assert!(!own("evil.example:7878", "0.0.0.0", lan));
+        // Bound by name.
+        assert!(own("devbox:7878", "devbox", lan));
+    }
+
+    #[test]
+    fn http_parser_rejects_duplicate_host() {
+        let raw = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n";
+        let end = find_header_terminator(raw).unwrap();
+        let mut rest = Cursor::new(Vec::<u8>::new());
+        let err = parse_http_request_from_buffer(raw.to_vec(), end, &mut rest).unwrap_err();
+        assert_eq!(err.status, 400);
     }
 
     #[test]

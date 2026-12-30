@@ -24,7 +24,9 @@
     conflicts: [],
     selectedConflictId: null,
     conflictViewMode: "diff",
-    previewCheckpointName: null,
+    // 屏幕上已核对、可提交的恢复预览 { branch, cpName, token }；没有可提交的预览时为 null
+    restorePreview: null,
+    restorePreviewRequest: 0,
     pollTimer: null,
   };
 
@@ -157,6 +159,7 @@
       if (!list.some((b) => b.branch_id === prev)) {
         state.branch = list[0].branch_id;
         sel.value = state.branch;
+        closeRestorePreview();
       }
     } catch (_err) {
       // 由 overview 轮询统一接管断线横幅
@@ -794,12 +797,14 @@
      视图 4：并发冲突副本检视与在线一键裁决 (prev / curr / base)
      ======================================================================= */
   async function loadConflicts() {
+    const branch = state.branch;
     const params = new URLSearchParams();
-    params.set("branch", state.branch);
+    params.set("branch", branch);
     params.set("status", $("cfl-filter-status").value || "all");
 
     try {
       const data = await apiRequest("/api/conflicts?" + params.toString());
+      if (branch !== state.branch) return;
       const list = (data && data.conflicts) || [];
       state.conflicts = list;
       $("cfl-count-label").textContent = `${list.length} 条记录`;
@@ -849,10 +854,10 @@
   }
 
   function renderSelectedConflict(conflictId) {
-    state.selectedConflictId = conflictId;
-    renderConflictsList();
     const c = state.conflicts.find((x) => x.conflict_id === conflictId);
     if (!c) return;
+    state.selectedConflictId = conflictId;
+    renderConflictsList();
 
     const isOpen = c.status === "Open";
     const sidecarStatus = c.sidecar_path
@@ -940,8 +945,10 @@
      视图 5：检查点差异预览恢复与一致性自检 (fsck)
      ======================================================================= */
   async function loadCheckpoints() {
+    const branch = state.branch;
     try {
-      const data = await apiRequest("/api/checkpoints?branch=" + encodeURIComponent(state.branch));
+      const data = await apiRequest("/api/checkpoints?branch=" + encodeURIComponent(branch));
+      if (branch !== state.branch) return;
       const list = (data && data.checkpoints) || [];
       const tbody = $("checkpoints-tbody");
       if (!list.length) {
@@ -993,19 +1000,34 @@
     }
   }
 
+  // 作废当前预览并丢弃仍在途的预览响应；重新预览成功之前不能提交恢复
+  function invalidateRestorePreview() {
+    state.restorePreview = null;
+    state.restorePreviewRequest += 1;
+    $("btn-confirm-restore").disabled = true;
+  }
+
+  function closeRestorePreview() {
+    invalidateRestorePreview();
+    $("restore-preview-panel").hidden = true;
+  }
+
   async function previewCheckpointRestore(cpName) {
-    state.previewCheckpointName = cpName;
+    closeRestorePreview();
+    const request = state.restorePreviewRequest;
+    const branch = state.branch;
     $("restore-error-box").hidden = true;
     $("restore-force-checkbox").checked = false;
 
     const params = new URLSearchParams();
-    params.set("branch", state.branch);
+    params.set("branch", branch);
     params.set("preview_cp", cpName);
 
     try {
       const data = await apiRequest("/api/checkpoints?" + params.toString());
+      if (request !== state.restorePreviewRequest) return;
       const files = (data && data.affected_files) || [];
-      $("restore-preview-title").textContent = `恢复至检查点 "${cpName}" 前核对受影响文件（共 ${files.length} 项变更）`;
+      $("restore-preview-title").textContent = `将分支 "${branch}" 恢复至检查点 "${cpName}" 前核对受影响文件（共 ${files.length} 项变更）`;
       const tbody = $("restore-preview-tbody");
       if (!files.length) {
         tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">当前工作树与该检查点完全一致（0 个文件受影响，执行恢复将仅记录审计确认事件）</td></tr>';
@@ -1021,39 +1043,51 @@
           })
           .join("");
       }
+      state.restorePreview = { branch, cpName, token: data.preview_token || null };
+      $("btn-confirm-restore").disabled = false;
       $("restore-preview-panel").hidden = false;
     } catch (err) {
+      if (request !== state.restorePreviewRequest) return;
       showToast("预览检查点差异失败：" + err.message, true);
     }
   }
 
   async function confirmExecuteRestore() {
-    const cpName = state.previewCheckpointName;
-    if (!cpName) return;
+    // 只提交屏幕上这份预览的分支与检查点，不读取当前页面状态
+    const preview = state.restorePreview;
+    if (!preview) return;
     const force = $("restore-force-checkbox").checked;
     const errBox = $("restore-error-box");
     errBox.hidden = true;
+    $("btn-confirm-restore").disabled = true;
 
     try {
       const rep = await apiRequest("/api/restore", {
         method: "POST",
         body: {
-          branch: state.branch,
-          rev: cpName,
+          branch: preview.branch,
+          rev: preview.cpName,
           paths: [],
           force,
+          preview_token: preview.token,
         },
       });
-      $("restore-preview-panel").hidden = true;
-      state.previewCheckpointName = null;
+      if (state.restorePreview === preview) closeRestorePreview();
       showToast(
-        `已安全恢复至 "${cpName}"（还原 ${rep.restored_files} 个文件，删除 ${rep.deleted_files} 个多余文件，审计事件 #${rep.audit_seq}）`,
+        `已将分支 "${preview.branch}" 安全恢复至 "${preview.cpName}"（还原 ${rep.restored_files} 个文件，删除 ${rep.deleted_files} 个多余文件，审计事件 #${rep.audit_seq}）`,
         false
       );
       await Promise.all([pollOverview(), loadCheckpoints()]);
     } catch (err) {
-      errBox.textContent = err.message;
-      errBox.hidden = false;
+      if (state.restorePreview === preview) {
+        errBox.textContent = err.message;
+        errBox.hidden = false;
+        if (err.payload && err.payload.code === "PREVIEW_STALE") {
+          invalidateRestorePreview();
+        } else {
+          $("btn-confirm-restore").disabled = false;
+        }
+      }
       showToast("恢复受阻：" + err.message, true);
     }
   }
@@ -1208,7 +1242,8 @@
       state.branch = e.target.value || "main";
       state.selectedSeq = null;
       state.selectedConflictId = null;
-      $("restore-preview-panel").hidden = true;
+      state.conflicts = [];
+      closeRestorePreview();
       await pollOverview();
       refreshActiveTab();
     });
@@ -1325,10 +1360,7 @@
       const pBtn = e.target.closest("button[data-preview-cp]");
       if (pBtn) previewCheckpointRestore(pBtn.getAttribute("data-preview-cp"));
     });
-    $("btn-close-preview").addEventListener("click", () => {
-      $("restore-preview-panel").hidden = true;
-      state.previewCheckpointName = null;
-    });
+    $("btn-close-preview").addEventListener("click", closeRestorePreview);
     $("btn-confirm-restore").addEventListener("click", confirmExecuteRestore);
     $("btn-fsck-incremental").addEventListener("click", () => runFsck(true, false));
     $("btn-fsck-full").addEventListener("click", () => runFsck(false, true));
