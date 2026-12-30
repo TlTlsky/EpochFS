@@ -29,7 +29,6 @@ fn write_event(cas: &CasStore, path: &str, content: &[u8]) -> WorkspaceEvent {
         size: content.len() as u64,
         mode: 0o644,
         content_hash: Some(hash),
-        ..FileState::default()
     };
     event(
         OpKind::Create,
@@ -469,7 +468,7 @@ fn branches_made_after_the_migration_are_moved_away_on_restore() {
     let branch = BranchId::new("late");
     let opts = crate::version::ForkOptions {
         new_branch: "late".into(),
-        source_rev: "2".into(),
+        source_rev: "cp".into(),
         actor_id: None,
         session_id: None,
         tool: None,
@@ -481,6 +480,11 @@ fn branches_made_after_the_migration_are_moved_away_on_restore() {
     for i in 1..=2 {
         fs::write(lower.join(format!("f{i}")), format!("content {i}")).unwrap();
     }
+    let checkpoint = crate::version::CheckpointOptions {
+        name: "cp".into(),
+        ..Default::default()
+    };
+    crate::version::create_checkpoint(&ws.state, &BranchId::new("main"), &checkpoint).unwrap();
     crate::version::fork_branch(&ws.state, &lower, &BranchId::new("main"), &opts).unwrap();
     assert!(
         MetaDb::open_read_only(&db_path)

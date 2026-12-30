@@ -9,6 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::cas::{CasConfig, CasStore};
+use crate::failpoint;
 use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, ConflictStatusFilter, ContentHash, EpochError, EventMeta, EvidenceSource,
@@ -16,7 +17,10 @@ use crate::model::{
     WorkspaceEvent,
 };
 use crate::version::branch_work_dir;
-use crate::wal_meta::{Journal, LostFoundManifest, MetaDb, TombstoneReason};
+use crate::wal_meta::{
+    FormatVersion, Journal, LostFoundManifest, MetaDb, TombstoneReason, collect_event_cas_hashes,
+    note_purged_in_v2_backup,
+};
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const HISTORY_PAGE_SIZE: usize = 1000;
@@ -100,55 +104,39 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
 
     let (mut journal, _open_report) = Journal::open(state_dir)?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
+    resume_purge(&mut journal, state_dir, &cas)?;
     let plan = build_purge_plan(journal.db(), state_dir, lower_dir, &cas, &opts.path)?;
 
-    let lost_found_removed = wipe_purged(state_dir, &cas, &plan.wipe_list(&opts.path))?;
-
-    let events_scrubbed = journal.db().scrub_purged_path(&opts.path)?;
-
-    let purge_ev = WorkspaceEvent {
-        seq: 0,
-        tx_id: 0,
-        timestamp_ns: fsutil::now_unix_ns(),
-        actor_id: opts
-            .actor_id
-            .clone()
-            .unwrap_or_else(|| ActorId::new("system:epochfs")),
-        session_id: opts
-            .session_id
-            .clone()
-            .unwrap_or_else(|| SessionId::new("purge")),
-        tool: opts.tool.clone().unwrap_or_else(default_purge_tool),
-        trust_level: TrustLevel::L3,
-        evidence: EvidenceSource::MountView,
-        op: OpKind::Purge,
-        branch_id: BranchId::new("main"),
-        rel_path: opts.path.clone(),
-        dst_path: None,
-        inode_id: InodeId(0),
-        before_state: FileState::default(),
-        after_state: FileState::default(),
-        meta: EventMeta {
-            coalesced_count: 1,
-            audit_reason: Some(format!("purged path {}", opts.path)),
-            ..EventMeta::default()
-        },
+    let wipe = plan.wipe_list(&opts.path);
+    let done = if journal.format() == FormatVersion::V3 {
+        let pending = PendingPurge {
+            wipe,
+            max_seq: journal.db().max_seq()?.unwrap_or(0),
+            actor_id: opts.actor_id.clone(),
+            session_id: opts.session_id.clone(),
+            tool: opts.tool.clone(),
+        };
+        journal.db_mut().set_pending_purge(Some(&pending))?;
+        failpoint::hit(failpoint::PURGE_RECORDED);
+        finish_purge(&mut journal, state_dir, &cas, &pending)?
+    } else {
+        let lost_found_removed = wipe_purged(state_dir, &cas, &wipe)?;
+        let events_scrubbed = journal.db().scrub_purged_path(&opts.path)?;
+        let event = purge_event(
+            &opts.path,
+            opts.actor_id.clone(),
+            opts.session_id.clone(),
+            opts.tool.clone(),
+        );
+        let seq = journal.commit(vec![event])?.seqs[0];
+        insert_purge_tombstones(journal.db(), &wipe, seq)?;
+        journal.db().secure_vacuum_and_checkpoint()?;
+        PurgeOutcome {
+            lost_found_removed,
+            events_scrubbed,
+            seq,
+        }
     };
-    let receipt = journal.commit(vec![purge_ev])?;
-    let purge_seq = receipt.seqs[0];
-
-    let now_ns = fsutil::now_unix_ns();
-    for hash in &plan.to_tombstone {
-        journal.db().insert_tombstone(
-            hash,
-            TombstoneReason::Purge,
-            Some(&opts.path),
-            Some(purge_seq),
-            now_ns,
-        )?;
-    }
-
-    journal.db().secure_vacuum_and_checkpoint()?;
 
     Ok(PurgeReport {
         path: opts.path.as_str().to_string(),
@@ -157,11 +145,176 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
         shared_objects_kept: plan.shared_objects_kept,
         purged_chunks: plan.purged_chunks.len(),
         shared_chunks_kept: plan.shared_chunks_kept,
-        events_scrubbed,
-        lost_found_removed,
+        events_scrubbed: done.events_scrubbed,
+        lost_found_removed: done.lost_found_removed,
         checkpoints_affected: plan.checkpoints_affected,
-        purge_event_seq: Some(purge_seq),
+        purge_event_seq: Some(done.seq),
     })
+}
+
+struct PurgeOutcome {
+    lost_found_removed: usize,
+    events_scrubbed: usize,
+    seq: Seq,
+}
+
+/// A purge of a v3 workspace that has started, kept in `meta_kv` until everything is wiped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingPurge {
+    wipe: PurgeWipeList,
+    /// Newest event when the purge started.
+    max_seq: Seq,
+    actor_id: Option<ActorId>,
+    session_id: Option<SessionId>,
+    tool: Option<ToolContext>,
+}
+
+/// Finishes a purge that was interrupted. The purged content is sensitive, so this runs before
+/// anything else uses the workspace. Does nothing in a v2 workspace.
+pub fn resume_purge(journal: &mut Journal, state_dir: &Path, cas: &CasStore) -> Result<()> {
+    if journal.format() == FormatVersion::V3
+        && let Some(pending) = journal.db().pending_purge()?
+    {
+        finish_purge(journal, state_dir, cas, &pending)?;
+        eprintln!(
+            "epochfs: warning: finished the interrupted purge of '{}'",
+            pending.wipe.path
+        );
+    }
+    Ok(())
+}
+
+/// Every step can be repeated. The tombstones must be in a snapshot before the first deletion, or a
+/// `meta.db` rebuilt from an older one would report the purged content as lost.
+fn finish_purge(
+    journal: &mut Journal,
+    state_dir: &Path,
+    cas: &CasStore,
+    pending: &PendingPurge,
+) -> Result<PurgeOutcome> {
+    let mut wipe = pending.wipe.clone();
+    drop_content_in_use_again(journal.db(), cas, &mut wipe, pending.max_seq)?;
+    let events_scrubbed = journal.db().scrub_purged_path(&wipe.path)?;
+    let committed = journal
+        .db()
+        .conn()
+        .query_row(
+            "SELECT seq FROM events WHERE seq > ?1 AND op = 'Purge' AND rel_path = ?2",
+            params![
+                i64::try_from(pending.max_seq).unwrap_or(i64::MAX),
+                wipe.path.as_str()
+            ],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    let seq = match committed.and_then(|s| Seq::try_from(s).ok()) {
+        Some(seq) => seq,
+        None => {
+            let event = purge_event(
+                &wipe.path,
+                pending.actor_id.clone(),
+                pending.session_id.clone(),
+                pending.tool.clone(),
+            );
+            journal.commit(vec![event])?.seqs[0]
+        }
+    };
+    insert_purge_tombstones(journal.db(), &wipe, seq)?;
+    journal.db().secure_vacuum_and_checkpoint()?;
+    failpoint::hit(failpoint::PURGE_TOMBSTONED);
+    journal.snapshot_before_delete()?;
+    note_purged_in_v2_backup(state_dir, &wipe.contents)?;
+    failpoint::hit(failpoint::PURGE_BEFORE_WIPE);
+    let lost_found_removed = wipe_purged(state_dir, cas, &wipe)?;
+    failpoint::hit(failpoint::PURGE_WIPED);
+    journal.db_mut().set_pending_purge(None)?;
+    Ok(PurgeOutcome {
+        lost_found_removed,
+        events_scrubbed,
+        seq,
+    })
+}
+
+/// Takes content off the list that was stored again after the purge was planned.
+fn drop_content_in_use_again(
+    db: &MetaDb,
+    cas: &CasStore,
+    wipe: &mut PurgeWipeList,
+    planned_at: Seq,
+) -> Result<()> {
+    let mut after_seq = planned_at;
+    let mut used: HashSet<ContentHash> = HashSet::new();
+    loop {
+        let batch = db.events_after(after_seq, HISTORY_PAGE_SIZE)?;
+        let Some(last) = batch.last() else { break };
+        after_seq = last.seq;
+        for ev in &batch {
+            used.extend(collect_event_cas_hashes(ev, u64::MAX));
+        }
+    }
+    wipe.contents.retain(|h| !used.contains(h));
+    wipe.chunks.retain(|h| !used.contains(h));
+    if wipe.chunks.is_empty() {
+        return Ok(());
+    }
+    let listed: HashSet<ContentHash> = wipe
+        .contents
+        .iter()
+        .chain(&wipe.orphan_manifests)
+        .copied()
+        .collect();
+    for (hash, manifest) in cas.chunk_references()? {
+        if listed.contains(&hash) {
+            continue;
+        }
+        let chunks: HashSet<ContentHash> = manifest?.chunks().iter().copied().collect();
+        wipe.chunks.retain(|c| !chunks.contains(c));
+    }
+    Ok(())
+}
+
+fn insert_purge_tombstones(db: &MetaDb, wipe: &PurgeWipeList, seq: Seq) -> Result<()> {
+    let now_ns = fsutil::now_unix_ns();
+    for hash in &wipe.contents {
+        db.insert_tombstone(
+            hash,
+            TombstoneReason::Purge,
+            Some(&wipe.path),
+            Some(seq),
+            now_ns,
+        )?;
+    }
+    Ok(())
+}
+
+fn purge_event(
+    path: &RelPath,
+    actor_id: Option<ActorId>,
+    session_id: Option<SessionId>,
+    tool: Option<ToolContext>,
+) -> WorkspaceEvent {
+    WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: fsutil::now_unix_ns(),
+        actor_id: actor_id.unwrap_or_else(|| ActorId::new("system:epochfs")),
+        session_id: session_id.unwrap_or_else(|| SessionId::new("purge")),
+        tool: tool.unwrap_or_else(default_purge_tool),
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Purge,
+        branch_id: BranchId::new("main"),
+        rel_path: path.clone(),
+        dst_path: None,
+        inode_id: InodeId(0),
+        before_state: FileState::default(),
+        after_state: FileState::default(),
+        meta: EventMeta {
+            coalesced_count: 1,
+            audit_reason: Some(format!("purged path {path}")),
+            ..EventMeta::default()
+        },
+    }
 }
 
 /// Everything a purge has to wipe, fixed before the first deletion. It can be stored, so that an

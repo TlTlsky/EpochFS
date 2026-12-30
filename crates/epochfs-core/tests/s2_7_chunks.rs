@@ -19,8 +19,8 @@ use epochfs_core::version::{
     restore_workspace,
 };
 use epochfs_core::wal_meta::{
-    FsckReport, Journal, MetaDb, check_offline_read_only, open_and_recover_branch_for_mount,
-    record_unstored_from_history,
+    FsckReport, Journal, MetaDb, check_offline_read_only, migrate_to_v3,
+    open_and_recover_branch_for_mount,
 };
 use epochfs_core::workspace::write_workspace_json;
 use tempfile::TempDir;
@@ -82,12 +82,7 @@ impl Ws {
     }
 
     fn upgrade(&self) {
-        let mut db = MetaDb::open(self.state.join("meta.db")).unwrap();
-        db.upgrade_schema_to_v3(0).unwrap();
-        // What the migration has to do in its commit transaction.
-        let tx = db.conn().unchecked_transaction().unwrap();
-        record_unstored_from_history(&tx, &self.cas()).unwrap();
-        tx.commit().unwrap();
+        migrate_to_v3(&self.state).unwrap();
     }
 
     fn put(&self, name: &str, data: &[u8]) {
@@ -532,29 +527,17 @@ fn killed_at_any_step_of_a_chunked_write_loses_nothing_committed() {
             ws.gc(None);
             assert!(cas.verify(&ContentHash::of(&old)).unwrap(), "{failpoint}");
 
-            let report = ws.settle();
-            // An unfinished transaction in the log makes recovery go back to the committed version
-            // and move the newer file to lost+found, whatever its size.
-            let rolled_back = name == "before_wal_commit";
-            let (db, files) = if rolled_back {
-                let dir = report.lower_sync.lost_found_dir.unwrap();
-                assert_eq!(
-                    file_hash(&Path::new(&dir).join("lower/db")),
-                    ContentHash::of(&new),
-                    "{failpoint}"
-                );
-                (&old, 65 + 1)
-            } else {
-                // Two changed chunks and the tail, one more manifest.
-                (&new, 65 + 1 + 3 + 1)
-            };
+            // The change was made while nothing was mounted, so it is recorded again even if its first
+            // transaction was cut short.
+            ws.settle();
             assert_eq!(
                 file_hash(&ws.lower.join("db")),
-                ContentHash::of(db),
+                ContentHash::of(&new),
                 "{failpoint}"
             );
             assert_eq!(fs::read_dir(cas.tmp_dir()).unwrap().count(), 0);
-            assert_eq!(ws.cas_files().len(), files, "{failpoint}");
+            // Two changed chunks and the tail, one more manifest.
+            assert_eq!(ws.cas_files().len(), 65 + 1 + 3 + 1, "{failpoint}");
             ws.restore("c").unwrap();
             assert_eq!(
                 file_hash(&ws.lower.join("db")),

@@ -97,6 +97,18 @@ pub const CHUNK_BEFORE_MANIFEST: &str = "chunk_before_manifest";
 pub const CHUNK_MANIFEST_PARTIAL: &str = "chunk_manifest_partial";
 /// The manifest is durable, the WAL event is not written yet.
 pub const CHUNK_AFTER_MANIFEST: &str = "chunk_after_manifest";
+/// `gc`: tombstones written, nothing deleted.
+pub const GC_TOMBSTONED: &str = "gc_tombstoned";
+/// `gc`: chunk manifests deleted, objects still there.
+pub const GC_MID_DELETE: &str = "gc_mid_delete";
+/// v3 `purge`: recorded as pending.
+pub const PURGE_RECORDED: &str = "purge_recorded";
+/// v3 `purge`: event and tombstones written, no snapshot.
+pub const PURGE_TOMBSTONED: &str = "purge_tombstoned";
+/// v3 `purge`: snapshot taken, nothing wiped.
+pub const PURGE_BEFORE_WIPE: &str = "purge_before_wipe";
+/// v3 `purge`: everything wiped, still recorded as pending.
+pub const PURGE_WIPED: &str = "purge_wiped";
 
 /// Every failpoint, with its aliases. New ones are named `<module>_<step>` and only need a line here.
 const FAILPOINTS: &[(&str, &[&str])] = &[
@@ -134,6 +146,12 @@ const FAILPOINTS: &[(&str, &[&str])] = &[
     (RESTORE_BACKUP_DB_READY, &[]),
     (RESTORE_BACKUP_COMMITTED, &[]),
     (BACKUP_FORGOTTEN, &[]),
+    (GC_TOMBSTONED, &[]),
+    (GC_MID_DELETE, &[]),
+    (PURGE_RECORDED, &[]),
+    (PURGE_TOMBSTONED, &[]),
+    (PURGE_BEFORE_WIPE, &[]),
+    (PURGE_WIPED, &[]),
     (CHUNK_TMP_PARTIAL, &[]),
     (CHUNK_LINKED, &[]),
     (CHUNK_BEFORE_MANIFEST, &[]),

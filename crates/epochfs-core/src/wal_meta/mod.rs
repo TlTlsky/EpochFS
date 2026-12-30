@@ -23,6 +23,7 @@ mod unwind;
 pub use frame::*;
 pub use journal::*;
 pub use migrate::{MigrateReport, drop_v2_backup, migrate_to_v2, migrate_to_v3, restore_v2_backup};
+pub(crate) use migrate::{note_purged_in_v2_backup, v2_backup_references};
 pub use recovery::*;
 pub use repair::*;
 pub use segment::{FileDigest, Manifest, ManifestState, SnapshotRef, V2Backup};

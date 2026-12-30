@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::cas::{CasConfig, CasStore};
 use crate::failpoint;
 use crate::fsutil;
-use crate::model::{BranchId, EpochError, Result, Seq};
+use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 
 use super::frame::{FrameCodec, SegmentId, TailState, WalWriter, encode_event, scan};
 use super::frame::{MAX_PAYLOAD_LEN, decode_event};
@@ -28,8 +28,8 @@ use super::segment::{
     v2_log_path, v3_dir,
 };
 use super::snapshot::{
-    SnapshotLock, clean_unreferenced, metadata_problems, move_meta_db_away, new_log_id,
-    write_snapshot,
+    SnapshotLock, active_manifest, clean_unreferenced, metadata_problems, move_meta_db_away,
+    new_log_id, write_snapshot,
 };
 use super::sqlite::{FormatVersion, MetaDb};
 
@@ -133,11 +133,12 @@ pub fn migrate_to_v3(state_dir: &Path) -> Result<MigrateReport> {
         .unwrap_or(0)
         + 1;
     let now_ns = fsutil::now_unix_ns();
-    let manifest = build_v3_log(state_dir, &db, cut_seq, next_tx, now_ns, backup)?;
+    let cas = CasStore::open_read_only(state_dir, CasConfig::default());
+    let manifest = build_v3_log(state_dir, &db, &cas, cut_seq, next_tx, now_ns, backup)?;
     failpoint::hit(failpoint::MIGRATE_LOG_READY);
 
     // 3. Commit point.
-    db.upgrade_schema_to_v3(now_ns)?;
+    db.migrate_schema_to_v3(now_ns, &cas)?;
     drop(db);
     fsutil::fsync_dir(state_dir)?;
     failpoint::hit(failpoint::MIGRATE_COMMITTED);
@@ -338,6 +339,7 @@ fn back_up_v2(state_dir: &Path, db: &MetaDb) -> Result<V2Backup> {
 fn build_v3_log(
     state_dir: &Path,
     db: &MetaDb,
+    cas: &CasStore,
     cut_seq: Seq,
     next_tx: u64,
     now_ns: i64,
@@ -361,7 +363,7 @@ fn build_v3_log(
     let upgraded_path = dir.join(UPGRADED_DB);
     db.vacuum_into(&upgraded_path)?;
     let mut upgraded = MetaDb::open(&upgraded_path)?;
-    upgraded.upgrade_schema_to_v3(now_ns)?;
+    upgraded.migrate_schema_to_v3(now_ns, cas)?;
     let snapshot = write_snapshot(state_dir, &upgraded, log_id, 1, cut_seq, next_tx - 1)?;
     drop(upgraded);
     let mut manifest = Manifest::new(log_id, snapshot, ManifestState::Migrating);
@@ -703,30 +705,14 @@ fn v3_obstacles(state_dir: &Path, db: &MetaDb) -> Result<Vec<String>> {
             break;
         }
     }
-    let chunked = chunk_lists(state_dir)?;
+    let cas = CasStore::open_read_only(state_dir, CasConfig::default());
+    let chunked = cas.list_manifests()?.len();
     if chunked > 0 {
         out.push(format!(
             "{chunked} large file version(s) are stored in chunks"
         ));
     }
     Ok(out)
-}
-
-/// Number of large files stored as chunks (`cas/<xx>/<hash>.chunks`).
-fn chunk_lists(state_dir: &Path) -> Result<usize> {
-    let cas = state_dir.join("cas");
-    let mut n = 0;
-    if fsutil::is_real_dir(&cas)? {
-        for shard in fs::read_dir(&cas)? {
-            let shard = shard?.path();
-            if fsutil::is_real_dir(&shard)? {
-                for entry in fs::read_dir(&shard)? {
-                    n += usize::from(entry?.path().extension().is_some_and(|e| e == "chunks"));
-                }
-            }
-        }
-    }
-    Ok(n)
 }
 
 /// Checks that the v2 log at `path` holds exactly the events in `db`.
@@ -893,6 +879,37 @@ pub fn drop_v2_backup(state_dir: &Path) -> Result<bool> {
     }
     drop(locks.snapshot);
     Ok(had || present)
+}
+
+/// Content that only the backup may refer to by now, so that `gc` keeps it.
+pub(crate) fn v2_backup_references(state_dir: &Path) -> Result<Vec<ContentHash>> {
+    let Some(backup) = active_manifest(state_dir)?.and_then(|m| m.v2) else {
+        return Ok(Vec::new());
+    };
+    let db = MetaDb::open_read_only_offline(state_dir.join(&backup.dir).join("meta.db"))?;
+    let refs = collect_cas_references(&db, u64::MAX, true)?;
+    Ok(refs.ref_map.into_keys().collect())
+}
+
+/// Records that `hashes` are no longer available to someone who goes back to the backup.
+pub(crate) fn note_purged_in_v2_backup(state_dir: &Path, hashes: &[ContentHash]) -> Result<()> {
+    let _commit_lock = acquire_commit_lock(state_dir)?;
+    let Some(mut manifest) = active_manifest(state_dir)? else {
+        return Ok(());
+    };
+    let Some(backup) = manifest.v2.as_mut() else {
+        return Ok(());
+    };
+    let known = backup.purged.len();
+    for hash in hashes {
+        if !backup.purged.contains(hash) {
+            backup.purged.push(*hash);
+        }
+    }
+    if backup.purged.len() > known {
+        manifest.replace(state_dir)?;
+    }
+    Ok(())
 }
 
 /// Deletes nothing: the backup recorded in the directory itself, for a manifest that had to be rebuilt.

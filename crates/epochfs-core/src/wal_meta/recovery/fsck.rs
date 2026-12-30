@@ -12,6 +12,7 @@ use crate::concurrency::remove_resolved_sidecars;
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 use crate::runtime::validate_ws_id;
+use crate::security_gc::purge::resume_purge;
 use crate::wal_meta::frame::TailState;
 use crate::wal_meta::journal::{Journal, JournalOpenReport, try_acquire_commit_read_lock};
 use crate::wal_meta::repair::detect_wal_damage;
@@ -137,9 +138,71 @@ pub fn recover_branch(
     router: &PathRouter,
     opts: &RecoveryOptions,
 ) -> Result<FsckReport> {
+    recover(
+        journal,
+        open_report,
+        state_dir,
+        work_dir,
+        branch_id,
+        cas,
+        router,
+        opts,
+        None,
+    )
+}
+
+/// [`recover_branch`] as part of a mount.
+///
+/// In a v3 workspace it looks for the CAS objects of recent events only, so that the time does not
+/// grow with the history. Objects are durable before the event that refers to them is committed, and
+/// `fsck` checks them all.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recover_branch_at_mount(
+    journal: &mut Journal,
+    open_report: &JournalOpenReport,
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+) -> Result<FsckReport> {
+    let cas_after = journal.segment_first_seq().map(|s| s.saturating_sub(1));
+    recover(
+        journal,
+        open_report,
+        state_dir,
+        work_dir,
+        branch_id,
+        cas,
+        router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+            incremental: false,
+        },
+        cas_after,
+    )
+}
+
+/// `cas_after`: only events after this one have their CAS objects looked up.
+#[allow(clippy::too_many_arguments)]
+fn recover(
+    journal: &mut Journal,
+    open_report: &JournalOpenReport,
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+    opts: &RecoveryOptions,
+    cas_after: Option<Seq>,
+) -> Result<FsckReport> {
     validate_ws_id(branch_id.as_str())?;
     if opts.mode == FsckMode::OnlineVerify {
         return verify_online(state_dir, work_dir, branch_id, opts);
+    }
+    if opts.mode == FsckMode::OfflineRepair {
+        resume_purge(journal, state_dir, cas)?;
     }
 
     let start = Instant::now();
@@ -194,13 +257,11 @@ pub fn recover_branch(
     )?;
 
     // 4. VerifyCAS.
-    let cas_phase = match active_wm.as_ref() {
-        Some(wm) => verify_cas_references_incremental(
-            journal.db(),
-            cas,
-            opts.verify_content,
-            wm.verified_seq,
-        )?,
+    let checked_seq = active_wm.as_ref().map(|wm| wm.verified_seq).or(cas_after);
+    let cas_phase = match checked_seq {
+        Some(seq) => {
+            verify_cas_references_incremental(journal.db(), cas, opts.verify_content, seq)?
+        }
         None => verify_cas_references(journal.db(), cas, opts.verify_content)?,
     };
     errors.extend(cas_phase.errors);

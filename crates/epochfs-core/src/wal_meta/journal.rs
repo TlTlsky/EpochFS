@@ -34,10 +34,14 @@ use crate::wal_meta::segment::{
     LogChange, LogLayout, LogScan, SEGMENT_ROTATE_LEN, SegmentedLog, interrupted_error, scan_log,
     v2_log_path,
 };
-use crate::wal_meta::snapshot::{SnapshotJob, SnapshotLock, meta_db_or_rebuild};
+use crate::wal_meta::snapshot::{SnapshotJob, SnapshotLock, SnapshotReport, meta_db_or_rebuild};
 use crate::wal_meta::sqlite::{FormatVersion, MetaDb, mark_unstored, newer_version_error};
 
 const DIR_MODE: u32 = 0o700;
+/// How long `gc` and `purge` wait for a snapshot that another process is taking.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(60);
+/// Finished segments smaller than this do not cause a snapshot while mounted.
+const BACKGROUND_SNAPSHOT_MIN: u64 = 32 * 1024 * 1024;
 #[cfg(unix)]
 const LOCK_FILE_MODE: u32 = 0o600;
 const LOCK_CONFLICT_MSG: &str =
@@ -236,6 +240,8 @@ pub struct Journal {
     /// Transactions of other processes that are read from a v3 log but not in `meta.db` yet, because
     /// applying them failed. Retried before anything else.
     unapplied: Vec<ScanReport>,
+    /// Segment for which [`Self::snapshot_due`] has been answered.
+    snapshot_checked_gen: Option<u64>,
     db: MetaDb,
     next_seq: Seq,
     pending: VecDeque<(TxId, Vec<WorkspaceEvent>)>,
@@ -359,6 +365,7 @@ impl Journal {
                 wal,
                 segments,
                 unapplied: Vec::new(),
+                snapshot_checked_gen: None,
                 db,
                 next_seq: next_seq.0,
                 pending: VecDeque::new(),
@@ -796,13 +803,9 @@ impl Journal {
             acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
         self.materialize_pending()?;
-        if !self.wal.is_quiescent() {
-            return Err(EpochError::Conflict(
-                "the log holds an unfinished transaction; mount the workspace or run `epochfs fsck` first"
-                    .into(),
-            ));
-        }
-        if self.wal.frame_bytes() > 0 {
+        // An unfinished transaction must stay in the newest segment until recovery has seen it. The
+        // cut is then where that segment starts.
+        if self.wal.frame_bytes() > 0 && self.wal.is_quiescent() {
             self.rotate_segment()?;
         }
         let Some(segments) = self.segments.as_ref() else {
@@ -816,6 +819,51 @@ impl Journal {
             segments.manifest.clone(),
             header,
         )))
+    }
+
+    /// Takes the snapshot that has to exist before CAS objects are deleted. `None` in a v2 workspace.
+    ///
+    /// Waits for a snapshot in progress, which may not contain the latest tombstones.
+    pub(crate) fn snapshot_before_delete(&mut self) -> Result<Option<SnapshotReport>> {
+        if self.format == FormatVersion::V2 {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + SNAPSHOT_WAIT;
+        loop {
+            if let Some(report) = self.take_snapshot()? {
+                return Ok(Some(report));
+            }
+            if Instant::now() >= deadline {
+                return Err(EpochError::Conflict(
+                    "another process is taking a snapshot of this workspace; try again later"
+                        .into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Whether enough log has piled up for a snapshot while mounted. Looks only once per segment, so
+    /// it may be asked after every commit, and a failed snapshot is tried again after the next one.
+    pub(crate) fn snapshot_due(&mut self) -> bool {
+        let Some(generation) = self.segments.as_ref().map(|s| s.header.id.generation) else {
+            return false;
+        };
+        if self.snapshot_checked_gen == Some(generation) {
+            return false;
+        }
+        self.snapshot_checked_gen = Some(generation);
+        self.log_size()
+            .is_some_and(|(sealed, snapshot)| sealed > snapshot.max(BACKGROUND_SNAPSHOT_MIN))
+    }
+
+    pub(crate) fn db_mut(&mut self) -> &mut MetaDb {
+        &mut self.db
+    }
+
+    /// First event of the current v3 segment. Everything before it is in `meta.db` for certain.
+    pub(crate) fn segment_first_seq(&self) -> Option<Seq> {
+        self.segments.as_ref().map(|s| s.header.first_event_seq)
     }
 
     /// Bytes of finished segments that a snapshot would free, and the size of the current snapshot.

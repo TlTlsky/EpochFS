@@ -24,10 +24,11 @@ use crate::wal_meta::frame::{SegmentId, TailState, WalWatermarkCursor};
 use crate::wal_meta::journal::{Journal, JournalOpenReport, acquire_commit_lock};
 use crate::wal_meta::repair::detect_tail_damage;
 use crate::wal_meta::segment::scan_log;
-use crate::wal_meta::sqlite::MetaDb;
+use crate::wal_meta::snapshot::snapshot_on_unmount;
+use crate::wal_meta::sqlite::{FormatVersion, MetaDb};
 
 use super::cas_refs::verify_cas_references_incremental;
-use super::fsck::{FsckMode, FsckReport, LOWER_DRIFT_WARNING, RecoveryOptions, recover_branch};
+use super::fsck::{FsckMode, FsckReport, LOWER_DRIFT_WARNING, recover_branch_at_mount};
 use super::lower_sync::LowerSyncReport;
 use super::temp_clean::{TempCleanReport, has_state_temp_residue};
 use super::wal_phase::{
@@ -197,7 +198,7 @@ pub fn open_and_recover_branch_for_mount(
         journal = full_journal;
         open_report = full_open_report;
     }
-    let mut recovery_report = recover_branch(
+    let mut recovery_report = recover_branch_at_mount(
         &mut journal,
         &open_report,
         state_dir,
@@ -205,11 +206,6 @@ pub fn open_and_recover_branch_for_mount(
         branch_id,
         cas,
         router,
-        &RecoveryOptions {
-            mode: FsckMode::OfflineRepair,
-            verify_content: false,
-            incremental: false,
-        },
     )?;
     record_offline_changes(
         &mut journal,
@@ -402,7 +398,7 @@ pub fn recover_branch_for_mount(
     if regular_marker_exists(&seal_path)? {
         fsutil::remove_if_exists(&seal_path)?;
     }
-    recover_branch(
+    recover_branch_at_mount(
         journal,
         open_report,
         state_dir,
@@ -410,11 +406,6 @@ pub fn recover_branch_for_mount(
         branch_id,
         cas,
         router,
-        &RecoveryOptions {
-            mode: FsckMode::OfflineRepair,
-            verify_content: false,
-            incremental: false,
-        },
     )
 }
 
@@ -442,7 +433,9 @@ fn try_clean_unmount_fast_mount(
     {
         return Ok(None);
     }
-    if has_state_temp_residue(state_dir, branch_id)? {
+    if has_state_temp_residue(state_dir, branch_id)?
+        || (journal.format() == FormatVersion::V3 && journal.db().pending_purge()?.is_some())
+    {
         return Ok(None);
     }
     let (root_fp, top_dirs, has_top_promote) = capture_work_dir_fingerprint(work_dir)?;
@@ -529,6 +522,7 @@ fn try_clean_unmount_fast_mount(
 /// updates `fsck_watermark.json`, and atomically seals `state_dir/recovery/<branch>.clean_unmount.json`.
 pub fn record_clean_unmount(state_dir: &Path, work_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
+    snapshot_on_unmount(state_dir);
     let _commit_lock = acquire_commit_lock(state_dir)?;
     let res = record_clean_unmount_locked(state_dir, work_dir, branch_id);
     if res.is_err() {

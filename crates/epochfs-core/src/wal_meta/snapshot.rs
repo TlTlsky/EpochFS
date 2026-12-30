@@ -13,7 +13,7 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::failpoint;
 use crate::fsutil;
@@ -42,6 +42,8 @@ const COPY_TMP: &str = "snapshot-db.tmp";
 const SNAP_TMP: &str = "snapshot.tmp";
 const REBUILD_TMP: &str = "meta.db.rebuild";
 const MAX_LISTED: usize = 20;
+/// An unmount does not cut a log shorter than this.
+const MIN_CUT_LEN: u64 = 1024 * 1024;
 
 /// Held while a snapshot, a rebuild, or a migration runs.
 ///
@@ -66,7 +68,7 @@ impl SnapshotLock {
 }
 
 /// What a finished snapshot did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotReport {
     pub cut_seq: Seq,
     pub snapshot_bytes: u64,
@@ -1030,6 +1032,39 @@ pub fn rebuild_damaged_meta_db(state_dir: &Path) -> Result<Option<String>> {
     let _commit_lock = acquire_commit_lock(state_dir)?;
     rebuild_meta_db(state_dir, manifest, None)?;
     Ok(Some(problem))
+}
+
+/// Cuts the log when the last branch is unmounted, if that is worth the time: the log must have
+/// grown by a quarter of the snapshot. Never an error, because the unmount itself succeeded.
+pub(super) fn snapshot_on_unmount(state_dir: &Path) {
+    let res = (|| {
+        let Some(manifest) = active_manifest(state_dir)? else {
+            return Ok(());
+        };
+        if Journal::any_lock_held(state_dir)?
+            || log_len(state_dir, &manifest)? < (manifest.snapshot.digest.len / 4).max(MIN_CUT_LEN)
+        {
+            return Ok(());
+        }
+        Journal::open_shared_writer(state_dir)?.0.take_snapshot()?;
+        Ok::<_, EpochError>(())
+    })();
+    if let Err(err) = res {
+        eprintln!("epochfs: warning: no snapshot was taken, the log keeps growing: {err}");
+    }
+}
+
+fn log_len(state_dir: &Path, manifest: &Manifest) -> Result<u64> {
+    let mut len = 0;
+    for entry in fs::read_dir(v3_dir(state_dir))? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|n| {
+            n >= segment_name(manifest.oldest_gen).as_str() && n.starts_with("seg-")
+        }) {
+            len += entry.metadata()?.len();
+        }
+    }
+    Ok(len)
 }
 
 impl Journal {

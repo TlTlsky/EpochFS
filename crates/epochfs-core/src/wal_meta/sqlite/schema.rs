@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use crate::cas::CasStore;
 use crate::fsutil;
 use crate::model::{EpochError, Result, Seq, TxId};
 use crate::readset::ClaimDependency;
@@ -14,6 +15,7 @@ use crate::readset::ClaimDependency;
 use super::events::tx_exists_in_events;
 use crate::wal_meta::segment::v2_log_path;
 
+use super::unstored::record_unstored_from_history;
 use super::{MetaDb, table_columns_conn, table_exists_conn, to_i64};
 
 /// On-disk format of a workspace, stored as `schema_version` in `meta.db`.
@@ -357,6 +359,19 @@ impl MetaDb {
     ///
     /// This only changes `meta.db`. Migrating a workspace needs the steps in `docs/format-v3.md`.
     pub fn upgrade_schema_to_v3(&mut self, now_ns: i64) -> Result<()> {
+        self.upgrade_schema_with(now_ns, |_| Ok(()))
+    }
+
+    /// [`Self::upgrade_schema_to_v3`] that also lists the large files that format 2 never stored.
+    pub(crate) fn migrate_schema_to_v3(&mut self, now_ns: i64, cas: &CasStore) -> Result<()> {
+        self.upgrade_schema_with(now_ns, |tx| record_unstored_from_history(tx, cas))
+    }
+
+    fn upgrade_schema_with(
+        &mut self,
+        now_ns: i64,
+        fill: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
         self.durable_tx(|tx| {
             tx.execute_batch(UPGRADE_TO_V3_SQL)?;
             tx.execute(
@@ -365,7 +380,7 @@ impl MetaDb {
                  FROM (SELECT 'main' AS branch_id UNION SELECT branch_id FROM branches) b",
                 params![now_ns, ReadsetGapReason::BeforeMigration.as_str()],
             )?;
-            Ok(())
+            fill(tx)
         })
     }
 
