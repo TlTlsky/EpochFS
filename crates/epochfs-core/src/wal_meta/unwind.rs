@@ -11,8 +11,8 @@ use crate::version::TreeEntry;
 /// The parts of an event that unwinding reads.
 ///
 /// The optional fields let a scan skip decoding columns that `op` does not need: `after_state` is
-/// read for `Create`, `Write`, `Truncate` and `Rename`, `meta` for `Rename` and `Restore`, and
-/// `before_state` for every tree-changing op except `Restore`. A missing state counts as "did not exist".
+/// read for `Create`, `Write`, `Truncate` and `Rename`, `meta` for `Rename`, `Restore` and `Merge`, and
+/// `before_state` for every tree-changing op except `Restore` and `Merge`. A missing state counts as "did not exist".
 pub(super) struct UnwindEvent<'a> {
     pub(super) seq: Seq,
     pub(super) op: OpKind,
@@ -49,7 +49,8 @@ pub(super) const fn op_changes_tree(op: OpKind) -> bool {
         | OpKind::Rmdir
         | OpKind::Symlink
         | OpKind::Chmod
-        | OpKind::Restore => true,
+        | OpKind::Restore
+        | OpKind::Merge => true,
         OpKind::Read
         | OpKind::BypassWrite
         | OpKind::Checkpoint
@@ -197,9 +198,9 @@ pub(super) fn unwind_event(
                 }
             }
         }
-        OpKind::Restore => {
-            if let Some(rm) = meta.and_then(|m| m.restore.as_ref()) {
-                for delta in &rm.deltas {
+        OpKind::Restore | OpKind::Merge => {
+            if let Some(deltas) = meta.and_then(|m| m.tree_deltas(op)) {
+                for delta in deltas {
                     if delta.rel_path.is_root() {
                         continue;
                     }

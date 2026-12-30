@@ -17,7 +17,8 @@ use serde::de::DeserializeOwned;
 
 use crate::model::{EpochError, Result};
 
-pub use schema::EphemeralDbGuard;
+pub(crate) use schema::newer_version_error;
+pub use schema::{EphemeralDbGuard, FormatVersion, ReadsetGapReason};
 pub use tombstones::{CasTombstone, TombstoneReason};
 
 /// Materialized SQLite WAL index (`meta.db`) backing fast event queries and future tables.

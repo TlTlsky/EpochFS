@@ -431,7 +431,7 @@ pub fn check_offline_read_only_with_options(
             .as_ref()
             .map_or(&[][..], |r| r.frames.as_slice());
         for &tx_id in &incomplete_txs {
-            let info = inspect_incomplete_tx(frames_slice, tx_id);
+            let info = inspect_incomplete_tx(frames_slice, tx_id)?;
             if info.unknown_branch {
                 current_implicated = true;
                 if current_tx_id.is_none() {

@@ -10,11 +10,14 @@ use rusqlite::params;
 
 use crate::model::{
     ActorId, BranchId, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
-    InodeId, OpKind, RelPath, RestoreEventMeta, SessionId, ToolContext, TreeDeltaEntry,
-    TreeItemSnapshot, TrustLevel, WorkspaceEvent,
+    InodeId, MERGE_META_VERSION, MergeEventMeta, OpKind, ReadsetCoverage, RelPath,
+    RestoreEventMeta, SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot, TrustLevel,
+    WorkspaceEvent,
 };
+use crate::readset::{ClaimFilter, ClaimKind, RegisterClaim};
 use crate::version::TreeEntry;
 
+use super::recovery::{collect_cas_references, collect_event_cas_hashes};
 use super::sqlite::MetaDb;
 use super::tree_root::tree_root_of_entries;
 use super::unwind::{UnwindEvent, op_changes_tree, unwind_event};
@@ -24,6 +27,7 @@ type Tree = BTreeMap<RelPath, TreeEntry>;
 const TREE_ROOT_GOLDEN: &str = "68043952659346c8adbcd4465b064e0adbaaf3fcd78c2596288009812c6f51dc";
 const UNWIND_GOLDEN: &str = "043585eb41bd0c341187dd24bf4aad684c4cf14520ea2ce2bb86452ad26c625f";
 
+/// Order and length feed the golden digests, so `Merge` (added later) is covered separately.
 const OPS: [OpKind; 17] = [
     OpKind::Create,
     OpKind::Write,
@@ -196,7 +200,46 @@ fn restore_meta(deltas: Vec<TreeDeltaEntry>) -> RestoreEventMeta {
         restored_files: 0,
         deleted_files: 0,
         deltas,
+        target_branch: None,
+        skipped_paths: Vec::new(),
     }
+}
+
+/// Turns a `Restore` event into a `Merge` with the same changes.
+fn as_merge(mut ev: WorkspaceEvent) -> WorkspaceEvent {
+    let zero = ContentHash::of(b"");
+    let restore = ev.meta.restore.take().unwrap();
+    ev.op = OpKind::Merge;
+    ev.meta.merge = Some(MergeEventMeta {
+        version: MERGE_META_VERSION,
+        merge_id: "m1".into(),
+        source_branch: BranchId::new("side"),
+        source_seq: 0,
+        target_seq: 0,
+        base_branch: main_branch(),
+        base_seq: 0,
+        base_root: zero,
+        source_root: zero,
+        target_root: zero,
+        result_root: zero,
+        strategy_version: 1,
+        text_merged: Vec::new(),
+        resolved: Vec::new(),
+        test: None,
+        alerts: Vec::new(),
+        readset_coverage: ReadsetCoverage::Unknown,
+        moves: Vec::new(),
+        deltas: restore.deltas,
+    });
+    ev
+}
+
+/// A `Merge` event without changes.
+pub(super) fn merge_event() -> WorkspaceEvent {
+    let none = FileState::default();
+    let mut ev = event(OpKind::Restore, RelPath::root(), none.clone(), none);
+    ev.meta.restore = Some(restore_meta(Vec::new()));
+    as_merge(ev)
 }
 
 fn event(op: OpKind, rel_path: RelPath, before: FileState, after: FileState) -> WorkspaceEvent {
@@ -233,9 +276,10 @@ fn sparse(ev: &WorkspaceEvent) -> UnwindEvent<'_> {
     );
     UnwindEvent {
         dst_path: ev.dst_path.as_ref().filter(|_| ev.op == OpKind::Rename),
-        before_state: (ev.op != OpKind::Restore).then_some(&ev.before_state),
+        before_state: (!matches!(ev.op, OpKind::Restore | OpKind::Merge))
+            .then_some(&ev.before_state),
         after_state: needs_after.then_some(&ev.after_state),
-        meta: matches!(ev.op, OpKind::Rename | OpKind::Restore).then_some(&ev.meta),
+        meta: matches!(ev.op, OpKind::Rename | OpKind::Restore | OpKind::Merge).then_some(&ev.meta),
         ..UnwindEvent::from(ev)
     }
 }
@@ -520,6 +564,9 @@ fn valid_event(rng: &mut Rng, tree: &Tree, history: &[Tree]) -> Option<Workspace
             let none = FileState::default();
             let mut ev = event(OpKind::Restore, RelPath::root(), none.clone(), none);
             ev.meta.restore = Some(restore_meta(deltas));
+            if rng.chance(50) {
+                ev = as_merge(ev);
+            }
             return Some(ev);
         }
         11 => (OpKind::Read, before.clone()),
@@ -557,6 +604,139 @@ fn reconstructed_roots_match_recorded_roots_on_random_histories() {
             );
         }
     }
+}
+
+/// `Merge` must behave like `Restore` everywhere its changes are read, also where the compiler does
+/// not check it: unwinding, claim invalidation, and content references (which protect against gc).
+#[test]
+fn merge_events_are_read_like_restore_events() {
+    let mut rng = Rng(3);
+    let file = |hash: ContentHash| TreeItemSnapshot {
+        kind: FileKind::File,
+        mode: 0o644,
+        size: 3,
+        content_hash: Some(hash),
+    };
+    let mut unwound = 0;
+    for _ in 0..3000 {
+        let tree = rng.tree(14);
+        let ev = rng.arbitrary_event();
+        if ev.op != OpKind::Restore || ev.meta.restore.is_none() {
+            continue;
+        }
+        let (mut a, mut b) = (tree.clone(), tree);
+        let ra = unwind_checked(&mut a, &main_branch(), &ev);
+        let rb = unwind_checked(&mut b, &main_branch(), &as_merge(ev));
+        assert_eq!((a, ra.is_ok()), (b, rb.is_ok()));
+        unwound += 1;
+    }
+    assert!(unwound > 50);
+
+    let (h1, h2, h3) = (rng.hash(), rng.hash(), rng.hash());
+    let path = |s: &str| RelPath::new(s).unwrap();
+    let observe = |merge: bool| {
+        let mut db = MetaDb::open_in_memory().unwrap();
+        let mut seq = 0;
+        let mut commit = |db: &mut MetaDb, mut ev: WorkspaceEvent| {
+            seq += 1;
+            (ev.seq, ev.tx_id) = (seq, seq);
+            db.insert_tx(seq, &[ev]).unwrap();
+        };
+        for (p, h) in [("d/a", h1), ("d/gone", h1), ("same", h1)] {
+            let after = FileState {
+                exists: true,
+                kind: Some(FileKind::File),
+                size: 3,
+                mode: 0o644,
+                content_hash: Some(h),
+            };
+            let ev = event(OpKind::Create, path(p), FileState::default(), after);
+            commit(&mut db, ev);
+        }
+        let paths: Vec<RelPath> = ["d/a", "d/gone", "same"].map(path).to_vec();
+        let claim = RegisterClaim {
+            branch_id: main_branch(),
+            session_id: SessionId::new("s"),
+            actor_id: None,
+            kind: ClaimKind::Summary,
+            summary: "c".into(),
+            paths: Some(paths.clone()),
+        };
+        for p in &paths {
+            db.upsert_readset_entry(&SessionId::new("s"), &main_branch(), p, &h1, 3, 1)
+                .unwrap();
+        }
+        let unchecked = db.register_claim_tx(&claim, Some(&paths), 0).unwrap();
+        let restore = |deltas: Vec<TreeDeltaEntry>| {
+            let none = FileState::default();
+            let mut ev = event(OpKind::Restore, RelPath::root(), none.clone(), none);
+            ev.meta.restore = Some(restore_meta(deltas));
+            if merge { as_merge(ev) } else { ev }
+        };
+        // `d/a` ends at its old content: only a replay of the events shows that it changed.
+        let there_and_back = [(h1, h2), (h2, h1)];
+        for (i, (before, after)) in there_and_back.into_iter().enumerate() {
+            let mut deltas = vec![TreeDeltaEntry {
+                rel_path: path("d/a"),
+                before: Some(file(before)),
+                after: Some(file(after)),
+            }];
+            if i == 0 {
+                deltas.push(TreeDeltaEntry {
+                    rel_path: path("d/gone"),
+                    before: Some(file(h1)),
+                    after: None,
+                });
+                deltas.push(TreeDeltaEntry {
+                    rel_path: path("new"),
+                    before: None,
+                    after: Some(file(h3)),
+                });
+            }
+            commit(&mut db, restore(deltas));
+        }
+        let stored = db.list_claims_ro(&ClaimFilter::default()).unwrap();
+        assert!(!stored[0].stale_reasons.is_empty());
+        let deps = unchecked.dependencies.clone();
+        let evaluated = db.evaluate_claims_ro(&[unchecked]).unwrap();
+        let bound = db
+            .check_bound_deps(&main_branch(), &main_branch(), &[(3, deps)])
+            .unwrap();
+        assert_eq!(bound[0].len(), 2);
+        let culprits: Vec<_> = paths
+            .iter()
+            .map(|p| db.find_culprit_for_dep(&main_branch(), p, &h1, 3).unwrap())
+            .collect();
+        let refs = collect_cas_references(&db, u64::MAX, true).unwrap();
+        assert!(refs.errors.is_empty(), "{:?}", refs.errors);
+        let labels: Vec<_> = refs
+            .ref_map
+            .iter()
+            .map(|(h, info)| (*h, info.references.clone()))
+            .collect();
+        assert_eq!(labels.len(), 3);
+        let events = db.events_after(0, 100).unwrap();
+        let hashes: Vec<_> = events
+            .iter()
+            .map(|ev| collect_event_cas_hashes(ev, u64::MAX))
+            .collect();
+        format!(
+            "{:?}",
+            (
+                stored[0].stale_reasons.clone(),
+                evaluated,
+                bound,
+                culprits,
+                labels,
+                hashes,
+                load_tree(&db, &main_branch()),
+            )
+        )
+    };
+    let normalized = observe(true)
+        .replace("merge_", "restore_")
+        .replace("Merge", "Restore");
+    assert_eq!(normalized, observe(false));
 }
 
 /// `EPOCHFS_SAMPLE_DBS`: colon-separated `meta.db` paths of existing workspaces (opened read-only).

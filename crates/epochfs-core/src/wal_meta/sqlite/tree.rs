@@ -364,9 +364,9 @@ pub(super) fn apply_tree_event(tx: &Transaction<'_>, ev: &WorkspaceEvent) -> Res
                 )?;
             }
         }
-        OpKind::Restore => {
-            if let Some(ref rm) = ev.meta.restore {
-                for delta in &rm.deltas {
+        OpKind::Restore | OpKind::Merge => {
+            if let Some(deltas) = ev.meta.tree_deltas(ev.op) {
+                for delta in deltas {
                     if delta.rel_path.is_root() {
                         continue;
                     }

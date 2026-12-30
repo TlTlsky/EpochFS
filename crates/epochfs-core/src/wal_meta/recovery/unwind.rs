@@ -15,8 +15,7 @@ use crate::wal_meta::tree_root::tree_root_of_entries;
 use crate::wal_meta::unwind::{UnwindEvent, op_changes_tree, unwind_event};
 
 use super::cas_refs::{
-    CasRefInfo, collect_restore_meta_cas_refs, collect_tracked_event_cas_refs,
-    op_has_event_cas_refs,
+    CasRefInfo, collect_delta_cas_refs, collect_tracked_event_cas_refs, op_has_event_cas_refs,
 };
 use super::{row_i64, row_opt_str, row_str};
 
@@ -58,6 +57,7 @@ pub(super) fn parse_op_kind(raw: &str) -> Result<OpKind> {
         "BypassWrite" => Ok(OpKind::BypassWrite),
         "RecoverySync" => Ok(OpKind::RecoverySync),
         "Purge" => Ok(OpKind::Purge),
+        "Merge" => Ok(OpKind::Merge),
         other => Err(EpochError::Storage(format!(
             "invalid OpKind in meta.db: '{other}'"
         ))),
@@ -324,7 +324,9 @@ fn process_event_row_for_refs_and_unwind(
     } else {
         None
     };
-    let before_state = if op != OpKind::Restore {
+    // `Restore` and `Merge` carry all their changes in `meta`.
+    let has_deltas = matches!(op, OpKind::Restore | OpKind::Merge);
+    let before_state = if !has_deltas {
         Some(serde_json::from_str::<FileState>(row_str(
             row,
             col_rel + 2,
@@ -332,7 +334,7 @@ fn process_event_row_for_refs_and_unwind(
     } else {
         None
     };
-    let after_state = if (needs_event_refs && op != OpKind::Restore)
+    let after_state = if (needs_event_refs && !has_deltas)
         || (do_unwind
             && matches!(
                 op,
@@ -345,7 +347,7 @@ fn process_event_row_for_refs_and_unwind(
     } else {
         None
     };
-    let meta = if op == OpKind::Restore || (do_unwind && op == OpKind::Rename) {
+    let meta = if has_deltas || (do_unwind && op == OpKind::Rename) {
         Some(serde_json::from_str::<EventMeta>(row_str(
             row,
             col_rel + 4,
@@ -355,9 +357,9 @@ fn process_event_row_for_refs_and_unwind(
     };
 
     if needs_event_refs {
-        if op == OpKind::Restore {
+        if has_deltas {
             if let Some(ref m) = meta {
-                collect_restore_meta_cas_refs(seq, m, threshold, ref_map);
+                collect_delta_cas_refs(seq, op, m, threshold, ref_map);
             }
         } else if let (Some(before), Some(after)) = (before_state.as_ref(), after_state.as_ref()) {
             collect_tracked_event_cas_refs(seq, &rel_path, before, after, threshold, ref_map);

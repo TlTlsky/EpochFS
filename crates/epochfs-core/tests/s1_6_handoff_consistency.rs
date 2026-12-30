@@ -317,6 +317,8 @@ fn restore_back_to_the_bound_content_stays_stale() {
             before: snap(b"B"),
             after: snap(b"A"),
         }],
+        target_branch: None,
+        skipped_paths: Vec::new(),
     });
     check_both_ways(
         &[write(3, "main", "dir/f", b"A", b"B"), restore],

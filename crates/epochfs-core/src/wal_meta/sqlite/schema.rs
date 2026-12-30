@@ -12,9 +12,35 @@ use crate::model::{EpochError, Result, Seq, TxId};
 use crate::readset::ClaimDependency;
 
 use super::events::tx_exists_in_events;
-use super::{MetaDb, table_columns_conn, to_i64};
+use super::{MetaDb, table_columns_conn, table_exists_conn, to_i64};
 
-const SCHEMA_VERSION: &str = "2";
+/// On-disk format of a workspace, stored as `schema_version` in `meta.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FormatVersion {
+    /// One append-only `wal/wal.log`. Version 1 databases are upgraded to this in place.
+    V2,
+    /// Log segments and snapshots under `wal/v3/`, see `docs/format-v3.md`.
+    V3,
+}
+
+impl FormatVersion {
+    /// Value of `meta_kv.schema_version`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V2 => "2",
+            Self::V3 => "3",
+        }
+    }
+}
+
+/// Error for content that only a later release can interpret. Never report it as corruption:
+/// `fsck` must not "repair" it.
+pub(crate) fn newer_version_error(what: &str) -> EpochError {
+    EpochError::Storage(format!(
+        "{what} was written by a newer version of EpochFS; please upgrade epochfs"
+    ))
+}
 const DB_FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
 // `synchronous=NORMAL`: `wal.log` (fsynced before every `CommitReceipt`, replayed idempotently on
@@ -37,6 +63,78 @@ CREATE TABLE IF NOT EXISTS claim_deps (claim_id INTEGER NOT NULL REFERENCES clai
 CREATE TABLE IF NOT EXISTS conflicts (conflict_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, event_seq INTEGER NOT NULL, rel_path TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Open','Resolved')), base_hash TEXT, prev_hash TEXT, curr_hash TEXT, base_mode INTEGER, base_size INTEGER, prev_mode INTEGER, prev_size INTEGER, curr_mode INTEGER, curr_size INTEGER, prev_actor TEXT, prev_session TEXT, curr_actor TEXT NOT NULL, curr_session TEXT NOT NULL, sidecar_path TEXT, created_ns INTEGER NOT NULL, resolved_seq INTEGER, resolved_strategy TEXT, resolved_ns INTEGER);
 CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);
 CREATE TABLE IF NOT EXISTS cas_tombstones (hash TEXT PRIMARY KEY, reason TEXT NOT NULL CHECK(reason IN ('gc','purge')), rel_path TEXT, seq INTEGER, created_ns INTEGER NOT NULL);";
+
+/// Tables and columns that v3 adds. Columns need defaults: code that does not know them still inserts.
+///
+/// `readsets.sources` and `readset_lookups.sources` are [`ReadSources`](crate::model::ReadSources)
+/// bits, `first_read_ns = 0` means unknown. A NULL `end_seq`/`end_ns` marks a gap that is still open.
+const UPGRADE_TO_V3_SQL: &str = "\
+ALTER TABLE readsets ADD COLUMN sources INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE readsets ADD COLUMN first_read_ns INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE readset_lookups (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, rel_path TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('list','missing')), first_seq INTEGER NOT NULL, sources INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id, branch_id, rel_path, kind));
+CREATE TABLE readset_gaps (gap_id INTEGER PRIMARY KEY, branch_id TEXT NOT NULL, start_seq INTEGER NOT NULL, end_seq INTEGER, start_ns INTEGER NOT NULL, end_ns INTEGER, reason TEXT NOT NULL);
+CREATE INDEX idx_readset_gaps_branch ON readset_gaps(branch_id, start_seq);
+CREATE TABLE unstored_content (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, reason TEXT NOT NULL);
+UPDATE meta_kv SET value = '3' WHERE key = 'schema_version';";
+
+/// Exact inverse of [`UPGRADE_TO_V3_SQL`]; the content of what v3 added is lost.
+const DOWNGRADE_TO_V2_SQL: &str = "\
+DROP TABLE unstored_content;
+DROP TABLE readset_gaps;
+DROP TABLE readset_lookups;
+ALTER TABLE readsets DROP COLUMN first_read_ns;
+ALTER TABLE readsets DROP COLUMN sources;
+DELETE FROM meta_kv WHERE key IN ('snapshot_barrier', 'purge_pending');
+UPDATE meta_kv SET value = '2' WHERE key = 'schema_version';";
+
+/// Why ReadSet records may be missing for a range of events (`readset_gaps.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadsetGapReason {
+    /// History from before the v3 migration, recorded without read sources.
+    BeforeMigration,
+    /// A daemon died with records in memory.
+    UncleanShutdown,
+    FlushFailed,
+    /// `meta.db` was rebuilt from a snapshot.
+    RebuiltFromSnapshot,
+}
+
+impl ReadsetGapReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeMigration => "before_migration",
+            Self::UncleanShutdown => "unclean_shutdown",
+            Self::FlushFailed => "flush_failed",
+            Self::RebuiltFromSnapshot => "rebuilt_from_snapshot",
+        }
+    }
+}
+
+/// Reads `schema_version` without changing anything; `None` for a database without one.
+fn stored_format(conn: &Connection) -> Result<Option<FormatVersion>> {
+    if !table_exists_conn(conn, "meta_kv")? {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw.as_deref() {
+        None => Ok(None),
+        Some("1" | "2") => Ok(Some(FormatVersion::V2)),
+        Some("3") => Ok(Some(FormatVersion::V3)),
+        Some(other) if other.parse::<u64>().is_ok_and(|v| v > 3) => Err(newer_version_error(
+            &format!("meta.db with schema_version '{other}'"),
+        )),
+        Some(other) => Err(EpochError::Storage(format!(
+            "unsupported meta.db schema_version '{other}'"
+        ))),
+    }
+}
 
 /// RAII cleanup guard removing the private temporary directory backing an ephemeral [`MetaDb`].
 pub struct EphemeralDbGuard {
@@ -87,7 +185,7 @@ impl MetaDb {
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION],
+            params![FormatVersion::V2.as_str()],
         )?;
         Ok(Self {
             conn,
@@ -135,29 +233,27 @@ impl MetaDb {
 
         let mut conn = Connection::open(path)?;
         fsutil::set_path_mode(path, DB_FILE_MODE)?;
+        // Before any DDL: a database of another version must be refused or used as it is.
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        let format = stored_format(&conn)?;
         conn.execute_batch(PRAGMAS_SQL)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
-        conn.execute_batch(SCHEMA_SQL)?;
-        migrate_claims_schema(&conn)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION],
-        )?;
-        migrate_readsets_v2_schema(&mut conn)?;
+        if format != Some(FormatVersion::V3) {
+            conn.execute_batch(SCHEMA_SQL)?;
+            migrate_claims_schema(&conn)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?1)",
+                params![FormatVersion::V2.as_str()],
+            )?;
+            migrate_readsets_v2_schema(&mut conn)?;
+        }
 
         let db_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-        let db = Self {
+        Ok(Self {
             conn,
             db_path,
             _snapshot: None,
-        };
-        let ver = db.schema_version()?;
-        if ver != SCHEMA_VERSION {
-            return Err(EpochError::Storage(format!(
-                "unsupported meta.db schema_version '{ver}', expected '{SCHEMA_VERSION}'"
-            )));
-        }
-        Ok(db)
+        })
     }
 
     /// Opens an existing `meta.db` read-only with a 5s busy timeout so readers never block or mutate WAL/schema.
@@ -166,6 +262,7 @@ impl MetaDb {
         ensure_existing_db_file(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_millis(5000))?;
+        stored_format(&conn)?;
         let db_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         Ok(Self {
             conn,
@@ -200,6 +297,7 @@ impl MetaDb {
             fs::copy(path, &copy)?;
             fs::copy(Path::new(&wal_name), snapshot.dir.join("meta.db-wal"))?;
             let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            stored_format(&conn)?;
             return Ok(Self {
                 conn,
                 db_path,
@@ -210,6 +308,7 @@ impl MetaDb {
             immutable_read_only_uri(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
+        stored_format(&conn)?;
         Ok(Self {
             conn,
             db_path,
@@ -221,6 +320,51 @@ impl MetaDb {
     pub fn schema_version(&self) -> Result<String> {
         self.get_kv("schema_version")?
             .ok_or_else(|| EpochError::Storage("meta_kv missing schema_version".into()))
+    }
+
+    /// Returns the on-disk format of this database.
+    pub fn format(&self) -> Result<FormatVersion> {
+        stored_format(&self.conn)?
+            .ok_or_else(|| EpochError::Storage("meta_kv missing schema_version".into()))
+    }
+
+    /// Adds the v3 tables and columns and sets `schema_version` to 3, in one durable transaction.
+    ///
+    /// This only changes `meta.db`. Migrating a workspace needs the steps in `docs/format-v3.md`.
+    pub fn upgrade_schema_to_v3(&mut self, now_ns: i64) -> Result<()> {
+        self.durable_tx(|tx| {
+            tx.execute_batch(UPGRADE_TO_V3_SQL)?;
+            tx.execute(
+                "INSERT INTO readset_gaps (branch_id, start_seq, end_seq, start_ns, end_ns, reason) \
+                 SELECT b.branch_id, 0, COALESCE((SELECT MAX(seq) FROM events), 0), 0, ?1, ?2 \
+                 FROM (SELECT 'main' AS branch_id UNION SELECT branch_id FROM branches) b",
+                params![now_ns, ReadsetGapReason::BeforeMigration.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Reverses [`Self::upgrade_schema_to_v3`] in one durable transaction.
+    pub fn downgrade_schema_to_v2(&mut self) -> Result<()> {
+        self.durable_tx(|tx| Ok(tx.execute_batch(DOWNGRADE_TO_V2_SQL)?))
+    }
+
+    /// Runs `f` in a transaction that is on stable storage when this returns, together with
+    /// everything committed before it (`synchronous=NORMAL` alone does not guarantee that).
+    pub(crate) fn durable_tx(
+        &mut self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        let res = (|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            f(&tx)?;
+            Ok(tx.commit()?)
+        })();
+        self.conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        res
     }
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` so `meta.db-wal` is folded into `meta.db` and emptied.

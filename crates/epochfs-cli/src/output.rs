@@ -97,6 +97,7 @@ pub fn op_kind_zh(op: OpKind) -> &'static str {
         OpKind::BypassWrite => "旁路写入",
         OpKind::RecoverySync => "崩溃恢复同步",
         OpKind::Purge => "敏感历史清洗",
+        OpKind::Merge => "合并分支",
     }
 }
 

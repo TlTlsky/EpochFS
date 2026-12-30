@@ -728,6 +728,8 @@ fn test_write_driven_stale_marking_all_ops_main_and_fork_branch() {
             before: Some(snapshot_file(b"rst1")),
             after: Some(snapshot_file(b"rst-restored")),
         }],
+        target_branch: None,
+        skipped_paths: Vec::new(),
     });
     db.insert_tx(11, &[ev_rst]).unwrap();
     let got_rst = &list_claims(

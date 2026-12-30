@@ -14,7 +14,7 @@ use crate::wal_meta::frame::{
     FrameKind, FrameSeq, ScanReport, TailState, WalWatermarkCursor, decode_event, scan,
     scan_from_watermark,
 };
-use crate::wal_meta::journal::{Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock};
+use crate::wal_meta::journal::{Journal, JournalOpenReport, PrepareIntent, acquire_commit_lock};
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
 use super::{DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir};
@@ -284,7 +284,7 @@ pub(super) fn run_wal_recovery_phase(
             .as_ref()
             .map_or(&[][..], |r| r.frames.as_slice());
         for &tx_id in &incomplete_txs {
-            let info = inspect_incomplete_tx(frames_slice, tx_id);
+            let info = inspect_incomplete_tx(frames_slice, tx_id)?;
             if info.unknown_branch {
                 current_implicated = true;
                 if current_tx_id.is_none() {
@@ -483,6 +483,7 @@ pub(super) fn inspect_wal_read_only_with_watermark(
 
 pub(super) struct IncompleteTxInfo {
     pub(super) branches: BTreeSet<BranchId>,
+    /// The transaction may have changed the work directory (restore, merge, conflict resolution).
     pub(super) is_restore: bool,
     pub(super) unknown_branch: bool,
 }
@@ -490,7 +491,7 @@ pub(super) struct IncompleteTxInfo {
 pub(super) fn inspect_incomplete_tx(
     frames: &[crate::wal_meta::frame::WalFrame],
     tx_id: TxId,
-) -> IncompleteTxInfo {
+) -> Result<IncompleteTxInfo> {
     let mut branches = BTreeSet::new();
     let mut is_restore = false;
     for frame in frames {
@@ -499,8 +500,8 @@ pub(super) fn inspect_incomplete_tx(
         }
         match frame.kind {
             FrameKind::Prepare if !frame.payload.is_empty() => {
-                if let Ok(intent) = serde_json::from_slice::<RestoreIntent>(&frame.payload) {
-                    branches.insert(intent.branch_id);
+                if let Some(intent) = PrepareIntent::decode(&frame.payload)? {
+                    branches.insert(intent.branch_id().clone());
                     is_restore = true;
                 }
             }
@@ -513,11 +514,11 @@ pub(super) fn inspect_incomplete_tx(
         }
     }
     let unknown_branch = branches.is_empty();
-    IncompleteTxInfo {
+    Ok(IncompleteTxInfo {
         branches,
         is_restore,
         unknown_branch,
-    }
+    })
 }
 
 /// Makes the next mount of `branch_id` converge its work directory to `meta.db`.

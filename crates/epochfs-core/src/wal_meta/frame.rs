@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
-use crate::model::{EpochError, Result, TxId, WorkspaceEvent};
+use crate::model::{EpochError, MERGE_META_VERSION, OpKind, Result, TxId, WorkspaceEvent};
+
+use super::sqlite::newer_version_error;
 
 /// Physical per-file WAL frame sequence counter (distinct from `model::Seq`).
 pub type FrameSeq = u64;
@@ -219,8 +221,33 @@ pub fn encode_event(event: &WorkspaceEvent) -> Result<Vec<u8>> {
 }
 
 /// Deserializes a [`WorkspaceEvent`] from a WAL `Payload` frame's bytes.
+///
+/// An operation or merge encoding that only a later release knows gives a "please upgrade" error.
 pub fn decode_event(bytes: &[u8]) -> Result<WorkspaceEvent> {
-    Ok(serde_json::from_slice(bytes)?)
+    let ev: WorkspaceEvent = match serde_json::from_slice(bytes) {
+        Ok(ev) => ev,
+        Err(err) => {
+            #[derive(Deserialize)]
+            struct OpOnly {
+                op: String,
+            }
+            if let Ok(OpOnly { op }) = serde_json::from_slice(bytes)
+                && serde_json::from_value::<OpKind>(serde_json::Value::String(op.clone())).is_err()
+            {
+                return Err(newer_version_error(&format!("event with operation '{op}'")));
+            }
+            return Err(err.into());
+        }
+    };
+    if let Some(merge) = ev.meta.merge.as_ref()
+        && merge.version > MERGE_META_VERSION
+    {
+        return Err(newer_version_error(&format!(
+            "merge event with encoding version {}",
+            merge.version
+        )));
+    }
+    Ok(ev)
 }
 
 /// Offset and raw header of a frame; the header holds its `seq`, `tx_id`, length and content CRC.

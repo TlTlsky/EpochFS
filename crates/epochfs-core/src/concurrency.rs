@@ -17,7 +17,7 @@ use crate::model::{
     TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::staging::metadata_mode;
-use crate::wal_meta::{Journal, MetaDb, RestoreIntent, touch_needs_sync};
+use crate::wal_meta::{Journal, MetaDb, PrepareIntent, RestoreIntent, touch_needs_sync};
 
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
 const CONFLICT_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.conflict.";
@@ -649,7 +649,7 @@ pub struct PreparedConflictResolve {
     deltas: Vec<TreeDeltaEntry>,
     restored_files: u64,
     deleted_files: u64,
-    intent: RestoreIntent,
+    intent: PrepareIntent,
 }
 
 /// Validates and prepares an open conflict resolution against read-only [`MetaDb`], [`CasStore`],
@@ -776,12 +776,12 @@ pub fn prepare_conflict_resolve(
     let restored_files = u64::from(after_snap.is_some() && before_snap != after_snap);
     let deleted_files = u64::from(after_snap.is_none() && before_snap.is_some());
 
-    let intent = RestoreIntent {
+    let intent = PrepareIntent::ConflictResolve(RestoreIntent {
         branch_id: branch_id.clone(),
         target_rev: format!("conflict:{}", conflict.conflict_id),
         target_seq: conflict.event_seq,
         paths: vec![conflict.rel_path.clone()],
-    };
+    });
 
     let (actor_id, session_id) = actor.unwrap_or_else(|| {
         (
@@ -790,7 +790,7 @@ pub fn prepare_conflict_resolve(
         )
     });
 
-    // Preflight validation BEFORE `commit_restore_with_prepare` so invalid workspace paths
+    // Preflight validation BEFORE `commit_with_prepare` so invalid workspace paths
     // (symlinked/non-directory ancestors, directory targets, or directory sidecars) fail cleanly
     // with zero WAL or `meta.db` mutations.
     preflight_resolve_paths(
@@ -837,7 +837,7 @@ pub fn commit_prepared_conflict_resolve(
     let mut removed_sidecar = None;
     let mut touched_work_dir = false;
 
-    let committed = journal.commit_restore_with_prepare(&prepared.intent, |_db, audit_seq| {
+    let committed = journal.commit_with_prepare(&prepared.intent, |_db, audit_seq| {
         touched_work_dir = true;
         let mut dir_guard = DirModeRestoreGuard::default();
         let target_abs = work_dir.join(prepared.rel_path.as_str());
@@ -926,6 +926,8 @@ pub fn commit_prepared_conflict_resolve(
                     restored_files: prepared.restored_files,
                     deleted_files: prepared.deleted_files,
                     deltas: prepared.deltas,
+                    target_branch: Some(prepared.branch_id.clone()),
+                    skipped_paths: Vec::new(),
                 }),
                 conflict_resolution: Some(ConflictResolutionMeta {
                     conflict_id: prepared.conflict_id.clone(),
