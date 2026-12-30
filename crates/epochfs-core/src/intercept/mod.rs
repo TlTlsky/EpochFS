@@ -5,7 +5,7 @@ pub mod backing;
 pub mod handles;
 pub mod ops;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,8 +22,8 @@ use crate::concurrency::{
 use crate::git_bridge::{GitHeadTracker, build_git_transition_event, is_linked_worktree_dot_git};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
-    ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath, RestoreReport,
-    Result as CoreResult, SessionId, WorkspaceEvent,
+    ConflictStatusFilter, ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath,
+    RestoreReport, Result as CoreResult, SessionId, WorkspaceEvent,
 };
 use crate::platform::{
     AttributedIdentity, AttributionProbe, BackingIo, CacheInvalidationOp, KernelCacheInvalidator,
@@ -38,7 +38,7 @@ use crate::wal_meta::Journal;
 
 pub(crate) use crate::fsutil::{now_unix_ms, now_unix_ns};
 pub use backing::{
-    LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, capture_state_from_path,
+    CacheTier, LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, capture_state_from_path,
     capture_tracked_state, errno, io_errno, map_vfs_entry_kind, metadata_to_vfs_attr, open_flags,
     open_with_raw_flags, set_non_symlink_permissions,
 };
@@ -78,6 +78,9 @@ pub struct SharedInterceptRuntime {
     pub(crate) active_handles: ActiveHandleRegistry,
     pub(crate) session_inode_locks: handles::SessionInodeLocks,
     pub(crate) concurrency: Arc<ConcurrencyManager>,
+    pub(crate) tracked_hash_cache: backing::TrackedHashCache,
+    has_conflict_dirs: AtomicBool,
+    conflict_dirs: RwLock<HashSet<PathBuf>>,
     git_tracker: Mutex<GitHeadTracker>,
     git_passthrough_handles: Mutex<HashMap<u64, GitPassthroughHandle>>,
     linked_worktree_mode: AtomicBool,
@@ -134,6 +137,20 @@ impl SharedInterceptRuntime {
         let router = RwLock::new(PathRouter::load(&lower_dir)?);
         let linked_worktree = is_linked_worktree_dot_git(&lower_dir);
         let git_tracker = Mutex::new(GitHeadTracker::new(&lower_dir));
+        let initial_conflict_dirs: HashSet<PathBuf> = journal
+            .db()
+            .list_conflicts(Some(&cfg.branch_id), ConflictStatusFilter::Open, None)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|rec| {
+                let mut dirs = vec![parent_rel_dir(&rec.rel_path)];
+                if let Some(sc) = rec.sidecar_path.as_ref() {
+                    dirs.push(parent_rel_dir(sc));
+                }
+                dirs
+            })
+            .collect();
+        let has_conflict_dirs = AtomicBool::new(!initial_conflict_dirs.is_empty());
         let (engine, flusher) =
             EngineState::spawn_with_cas(journal, cas.clone(), cfg.coalesce_window)?;
 
@@ -150,6 +167,9 @@ impl SharedInterceptRuntime {
             active_handles: ActiveHandleRegistry::new(),
             session_inode_locks: handles::SessionInodeLocks::new(),
             concurrency: Arc::new(ConcurrencyManager::default()),
+            tracked_hash_cache: backing::TrackedHashCache::default(),
+            has_conflict_dirs,
+            conflict_dirs: RwLock::new(initial_conflict_dirs),
             git_tracker,
             git_passthrough_handles: Mutex::new(HashMap::new()),
             linked_worktree_mode: AtomicBool::new(linked_worktree),
@@ -527,6 +547,8 @@ impl SharedInterceptRuntime {
             let (entries_to_inval, inos_to_inval) =
                 collect_control_plane_invalidation_targets(&self.inodes, &all_delta_paths);
             self.remove_inodes_for_paths(&invalidated_paths);
+            self.tracked_hash_cache.clear();
+            self.refresh_conflict_dirs();
             self.reload_router();
             (report, entries_to_inval, inos_to_inval)
         };
@@ -605,6 +627,8 @@ impl SharedInterceptRuntime {
             if !invalidated.is_empty() {
                 self.remove_inodes_for_paths(&invalidated);
             }
+            self.tracked_hash_cache.clear();
+            self.refresh_conflict_dirs();
             (report, entries_to_inval, inos_to_inval)
         };
         dispatch_control_plane_invalidations(
@@ -613,6 +637,51 @@ impl SharedInterceptRuntime {
             &inos_to_inval,
         );
         Ok(report)
+    }
+
+    pub(crate) fn record_conflict_dir(&self, rel_path: &RelPath) {
+        let dir = parent_rel_dir(rel_path);
+        self.conflict_dirs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir);
+        self.has_conflict_dirs.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn refresh_conflict_dirs(&self) {
+        let dirs: HashSet<PathBuf> = self
+            .engine
+            .with_journal_mut(false, |j| {
+                j.db()
+                    .list_conflicts(Some(&self.branch_id), ConflictStatusFilter::Open, None)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|rec| {
+                let mut out = vec![parent_rel_dir(&rec.rel_path)];
+                if let Some(sc) = rec.sidecar_path.as_ref() {
+                    out.push(parent_rel_dir(sc));
+                }
+                out
+            })
+            .collect();
+        let non_empty = !dirs.is_empty();
+        *self
+            .conflict_dirs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = dirs;
+        self.has_conflict_dirs.store(non_empty, Ordering::Release);
+    }
+
+    pub(crate) fn has_open_conflict_in_dir(&self, rel: &Path) -> bool {
+        if !self.has_conflict_dirs.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.conflict_dirs.read().unwrap_or_else(|e| e.into_inner());
+        guard.contains(rel)
+            || rel
+                .parent()
+                .is_some_and(|parent| guard.contains(parent))
     }
 
     /// Resolves caller attribution for `(view_id, pid, uid)`, falling back safely on probe errors.
@@ -980,10 +1049,11 @@ impl ViewInterceptContext {
         caller_pid: u32,
         caller_uid: u32,
     ) -> std::result::Result<(), VfsErrno> {
-        if !self
-            .shared
-            .engine
-            .has_pending_write(&self.shared.branch_id, rel_path)
+        if self.shared.engine.coalesce_window().is_zero()
+            || !self
+                .shared
+                .engine
+                .has_pending_write(&self.shared.branch_id, rel_path)
         {
             return Ok(());
         }
@@ -1005,10 +1075,11 @@ impl ViewInterceptContext {
         rel_path: &RelPath,
         ident: &AttributedIdentity,
     ) -> std::result::Result<(), VfsErrno> {
-        if !self
-            .shared
-            .engine
-            .has_pending_write(&self.shared.branch_id, rel_path)
+        if self.shared.engine.coalesce_window().is_zero()
+            || !self
+                .shared
+                .engine
+                .has_pending_write(&self.shared.branch_id, rel_path)
         {
             return Ok(());
         }
@@ -1022,6 +1093,13 @@ impl ViewInterceptContext {
             )
             .map_err(|_| errno::EIO)
     }
+}
+
+fn parent_rel_dir(rel_path: &RelPath) -> PathBuf {
+    Path::new(rel_path.as_str())
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
 }
 
 fn rel_path_overlaps_targets(handle_rel: &RelPath, target_paths: &[RelPath]) -> bool {
