@@ -14,6 +14,7 @@ use crate::{failpoint, fsutil};
 
 use super::availability::{ContentAvailability, verified_content_availability};
 use super::mutation::MutationLog;
+use super::witness::{FileStamp, LinkPlan, WitnessStore, parallel_map, verify_source_file};
 use super::{TreeEntry, matches_path_filter};
 
 pub(super) static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -21,6 +22,17 @@ pub(super) static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct MaterializeOutcome {
     pub skipped_git: bool,
     pub skipped_bypass: bool,
+    /// Filled in for a fork only.
+    pub(super) cow: CowStats,
+}
+
+/// Work done by a fork's materialization.
+#[derive(Debug, Default)]
+pub(super) struct CowStats {
+    pub(super) linked: usize,
+    pub(super) copied: usize,
+    /// Stamps, taken after linking, of source files whose content is known.
+    pub(super) witnessed: Vec<(FileStamp, ContentHash)>,
 }
 
 /// Where the content of a target file or symlink comes from.
@@ -172,10 +184,9 @@ pub(crate) fn materialize_tree_for_recovery(
     )
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 struct CowHardlinkSource<'a, F> {
     source_dir: &'a Path,
-    head_entries: BTreeMap<RelPath, &'a TreeEntry>,
+    plan: &'a LinkPlan,
     /// Fallback for content that is neither linkable nor in CAS (files above the size limit).
     local: LocalFiles<'a>,
     hard_link_fn: F,
@@ -204,6 +215,28 @@ pub fn materialize_tree_cow_hardlink(
     )
 }
 
+/// Like [`materialize_tree_cow_hardlink`], sharing the files that `plan` found unchanged.
+pub(super) fn materialize_fork(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    source_dir: &Path,
+    source_entries: &[TreeEntry],
+    plan: &LinkPlan,
+) -> Result<CowStats> {
+    materialize_planned_fork(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        source_dir,
+        source_entries,
+        plan,
+        |src, dst| fs::hard_link(src, dst),
+    )
+}
+
 pub(super) fn materialize_tree_cow_hardlink_with<F>(
     work_dir: &Path,
     cas: &CasStore,
@@ -214,16 +247,46 @@ pub(super) fn materialize_tree_cow_hardlink_with<F>(
     hard_link_fn: F,
 ) -> Result<()>
 where
-    F: Fn(&Path, &Path) -> io::Result<()>,
+    F: Fn(&Path, &Path) -> io::Result<()> + Sync,
 {
-    let mut head_map = BTreeMap::new();
-    for entry in source_head_entries {
-        head_map.insert(entry.rel_path.clone(), entry);
-    }
+    let plan = LinkPlan::prepare(
+        WitnessStore::default(),
+        cas,
+        source_lower_dir,
+        source_head_entries,
+        target_entries,
+    );
+    materialize_planned_fork(
+        work_dir,
+        cas,
+        router,
+        target_entries,
+        source_lower_dir,
+        source_head_entries,
+        &plan,
+        hard_link_fn,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_planned_fork<F>(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    target_entries: &[TreeEntry],
+    source_dir: &Path,
+    source_entries: &[TreeEntry],
+    plan: &LinkPlan,
+    hard_link_fn: F,
+) -> Result<CowStats>
+where
+    F: Fn(&Path, &Path) -> io::Result<()> + Sync,
+{
     let cow = CowHardlinkSource {
-        source_dir: source_lower_dir,
-        head_entries: head_map,
-        local: LocalFiles::new(source_lower_dir, source_head_entries),
+        source_dir,
+        plan,
+        local: LocalFiles::new(source_dir, source_entries),
         hard_link_fn,
     };
     materialize_tree_inner(
@@ -236,8 +299,8 @@ where
         None,
         Some(&cow),
         &mut MutationLog::irreversible(),
-    )?;
-    Ok(())
+    )
+    .map(|outcome| outcome.cow)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,7 +316,7 @@ fn materialize_tree_inner<F>(
     log: &mut MutationLog,
 ) -> Result<MaterializeOutcome>
 where
-    F: Fn(&Path, &Path) -> io::Result<()>,
+    F: Fn(&Path, &Path) -> io::Result<()> + Sync,
 {
     let mut target_map: BTreeMap<RelPath, &TreeEntry> = BTreeMap::new();
     for entry in target_entries {
@@ -271,6 +334,7 @@ where
     let mut outcome = MaterializeOutcome {
         skipped_git: false,
         skipped_bypass: false,
+        cow: CowStats::default(),
     };
     let mut removed_count = 0usize;
 
@@ -304,9 +368,13 @@ where
     }
 
     // Also ensure ancestor directories for all target Files/Symlinks (e.g. subset restore).
+    let mut ensured: HashSet<RelPath> = HashSet::new();
     for entry in target_map.values() {
         if entry.kind != FileKind::Dir {
             for anc in ancestor_rel_paths(&entry.rel_path) {
+                if !ensured.insert(anc.clone()) {
+                    continue;
+                }
                 let abs_anc = work_dir.join(anc.as_str());
                 if let Some(dir_entry) = target_map.get(&anc) {
                     ensure_target_dir(&abs_anc, dir_entry.mode, &mut dirs_to_restore, log)?;
@@ -338,13 +406,26 @@ where
     let trigger_after = (planned_file_ops / 2).max(1);
     let mut applied_file_ops = 0usize;
 
-    let cow_root_valid = cow_source.is_some_and(|cow| {
-        cow.source_dir != work_dir
-            && !cow.source_dir.starts_with(cas.cas_dir())
-            && fsutil::is_real_dir(cow.source_dir).unwrap_or(false)
+    // Every directory exists and is writable by now, so files can be linked in any order. This is
+    // most of the time a large fork takes, and links into different directories run in parallel.
+    let shared: HashMap<RelPath, Option<FileStamp>> = cow_source.map_or_else(HashMap::new, |cow| {
+        let files: Vec<&TreeEntry> = target_map
+            .values()
+            .copied()
+            .filter(|e| cow.plan.files.contains_key(&e.rel_path))
+            .collect();
+        let linked = parallel_map(&files, |e| {
+            try_cow_hardlink_entry(cow, cas, e, &work_dir.join(e.rel_path.as_str()))
+        });
+        files
+            .iter()
+            .zip(linked)
+            .filter_map(|(e, linked)| Some((e.rel_path.clone(), linked?)))
+            .collect()
     });
-    let mut verified_cow_dirs: HashMap<PathBuf, bool> = HashMap::new();
     let mut hardlinked_parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    // Directory modes are lowered only in step 4, so each parent needs to be made writable once.
+    let mut writable_parents: HashSet<PathBuf> = HashSet::new();
 
     // 3. Materialize Files and Symlinks atomically via hardlink CoW or temp file/symlink + fsync + rename.
     for entry in target_map.values() {
@@ -354,29 +435,30 @@ where
             FileKind::File => {
                 let abs = work_dir.join(entry.rel_path.as_str());
                 let parent = abs.parent().unwrap_or(work_dir);
-                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore, log)?;
+                if !writable_parents.contains(parent) {
+                    ensure_dir_writable_temporarily(parent, &mut dirs_to_restore, log)?;
+                    writable_parents.insert(parent.to_path_buf());
+                }
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
 
-                let hardlinked = if let Some(cow) = cow_source
-                    && cow_root_valid
-                {
-                    try_cow_hardlink_entry(
-                        cow,
-                        cas,
-                        entry,
-                        &hash,
-                        parent,
-                        &abs,
-                        &mut verified_cow_dirs,
-                    )
-                } else {
-                    false
+                let hardlinked = match shared.get(&entry.rel_path) {
+                    Some(lasting) => {
+                        outcome.cow.linked += 1;
+                        outcome
+                            .cow
+                            .witnessed
+                            .extend(lasting.map(|stamp| (stamp, hash)));
+                        true
+                    }
+                    None => false,
                 };
 
                 if hardlinked {
-                    hardlinked_parent_dirs.insert(parent.to_path_buf());
+                    if !hardlinked_parent_dirs.contains(parent) {
+                        hardlinked_parent_dirs.insert(parent.to_path_buf());
+                    }
                     mutated = true;
                 } else {
                     let source = match planned.and_then(|p| p.get(&entry.rel_path)) {
@@ -390,7 +472,15 @@ where
                         }
                         ContentSource::Cas => {
                             if cas.contains(&hash) || cow_source.is_none() {
-                                let tmp = stage_file(cas.open_object(&hash)?, parent, entry.mode)?;
+                                let src = cas.open_object(&hash)?;
+                                // A planned restore and a fork can still be refused here.
+                                // Recovery cannot, or one damaged object would block mounting.
+                                let refuse_damage = planned.is_some() || cow_source.is_some();
+                                let tmp = if refuse_damage {
+                                    stage_object(src, parent, entry, &hash)?
+                                } else {
+                                    stage_file(src, parent, entry.mode)?
+                                };
                                 promote(tmp, &abs, parent, log)?;
                             } else {
                                 let candidates = cow_source
@@ -398,6 +488,7 @@ where
                                     .unwrap_or_default();
                                 copy_first_verified(&candidates, &hash, entry, &abs, parent, log)?;
                             }
+                            outcome.cow.copied += 1;
                             true
                         }
                         ContentSource::Disk(path) => {
@@ -411,7 +502,10 @@ where
             FileKind::Symlink => {
                 let abs = work_dir.join(entry.rel_path.as_str());
                 let parent = abs.parent().unwrap_or(work_dir);
-                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore, log)?;
+                if !writable_parents.contains(parent) {
+                    ensure_dir_writable_temporarily(parent, &mut dirs_to_restore, log)?;
+                    writable_parents.insert(parent.to_path_buf());
+                }
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
@@ -741,167 +835,52 @@ fn converge_file_mode(
     Ok(true)
 }
 
+/// Shares the source file of `entry` with `dst_abs`. Returns `None`, leaving nothing behind, if
+/// the content is not known to be right or linking fails; the caller then copies from CAS.
+/// The inner value is the stamp after linking, if it may be remembered.
 fn try_cow_hardlink_entry<F>(
     cow: &CowHardlinkSource<'_, F>,
     cas: &CasStore,
     entry: &TreeEntry,
-    expected_hash: &ContentHash,
-    dst_parent: &Path,
     dst_abs: &Path,
-    verified_cow_dirs: &mut HashMap<PathBuf, bool>,
-) -> bool
+) -> Option<Option<FileStamp>>
 where
-    F: Fn(&Path, &Path) -> io::Result<()>,
+    F: Fn(&Path, &Path) -> io::Result<()> + Sync,
 {
-    // On non-Unix platforms (including Windows NTFS), `metadata_nlink` cannot inspect true link
-    // counts without platform FFI and unmounted direct edits would mutate hardlinked parents;
-    // fall back to physical CAS byte copies so forked branches are strictly isolated.
-    #[cfg(not(unix))]
-    {
-        let _ = (
-            cow,
-            cas,
-            entry,
-            expected_hash,
-            dst_parent,
-            dst_abs,
-            verified_cow_dirs,
-        );
-        false
+    let mut verified = cow.plan.files.get(&entry.rel_path).copied()?;
+    let src = cow.source_dir.join(entry.rel_path.as_str());
+    // The stamp must hold right before linking. A concurrent fork moves `ctime` too, so check the
+    // content again a few times instead of giving up on sharing.
+    let mut attempts = 0;
+    while !fs::symlink_metadata(&src).is_ok_and(|m| FileStamp::of(&m) == verified.stamp) {
+        attempts += 1;
+        let again = verify_source_file(&cow.plan.store, cas, entry, &src);
+        verified = again.filter(|_| attempts <= 3)?;
     }
-    #[cfg(unix)]
-    {
-        let Some(head_entry) = cow.head_entries.get(&entry.rel_path) else {
-            return false;
-        };
-        let target_mode = entry.mode & 0o7777;
-        if head_entry.kind != FileKind::File
-            || head_entry.content_hash.as_ref() != Some(expected_hash)
-            || (head_entry.mode & 0o7777) != target_mode
-            || head_entry.size != entry.size
-        {
-            return false;
-        }
 
-        for anc in ancestor_rel_paths(&entry.rel_path) {
-            let anc_abs = cow.source_dir.join(anc.as_str());
-            let is_real = *verified_cow_dirs
-                .entry(anc_abs.clone())
-                .or_insert_with(|| fsutil::is_real_dir(&anc_abs).unwrap_or(false));
-            if !is_real {
-                return false;
+    match (cow.hard_link_fn)(&src, dst_abs) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let dst_parent = dst_abs.parent()?;
+            let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = StagedFile(
+                dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id())),
+            );
+            if (cow.hard_link_fn)(&src, &tmp.0).is_err() || fs::rename(&tmp.0, dst_abs).is_err() {
+                return None;
             }
         }
-
-        let src_file = cow.source_dir.join(entry.rel_path.as_str());
-        if src_file.starts_with(cas.cas_dir()) {
-            return false;
-        }
-        let Ok(src_meta) = fs::symlink_metadata(&src_file) else {
-            return false;
-        };
-        if src_meta.file_type().is_symlink()
-            || !src_meta.is_file()
-            || src_meta.len() != entry.size
-            || metadata_mode(&src_meta) != target_mode
-        {
-            return false;
-        }
-
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(cas_meta) = fs::symlink_metadata(cas.object_path(expected_hash))
-                && (src_meta.dev(), src_meta.ino()) == (cas_meta.dev(), cas_meta.ino())
-            {
-                return false;
-            }
-        }
-
-        let linked = match (cow.hard_link_fn)(&src_file, dst_abs) {
-            Ok(()) => true,
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp_path =
-                    dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
-                if (cow.hard_link_fn)(&src_file, &tmp_path).is_err() {
-                    let _ = fs::remove_file(&tmp_path);
-                    return false;
-                }
-                match fs::rename(&tmp_path, dst_abs) {
-                    Ok(()) => true,
-                    Err(_) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        false
-                    }
-                }
-            }
-            Err(_) => false,
-        };
-        if !linked {
-            return false;
-        }
-        let verified = if entry.size == 0 {
-            fs::symlink_metadata(dst_abs).is_ok_and(|m| m.is_file() && m.len() == 0)
-        } else {
-            match hash_cow_hardlink_noatime(dst_abs) {
-                Ok(actual) => actual == *expected_hash,
-                Err(err)
-                    if err.kind() == ErrorKind::PermissionDenied && (target_mode & 0o400) == 0 =>
-                {
-                    !has_any_deferred_snapshots(cas.cas_dir().parent())
-                }
-                Err(_) => false,
-            }
-        };
-        if verified {
-            true
-        } else {
-            let _ = fs::remove_file(dst_abs);
-            false
-        }
+        Err(_) => return None,
     }
-}
-
-#[cfg(unix)]
-fn hash_cow_hardlink_noatime(path: &Path) -> io::Result<ContentHash> {
-    let open_src = |noatime: bool| -> io::Result<fs::File> {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        fsutil::open_nofollow(&mut opts);
-        #[cfg(target_os = "linux")]
-        if noatime {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOATIME);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = noatime;
-        opts.open(path)
+    let linked = fs::symlink_metadata(dst_abs)
+        .map(|m| FileStamp::of(&m))
+        .ok()
+        .filter(|s| s.same_but_ctime(&verified.stamp));
+    let Some(stamp) = linked else {
+        let _ = fs::remove_file(dst_abs);
+        return None;
     };
-    let file = match open_src(true) {
-        #[cfg(target_os = "linux")]
-        Err(err) if err.raw_os_error() == Some(libc::EPERM) => open_src(false),
-        other => other,
-    }?;
-    let (hash, _) = fsutil::hash_file_blake3(&file)?;
-    Ok(hash)
-}
-
-#[cfg(unix)]
-fn has_any_deferred_snapshots(state_dir: Option<&Path>) -> bool {
-    let Some(sd) = state_dir else {
-        return false;
-    };
-    let Ok(branches) = fs::read_dir(sd.join("staging/deferred")) else {
-        return false;
-    };
-    for branch_entry in branches.flatten() {
-        if let Ok(files) = fs::read_dir(branch_entry.path())
-            && files.flatten().next().is_some()
-        {
-            return true;
-        }
-    }
-    false
+    Some(verified.lasting.then_some(stamp))
 }
 
 /// A finished temporary file next to its destination, removed on drop unless promoted.
@@ -913,8 +892,43 @@ impl Drop for StagedFile {
     }
 }
 
+/// Reads through to `src` and hashes what was read.
+struct HashingReader {
+    src: fs::File,
+    hasher: blake3::Hasher,
+}
+
+impl io::Read for HashingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.src.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Like [`stage_file`] for a CAS object, refusing one whose bytes do not match its hash.
+fn stage_object(
+    src: fs::File,
+    parent: &Path,
+    entry: &TreeEntry,
+    hash: &ContentHash,
+) -> Result<StagedFile> {
+    let mut src = HashingReader {
+        src,
+        hasher: blake3::Hasher::new(),
+    };
+    let staged = stage_file(&mut src, parent, entry.mode)?;
+    if src.hasher.finalize().as_bytes() != hash.as_bytes() {
+        return Err(EpochError::NotFound(format!(
+            "content of '{}' is not available: CAS object {hash} is damaged",
+            entry.rel_path
+        )));
+    }
+    Ok(staged)
+}
+
 /// Copies `src` into a durable temporary file in `parent` with the final `mode`.
-fn stage_file(mut src: fs::File, parent: &Path, mode: u32) -> Result<StagedFile> {
+fn stage_file(mut src: impl io::Read, parent: &Path, mode: u32) -> Result<StagedFile> {
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
 
