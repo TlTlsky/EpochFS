@@ -175,6 +175,12 @@ impl MetaDb {
                 params![path_str],
             )?;
         }
+        if table_exists_conn(&tx, "readset_lookups")? {
+            tx.execute(
+                "DELETE FROM readset_lookups WHERE rel_path = ?1",
+                params![path_str],
+            )?;
+        }
         tx.commit()?;
         Ok(scrubbed)
     }

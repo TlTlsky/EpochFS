@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
 
 use crate::fsutil;
 use crate::model::{EpochError, Result, Seq, TxId};
@@ -88,7 +89,8 @@ DELETE FROM meta_kv WHERE key IN ('snapshot_barrier', 'purge_pending');
 UPDATE meta_kv SET value = '2' WHERE key = 'schema_version';";
 
 /// Why ReadSet records may be missing for a range of events (`readset_gaps.reason`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReadsetGapReason {
     /// History from before the v3 migration, recorded without read sources.
     BeforeMigration,
@@ -108,6 +110,18 @@ impl ReadsetGapReason {
             Self::FlushFailed => "flush_failed",
             Self::RebuiltFromSnapshot => "rebuilt_from_snapshot",
         }
+    }
+
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        [
+            Self::BeforeMigration,
+            Self::UncleanShutdown,
+            Self::FlushFailed,
+            Self::RebuiltFromSnapshot,
+        ]
+        .into_iter()
+        .find(|r| r.as_str() == raw)
+        .ok_or_else(|| EpochError::Storage(format!("unknown readset gap reason '{raw}'")))
     }
 }
 

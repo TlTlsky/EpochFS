@@ -1,15 +1,69 @@
 //! Handle reads and ReadSet recording for tracked files.
 
+use std::ffi::OsStr;
 use std::sync::atomic::Ordering;
 
-use crate::coalesce::DraftEvent;
+use crate::coalesce::{DraftEvent, PathRoute};
 use crate::intercept::ViewInterceptContext;
 use crate::intercept::backing::{VfsErrno, errno, io_errno, read_up_to_at_into};
-use crate::intercept::handles::{HandleEntry, HandleKind, TrackedWritableState, ViewSessionCore};
+use crate::intercept::handles::{
+    HandleEntry, HandleKind, TrackedWritableState, ViewSessionCore, path_to_relpath,
+};
 use crate::model::{
-    ConcurrencyEventMeta, ContentHash, EventMeta, FileState, InodeId, OpKind, RelPath,
+    ConcurrencyEventMeta, ContentHash, EventMeta, FileState, InodeId, LookupKind, OpKind,
+    ReadLookup, ReadSources, RelPath,
 };
 use crate::platform::AttributedIdentity;
+use crate::staging::is_internal_promote_name;
+
+impl ViewInterceptContext {
+    /// Classifies how `caller` reads, or returns "unknown" in v2 workspaces, which cannot store it.
+    fn read_sources(&self, caller: &AttributedIdentity) -> ReadSources {
+        if self.shared.engine.records_read_sources() {
+            self.shared.probe.read_sources(caller)
+        } else {
+            ReadSources::UNKNOWN
+        }
+    }
+
+    /// Records that the caller listed directory `rel_path`, or found that `rel_path` does not exist.
+    ///
+    /// Call it without holding path or inode locks. Does nothing in v2 workspaces, for untracked
+    /// paths, and for kernel requests that carry no process.
+    fn record_lookup(
+        &self,
+        kind: LookupKind,
+        rel_path: &RelPath,
+        caller_pid: u32,
+        caller_uid: u32,
+    ) {
+        if caller_pid == 0
+            || !self.shared.engine.records_read_sources()
+            || !(rel_path.is_root() || matches!(self.shared.route(rel_path), PathRoute::Tracked))
+        {
+            return;
+        }
+        let caller = self.resolve_caller(caller_pid, caller_uid);
+        let sources = self.read_sources(&caller);
+        let branch_id = &self.shared.branch_id;
+        if self.shared.concurrency.should_record_lookup(
+            &caller.session_id,
+            branch_id,
+            rel_path,
+            kind,
+            sources,
+        ) {
+            self.shared.engine.record_pending_lookup(ReadLookup {
+                first_seq: self.shared.engine.current_branch_seq(branch_id),
+                session_id: caller.session_id,
+                branch_id: branch_id.clone(),
+                rel_path: rel_path.clone(),
+                kind,
+                sources,
+            });
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_tracked_readonly_read(
@@ -28,11 +82,13 @@ pub(super) fn record_tracked_readonly_read(
     if recorded_read_gen == cur_gen {
         return Ok(cur_gen);
     }
+    let sources = ctx.read_sources(open_identity);
     let (already_recorded, checked_gen) = ctx.shared.concurrency.check_readset_recorded(
         &open_identity.session_id,
         &ctx.shared.branch_id,
         rel_path,
         hash,
+        sources,
     );
     let need_readset = !already_recorded;
     let need_read_ev = !active_cross_writers.is_empty()
@@ -103,12 +159,14 @@ pub(super) fn record_tracked_readonly_read(
                 &open_identity.actor_id,
                 &open_identity.tool.tool_name,
                 open_identity.trust_level,
+                sources,
             );
             ctx.shared.concurrency.mark_readset_recorded(
                 &open_identity.session_id,
                 &ctx.shared.branch_id,
                 rel_path,
                 hash,
+                sources,
             )
         } else {
             checked_gen
@@ -124,12 +182,14 @@ pub(super) fn record_tracked_readonly_read(
             &open_identity.actor_id,
             &open_identity.tool.tool_name,
             open_identity.trust_level,
+            sources,
         );
         ctx.shared.concurrency.mark_readset_recorded(
             &open_identity.session_id,
             &ctx.shared.branch_id,
             rel_path,
             hash,
+            sources,
         )
     } else {
         checked_gen
@@ -137,9 +197,32 @@ pub(super) fn record_tracked_readonly_read(
     Ok(settled_gen)
 }
 
-type PendingReadSetRecord = (AttributedIdentity, RelPath, ContentHash);
+type PendingReadSetRecord = (AttributedIdentity, RelPath, ContentHash, ReadSources);
 
 impl ViewSessionCore {
+    /// Records that a lookup of `name` under `parent` found nothing. For platform adapters, after
+    /// [`Self::lookup_op`] returned `ENOENT`; holds no lock of its own.
+    pub fn record_missing_lookup(&self, parent: u64, name: &OsStr, pid: u32, uid: u32) {
+        if let Some(ctx) = self.intercept.as_ref()
+            && !is_internal_promote_name(&name.to_string_lossy())
+            && let Ok((rel, _)) = self.resolve_child(parent, name)
+            && let Ok(rel_path) = path_to_relpath(&rel)
+        {
+            ctx.record_lookup(LookupKind::Missing, &rel_path, pid, uid);
+        }
+    }
+
+    /// Records that directory `ino` was opened for listing. For platform adapters, after
+    /// [`Self::opendir_op`] succeeded.
+    pub fn record_directory_listing(&self, ino: u64, pid: u32, uid: u32) {
+        if let Some(ctx) = self.intercept.as_ref()
+            && let Some(rel) = self.inodes.get_live_rel(ino)
+            && let Ok(rel_path) = path_to_relpath(&rel)
+        {
+            ctx.record_lookup(LookupKind::List, &rel_path, pid, uid);
+        }
+    }
+
     fn read_tracked_writable_into(
         &self,
         tw: &TrackedWritableState,
@@ -172,13 +255,23 @@ impl ViewSessionCore {
             && !tw.opened_rel_path.is_root()
             && let Some(hash) = tw.base_hash
             && let Some(ctx) = self.intercept.as_ref()
-            && !ctx.shared.concurrency.is_readset_recorded(
+        {
+            let sources = ctx.read_sources(&tw.open_identity);
+            let (recorded, _) = ctx.shared.concurrency.check_readset_recorded(
                 &tw.open_identity.session_id,
                 &ctx.shared.branch_id,
                 &tw.opened_rel_path,
                 hash,
-            ) {
-            Some((tw.open_identity.clone(), tw.opened_rel_path.clone(), hash))
+                sources,
+            );
+            (!recorded).then(|| {
+                (
+                    tw.open_identity.clone(),
+                    tw.opened_rel_path.clone(),
+                    hash,
+                    sources,
+                )
+            })
         } else {
             None
         };
@@ -190,7 +283,7 @@ impl ViewSessionCore {
         n: usize,
         pending_readset: Option<PendingReadSetRecord>,
     ) -> std::result::Result<usize, VfsErrno> {
-        if let Some((open_identity, opened_rel_path, hash)) = pending_readset
+        if let Some((open_identity, opened_rel_path, hash, sources)) = pending_readset
             && let Some(ctx) = self.intercept.as_ref()
         {
             let (already, _) = ctx.shared.concurrency.check_readset_recorded(
@@ -198,6 +291,7 @@ impl ViewSessionCore {
                 &ctx.shared.branch_id,
                 &opened_rel_path,
                 hash,
+                sources,
             );
             if !already {
                 ctx.on_external_access_with_identity(&opened_rel_path, &open_identity)?;
@@ -211,12 +305,14 @@ impl ViewSessionCore {
                     &open_identity.actor_id,
                     &open_identity.tool.tool_name,
                     open_identity.trust_level,
+                    sources,
                 );
                 ctx.shared.concurrency.mark_readset_recorded(
                     &open_identity.session_id,
                     &ctx.shared.branch_id,
                     &opened_rel_path,
                     hash,
+                    sources,
                 );
             }
         }

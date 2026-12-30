@@ -2087,6 +2087,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new("agent:antigravity"),
             last_tool_name: "python3".to_string(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
         ReadSetEntry {
             session_id: SessionId::new("sess-v1"),
@@ -2098,6 +2100,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new("agent:claude-code"),
             last_tool_name: "rg".to_string(),
             trust_level: TrustLevel::L2,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
     ])
     .unwrap();
@@ -2114,6 +2118,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new(""),
             last_tool_name: String::new(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
         ReadSetEntry {
             session_id: SessionId::new("sess-v1"),
@@ -2125,6 +2131,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new("agent:codex"),
             last_tool_name: "pytest".to_string(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
     ])
     .unwrap();

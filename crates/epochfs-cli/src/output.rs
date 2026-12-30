@@ -783,10 +783,21 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
         } else {
             entry.last_tool_name.as_str()
         };
+        // Older workspaces do not record sources; their output stays as it was.
+        let sources = if entry.sources.is_unknown() {
+            String::new()
+        } else {
+            let label = if crate::i18n::chinese() {
+                "读取来源"
+            } else {
+                "sources"
+            };
+            format!(" {label}={}", entry.sources.names().join(","))
+        };
         localized!(
             println,
-            "{} [{}] branch={} session={} actor={} tool={} trust={:?} read={} curr={} first_seq={} last_read_ns={}",
-            "{} [{}] 分支={} 会话={} 主体={} 工具={} 可信等级={:?} 读取版本={} 当前版本={} 首次序号={} 最后读取时间（纳秒）={}",
+            "{} [{}] branch={} session={} actor={} tool={} trust={:?} read={} curr={} first_seq={} last_read_ns={}{}",
+            "{} [{}] 分支={} 会话={} 主体={} 工具={} 可信等级={:?} 读取版本={} 当前版本={} 首次序号={} 最后读取时间（纳秒）={}{}",
             entry.rel_path,
             claim_status(entry.status),
             entry.branch_id,
@@ -798,6 +809,7 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
             opt_short_digest(entry.current_hash.as_ref()),
             entry.first_seq,
             entry.last_read_ns,
+            sources,
         );
     }
 }
@@ -1326,6 +1338,8 @@ mod tests {
             actor_id: ActorId::new("agent:antigravity"),
             last_tool_name: "read_file".to_string(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::GIT,
+            first_read_ns: 90,
             current_hash: Some(h2),
             status: ClaimStatus::Stale,
         }];

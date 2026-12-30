@@ -20,7 +20,8 @@ pub use epochfs_core::attribution::{
     SessionRegistry, default_runtime_dir, generate_session_token as generate_token, now_unix_ns,
 };
 use epochfs_core::model::{
-    ActorId, EpochError, EvidenceSource, Result as CoreResult, SessionId, ToolContext, TrustLevel,
+    ActorId, EpochError, EvidenceSource, ReadSources, Result as CoreResult, SessionId, ToolContext,
+    TrustLevel,
 };
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe, LaunchSpec, LauncherRuntime};
 pub use epochfs_core::runtime::{
@@ -327,6 +328,10 @@ impl LinuxAttributionProbe {
 impl AttributionProbe for LinuxAttributionProbe {
     fn resolve(&self, view_id: &str, pid: u32, uid: u32) -> CoreResult<AttributedIdentity> {
         self.resolver.resolve(view_id, pid, uid)
+    }
+
+    fn read_sources(&self, caller: &AttributedIdentity) -> ReadSources {
+        self.resolver.read_sources(caller)
     }
 }
 

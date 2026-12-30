@@ -884,6 +884,8 @@ fn bind_claim_on_a(db: &mut MetaDb) {
         actor_id: ActorId::new("agent:antigravity"),
         last_tool_name: "view_file".into(),
         trust_level: TrustLevel::L3,
+        sources: epochfs_core::model::ReadSources::UNKNOWN,
+        first_read_ns: 0,
     }])
     .unwrap();
     register_claim(

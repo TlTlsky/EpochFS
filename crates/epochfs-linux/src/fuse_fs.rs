@@ -433,10 +433,16 @@ impl Filesystem for EpochFuseFs {
         self.core.destroy();
     }
 
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         match self.lookup_with_ttl(parent, name) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
-            Err(err) => reply.error(err),
+            Err(err) => {
+                if err == libc::ENOENT {
+                    self.core
+                        .record_missing_lookup(parent, name, req.pid(), req.uid());
+                }
+                reply.error(err);
+            }
         }
     }
 
@@ -741,9 +747,13 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn opendir(&mut self, req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
         match self.core.opendir_op(ino) {
-            Ok(fh) => reply.opened(fh, 0),
+            Ok(fh) => {
+                self.core
+                    .record_directory_listing(ino, req.pid(), req.uid());
+                reply.opened(fh, 0);
+            }
             Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
         }
     }

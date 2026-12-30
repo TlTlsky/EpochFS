@@ -10,6 +10,7 @@ pub mod git_bridge;
 pub mod intercept;
 pub mod model;
 pub mod platform;
+pub mod read_source;
 pub mod readset;
 pub mod runtime;
 pub mod security_gc;
