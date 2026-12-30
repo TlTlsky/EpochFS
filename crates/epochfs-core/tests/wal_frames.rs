@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 
 use epochfs_core::model::{
@@ -536,8 +537,20 @@ fn committed_tx_payloads_returns_commit_order_across_interleaved_txs() {
     assert_eq!(
         payloads,
         vec![
-            (tx2, vec![b"tx2-a".as_slice(), b"tx2-b".as_slice()]),
-            (tx1, vec![b"tx1-a".as_slice(), b"tx1-b".as_slice()]),
+            (
+                tx2,
+                vec![
+                    Cow::Borrowed(b"tx2-a".as_slice()),
+                    Cow::Borrowed(b"tx2-b".as_slice())
+                ]
+            ),
+            (
+                tx1,
+                vec![
+                    Cow::Borrowed(b"tx1-a".as_slice()),
+                    Cow::Borrowed(b"tx1-b".as_slice())
+                ]
+            ),
         ]
     );
 }

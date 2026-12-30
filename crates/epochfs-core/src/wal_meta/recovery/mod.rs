@@ -31,6 +31,7 @@ use rusqlite::types::ValueRef;
 
 use crate::model::{BranchId, EpochError, Result};
 
+pub(super) use cas_refs::missing_cas_objects;
 pub use cas_refs::{
     CasRefInfo, CollectedCasRefs, collect_cas_references, collect_event_cas_hashes,
 };

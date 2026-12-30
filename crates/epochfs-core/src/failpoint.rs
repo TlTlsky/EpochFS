@@ -26,6 +26,66 @@ pub const RESTORE_MID_APPLY: &str = "restore_mid_apply";
 /// Extra failpoint: after WAL `Commit` + `fsync`, before SQLite `meta.db` materialization.
 pub const AFTER_WAL_COMMIT_BEFORE_SQLITE: &str = "after_wal_commit_before_sqlite";
 
+/// v3 segment: header written to a temporary file.
+pub const SEGMENT_TMP_WRITTEN: &str = "segment_tmp_written";
+/// v3 segment: renamed into place, directory not synced.
+pub const SEGMENT_RENAMED: &str = "segment_renamed";
+/// v3 segment: `Seal` frame written, not synced.
+pub const SEGMENT_SEAL_WRITTEN: &str = "segment_seal_written";
+/// v3 segment: sealed durably, no successor yet.
+pub const SEGMENT_SEALED: &str = "segment_sealed";
+
+/// v3 snapshot: log cut and rotated, nothing written.
+pub const SNAPSHOT_CUT: &str = "snapshot_cut";
+/// v3 snapshot: `meta.db` copied to a temporary file.
+pub const SNAPSHOT_COPIED: &str = "snapshot_copied";
+/// v3 snapshot: compressed file written, not renamed.
+pub const SNAPSHOT_FILE_WRITTEN: &str = "snapshot_file_written";
+/// v3 snapshot: file in place, not referenced.
+pub const SNAPSHOT_FILE_READY: &str = "snapshot_file_ready";
+/// v3 snapshot: `meta.db` made durable.
+pub const SNAPSHOT_BARRIER: &str = "snapshot_barrier";
+/// v3 snapshot: `MANIFEST` replaced, old files still there.
+pub const SNAPSHOT_COMMITTED: &str = "snapshot_committed";
+/// v3 snapshot: first obsolete file deleted.
+pub const SNAPSHOT_MID_DELETE: &str = "snapshot_mid_delete";
+/// v3 `meta.db` rebuild: new file complete, old one in place.
+pub const REBUILD_DB_READY: &str = "rebuild_db_ready";
+/// v3 `meta.db` rebuild: old file moved away.
+pub const REBUILD_DB_MOVED: &str = "rebuild_db_moved";
+/// v3 `meta.db` rebuild: new file renamed into place.
+pub const REBUILD_DB_INSTALLED: &str = "rebuild_db_installed";
+/// v3 migration: v2 files copied.
+pub const MIGRATE_BACKED_UP: &str = "migrate_backed_up";
+/// v3 migration: v3 log complete, still format 2.
+pub const MIGRATE_LOG_READY: &str = "migrate_log_ready";
+/// v3 migration: `schema_version` is 3, old log untouched.
+pub const MIGRATE_COMMITTED: &str = "migrate_committed";
+/// v3 migration: marker written over the start of the old log.
+pub const MIGRATE_LOG_MARKED: &str = "migrate_log_marked";
+/// v3 migration: old log cut to the marker.
+pub const MIGRATE_LOG_RETIRED: &str = "migrate_log_retired";
+/// v3 migration: placeholder directory in place.
+pub const MIGRATE_PLACEHOLDER: &str = "migrate_placeholder";
+/// v3 conversion to v2: v3 writes disabled.
+pub const TO_V2_STARTED: &str = "to_v2_started";
+/// v3 conversion to v2: new log written.
+pub const TO_V2_LOG_READY: &str = "to_v2_log_ready";
+/// v3 conversion to v2: new log in place, still format 3.
+pub const TO_V2_LOG_INSTALLED: &str = "to_v2_log_installed";
+/// v3 conversion to v2: `schema_version` is 2, `wal/v3` still there.
+pub const TO_V2_COMMITTED: &str = "to_v2_committed";
+/// v3 return to backup: recorded in the manifest.
+pub const RESTORE_BACKUP_STARTED: &str = "restore_backup_started";
+/// v3 return to backup: v3 `meta.db` moved away.
+pub const RESTORE_BACKUP_DB_MOVED: &str = "restore_backup_db_moved";
+/// v3 return to backup: v2 `meta.db` in place.
+pub const RESTORE_BACKUP_DB_READY: &str = "restore_backup_db_ready";
+/// v3 return to backup: v2 log in place.
+pub const RESTORE_BACKUP_COMMITTED: &str = "restore_backup_committed";
+/// v3 dropping the backup: no longer in the manifest.
+pub const BACKUP_FORGOTTEN: &str = "backup_forgotten";
+
 /// Every failpoint, with its aliases. New ones are named `<module>_<step>` and only need a line here.
 const FAILPOINTS: &[(&str, &[&str])] = &[
     (CAS_TMP_PARTIAL, &["FI-1", "fi-1"]),
@@ -33,6 +93,35 @@ const FAILPOINTS: &[(&str, &[&str])] = &[
     (CHECKPOINT_MID_WRITE, &["FI-3", "fi-3"]),
     (RESTORE_MID_APPLY, &["FI-4", "fi-4"]),
     (AFTER_WAL_COMMIT_BEFORE_SQLITE, &[]),
+    (SEGMENT_TMP_WRITTEN, &[]),
+    (SEGMENT_RENAMED, &[]),
+    (SEGMENT_SEAL_WRITTEN, &[]),
+    (SEGMENT_SEALED, &[]),
+    (SNAPSHOT_CUT, &[]),
+    (SNAPSHOT_COPIED, &[]),
+    (SNAPSHOT_FILE_WRITTEN, &[]),
+    (SNAPSHOT_FILE_READY, &[]),
+    (SNAPSHOT_BARRIER, &[]),
+    (SNAPSHOT_COMMITTED, &[]),
+    (SNAPSHOT_MID_DELETE, &[]),
+    (REBUILD_DB_READY, &[]),
+    (REBUILD_DB_MOVED, &[]),
+    (REBUILD_DB_INSTALLED, &[]),
+    (MIGRATE_BACKED_UP, &[]),
+    (MIGRATE_LOG_READY, &[]),
+    (MIGRATE_COMMITTED, &[]),
+    (MIGRATE_LOG_MARKED, &[]),
+    (MIGRATE_LOG_RETIRED, &[]),
+    (MIGRATE_PLACEHOLDER, &[]),
+    (TO_V2_STARTED, &[]),
+    (TO_V2_LOG_READY, &[]),
+    (TO_V2_LOG_INSTALLED, &[]),
+    (TO_V2_COMMITTED, &[]),
+    (RESTORE_BACKUP_STARTED, &[]),
+    (RESTORE_BACKUP_DB_MOVED, &[]),
+    (RESTORE_BACKUP_DB_READY, &[]),
+    (RESTORE_BACKUP_COMMITTED, &[]),
+    (BACKUP_FORGOTTEN, &[]),
 ];
 const SLOT_COUNT: usize = FAILPOINTS.len();
 

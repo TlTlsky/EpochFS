@@ -199,6 +199,17 @@ pub fn collect_cas_references(
     })
 }
 
+/// Describes every object that committed metadata refers to and that is missing or does not match its
+/// hash, and every checkpoint that cannot be reconstructed.
+pub(in crate::wal_meta) fn missing_cas_objects(db: &MetaDb, cas: &CasStore) -> Result<Vec<String>> {
+    let phase = verify_cas_references(db, cas, true)?;
+    let missing = phase
+        .dangling
+        .iter()
+        .map(|d| format!("content {} is missing", d.hash));
+    Ok(phase.errors.iter().cloned().chain(missing).collect())
+}
+
 pub(super) fn verify_cas_references(
     db: &MetaDb,
     cas: &CasStore,

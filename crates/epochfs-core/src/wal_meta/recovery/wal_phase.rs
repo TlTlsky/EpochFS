@@ -2,19 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
-use crate::model::{BranchId, EpochError, Result, Seq, TxId};
+use crate::model::{BranchId, Result, Seq, TxId};
 use crate::runtime::validate_ws_id;
 use crate::wal_meta::frame::{
-    FrameKind, FrameSeq, ScanReport, TailState, WalWatermarkCursor, decode_event, scan,
-    scan_from_watermark,
+    FrameKind, FrameSeq, SegmentId, TailState, WalWatermarkCursor, decode_event,
 };
 use crate::wal_meta::journal::{Journal, JournalOpenReport, PrepareIntent, acquire_commit_lock};
+use crate::wal_meta::segment::{LogScan, scan_log};
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
 use super::{DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir};
@@ -40,6 +39,8 @@ pub struct FsckBranchWatermark {
     pub verified_last_frame_seq: Option<FrameSeq>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_max_tx_id: Option<TxId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_segment: Option<SegmentId>,
 }
 
 impl FsckBranchWatermark {
@@ -51,6 +52,7 @@ impl FsckBranchWatermark {
             last_frame_offset: self.verified_last_frame_offset,
             last_frame_seq: self.verified_last_frame_seq,
             max_tx_id: self.verified_max_tx_id,
+            segment: self.verified_segment,
         }
     }
 }
@@ -161,6 +163,7 @@ pub(super) fn persist_fsck_watermark_locked(
         verified_last_frame_offset: wal_cursor.last_frame_offset,
         verified_last_frame_seq: wal_cursor.last_frame_seq,
         verified_max_tx_id: wal_cursor.max_tx_id,
+        verified_segment: wal_cursor.segment,
     };
     doc.branches
         .insert(branch_id.as_str().to_string(), entry.clone());
@@ -218,43 +221,21 @@ pub(super) fn run_wal_recovery_phase(
         None
     };
 
-    let wal_path = state_dir.join("wal").join("wal.log");
-    let (scan_report, incremental_used): (Option<ScanReport>, bool) =
-        match fs::symlink_metadata(&wal_path) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-                return Err(EpochError::Storage(format!(
-                    "WAL path must be a regular non-symlink file: {}",
-                    wal_path.display()
-                )));
-            }
-            Ok(_) => match candidate_wm.as_ref() {
-                Some(wm) => match scan_from_watermark(&wal_path, wm.wal_cursor())? {
-                    Some(r) => (Some(r), true),
-                    None => (Some(scan(&wal_path)?), false),
-                },
-                None => (Some(scan(&wal_path)?), false),
-            },
-            Err(e) if e.kind() == ErrorKind::NotFound => (
-                None,
-                candidate_wm
-                    .as_ref()
-                    .is_some_and(|wm| wm.verified_wal_len == 0),
-            ),
-            Err(e) => return Err(EpochError::Io(e)),
-        };
+    let cursor = candidate_wm.as_ref().map(FsckBranchWatermark::wal_cursor);
+    let log = scan_log(state_dir, Some(verified_seq), cursor)?;
+    let incremental_used = covers_watermark(log.as_ref(), candidate_wm.as_ref());
 
-    let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) =
-        match scan_report.as_ref() {
-            Some(r) => (
-                r.frames.len(),
-                r.valid_len,
-                r.committed_txs.len(),
-                r.incomplete_txs.clone(),
-                r.invalid_txs.clone(),
-                r.tail,
-            ),
-            None => (0, 0, 0, Vec::new(), Vec::new(), TailState::Clean),
-        };
+    let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) = match log.as_ref() {
+        Some(log) => (
+            log.frame_count(),
+            log.tail.valid_len,
+            log.committed_txs().count(),
+            log.tail.incomplete_txs.clone(),
+            log.tail.invalid_txs.clone(),
+            log.tail.tail,
+        ),
+        None => (0, 0, 0, Vec::new(), Vec::new(), TailState::Clean),
+    };
 
     match tail {
         TailState::Clean => {}
@@ -280,9 +261,9 @@ pub(super) fn run_wal_recovery_phase(
     let mut aborted_tx_ids = Vec::new();
 
     if !incomplete_txs.is_empty() {
-        let frames_slice = scan_report
+        let frames_slice = log
             .as_ref()
-            .map_or(&[][..], |r| r.frames.as_slice());
+            .map_or(&[][..], |log| log.tail.frames.as_slice());
         for &tx_id in &incomplete_txs {
             let info = inspect_incomplete_tx(frames_slice, tx_id)?;
             if info.unknown_branch {
@@ -362,35 +343,55 @@ pub(super) fn run_wal_recovery_phase(
     })
 }
 
+/// Whether everything before `watermark` is still vouched for by it, so that checks may start there.
+///
+/// In a v3 log the segment it points into may be finished or deleted by now. Both happen only after
+/// its transactions reached `meta.db`.
+pub(super) fn covers_watermark(
+    log: Option<&LogScan>,
+    watermark: Option<&FsckBranchWatermark>,
+) -> bool {
+    match (log, watermark) {
+        (_, None) => false,
+        (None, Some(wm)) => wm.verified_wal_len == 0,
+        (Some(log), Some(wm)) => {
+            log.used_cursor
+                || log
+                    .tail
+                    .segment
+                    .zip(wm.verified_segment)
+                    .is_some_and(|(now, then)| {
+                        now.log_id == then.log_id && now.generation > then.generation
+                    })
+        }
+    }
+}
+
 pub(super) fn count_unreplayed_committed(
-    scan_report: Option<&ScanReport>,
+    log: Option<&LogScan>,
     db_opt: Option<&MetaDb>,
 ) -> Result<usize> {
-    match (scan_report, db_opt) {
-        (Some(r), Some(db)) => {
-            let mut pending = 0usize;
-            for &tx_id in &r.committed_txs {
-                if !db.tx_exists(tx_id)? {
-                    pending += 1;
-                }
-            }
-            Ok(pending)
-        }
-        (Some(r), None) => Ok(r.committed_txs.len()),
-        (None, _) => Ok(0),
+    let mut pending = 0usize;
+    for tx_id in log.iter().flat_map(|l| l.committed_txs()) {
+        let applied = match db_opt {
+            Some(db) => db.tx_exists(tx_id)?,
+            None => false,
+        };
+        pending += usize::from(!applied);
     }
+    Ok(pending)
 }
 
 pub(super) fn replay_unreplayed_to_ephemeral(
     unreplayed_committed: usize,
-    scan_report: Option<&ScanReport>,
+    log: Option<&LogScan>,
     db_opt: Option<&MetaDb>,
     errors: &mut Vec<String>,
 ) -> Result<(Option<MetaDb>, Option<EphemeralDbGuard>)> {
     let mut ephemeral_guard = None;
     let mut ephemeral_db = None;
     if unreplayed_committed > 0
-        && let Some(r) = scan_report
+        && let Some(log) = log
     {
         let mut replay_db = match db_opt {
             Some(db) => {
@@ -400,8 +401,11 @@ pub(super) fn replay_unreplayed_to_ephemeral(
             }
             None => MetaDb::open_in_memory()?,
         };
-        match replay_db.apply_committed(r) {
-            Ok(_) => ephemeral_db = Some(replay_db),
+        let replayed = log
+            .reports()
+            .try_for_each(|r| replay_db.apply_committed(r).map(drop));
+        match replayed {
+            Ok(()) => ephemeral_db = Some(replay_db),
             Err(err) => {
                 errors.push(err.to_string());
                 if db_opt.is_some() || replay_db.event_count().unwrap_or(0) > 0 {
@@ -414,34 +418,19 @@ pub(super) fn replay_unreplayed_to_ephemeral(
 }
 
 pub(super) fn inspect_wal_read_only_with_watermark(
-    wal_path: &Path,
+    state_dir: &Path,
+    materialized: Option<Seq>,
     watermark: Option<&FsckBranchWatermark>,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) -> Result<(WalCheckReport, Option<ScanReport>, bool)> {
-    let (report, inc_used) = match fs::symlink_metadata(wal_path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err(EpochError::Storage(format!(
-                "WAL path must be a regular non-symlink file: {}",
-                wal_path.display()
-            )));
-        }
-        Ok(_) => match watermark {
-            Some(wm) => match scan_from_watermark(wal_path, wm.wal_cursor())? {
-                Some(r) => (r, true),
-                None => (scan(wal_path)?, false),
-            },
-            None => (scan(wal_path)?, false),
-        },
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok((
-                WalCheckReport::default(),
-                None,
-                watermark.is_some_and(|wm| wm.verified_wal_len == 0),
-            ));
-        }
-        Err(e) => return Err(EpochError::Io(e)),
+) -> Result<(WalCheckReport, Option<LogScan>, bool)> {
+    let cursor = watermark.map(FsckBranchWatermark::wal_cursor);
+    let log = scan_log(state_dir, materialized, cursor)?;
+    let inc_used = covers_watermark(log.as_ref(), watermark);
+    let Some(log) = log else {
+        return Ok((WalCheckReport::default(), None, inc_used));
     };
+    let report = &log.tail;
 
     match report.tail {
         TailState::Clean => {}
@@ -469,16 +458,16 @@ pub(super) fn inspect_wal_read_only_with_watermark(
     }
 
     let wal_check = WalCheckReport {
-        frames: report.frames.len(),
+        frames: log.frame_count(),
         valid_len: report.valid_len,
         torn_tail_repaired: false,
-        committed_txs: report.committed_txs.len(),
+        committed_txs: log.committed_txs().count(),
         replayed_txs: 0,
         incomplete_txs: report.incomplete_txs.len(),
         aborted_txs: 0,
         invalid_txs: report.invalid_txs.len(),
     };
-    Ok((wal_check, Some(report), inc_used))
+    Ok((wal_check, Some(log), inc_used))
 }
 
 pub(super) struct IncompleteTxInfo {

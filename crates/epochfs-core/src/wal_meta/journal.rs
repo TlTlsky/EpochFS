@@ -25,9 +25,15 @@ use crate::model::{
 use crate::runtime::validate_ws_id;
 use crate::version::seed_workspace_baseline;
 use crate::wal_meta::frame::{
-    FrameKind, ScanReport, TailState, WalWatermarkCursor, WalWriter, decode_event, encode_event,
-    scan,
+    FrameKind, MAX_LOGICAL_PAYLOAD_LEN, MAX_PAYLOAD_LEN, ScanReport, TailState, WalWatermarkCursor,
+    WalWriter, decode_event, encode_event, push_payload,
 };
+use crate::wal_meta::migrate::settle;
+use crate::wal_meta::segment::{
+    LogChange, LogLayout, LogScan, SEGMENT_ROTATE_LEN, SegmentedLog, interrupted_error, scan_log,
+    v2_log_path,
+};
+use crate::wal_meta::snapshot::{SnapshotJob, SnapshotLock, meta_db_or_rebuild};
 use crate::wal_meta::sqlite::{FormatVersion, MetaDb, newer_version_error};
 
 const DIR_MODE: u32 = 0o700;
@@ -207,7 +213,13 @@ fn requires_v3_error(what: &str) -> EpochError {
 pub struct Journal {
     state_dir: PathBuf,
     format: FormatVersion,
+    /// Newest file of the log.
     wal: WalWriter,
+    /// v3 only.
+    segments: Option<SegmentedLog>,
+    /// Transactions of other processes that are read from a v3 log but not in `meta.db` yet, because
+    /// applying them failed. Retried before anything else.
+    unapplied: Vec<ScanReport>,
     db: MetaDb,
     next_seq: Seq,
     pending: VecDeque<(TxId, Vec<WorkspaceEvent>)>,
@@ -259,7 +271,7 @@ impl Journal {
             acquire_state_lock(&lock_path, &locks_dir)?
         };
 
-        Self::open_inner(state_dir, watermark, Some(lock_file))
+        Self::open_inner(state_dir, watermark, Some(lock_file), Some(branch_id))
     }
 
     /// Opens a shared writer without acquiring a long-lived branch lock (used by `fork` and shared ops).
@@ -268,7 +280,7 @@ impl Journal {
     pub fn open_shared_writer(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
         let state_dir = state_dir.as_ref();
         fsutil::ensure_private_dir(state_dir, DIR_MODE)?;
-        let (journal, report, _) = Self::open_inner(state_dir, None, None)?;
+        let (journal, report, _) = Self::open_inner(state_dir, None, None, None)?;
         Ok((journal, report))
     }
 
@@ -276,33 +288,68 @@ impl Journal {
         state_dir: &Path,
         watermark: Option<WalWatermarkCursor>,
         lock_file: Option<File>,
+        own_branch: Option<&BranchId>,
     ) -> Result<(Self, JournalOpenReport, bool)> {
         let lock_metrics = Arc::new(JournalLockMetrics::new());
         let _commit_lock = acquire_commit_lock_with_metrics(state_dir, Some(&lock_metrics))?;
 
-        let (wal, scan_report, used_wm) =
-            WalWriter::open_with_watermark(state_dir.join("wal").join("wal.log"), watermark)?;
-        let mut db = MetaDb::open(state_dir.join("meta.db"))?;
-        let replayed_txs = db.apply_committed(&scan_report)?;
-
-        let next_seq = compute_next_seq(&db, &scan_report)?;
+        let (mut db, wal, segments, scan) = match settle(state_dir)? {
+            LogLayout::V2 => {
+                let (wal, report, used_cursor) =
+                    WalWriter::open_with_watermark(v2_log_path(state_dir), watermark)?;
+                let db = MetaDb::open(state_dir.join("meta.db"))?;
+                let scan = LogScan {
+                    sealed: Vec::new(),
+                    tail: report,
+                    used_cursor,
+                    prior_event_seq: 0,
+                };
+                (db, wal, None, scan)
+            }
+            LogLayout::V3(manifest) => {
+                let (db, manifest) = meta_db_or_rebuild(state_dir, *manifest, own_branch)?;
+                let opened = SegmentedLog::open(state_dir, manifest, db.max_seq()?, watermark)?;
+                (db, opened.wal, Some(opened.log), opened.scan)
+            }
+            LogLayout::Interrupted(manifest) => return Err(interrupted_error(manifest.state)),
+        };
+        let format = db.format()?;
+        if (format == FormatVersion::V3) != segments.is_some() {
+            return Err(EpochError::Storage(format!(
+                "meta.db has format {} but the log does not; unmount all branches and run `epochfs fsck`",
+                format.as_str()
+            )));
+        }
+        let used_wm = scan.used_cursor;
+        let next_seq = next_seq_after(&db, &scan)?;
+        if segments.is_some() && !used_wm && db.max_seq()?.is_some_and(|m| m >= next_seq.1) {
+            return Err(EpochError::Storage(
+                "meta.db holds events that are not in the log; nothing was changed".into(),
+            ));
+        }
+        let mut replayed_txs = 0;
+        for report in scan.reports() {
+            replayed_txs += db.apply_committed(report)?;
+        }
 
         let report = JournalOpenReport {
-            wal_frames: scan_report.frames.len(),
-            wal_valid_len: scan_report.valid_len,
-            torn_tail_repaired: matches!(scan_report.tail, TailState::Torn { .. }),
+            wal_frames: scan.frame_count(),
+            wal_valid_len: scan.tail.valid_len,
+            torn_tail_repaired: matches!(scan.tail.tail, TailState::Torn { .. }),
             replayed_txs,
-            incomplete_txs: scan_report.incomplete_txs,
-            invalid_txs: scan_report.invalid_txs,
+            incomplete_txs: scan.tail.incomplete_txs,
+            invalid_txs: scan.tail.invalid_txs,
         };
 
         Ok((
             Self {
                 state_dir: state_dir.to_path_buf(),
-                format: db.format()?,
+                format,
                 wal,
+                segments,
+                unapplied: Vec::new(),
                 db,
-                next_seq,
+                next_seq: next_seq.0,
                 pending: VecDeque::new(),
                 lock_metrics,
                 _lock_file: lock_file,
@@ -351,6 +398,7 @@ impl Journal {
         let _commit_lock =
             acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
+        self.rotate_if_full()?;
 
         let total: u64 = batches.iter().map(|b| b.len() as u64).sum();
         let new_next_seq = self
@@ -417,7 +465,9 @@ impl Journal {
         let mut frames: Vec<(FrameKind, TxId, &[u8])> = Vec::new();
         for ((tx_id, _), p) in txs.iter().zip(payloads) {
             frames.push((FrameKind::Prepare, *tx_id, &[]));
-            frames.extend(p.iter().map(|b| (FrameKind::Payload, *tx_id, b.as_slice())));
+            for payload in p {
+                push_payload(&mut frames, self.wal.codec(), *tx_id, payload);
+            }
             frames.push((FrameKind::Commit, *tx_id, &[]));
         }
         self.wal.append_frames(&frames).map(drop)
@@ -463,6 +513,7 @@ impl Journal {
         let _commit_lock =
             acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
+        self.rotate_if_full()?;
 
         let audit_seq = self.next_seq;
         let new_next_seq = audit_seq
@@ -517,8 +568,10 @@ impl Journal {
     }
 
     fn write_restore_commit_frames(&mut self, tx_id: TxId, payload: &[u8]) -> Result<()> {
-        self.wal.append(FrameKind::Payload, tx_id, payload)?;
-        self.wal.append(FrameKind::Commit, tx_id, &[])?;
+        let mut frames = Vec::new();
+        push_payload(&mut frames, self.wal.codec(), tx_id, payload);
+        frames.push((FrameKind::Commit, tx_id, &[]));
+        self.wal.append_frames(&frames)?;
         Ok(())
     }
 
@@ -541,6 +594,7 @@ impl Journal {
         let _commit_lock =
             acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
+        self.rotate_if_full()?;
 
         if self.db.get_branch(&fork_event.branch_id)?.is_some() {
             return Err(EpochError::Conflict(format!(
@@ -599,7 +653,15 @@ impl Journal {
         if self.format == FormatVersion::V2 && ev.op.requires_v3() {
             return Err(requires_v3_error("merge"));
         }
-        encode_event(ev)
+        let bytes = encode_event(ev)?;
+        if bytes.len() > self.max_event_len() {
+            return Err(EpochError::InvalidArgument(format!(
+                "event of {} bytes exceeds the maximum of {}",
+                bytes.len(),
+                self.max_event_len()
+            )));
+        }
+        Ok(bytes)
     }
 
     /// On-disk format of this workspace.
@@ -608,13 +670,44 @@ impl Journal {
         self.format
     }
 
+    /// Applies what other processes committed. Needs `commit.lock`.
     pub(crate) fn sync_with_external(&mut self) -> Result<()> {
+        if self.segments.is_some() {
+            return self.sync_segments();
+        }
         if let Some(scan_report) = self.wal.sync_external_growth()?
             && let Err(err) = self.apply_external(&scan_report)
         {
             // The WAL writer is already past these frames; have the next sync report them again.
             self.wal.request_full_scan();
             return Err(err);
+        }
+        Ok(())
+    }
+
+    fn sync_segments(&mut self) -> Result<()> {
+        let Some(segments) = self.segments.as_mut() else {
+            return Ok(());
+        };
+        if let LogChange::Reopen(manifest) = segments.check_manifest(&self.state_dir)? {
+            // Everything up to the snapshot is in `meta.db`, including our own pending transactions.
+            let opened = SegmentedLog::open(&self.state_dir, *manifest, self.db.max_seq()?, None)?;
+            self.wal = opened.wal;
+            *segments = opened.log;
+            self.unapplied = opened.scan.sealed;
+            self.unapplied.push(opened.scan.tail);
+        } else {
+            self.unapplied.extend(self.wal.sync_external_growth()?);
+        }
+        while self.wal.is_sealed() {
+            let report = segments.advance(&self.state_dir, &mut self.wal)?;
+            self.unapplied.push(report);
+        }
+        self.next_seq = self.next_seq.max(segments.header.first_event_seq);
+        while let Some(report) = self.unapplied.first() {
+            let report = report.clone();
+            self.apply_external(&report)?;
+            self.unapplied.remove(0);
         }
         Ok(())
     }
@@ -627,6 +720,78 @@ impl Journal {
         }
         self.db.apply_committed(scan_report)?;
         Ok(())
+    }
+
+    /// Starts a new segment if the current one is full. Runs under `commit.lock`, after a sync and
+    /// before the frames of a new transaction.
+    fn rotate_if_full(&mut self) -> Result<()> {
+        if self.wal.frame_bytes() >= SEGMENT_ROTATE_LEN && self.wal.is_quiescent() {
+            self.rotate_segment()?;
+        }
+        Ok(())
+    }
+
+    fn rotate_segment(&mut self) -> Result<()> {
+        match self.segments.as_mut() {
+            Some(s) => s.rotate(&self.state_dir, &mut self.wal, self.next_seq),
+            None => Ok(()),
+        }
+    }
+
+    /// First step of a snapshot: applies everything committed so far, starts a new segment, and
+    /// remembers where the log was cut. Run the returned job without holding any lock.
+    ///
+    /// `None` if this is a v2 workspace or another process is already taking a snapshot.
+    pub fn begin_snapshot(&mut self) -> Result<Option<SnapshotJob>> {
+        if self.segments.is_none() {
+            return Ok(None);
+        }
+        let Some(lock) = SnapshotLock::try_acquire(&self.state_dir)? else {
+            return Ok(None);
+        };
+        let _commit_lock =
+            acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
+        self.sync_with_external()?;
+        self.materialize_pending()?;
+        if !self.wal.is_quiescent() {
+            return Err(EpochError::Conflict(
+                "the log holds an unfinished transaction; mount the workspace or run `epochfs fsck` first"
+                    .into(),
+            ));
+        }
+        if self.wal.frame_bytes() > 0 {
+            self.rotate_segment()?;
+        }
+        let Some(segments) = self.segments.as_ref() else {
+            return Ok(None);
+        };
+        let header = &segments.header;
+        failpoint::hit(failpoint::SNAPSHOT_CUT);
+        Ok(Some(SnapshotJob::new(
+            &self.state_dir,
+            lock,
+            segments.manifest.clone(),
+            header,
+        )))
+    }
+
+    /// Bytes of finished segments that a snapshot would free, and the size of the current snapshot.
+    /// `None` for v2.
+    pub fn log_size(&self) -> Option<(u64, u64)> {
+        let s = self.segments.as_ref()?;
+        Some((
+            s.sealed_len(&self.state_dir),
+            s.manifest.snapshot.digest.len,
+        ))
+    }
+
+    /// Largest encoded event this workspace can store.
+    #[must_use]
+    pub const fn max_event_len(&self) -> usize {
+        match self.format {
+            FormatVersion::V2 => MAX_PAYLOAD_LEN,
+            FormatVersion::V3 => MAX_LOGICAL_PAYLOAD_LEN,
+        }
     }
 
     pub(crate) fn wal_mut(&mut self) -> &mut WalWriter {
@@ -672,9 +837,11 @@ impl Journal {
         has_checkpoint: bool,
     ) -> Result<()> {
         self.wal.append(FrameKind::Prepare, tx_id, &[])?;
+        let mut frames = Vec::new();
         for payload in payloads {
-            self.wal.append(FrameKind::Payload, tx_id, payload)?;
+            push_payload(&mut frames, self.wal.codec(), tx_id, payload);
         }
+        self.wal.append_frames(&frames)?;
         if has_checkpoint && failpoint::armed(failpoint::CHECKPOINT_MID_WRITE) {
             self.wal.sync()?;
             failpoint::hit(failpoint::CHECKPOINT_MID_WRITE);
@@ -731,6 +898,29 @@ impl Journal {
             || probe_branch_locks(&state_dir.join("locks"))?)
     }
 
+    /// Whether a branch lock other than the one of `own` is held (probe only).
+    pub(super) fn other_lock_held(state_dir: &Path, own: Option<&BranchId>) -> Result<bool> {
+        let is_own = |name: &str| own.is_some_and(|b| b.as_str() == name);
+        if !is_own("main") && probe_state_lock(&state_dir.join("lock"))? {
+            return Ok(true);
+        }
+        let locks_dir = state_dir.join("locks");
+        if !fsutil::is_real_dir(&locks_dir)? {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(&locks_dir)? {
+            let path = entry?.path();
+            let branch = path.file_stem().and_then(|s| s.to_str());
+            if path.extension().is_some_and(|e| e == "lock")
+                && !branch.is_some_and(is_own)
+                && probe_state_lock(&path)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Inspects WAL, `meta.db`, and lock status read-only without taking the lock or mutating files.
     pub fn inspect(state_dir: &Path) -> Result<JournalStatus> {
         let mut locked = probe_state_lock(&state_dir.join("lock"))?;
@@ -738,46 +928,8 @@ impl Journal {
             locked = probe_branch_locks(&state_dir.join("locks"))?;
         }
 
-        let wal_path = state_dir.join("wal").join("wal.log");
-        let (
-            wal_frames,
-            wal_valid_len,
-            wal_file_len,
-            tail,
-            committed_tx_ids,
-            incomplete_txs,
-            invalid_txs,
-        ) = match fs::symlink_metadata(&wal_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(EpochError::Storage(format!(
-                        "WAL path must be a regular non-symlink file: {}",
-                        wal_path.display()
-                    )));
-                }
-                let report = scan(&wal_path)?;
-                let tail = format_tail(report.tail);
-                (
-                    report.frames.len(),
-                    report.valid_len,
-                    report.file_len,
-                    tail,
-                    report.committed_txs,
-                    report.incomplete_txs,
-                    report.invalid_txs,
-                )
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => (
-                0,
-                0,
-                0,
-                "clean".to_string(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-            Err(e) => return Err(EpochError::Io(e)),
-        };
+        let scan = scan_log(state_dir, None, None)?;
+        let committed_tx_ids: Vec<TxId> = scan.iter().flat_map(LogScan::committed_txs).collect();
 
         let db_path = state_dir.join("meta.db");
         let (schema_version, event_count, max_seq, unmaterialized_txs) =
@@ -797,14 +949,21 @@ impl Journal {
                 Err(e) => return Err(EpochError::Io(e)),
             };
 
+        let ids = |f: fn(&ScanReport) -> &Vec<TxId>| {
+            scan.iter()
+                .flat_map(LogScan::reports)
+                .flat_map(f)
+                .copied()
+                .collect::<Vec<_>>()
+        };
         Ok(JournalStatus {
-            wal_frames,
-            wal_valid_len,
-            wal_file_len,
-            tail,
+            wal_frames: scan.as_ref().map_or(0, LogScan::frame_count),
+            wal_valid_len: scan.as_ref().map_or(0, |s| s.tail.valid_len),
+            wal_file_len: scan.as_ref().map_or(0, |s| s.tail.file_len),
+            tail: format_tail(scan.as_ref().map_or(TailState::Clean, |s| s.tail.tail)),
             committed_txs: committed_tx_ids.len(),
-            incomplete_txs,
-            invalid_txs,
+            incomplete_txs: ids(|r| &r.incomplete_txs),
+            invalid_txs: ids(|r| &r.invalid_txs),
             unmaterialized_txs,
             event_count,
             max_seq,
@@ -841,21 +1000,39 @@ impl Journal {
     }
 }
 
-fn compute_next_seq(db: &MetaDb, scan_report: &ScanReport) -> Result<Seq> {
-    let mut max_seq = db.max_seq()?;
-    for (_tx_id, payloads) in scan_report.committed_tx_payloads() {
-        for payload in payloads {
-            let ev = decode_event(payload)
-                .map_err(|e| EpochError::Storage(format!("corrupt WAL event payload: {e}")))?;
-            max_seq = Some(max_seq.map_or(ev.seq, |m| m.max(ev.seq)));
-        }
+/// Next event sequence to assign, and the one that the log alone would give.
+fn next_seq_after(db: &MetaDb, scan: &LogScan) -> Result<(Seq, Seq)> {
+    let mut log_next = scan.prior_event_seq + 1;
+    for report in scan.reports() {
+        log_next = log_next.max(max_event_seq(report)?.map_or(0, |m| m + 1));
     }
+    let db_next = db.max_seq()?.map_or(Ok(1), |m| {
+        m.checked_add(1)
+            .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))
+    })?;
+    Ok((log_next.max(db_next), log_next))
+}
+
+fn compute_next_seq(db: &MetaDb, scan_report: &ScanReport) -> Result<Seq> {
+    let max_seq = db.max_seq()?.max(max_event_seq(scan_report)?);
     match max_seq {
         Some(m) => m
             .checked_add(1)
             .ok_or_else(|| EpochError::Storage("event sequence overflow".into())),
         None => Ok(1),
     }
+}
+
+fn max_event_seq(report: &ScanReport) -> Result<Option<Seq>> {
+    let mut max_seq = None;
+    for (_tx_id, payloads) in report.committed_tx_payloads() {
+        for payload in payloads {
+            let ev = decode_event(&payload)
+                .map_err(|e| EpochError::Storage(format!("undecodable WAL event payload: {e}")))?;
+            max_seq = max_seq.max(Some(ev.seq));
+        }
+    }
+    Ok(max_seq)
 }
 
 fn probe_branch_locks(locks_dir: &Path) -> Result<bool> {
@@ -1228,7 +1405,7 @@ fn format_tail(tail: TailState) -> String {
 }
 
 #[cfg(unix)]
-fn acquire_state_lock(lock_path: &Path, state_dir: &Path) -> Result<File> {
+pub(super) fn acquire_state_lock(lock_path: &Path, state_dir: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let existed = match fs::symlink_metadata(lock_path) {
@@ -1270,7 +1447,7 @@ fn acquire_state_lock(lock_path: &Path, state_dir: &Path) -> Result<File> {
 }
 
 #[cfg(not(unix))]
-fn acquire_state_lock(lock_path: &Path, _state_dir: &Path) -> Result<File> {
+pub(super) fn acquire_state_lock(lock_path: &Path, _state_dir: &Path) -> Result<File> {
     match fs::symlink_metadata(lock_path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
             return Err(EpochError::Storage(format!(

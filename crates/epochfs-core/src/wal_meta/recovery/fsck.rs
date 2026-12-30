@@ -1,8 +1,6 @@
 //! `fsck` entry points and reports: offline recovery, offline check-only, and online verify.
 
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Instant;
 
@@ -13,9 +11,10 @@ use crate::coalesce::PathRouter;
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 use crate::runtime::validate_ws_id;
-use crate::wal_meta::frame::{TailState, scan, scan_from_watermark};
+use crate::wal_meta::frame::TailState;
 use crate::wal_meta::journal::{Journal, JournalOpenReport, try_acquire_commit_read_lock};
 use crate::wal_meta::repair::detect_wal_damage;
+use crate::wal_meta::segment::scan_log;
 use crate::wal_meta::sqlite::MetaDb;
 
 use super::cas_refs::{CasPhaseResult, verify_cas_references, verify_cas_references_incremental};
@@ -26,9 +25,9 @@ use super::lower_sync::{
 use super::quarantine::LostFoundRecorder;
 use super::temp_clean::{TempCleanReport, clean_temp_files};
 use super::wal_phase::{
-    WalCheckReport, count_unreplayed_committed, inspect_incomplete_tx,
-    inspect_wal_read_only_with_watermark, persist_fsck_watermark, read_fsck_watermark,
-    replay_unreplayed_to_ephemeral, run_wal_recovery_phase,
+    FsckBranchWatermark, WalCheckReport, count_unreplayed_committed, covers_watermark,
+    inspect_incomplete_tx, inspect_wal_read_only_with_watermark, persist_fsck_watermark,
+    read_fsck_watermark, replay_unreplayed_to_ephemeral, run_wal_recovery_phase,
 };
 use super::{mounted_marker_path, needs_sync_marker_path, regular_marker_exists};
 
@@ -359,43 +358,23 @@ pub fn check_offline_read_only_with_options(
         _ => None,
     };
 
-    let wal_path = state_dir.join("wal").join("wal.log");
-    let (scan_report, wal_inc_used) = match fs::symlink_metadata(&wal_path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err(EpochError::Storage(format!(
-                "WAL path must be a regular non-symlink file: {}",
-                wal_path.display()
-            )));
-        }
-        Ok(_) => match candidate_wm.as_ref() {
-            Some(wm) => match scan_from_watermark(&wal_path, wm.wal_cursor())? {
-                Some(r) => (Some(r), true),
-                None => (Some(scan(&wal_path)?), false),
-            },
-            None => (Some(scan(&wal_path)?), false),
-        },
-        Err(e) if e.kind() == ErrorKind::NotFound => (
-            None,
-            candidate_wm
-                .as_ref()
-                .is_some_and(|wm| wm.verified_wal_len == 0),
-        ),
-        Err(e) => return Err(EpochError::Io(e)),
-    };
+    let materialized = db_opt.as_ref().map(MetaDb::max_seq).transpose()?.flatten();
+    let cursor = candidate_wm.as_ref().map(FsckBranchWatermark::wal_cursor);
+    let log = scan_log(state_dir, materialized, cursor)?;
+    let wal_inc_used = covers_watermark(log.as_ref(), candidate_wm.as_ref());
     let active_wm = if wal_inc_used { candidate_wm } else { None };
 
-    let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) =
-        match scan_report.as_ref() {
-            Some(r) => (
-                r.frames.len(),
-                r.valid_len,
-                r.committed_txs.len(),
-                r.incomplete_txs.clone(),
-                r.invalid_txs.clone(),
-                r.tail,
-            ),
-            None => (0, 0, 0, Vec::new(), Vec::new(), TailState::Clean),
-        };
+    let (frames, valid_len, committed_txs, incomplete_txs, invalid_txs, tail) = match log.as_ref() {
+        Some(log) => (
+            log.frame_count(),
+            log.tail.valid_len,
+            log.committed_txs().count(),
+            log.tail.incomplete_txs.clone(),
+            log.tail.invalid_txs.clone(),
+            log.tail.tail,
+        ),
+        None => (0, 0, 0, Vec::new(), Vec::new(), TailState::Clean),
+    };
 
     match tail {
         TailState::Clean => {}
@@ -416,7 +395,7 @@ pub fn check_offline_read_only_with_options(
         ));
     }
 
-    let unreplayed_committed = count_unreplayed_committed(scan_report.as_ref(), db_opt.as_ref())?;
+    let unreplayed_committed = count_unreplayed_committed(log.as_ref(), db_opt.as_ref())?;
     if unreplayed_committed > 0 {
         warnings.push(format!(
             "WAL has {unreplayed_committed} committed transaction(s) pending replay into meta.db (check-only; not replayed)"
@@ -427,9 +406,9 @@ pub fn check_offline_read_only_with_options(
     let mut current_restore_interrupted = false;
     let mut current_tx_id = None;
     if !incomplete_txs.is_empty() {
-        let frames_slice = scan_report
+        let frames_slice = log
             .as_ref()
-            .map_or(&[][..], |r| r.frames.as_slice());
+            .map_or(&[][..], |log| log.tail.frames.as_slice());
         for &tx_id in &incomplete_txs {
             let info = inspect_incomplete_tx(frames_slice, tx_id)?;
             if info.unknown_branch {
@@ -494,7 +473,7 @@ pub fn check_offline_read_only_with_options(
 
     let (ephemeral_db, _ephemeral_guard) = replay_unreplayed_to_ephemeral(
         unreplayed_committed,
-        scan_report.as_ref(),
+        log.as_ref(),
         db_opt.as_ref(),
         &mut errors,
     )?;
@@ -609,11 +588,11 @@ pub fn verify_online(
         _ => None,
     };
 
-    let (wal_report, scan_report, wal_inc_used) = {
-        let wal_path = state_dir.join("wal").join("wal.log");
+    let (wal_report, log, wal_inc_used) = {
         let _lock = try_acquire_commit_read_lock(state_dir)?;
         inspect_wal_read_only_with_watermark(
-            &wal_path,
+            state_dir,
+            db_opt.as_ref().map(MetaDb::max_seq).transpose()?.flatten(),
             candidate_wm.as_ref(),
             &mut errors,
             &mut warnings,
@@ -624,7 +603,7 @@ pub fn verify_online(
         report_wal_damage(state_dir, &mut errors)?;
     }
 
-    let unreplayed_committed = count_unreplayed_committed(scan_report.as_ref(), db_opt.as_ref())?;
+    let unreplayed_committed = count_unreplayed_committed(log.as_ref(), db_opt.as_ref())?;
     if unreplayed_committed > 0 {
         warnings.push(format!(
             "WAL has {unreplayed_committed} committed transaction(s) pending replay into meta.db (check-only; not replayed)"
@@ -633,7 +612,7 @@ pub fn verify_online(
 
     let (ephemeral_db, _ephemeral_guard) = replay_unreplayed_to_ephemeral(
         unreplayed_committed,
-        scan_report.as_ref(),
+        log.as_ref(),
         db_opt.as_ref(),
         &mut errors,
     )?;
@@ -711,8 +690,7 @@ pub fn verify_online(
 fn report_wal_damage(state_dir: &Path, errors: &mut Vec<String>) -> Result<()> {
     if let Some(d) = detect_wal_damage(state_dir)? {
         errors.push(format!(
-            "WAL corrupt at offset {}: {:?}; unmount all branches and run `epochfs fsck` to rebuild it from meta.db",
-            d.offset, d.reason
+            "WAL corrupt {d}; unmount all branches and run `epochfs fsck` to rebuild it from meta.db"
         ));
     }
     Ok(())
