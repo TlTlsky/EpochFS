@@ -169,7 +169,7 @@ pub(super) fn persist_fsck_watermark_locked(
     Ok(entry)
 }
 
-/// WAL inspection and repair counters included in [`FsckReport`].
+/// WAL inspection and repair counters included in [`FsckReport`](super::FsckReport).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WalCheckReport {
     pub frames: usize,

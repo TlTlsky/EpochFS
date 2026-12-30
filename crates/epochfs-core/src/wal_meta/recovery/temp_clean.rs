@@ -20,7 +20,7 @@ const FORK_TMP_PREFIX: &str = ".fork-tmp-";
 const WORKSPACE_TMP_PREFIX: &str = ".workspace.json.tmp.";
 const SESSION_TMP_MARKER: &str = ".json.tmp.";
 
-/// Temporary-file cleanup and quarantine counters included in [`FsckReport`].
+/// Temporary-file cleanup and quarantine counters included in [`FsckReport`](super::FsckReport).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TempCleanReport {
     pub cas_tmp_removed: usize,

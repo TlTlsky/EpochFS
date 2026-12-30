@@ -26,7 +26,7 @@ use super::temp_clean::TempCleanReport;
 
 const RECOVERY_PATHS_CAP: usize = 1000;
 
-/// Lower work-directory convergence counters included in [`FsckReport`].
+/// Lower work-directory convergence counters included in [`FsckReport`](super::FsckReport).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LowerSyncReport {
     pub triggered: bool,
