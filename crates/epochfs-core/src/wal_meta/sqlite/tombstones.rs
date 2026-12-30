@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ContentHash, EpochError, EventMeta, RelPath, Result, Seq};
 
-use crate::security_gc::purge::PendingPurge;
-
 use super::{MetaDb, from_i64, table_exists_conn, to_i64};
 
 /// Reason a CAS object was removed and recorded in `cas_tombstones`.
@@ -86,34 +84,6 @@ impl MetaDb {
                 params![hash.to_hex(), reason.as_str(), rel_str, seq_i64, created_ns],
             )?;
         Ok(())
-    }
-
-    /// The purge that was started but is not known to be finished, v3 only.
-    pub(crate) fn pending_purge(&self) -> Result<Option<PendingPurge>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta_kv WHERE key = 'purge_pending'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        raw.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
-    }
-
-    /// Records or forgets a purge in progress, durably.
-    pub(crate) fn set_pending_purge(&mut self, pending: Option<&PendingPurge>) -> Result<()> {
-        let json = pending.map(serde_json::to_string).transpose()?;
-        self.durable_tx(|tx| {
-            tx.execute("DELETE FROM meta_kv WHERE key = 'purge_pending'", [])?;
-            if let Some(json) = json {
-                tx.execute(
-                    "INSERT INTO meta_kv (key, value) VALUES ('purge_pending', ?1)",
-                    params![json],
-                )?;
-            }
-            Ok(())
-        })
     }
 
     /// Returns `true` if `hash` is recorded in `cas_tombstones`.

@@ -93,7 +93,7 @@ DROP TABLE readset_gaps;
 DROP TABLE readset_lookups;
 ALTER TABLE readsets DROP COLUMN first_read_ns;
 ALTER TABLE readsets DROP COLUMN sources;
-DELETE FROM meta_kv WHERE key IN ('snapshot_barrier', 'purge_pending', 'large_file_limit');
+DELETE FROM meta_kv WHERE key IN ('snapshot_barrier', 'large_file_limit');
 UPDATE meta_kv SET value = '2' WHERE key = 'schema_version';";
 
 /// Why ReadSet records may be missing for a range of events (`readset_gaps.reason`).

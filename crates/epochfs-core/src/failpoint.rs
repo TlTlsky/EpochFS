@@ -28,6 +28,8 @@ pub const RESTORE_MID_APPLY: &str = "restore_mid_apply";
 /// Extra failpoint: after WAL `Commit` + `fsync`, before SQLite `meta.db` materialization.
 pub const AFTER_WAL_COMMIT_BEFORE_SQLITE: &str = "after_wal_commit_before_sqlite";
 
+/// Not a crash: v3 log segments end after 4 KiB, and 64 KiB of them are enough for a snapshot.
+pub const SEGMENT_SMALL: &str = "segment_small";
 /// v3 segment: header written to a temporary file.
 pub const SEGMENT_TMP_WRITTEN: &str = "segment_tmp_written";
 /// v3 segment: renamed into place, directory not synced.
@@ -117,6 +119,7 @@ const FAILPOINTS: &[(&str, &[&str])] = &[
     (CHECKPOINT_MID_WRITE, &["FI-3", "fi-3"]),
     (RESTORE_MID_APPLY, &["FI-4", "fi-4"]),
     (AFTER_WAL_COMMIT_BEFORE_SQLITE, &[]),
+    (SEGMENT_SMALL, &[]),
     (SEGMENT_TMP_WRITTEN, &[]),
     (SEGMENT_RENAMED, &[]),
     (SEGMENT_SEAL_WRITTEN, &[]),

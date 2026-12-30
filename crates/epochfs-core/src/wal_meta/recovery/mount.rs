@@ -18,6 +18,7 @@ use crate::model::{
     InodeId, OpKind, RelPath, Result, Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::runtime::validate_ws_id;
+use crate::security_gc::purge::has_pending_purge;
 use crate::staging::is_internal_promote_name;
 use crate::version::{TreeEntry, seed_workspace_baseline};
 use crate::wal_meta::frame::{SegmentId, TailState, WalWatermarkCursor};
@@ -25,7 +26,7 @@ use crate::wal_meta::journal::{Journal, JournalOpenReport, acquire_commit_lock};
 use crate::wal_meta::repair::detect_tail_damage;
 use crate::wal_meta::segment::scan_log;
 use crate::wal_meta::snapshot::snapshot_on_unmount;
-use crate::wal_meta::sqlite::{FormatVersion, MetaDb};
+use crate::wal_meta::sqlite::MetaDb;
 
 use super::cas_refs::verify_cas_references_incremental;
 use super::fsck::{FsckMode, FsckReport, LOWER_DRIFT_WARNING, recover_branch_at_mount};
@@ -433,9 +434,7 @@ fn try_clean_unmount_fast_mount(
     {
         return Ok(None);
     }
-    if has_state_temp_residue(state_dir, branch_id)?
-        || (journal.format() == FormatVersion::V3 && journal.db().pending_purge()?.is_some())
-    {
+    if has_state_temp_residue(state_dir, branch_id)? || has_pending_purge(state_dir)? {
         return Ok(None);
     }
     let (root_fp, top_dirs, has_top_promote) = capture_work_dir_fingerprint(work_dir)?;

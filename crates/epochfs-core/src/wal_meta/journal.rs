@@ -775,7 +775,12 @@ impl Journal {
     /// Starts a new segment if the current one is full. Runs under `commit.lock`, after a sync and
     /// before the frames of a new transaction.
     fn rotate_if_full(&mut self) -> Result<()> {
-        if self.wal.frame_bytes() >= SEGMENT_ROTATE_LEN && self.wal.is_quiescent() {
+        let limit = if failpoint::armed(failpoint::SEGMENT_SMALL) {
+            4096
+        } else {
+            SEGMENT_ROTATE_LEN
+        };
+        if self.wal.frame_bytes() >= limit && self.wal.is_quiescent() {
             self.rotate_segment()?;
         }
         Ok(())
@@ -853,12 +858,15 @@ impl Journal {
             return false;
         }
         self.snapshot_checked_gen = Some(generation);
-        self.log_size()
-            .is_some_and(|(sealed, snapshot)| sealed > snapshot.max(BACKGROUND_SNAPSHOT_MIN))
-    }
-
-    pub(crate) fn db_mut(&mut self) -> &mut MetaDb {
-        &mut self.db
+        let small = failpoint::armed(failpoint::SEGMENT_SMALL);
+        self.log_size().is_some_and(|(sealed, snapshot)| {
+            sealed
+                > if small {
+                    64 * 1024
+                } else {
+                    snapshot.max(BACKGROUND_SNAPSHOT_MIN)
+                }
+        })
     }
 
     /// First event of the current v3 segment. Everything before it is in `meta.db` for certain.

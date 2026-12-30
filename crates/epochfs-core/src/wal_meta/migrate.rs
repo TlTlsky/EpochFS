@@ -14,6 +14,7 @@ use crate::cas::{CasConfig, CasStore};
 use crate::failpoint;
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
+use crate::security_gc::purge::has_pending_purge;
 
 use super::frame::{FrameCodec, SegmentId, TailState, WalWriter, encode_event, scan};
 use super::frame::{MAX_PAYLOAD_LEN, decode_event};
@@ -194,6 +195,9 @@ fn common_obstacles(state_dir: &Path, db: &MetaDb) -> Result<(Vec<String>, Optio
                 }
             }
         }
+    }
+    if has_pending_purge(state_dir)? {
+        out.push("a purge was interrupted; run `epochfs fsck` to finish it".into());
     }
     if let Some(d) = detect_wal_damage(state_dir)? {
         out.push(damage_text(&d));
@@ -410,12 +414,12 @@ pub(super) fn settle(state_dir: &Path) -> Result<LogLayout> {
         // Before the commit point, and after the one of a conversion back.
         (ManifestState::Migrating, _)
         | (ManifestState::ConvertingToV2, Some(FormatVersion::V2)) => {
+            remove_log_leftovers(state_dir)?;
             remove_v3_log(state_dir)?;
             Ok(LogLayout::V2)
         }
         (ManifestState::ConvertingToV2, _) => {
             install_placeholder(state_dir)?;
-            fsutil::remove_if_exists(&state_dir.join("wal").join(NEW_LOG))?;
             activate(state_dir, manifest)
         }
         (ManifestState::RestoringBackup, _) => {
@@ -551,16 +555,22 @@ fn finish_to_v3(state_dir: &Path, manifest: Manifest) -> Result<LogLayout> {
 /// nothing there, their `fsck` cannot build a new log in its place.
 fn install_placeholder(state_dir: &Path) -> Result<()> {
     let log = v2_log_path(state_dir);
-    if fsutil::is_real_dir(&log)? {
-        return Ok(());
-    }
-    let dir = state_dir.join("wal").join(PLACEHOLDER);
-    if !fsutil::is_real_dir(&dir)? {
-        fsutil::remove_if_exists(&dir)?;
+    if !fsutil::is_real_dir(&log)? {
+        let dir = state_dir.join("wal").join(PLACEHOLDER);
+        remove_any(&dir)?;
         fsutil::ensure_private_dir(&dir, DIR_MODE)?;
+        replace_path(&dir, &log)?;
     }
-    replace_path(&dir, &log)?;
-    fsutil::fsync_dir(&state_dir.join("wal"))
+    remove_log_leftovers(state_dir)
+}
+
+/// Deletes what an interrupted [`replace_path`] left beside `wal/wal.log`.
+fn remove_log_leftovers(state_dir: &Path) -> Result<()> {
+    let wal_dir = state_dir.join("wal");
+    for name in [NEW_LOG, PLACEHOLDER] {
+        remove_any(&wal_dir.join(name))?;
+    }
+    fsutil::fsync_dir(&wal_dir)
 }
 
 /// Moves `src` to `dst`, also between file and directory, and deletes what was at `dst`.
@@ -644,7 +654,7 @@ pub fn migrate_to_v2(state_dir: &Path) -> Result<MigrateReport> {
     // 2. A v2 log with every event.
     let wal_dir = state_dir.join("wal");
     let new_log = wal_dir.join(NEW_LOG);
-    fsutil::remove_if_exists(&new_log)?;
+    remove_log_leftovers(state_dir)?;
     write_rebuilt_log(&new_log, &db, &Salvage::with_max_tx(next_tx), &[])?;
     compare_log(&new_log, &db)?;
     failpoint::hit(failpoint::TO_V2_LOG_READY);
@@ -764,7 +774,7 @@ pub fn restore_v2_backup(state_dir: &Path) -> Result<MigrateReport> {
             common_obstacles(state_dir, &db)?
                 .0
                 .into_iter()
-                .filter(|r| r.contains("not unmounted cleanly")),
+                .filter(|r| r.contains("not unmounted cleanly") || r.contains("purge")),
         );
     }
     let dir = state_dir.join(&backup.dir);
@@ -813,12 +823,13 @@ fn finish_restoring_backup(state_dir: &Path, manifest: &Manifest) -> Result<Vec<
         fsutil::fsync_dir(&wal_dir)?;
         failpoint::hit(failpoint::RESTORE_BACKUP_COMMITTED);
     }
+    remove_log_leftovers(state_dir)?;
     remove_v3_log(state_dir)?;
     Ok(moved)
 }
 
 fn copy_durably(src: &Path, dst: &Path) -> Result<()> {
-    fsutil::remove_if_exists(dst)?;
+    remove_any(dst)?;
     fs::copy(src, dst)?;
     fsutil::set_path_mode(dst, FILE_MODE)?;
     Ok(File::open(dst)?.sync_all()?)

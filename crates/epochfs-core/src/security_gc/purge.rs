@@ -116,7 +116,7 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
             session_id: opts.session_id.clone(),
             tool: opts.tool.clone(),
         };
-        journal.db_mut().set_pending_purge(Some(&pending))?;
+        write_pending_purge(state_dir, &pending)?;
         failpoint::hit(failpoint::PURGE_RECORDED);
         finish_purge(&mut journal, state_dir, &cas, &pending)?
     } else {
@@ -158,9 +158,12 @@ struct PurgeOutcome {
     seq: Seq,
 }
 
-/// A purge of a v3 workspace that has started, kept in `meta_kv` until everything is wiped.
+/// A purge of a v3 workspace that has started, stored in a file until everything is wiped.
+///
+/// Not in `meta.db`: the snapshot taken halfway would contain it, and a `meta.db` rebuilt from that
+/// snapshot would start the finished purge again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PendingPurge {
+struct PendingPurge {
     wipe: PurgeWipeList,
     /// Newest event when the purge started.
     max_seq: Seq,
@@ -169,12 +172,30 @@ pub(crate) struct PendingPurge {
     tool: Option<ToolContext>,
 }
 
+fn pending_purge_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("recovery").join("purge_pending.json")
+}
+
+/// Whether a purge was started and not finished.
+pub(crate) fn has_pending_purge(state_dir: &Path) -> Result<bool> {
+    fsutil::is_regular_file(&pending_purge_path(state_dir))
+}
+
+fn write_pending_purge(state_dir: &Path, pending: &PendingPurge) -> Result<()> {
+    let path = pending_purge_path(state_dir);
+    let dir = state_dir.join("recovery");
+    fsutil::ensure_private_dir(&dir, 0o700)?;
+    fsutil::write_private_file_atomic(&path, &serde_json::to_vec(pending)?, WIPE_FILE_MODE)?;
+    fsutil::fsync_dir(&dir)?;
+    fsutil::fsync_dir(state_dir)
+}
+
 /// Finishes a purge that was interrupted. The purged content is sensitive, so this runs before
 /// anything else uses the workspace. Does nothing in a v2 workspace.
 pub fn resume_purge(journal: &mut Journal, state_dir: &Path, cas: &CasStore) -> Result<()> {
-    if journal.format() == FormatVersion::V3
-        && let Some(pending) = journal.db().pending_purge()?
-    {
+    if journal.format() == FormatVersion::V3 && has_pending_purge(state_dir)? {
+        let pending: PendingPurge =
+            serde_json::from_slice(&fs::read(pending_purge_path(state_dir))?)?;
         finish_purge(journal, state_dir, cas, &pending)?;
         eprintln!(
             "epochfs: warning: finished the interrupted purge of '{}'",
@@ -227,7 +248,8 @@ fn finish_purge(
     failpoint::hit(failpoint::PURGE_BEFORE_WIPE);
     let lost_found_removed = wipe_purged(state_dir, cas, &wipe)?;
     failpoint::hit(failpoint::PURGE_WIPED);
-    journal.db_mut().set_pending_purge(None)?;
+    fsutil::remove_if_exists(&pending_purge_path(state_dir))?;
+    fsutil::fsync_dir(&state_dir.join("recovery"))?;
     Ok(PurgeOutcome {
         lost_found_removed,
         events_scrubbed,
