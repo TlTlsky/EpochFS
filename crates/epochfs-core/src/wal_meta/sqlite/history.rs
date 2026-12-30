@@ -600,7 +600,7 @@ fn insert_descendants(
     Ok(())
 }
 
-fn unwind_tree_event(
+pub(in crate::wal_meta) fn unwind_tree_event(
     map: &mut BTreeMap<RelPath, TreeEntry>,
     branch_id: &BranchId,
     ev: &WorkspaceEvent,

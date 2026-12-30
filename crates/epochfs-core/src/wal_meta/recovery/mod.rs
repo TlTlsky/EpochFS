@@ -116,3 +116,40 @@ fn os_str_bytes(s: &std::ffi::OsStr) -> &[u8] {
         s.to_str().unwrap_or("").as_bytes()
     }
 }
+
+/// Oracles for the S2-1 differential test; removed together with the old implementations.
+#[cfg(test)]
+pub(super) mod s2_1_oracle {
+    use std::collections::BTreeMap;
+
+    use crate::model::{BranchId, ContentHash, RelPath, Result};
+    use crate::version::TreeEntry;
+    use crate::wal_meta::sqlite::MetaDb;
+    use crate::wal_meta::unwind::UnwindEvent;
+
+    pub(in crate::wal_meta) fn root_fast(db: &MetaDb, branch: &BranchId) -> Result<ContentHash> {
+        super::mount::compute_tree_root_fast(db, branch)
+    }
+
+    pub(in crate::wal_meta) fn root_from_map(map: &BTreeMap<RelPath, TreeEntry>) -> ContentHash {
+        super::unwind::compute_tree_root_from_map(map)
+    }
+
+    pub(in crate::wal_meta) fn unwind_fields(
+        map: &mut BTreeMap<RelPath, TreeEntry>,
+        branch: &BranchId,
+        ev: &UnwindEvent<'_>,
+    ) -> Result<()> {
+        super::unwind::unwind_tree_event_fields(
+            map,
+            branch,
+            ev.seq,
+            ev.op,
+            ev.rel_path,
+            ev.dst_path,
+            ev.before_state,
+            ev.after_state,
+            ev.meta,
+        )
+    }
+}

@@ -517,7 +517,7 @@ pub(super) fn unwind_checkpoints_only(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unwind_tree_event_fields(
+pub(super) fn unwind_tree_event_fields(
     map: &mut BTreeMap<RelPath, TreeEntry>,
     branch_id: &BranchId,
     seq: Seq,
@@ -710,7 +710,7 @@ fn insert_descendants_into_map(
     Ok(())
 }
 
-fn compute_tree_root_from_map(tree: &BTreeMap<RelPath, TreeEntry>) -> ContentHash {
+pub(super) fn compute_tree_root_from_map(tree: &BTreeMap<RelPath, TreeEntry>) -> ContentHash {
     if tree.is_empty() {
         return ContentHash::of(b"");
     }

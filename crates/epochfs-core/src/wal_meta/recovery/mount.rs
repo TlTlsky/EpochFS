@@ -719,7 +719,7 @@ pub fn clear_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     fsutil::remove_if_exists(&path)
 }
 
-fn compute_tree_root_fast(db: &MetaDb, branch_id: &BranchId) -> Result<ContentHash> {
+pub(super) fn compute_tree_root_fast(db: &MetaDb, branch_id: &BranchId) -> Result<ContentHash> {
     let mut stmt = db.conn().prepare_cached(
         "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
     )?;

@@ -2,6 +2,8 @@
 
 use std::str::FromStr;
 
+#[cfg(test)]
+use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::model::{
@@ -9,6 +11,8 @@ use crate::model::{
     Result, Seq, TreeItemSnapshot, WorkspaceEvent,
 };
 use crate::version::TreeEntry;
+#[cfg(test)]
+use crate::wal_meta::tree_root::TreeRootHasher;
 
 use super::history::{insert_conflict_record, reconstruct_tree_at_seq_conn};
 use super::{MetaDb, enum_to_str, from_i64, str_to_enum, to_i64, to_u32};
@@ -487,7 +491,7 @@ fn upsert_tree_entry_snapshot(
     Ok(())
 }
 
-pub(super) fn compute_tree_root_conn(
+pub(in crate::wal_meta) fn compute_tree_root_conn(
     conn: &Connection,
     branch_id: &BranchId,
 ) -> Result<ContentHash> {
@@ -550,4 +554,29 @@ pub(super) fn get_tree_entry_conn(
     })
     .optional()?
     .transpose()
+}
+
+/// Replacement for the two SQL readers, compared against them by the S2-1 differential test.
+#[cfg(test)]
+pub(in crate::wal_meta) fn unified_tree_root_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+) -> Result<ContentHash> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+    )?;
+    let mut rows = stmt.query(params![branch_id.as_str()])?;
+    let mut root = TreeRootHasher::default();
+    while let Some(row) = rows.next()? {
+        let bad_text = |e: FromSqlError| EpochError::Storage(e.to_string());
+        let rel_path = row.get_ref(0)?.as_str().map_err(bad_text)?;
+        let kind = row.get_ref(1)?.as_str().map_err(bad_text)?;
+        let mode_raw: i64 = row.get(2)?;
+        let mode = u32::try_from(mode_raw).map_err(|_| {
+            EpochError::Storage(format!("invalid mode in tree_entries: {mode_raw}"))
+        })?;
+        let blake3_hex = row.get_ref(3)?.as_str_or_null().map_err(bad_text)?;
+        root.push(rel_path, kind, mode, blake3_hex.unwrap_or(""));
+    }
+    Ok(root.finish())
 }

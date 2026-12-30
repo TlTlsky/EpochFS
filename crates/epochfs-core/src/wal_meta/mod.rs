@@ -7,7 +7,13 @@ mod frame;
 mod journal;
 pub mod recovery;
 mod repair;
+#[cfg(test)]
+mod s2_1_tests;
 mod sqlite;
+#[cfg(test)]
+mod tree_root;
+#[cfg(test)]
+mod unwind;
 
 pub use frame::*;
 pub use journal::*;
