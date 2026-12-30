@@ -89,6 +89,16 @@ pub fn mount_options(ws_id: &str, threads: usize) -> Config {
     config
 }
 
+/// Result of a session that has ended. A request that is just being fetched when the mount goes away
+/// makes the kernel answer `ECONNABORTED` instead of `ENODEV`; both only say that there is no mount
+/// any more.
+pub fn session_result(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Err(err) if err.raw_os_error() == Some(libc::ECONNABORTED) => Ok(()),
+        res => res,
+    }
+}
+
 /// Mounts `view` at `mnt` and serves it on background threads.
 pub fn spawn_view(view: EpochFuseFs, mnt: &Path, ws_id: &str) -> io::Result<BackgroundSession> {
     let threads = view.fence.threads();
@@ -591,6 +601,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn destroy(&mut self) {
+        self.core.release_remaining_handles();
         self.core.destroy();
     }
 

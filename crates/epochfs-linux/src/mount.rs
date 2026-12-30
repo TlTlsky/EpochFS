@@ -42,6 +42,7 @@ use crate::cache::LinuxFuseCacheInvalidator;
 pub use crate::fuse_fs::TtlPolicy;
 use crate::fuse_fs::{
     EpochFuseFs, InterceptConfig, SharedInterceptRuntime, fuse_threads, mount_options,
+    session_result,
 };
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 use crate::release_fence::ReleaseFence;
@@ -988,7 +989,7 @@ impl DaemonControlState {
             let join_handle = std::thread::Builder::new()
                 .name(format!("epochfs-view-{resolved_view_id}"))
                 .spawn(move || {
-                    let res = session.run();
+                    let res = session_result(session.run());
                     drop(registration);
                     #[cfg(test)]
                     record_test_secondary_exit(&exited_mnt);
@@ -1521,7 +1522,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         return Err(err);
     }
 
-    let run_res = session.run();
+    let run_res = session_result(session.run());
     drop(_registration);
 
     sig_stop.store(true, Ordering::Release);
@@ -1854,7 +1855,7 @@ where
         return Err(err);
     }
 
-    let run_res = session.run();
+    let run_res = session_result(session.run());
     sig_stop.store(true, Ordering::Release);
     let _ = sig_handle.join();
     if let Some(rf) = ready_file {

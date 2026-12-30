@@ -41,7 +41,7 @@ use epochfs_core::wal_meta::{
     FsckMode, Journal, RecoveryOptions, check_offline_read_only_with_options, clear_mounted,
     mark_mounted, migrate_to_v3, open_and_recover_branch_for_mount, record_clean_unmount,
 };
-use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, spawn_view};
+use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, session_result, spawn_view};
 
 const SLOTS: usize = 3;
 /// Upper bound for shrinking one failure.
@@ -898,9 +898,7 @@ impl EpochMount {
     /// Unmounts and verifies the backing directory and metadata.
     fn unmount(&mut self, oracle: &Path) -> Result<(), String> {
         if let Some(session) = self.session.take() {
-            session
-                .umount_and_join()
-                .map_err(|e| format!("unmount: {e}"))?;
+            session_result(session.umount_and_join()).map_err(|e| format!("unmount: {e}"))?;
         }
         let (lower, state, branch) = (self.lower(), self.state(), BranchId::new("main"));
         clear_mounted(&state, &lower, &branch).map_err(|e| e.to_string())?;

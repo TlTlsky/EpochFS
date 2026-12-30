@@ -2223,3 +2223,27 @@ fn unreadable_0200_same_size_overwrite_then_unlink_within_window_preserves_event
         "Unlink before_state on 0o200 file must capture pending v2 hash, not stale v1"
     );
 }
+
+#[test]
+fn handles_left_open_when_the_session_ends_are_saved() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (lower, shared) = shared_runtime_with_files(
+        dir.path(),
+        &[("a.txt", b"old"), ("b.txt", b"keep")],
+        Arc::new(DummyProbe),
+    );
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v1");
+    let open = |name: &str| {
+        let ino = core.inodes.get_or_alloc(PathBuf::from(name));
+        core.open_existing(301, 1000, ino, open_flags::O_RDWR)
+            .unwrap()
+            .0
+    };
+    let written = open("a.txt");
+    open("b.txt");
+    core.write_handle(301, written, 0, b"new").unwrap();
+    core.release_remaining_handles();
+    assert_eq!(fs::read(lower.join("a.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(lower.join("b.txt")).unwrap(), b"keep");
+    assert!(shared.active_handles().is_empty());
+}

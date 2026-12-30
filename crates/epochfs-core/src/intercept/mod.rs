@@ -310,10 +310,21 @@ impl SharedInterceptRuntime {
     }
 
     /// Acquires the shared read side of `restore_barrier` for mutating VFS operations.
-    pub fn read_restore_barrier(&self) -> RwLockReadGuard<'_, ()> {
-        self.restore_barrier
+    ///
+    /// Must not be taken twice by one thread: a restore that starts waiting in between would block
+    /// the second time for good.
+    pub fn read_restore_barrier(&self) -> RestoreReadGuard<'_> {
+        #[cfg(debug_assertions)]
+        let _nested = NestedReadCheck::enter(self as *const Self as usize);
+        let guard = self
+            .restore_barrier
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        RestoreReadGuard {
+            _guard: guard,
+            #[cfg(debug_assertions)]
+            _nested,
+        }
     }
 
     /// Acquires the exclusive write side of `restore_barrier`, pausing concurrent mutating VFS ops.
@@ -1310,4 +1321,41 @@ fn dispatch_control_plane_invalidations(
         });
     }
     invalidator.invalidate_batch(&ops);
+}
+
+/// Read side of the restore barrier.
+pub struct RestoreReadGuard<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+    #[cfg(debug_assertions)]
+    _nested: NestedReadCheck,
+}
+
+/// Panics if a thread takes the read side of one barrier twice.
+#[cfg(debug_assertions)]
+struct NestedReadCheck(usize);
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BARRIERS_READ: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(debug_assertions)]
+impl NestedReadCheck {
+    fn enter(barrier: usize) -> Self {
+        BARRIERS_READ.with_borrow_mut(|held| {
+            assert!(
+                !held.contains(&barrier),
+                "restore barrier taken twice by one thread"
+            );
+            held.push(barrier);
+        });
+        Self(barrier)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for NestedReadCheck {
+    fn drop(&mut self) {
+        BARRIERS_READ.with_borrow_mut(|held| held.retain(|b| *b != self.0));
+    }
 }

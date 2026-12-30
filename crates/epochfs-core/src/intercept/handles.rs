@@ -605,6 +605,15 @@ impl HandleTable {
         }
     }
 
+    fn writable_ids(&self) -> Vec<u64> {
+        let handles = self.lock();
+        let writable = handles.iter().filter(|(_, entry)| match entry {
+            HandleEntry::SharedWritable(_) => true,
+            HandleEntry::Local(h) => !h.is_tracked_read_only(),
+        });
+        writable.map(|(fh, _)| *fh).collect()
+    }
+
     /// Whether `fh` still is `handle`; it can become a tracked writable handle instead. The answer
     /// stays true for as long as the caller has `handle` locked.
     pub(crate) fn is_local(&self, fh: u64, handle: &Arc<LocalHandle>) -> bool {
@@ -903,6 +912,19 @@ impl ViewSessionCore {
                 ctx.shared.shutdown();
             } else {
                 let _ = ctx.shared.engine.flush_all();
+            }
+        }
+    }
+
+    /// Saves what was written through handles that the kernel never released, because the connection
+    /// ended first. Call when no more requests can come.
+    pub fn release_remaining_handles(&self) {
+        for fh in self.handles.writable_ids() {
+            if let Err(err) = self.release_handle(0, 0, fh) {
+                eprintln!(
+                    "epochfs: warning: could not save the changes of a file that was still open: {}",
+                    std::io::Error::from_raw_os_error(err)
+                );
             }
         }
     }
