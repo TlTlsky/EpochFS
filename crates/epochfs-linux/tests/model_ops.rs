@@ -39,7 +39,7 @@ use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::BranchId;
 use epochfs_core::wal_meta::{
     FsckMode, RecoveryOptions, check_offline_read_only_with_options, clear_mounted, mark_mounted,
-    open_and_recover_branch_for_mount, record_clean_unmount,
+    migrate_to_v3, open_and_recover_branch_for_mount, record_clean_unmount,
 };
 use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, spawn_view};
 
@@ -287,12 +287,15 @@ enum Focus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Case {
     window_ms: u64,
+    /// Run in a format 3 workspace.
+    v3: bool,
     ops: Vec<Op>,
 }
 
 impl fmt::Display for Case {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "window-ms {}", self.window_ms)?;
+        writeln!(f, "format {}", if self.v3 { 3 } else { 2 })?;
         self.ops.iter().try_for_each(|op| writeln!(f, "{op}"))
     }
 }
@@ -302,12 +305,15 @@ impl FromStr for Case {
     fn from_str(text: &str) -> Result<Self, String> {
         let mut case = Self {
             window_ms: 20,
+            v3: false,
             ops: Vec::new(),
         };
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if let Some(ms) = line.strip_prefix("window-ms ") {
                 case.window_ms = parse(ms.trim())?;
+            } else if let Some(format) = line.strip_prefix("format ") {
+                case.v3 = parse::<u32>(format.trim())? == 3;
             } else if !line.is_empty() {
                 let op = line.parse().map_err(|e| format!("line {}: {e}", n + 1))?;
                 case.ops.push(op);
@@ -832,7 +838,7 @@ impl EpochMount {
         self.base.join("state")
     }
 
-    fn new(base: &Path, window_ms: u64) -> Result<Self, String> {
+    fn new(base: &Path, window_ms: u64, v3: bool) -> Result<Self, String> {
         let mut this = Self {
             base: base.to_path_buf(),
             window: Duration::from_millis(window_ms),
@@ -842,6 +848,11 @@ impl EpochMount {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         this.mount()?;
+        if v3 {
+            this.unmount(&this.lower())?;
+            migrate_to_v3(&this.state()).map_err(|e| format!("migrate: {e}"))?;
+            this.mount()?;
+        }
         Ok(this)
     }
 
@@ -989,7 +1000,7 @@ fn run_case_in(base: &Path, case: &Case, bug: Option<PlantedBug>) -> Option<Dive
         fs::create_dir_all(&root).expect("mirror directory");
         root
     } else {
-        match EpochMount::new(base, case.window_ms) {
+        match EpochMount::new(base, case.window_ms, case.v3) {
             Ok(m) => {
                 let root = m.mnt();
                 mount = Some(m);
@@ -1079,6 +1090,7 @@ fn shrink(case: &Case, original: &Divergence, bug: Option<PlantedBug>) -> (Case,
     let run = |ops: &[Op]| {
         let candidate = Case {
             window_ms: case.window_ms,
+            v3: case.v3,
             ops: ops.to_vec(),
         };
         run_case(&candidate, bug).filter(|d| d.class == *class)
@@ -1135,8 +1147,8 @@ fn shrink(case: &Case, original: &Divergence, bug: Option<PlantedBug>) -> (Case,
             }
         }
     }
-    let window_ms = case.window_ms;
-    let small = Case { window_ms, ops };
+    let (window_ms, v3) = (case.window_ms, case.v3);
+    let small = Case { window_ms, v3, ops };
     (small, best)
 }
 
@@ -1200,6 +1212,7 @@ fn random_offset(rng: &mut Rng) -> u64 {
 fn generate(seed: u64, len: usize, focus: Option<Focus>) -> Case {
     let mut rng = Rng(seed);
     let window_ms = rng.pick(&[0, 10, 25, 200]);
+    let v3 = seed.is_multiple_of(2);
     let dir = scratch("gen-");
     let mut oracle = Side::new(dir.path().join("t"), None);
     fs::create_dir_all(&oracle.root).expect("generator directory");
@@ -1320,7 +1333,7 @@ fn generate(seed: u64, len: usize, focus: Option<Focus>) -> Case {
         ops.push(op);
     }
     make_removable(dir.path());
-    Case { window_ms, ops }
+    Case { window_ms, v3, ops }
 }
 
 // ---------------------------------------------------------------------------------------------
