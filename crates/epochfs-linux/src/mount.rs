@@ -2906,7 +2906,7 @@ mod tests {
 
         use epochfs_core::cas::CasConfig;
         use epochfs_core::coalesce::PathRouter;
-        use epochfs_core::model::BranchId;
+        use epochfs_core::model::{BranchId, OpKind};
         use epochfs_core::version::HistoryFilter;
         use epochfs_core::wal_meta::MetaDb;
 
@@ -3045,7 +3045,12 @@ mod tests {
         }
 
         // Once idle, VfsSessionHost::unmount removes the secondary view cleanly via daemon.sock.
-        host.unmount(&sec1_mnt).unwrap();
+        // A process forked by another test may hold a copy of the file for a moment.
+        let idle = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = host.unmount(&sec1_mnt) {
+            assert!(Instant::now() < idle, "still busy: {e}");
+            thread::sleep(Duration::from_millis(10));
+        }
         let after_remove = query_daemon_views(&state_dir).unwrap();
         assert_eq!(after_remove.len(), 1);
         assert_eq!(after_remove[0].view_id, "primary");
@@ -3100,13 +3105,15 @@ mod tests {
                 ..HistoryFilter::default()
             })
             .unwrap();
+        // The kernel releases handles asynchronously, so the read through the primary view may still
+        // see the writer as active and be logged as a concurrent `Read`.
         for (rel, actor, session) in [
             ("from_vfs_host.txt", "agent:antigravity", "sess-vfs-1"),
             ("delayed_release.txt", "agent:claude-code", "sess-vfs-2"),
         ] {
             let ev = events
                 .iter()
-                .find(|e| e.rel_path.as_str() == rel)
+                .find(|e| e.rel_path.as_str() == rel && e.op != OpKind::Read)
                 .unwrap_or_else(|| panic!("missing flushed event for {rel}: {events:?}"));
             assert_eq!(ev.actor_id.as_str(), actor);
             assert_eq!(ev.session_id.as_str(), session);

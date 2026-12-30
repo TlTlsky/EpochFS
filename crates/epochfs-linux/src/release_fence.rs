@@ -231,6 +231,29 @@ mod tests {
         }
     }
 
+    /// Runs the named test again in a process of its own and returns `true`, or returns `false` in
+    /// that process. Other tests of this binary fork children, which hold copies of all open files
+    /// for a moment. A file closed here would then be released later than the test assumes, and the
+    /// probes forked here would do the same to other tests. The daemon itself never has files open
+    /// on its own mounts.
+    fn runs_in_own_process(name: &str) -> bool {
+        const MARK: &str = "EPOCHFS_TEST_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some() {
+            return false;
+        }
+        let name = format!("release_fence::tests::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--show-output"])
+            .env(MARK, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        println!("{text}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{name} failed in its own process");
+        assert!(text.contains("1 passed"), "{name} did not run");
+        true
+    }
+
     struct Mounted {
         _dir: tempfile::TempDir,
         mnt: PathBuf,
@@ -304,6 +327,9 @@ mod tests {
 
     #[test]
     fn waits_for_a_release_that_is_still_running() {
+        if runs_in_own_process("waits_for_a_release_that_is_still_running") {
+            return;
+        }
         let Some(m) = Mounted::new() else { return };
         m.write_and_close_elsewhere("slow.txt", || m.gate.set_closed(true));
 
@@ -320,6 +346,9 @@ mod tests {
 
     #[test]
     fn no_handle_survives_a_fence_that_follows_its_close() {
+        if runs_in_own_process("no_handle_survives_a_fence_that_follows_its_close") {
+            return;
+        }
         let Some(m) = Mounted::new() else { return };
         for i in 0..100 {
             m.write_and_close_elsewhere(&format!("f{i}.txt"), || {});
@@ -330,6 +359,9 @@ mod tests {
 
     #[test]
     fn gives_up_at_the_deadline_and_works_again_afterwards() {
+        if runs_in_own_process("gives_up_at_the_deadline_and_works_again_afterwards") {
+            return;
+        }
         let Some(m) = Mounted::new() else { return };
         m.write_and_close_elsewhere("stuck.txt", || m.gate.set_closed(true));
         let start = Instant::now();
@@ -345,6 +377,9 @@ mod tests {
     /// processes, and those must not keep the daemon's `/dev/fuse` or lock files open.
     #[test]
     fn probes_are_children_without_inherited_descriptors() {
+        if runs_in_own_process("probes_are_children_without_inherited_descriptors") {
+            return;
+        }
         struct Recorder(Arc<ReleaseFence>, mpsc::Sender<(u32, usize)>);
         impl fuser::Filesystem for Recorder {
             fn getattr(
@@ -421,6 +456,9 @@ mod tests {
 
     #[test]
     fn gives_up_at_once_when_the_root_cannot_be_opened() {
+        if runs_in_own_process("gives_up_at_once_when_the_root_cannot_be_opened") {
+            return;
+        }
         let dir = tempfile::TempDir::new().unwrap();
         let start = Instant::now();
         assert!(!ReleaseFence::new(4).wait(&dir.path().join("gone"), Mounted::deadline()));
