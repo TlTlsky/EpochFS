@@ -156,8 +156,7 @@ pub(super) fn run_lower_sync_phase(
     };
 
     let target_entries = journal.db().list_tree_entries(branch_id)?;
-    let event_count = journal.db().event_count()?;
-    if target_entries.is_empty() && event_count == 0 {
+    if target_entries.is_empty() && !journal.db().has_events()? {
         let mut rec_commit = None;
         if repair && total_temp_quarantined > 0 {
             lost_found.write_manifest()?;

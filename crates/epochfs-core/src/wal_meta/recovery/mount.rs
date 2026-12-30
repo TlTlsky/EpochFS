@@ -18,17 +18,18 @@ use crate::model::{
     InodeId, OpKind, RelPath, Result, Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::runtime::validate_ws_id;
+use crate::security_gc::purge::has_pending_purge;
 use crate::staging::is_internal_promote_name;
 use crate::version::{TreeEntry, seed_workspace_baseline};
-use crate::wal_meta::frame::{
-    ScanReport, TailState, WalWatermarkCursor, scan, scan_from_watermark,
-};
+use crate::wal_meta::frame::{SegmentId, TailState, WalWatermarkCursor};
 use crate::wal_meta::journal::{Journal, JournalOpenReport, acquire_commit_lock};
-use crate::wal_meta::repair::detect_wal_damage;
+use crate::wal_meta::repair::detect_tail_damage;
+use crate::wal_meta::segment::scan_log;
+use crate::wal_meta::snapshot::snapshot_on_unmount;
 use crate::wal_meta::sqlite::MetaDb;
 
 use super::cas_refs::verify_cas_references_incremental;
-use super::fsck::{FsckMode, FsckReport, LOWER_DRIFT_WARNING, RecoveryOptions, recover_branch};
+use super::fsck::{FsckMode, FsckReport, LOWER_DRIFT_WARNING, recover_branch_at_mount};
 use super::lower_sync::LowerSyncReport;
 use super::temp_clean::{TempCleanReport, has_state_temp_residue};
 use super::wal_phase::{
@@ -76,6 +77,8 @@ pub(in crate::wal_meta) struct SealEvidence {
     pub(in crate::wal_meta) branch: BranchId,
     pub(in crate::wal_meta) verified_seq: Seq,
     pub(in crate::wal_meta) wal_len: u64,
+    /// v3 segment that `wal_len` refers to.
+    pub(in crate::wal_meta) segment: Option<SegmentId>,
     pub(in crate::wal_meta) tree_root: ContentHash,
 }
 
@@ -109,6 +112,7 @@ pub(in crate::wal_meta) fn clean_unmount_seal_evidence(
                 branch,
                 verified_seq: seal.verified_seq,
                 wal_len: seal.wal_cursor.valid_len,
+                segment: seal.wal_cursor.segment,
                 tree_root: seal.tree_root,
             });
         }
@@ -122,11 +126,10 @@ fn refuse_damaged_sealed_wal(state_dir: &Path) -> Result<()> {
     if clean_unmount_seal_evidence(state_dir)?.is_empty() {
         return Ok(());
     }
-    match detect_wal_damage(state_dir)? {
+    match detect_tail_damage(state_dir)? {
         None => Ok(()),
         Some(d) => Err(EpochError::Storage(format!(
-            "WAL corrupt at offset {}: {:?}; refusing to mount, unmount all branches and run `epochfs fsck` to rebuild it from meta.db",
-            d.offset, d.reason
+            "WAL corrupt {d}; refusing to mount, unmount all branches and run `epochfs fsck` to rebuild it from meta.db"
         ))),
     }
 }
@@ -196,7 +199,7 @@ pub fn open_and_recover_branch_for_mount(
         journal = full_journal;
         open_report = full_open_report;
     }
-    let mut recovery_report = recover_branch(
+    let mut recovery_report = recover_branch_at_mount(
         &mut journal,
         &open_report,
         state_dir,
@@ -204,11 +207,6 @@ pub fn open_and_recover_branch_for_mount(
         branch_id,
         cas,
         router,
-        &RecoveryOptions {
-            mode: FsckMode::OfflineRepair,
-            verify_content: false,
-            incremental: false,
-        },
     )?;
     record_offline_changes(
         &mut journal,
@@ -401,7 +399,7 @@ pub fn recover_branch_for_mount(
     if regular_marker_exists(&seal_path)? {
         fsutil::remove_if_exists(&seal_path)?;
     }
-    recover_branch(
+    recover_branch_at_mount(
         journal,
         open_report,
         state_dir,
@@ -409,11 +407,6 @@ pub fn recover_branch_for_mount(
         branch_id,
         cas,
         router,
-        &RecoveryOptions {
-            mode: FsckMode::OfflineRepair,
-            verify_content: false,
-            incremental: false,
-        },
     )
 }
 
@@ -441,7 +434,7 @@ fn try_clean_unmount_fast_mount(
     {
         return Ok(None);
     }
-    if has_state_temp_residue(state_dir, branch_id)? {
+    if has_state_temp_residue(state_dir, branch_id)? || has_pending_purge(state_dir)? {
         return Ok(None);
     }
     let (root_fp, top_dirs, has_top_promote) = capture_work_dir_fingerprint(work_dir)?;
@@ -455,31 +448,16 @@ fn try_clean_unmount_fast_mount(
         if journal.pending_txs() != 0 || journal.wal_watermark_cursor() != seal.wal_cursor {
             return Ok(None);
         }
-        let wal_path = state_dir.join("wal").join("wal.log");
-        match fs::symlink_metadata(&wal_path) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() => return Ok(None),
-            Ok(m) => {
-                if seal.wal_cursor.valid_len == 0 {
-                    if m.len() != 0 {
-                        return Ok(None);
-                    }
-                } else {
-                    match scan_from_watermark(&wal_path, seal.wal_cursor)? {
-                        Some(rep)
-                            if rep.tail == TailState::Clean
-                                && rep.frames.is_empty()
-                                && rep.valid_len == seal.wal_cursor.valid_len
-                                && rep.file_len == seal.wal_cursor.valid_len => {}
-                        _ => return Ok(None),
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if seal.wal_cursor.valid_len != 0 {
-                    return Ok(None);
-                }
-            }
-            Err(e) => return Err(EpochError::Io(e)),
+        match scan_log(state_dir, journal.db().max_seq()?, Some(seal.wal_cursor))? {
+            Some(log)
+                if log.used_cursor
+                    && log.sealed.is_empty()
+                    && log.tail.tail == TailState::Clean
+                    && log.tail.frames.is_empty()
+                    && log.tail.valid_len == seal.wal_cursor.valid_len
+                    && log.tail.file_len == seal.wal_cursor.valid_len => {}
+            None if seal.wal_cursor.valid_len == 0 => {}
+            _ => return Ok(None),
         }
 
         let Some(wm) = read_fsck_watermark(state_dir, branch_id) else {
@@ -543,6 +521,7 @@ fn try_clean_unmount_fast_mount(
 /// updates `fsck_watermark.json`, and atomically seals `state_dir/recovery/<branch>.clean_unmount.json`.
 pub fn record_clean_unmount(state_dir: &Path, work_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
+    snapshot_on_unmount(state_dir);
     let _commit_lock = acquire_commit_lock(state_dir)?;
     let res = record_clean_unmount_locked(state_dir, work_dir, branch_id);
     if res.is_err() {
@@ -622,29 +601,11 @@ fn record_clean_unmount_locked(
         )));
     }
 
-    let wal_path = state_dir.join("wal").join("wal.log");
     let prev_cursor = read_fsck_watermark(state_dir, branch_id).map(|w| w.wal_cursor());
-    let (scan_report, used_prior): (Option<ScanReport>, Option<WalWatermarkCursor>) =
-        match fs::symlink_metadata(&wal_path) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-                return Err(EpochError::Storage(format!(
-                    "WAL path must be a regular non-symlink file: {}",
-                    wal_path.display()
-                )));
-            }
-            Ok(_) => match prev_cursor {
-                Some(cursor) => match scan_from_watermark(&wal_path, cursor)? {
-                    Some(rep) => (Some(rep), Some(cursor)),
-                    None => (Some(scan(&wal_path)?), None),
-                },
-                None => (Some(scan(&wal_path)?), None),
-            },
-            Err(e) if e.kind() == ErrorKind::NotFound => (None, None),
-            Err(e) => return Err(EpochError::Io(e)),
-        };
-
-    let wal_cursor = match scan_report.as_ref() {
-        Some(rep) => {
+    let log = scan_log(state_dir, db.max_seq()?, prev_cursor)?;
+    let wal_cursor = match log.as_ref() {
+        Some(log) => {
+            let rep = &log.tail;
             if rep.tail != TailState::Clean
                 || !rep.incomplete_txs.is_empty()
                 || !rep.invalid_txs.is_empty()
@@ -656,13 +617,13 @@ fn record_clean_unmount_locked(
                     rep.invalid_txs.len()
                 )));
             }
-            let unreplayed = count_unreplayed_committed(Some(rep), Some(&db))?;
+            let unreplayed = count_unreplayed_committed(Some(log), Some(&db))?;
             if unreplayed > 0 {
                 return Err(EpochError::Storage(format!(
                     "cannot record clean unmount: {unreplayed} committed WAL tx(s) not materialized"
                 )));
             }
-            rep.watermark_cursor(used_prior)
+            rep.watermark_cursor(prev_cursor.filter(|_| log.used_cursor))
         }
         None => WalWatermarkCursor::default(),
     };

@@ -25,7 +25,7 @@ use crate::version::deltas::{
     AppliedDeltas, ApplyError, Mismatch, apply_deltas, find_mismatches, unavailable_contents,
 };
 use crate::wal_meta::{
-    FormatVersion, Journal, MAX_PAYLOAD_LEN, MergeIntent, MetaDb, PrepareIntent, RestoreApplyError,
+    FormatVersion, Journal, MergeIntent, MetaDb, PrepareIntent, RestoreApplyError,
     clear_needs_sync, encode_event, needs_sync_is_set, touch_needs_sync,
 };
 use crate::{failpoint, fsutil};
@@ -123,9 +123,10 @@ pub fn commit_merge(
     let event = event_of(merge);
     // The WAL refuses larger events, but by then the files would already have been changed.
     let encoded = encode_event(&event)?.len();
-    if encoded + 64 > MAX_PAYLOAD_LEN {
+    let max = journal.max_event_len();
+    if encoded + 64 > max {
         return refused(format!(
-            "the merge changes too many paths for one event ({encoded} bytes, at most {MAX_PAYLOAD_LEN})"
+            "the merge changes too many paths for one event ({encoded} bytes, at most {max})"
         ));
     }
 

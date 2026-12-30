@@ -242,7 +242,12 @@ pub(super) fn merge_event() -> WorkspaceEvent {
     as_merge(ev)
 }
 
-fn event(op: OpKind, rel_path: RelPath, before: FileState, after: FileState) -> WorkspaceEvent {
+pub(super) fn event(
+    op: OpKind,
+    rel_path: RelPath,
+    before: FileState,
+    after: FileState,
+) -> WorkspaceEvent {
     WorkspaceEvent {
         seq: 0,
         tx_id: 0,

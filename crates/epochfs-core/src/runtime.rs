@@ -29,6 +29,7 @@ use crate::platform::{AttributedIdentity, KernelCacheInvalidator, NoopCacheInval
 use crate::staging::DeferredCasBlob;
 use crate::wal_meta::{
     FormatVersion, Journal, JournalLockMetrics, MetaDb, ReadBatch, ReadsetGap, ReadsetGapReason,
+    SnapshotJob,
 };
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
@@ -942,6 +943,30 @@ impl fmt::Debug for EngineState {
     }
 }
 
+/// Finishes a snapshot without holding up commits. Failure leaves the log as it was, so it is only
+/// reported; a process that exits meanwhile leaves files that the next one deletes.
+fn snapshot_in_background(begun: Result<Option<SnapshotJob>>) {
+    let failed = |err: &dyn std::fmt::Display| {
+        eprintln!("epochfs: warning: no snapshot was taken, the log keeps growing: {err}");
+    };
+    match begun {
+        Ok(None) => {}
+        Ok(Some(job)) => {
+            let spawned = thread::Builder::new()
+                .name("epochfs-snapshot".into())
+                .spawn(move || {
+                    if let Err(err) = job.run() {
+                        failed(&err);
+                    }
+                });
+            if let Err(err) = spawned {
+                failed(&err);
+            }
+        }
+        Err(err) => failed(&err),
+    }
+}
+
 impl EngineState {
     /// Constructs a shared [`EngineState`] without spawning a background flusher thread.
     #[must_use]
@@ -1256,7 +1281,13 @@ impl EngineState {
         let _held = HeldEngineGuard::enter(self);
         self.wal_batches.fetch_add(1, Ordering::Relaxed);
         let receipts = journal.commit_batch(batches)?;
+        let snapshot = if journal.snapshot_due() {
+            journal.begin_snapshot()
+        } else {
+            Ok(None)
+        };
         drop(journal);
+        snapshot_in_background(snapshot);
         let mut map = self.branch_seqs.write().unwrap_or_else(|e| e.into_inner());
         for (branch_id, &seq) in branches
             .into_iter()

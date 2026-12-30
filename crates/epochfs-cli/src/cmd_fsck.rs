@@ -5,8 +5,8 @@ use epochfs_core::model::{BranchId, EpochError};
 use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::{
     FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions, WalRebuildReport,
-    check_offline_read_only_with_options, read_fsck_watermark, rebuild_damaged_wal, recover_branch,
-    verify_online,
+    check_offline_read_only_with_options, read_fsck_watermark, rebuild_damaged_meta_db,
+    rebuild_damaged_wal, recover_branch, verify_online,
 };
 
 use crate::cmd_workspace::{
@@ -146,7 +146,7 @@ pub(crate) fn execute_fsck_with_options(
         return Ok((report, false));
     }
 
-    let rebuild_note = match rebuild_damaged_wal(state_dir) {
+    let mut rebuild_note = match rebuild_damaged_wal(state_dir) {
         Ok(rep) if rep.rebuilt => Some(rebuild_note(&rep)),
         Ok(rep) if rep.damage.is_none() => None,
         // Stop here: opening the journal could truncate a damaged last frame.
@@ -167,6 +167,14 @@ pub(crate) fn execute_fsck_with_options(
         }
         Err(err) => return Err(err.into()),
     };
+    if rebuild_note.is_none() {
+        match rebuild_damaged_meta_db(state_dir) {
+            Ok(problem) => rebuild_note = problem.map(|p| meta_db_note(&p)),
+            // Another branch is mounted; the check below reports what is wrong.
+            Err(EpochError::Conflict(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
     let (mut report, online) =
         repair_offline(state_dir, work_dir, branch_id, verify_content, incremental)?;
     if let Some(note) = rebuild_note {
@@ -175,9 +183,26 @@ pub(crate) fn execute_fsck_with_options(
     Ok((report, online))
 }
 
+fn meta_db_note(problem: &str) -> String {
+    localized!(
+        format,
+        "meta.db was damaged ({problem}) and has been rebuilt from the snapshot and the log; ReadSet records and claims made since that snapshot are lost, the old file is in recovery/",
+        "meta.db 损坏（{problem}），已用快照和日志重建；该快照之后的读取记录和 claim 已丢失，原文件在 recovery/"
+    )
+}
+
 fn rebuild_note(rep: &WalRebuildReport) -> String {
-    let offset = rep.damage.as_ref().map_or(0, |d| d.offset);
     let backup = rep.backup_dir.as_deref().unwrap_or("-");
+    if let Some(damage) = rep.damage.as_ref().filter(|d| d.file.is_some()) {
+        return localized!(
+            format,
+            "the log was damaged ({damage}) and has been rebuilt from meta.db ({} transactions, {} events); the original is in {backup}",
+            "日志损坏（{damage}），已用 meta.db 重建（事务 {} 个，事件 {} 个）；原文件保存在 {backup}",
+            rep.rebuilt_txs,
+            rep.rebuilt_events,
+        );
+    }
+    let offset = rep.damage.as_ref().map_or(0, |d| d.offset);
     localized!(
         format,
         "wal.log was corrupt at offset {offset} and has been rebuilt from meta.db ({} transactions, {} events); the original is in {backup}",

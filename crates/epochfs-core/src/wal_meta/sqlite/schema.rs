@@ -8,11 +8,15 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
+use crate::cas::CasStore;
 use crate::fsutil;
 use crate::model::{EpochError, Result, Seq, TxId};
 use crate::readset::ClaimDependency;
 
 use super::events::tx_exists_in_events;
+use crate::wal_meta::segment::v2_log_path;
+
+use super::unstored::record_unstored_from_history;
 use super::{MetaDb, table_columns_conn, table_exists_conn, to_i64};
 
 /// On-disk format of a workspace, stored as `schema_version` in `meta.db`.
@@ -38,9 +42,7 @@ impl FormatVersion {
 /// Error for content that only a later release can interpret. Never report it as corruption:
 /// `fsck` must not "repair" it.
 pub(crate) fn newer_version_error(what: &str) -> EpochError {
-    EpochError::Storage(format!(
-        "{what} was written by a newer version of EpochFS; please upgrade epochfs"
-    ))
+    EpochError::Storage(format!("{what} {NEWER_VERSION}; please upgrade epochfs"))
 }
 const DB_FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
@@ -65,6 +67,13 @@ CREATE TABLE IF NOT EXISTS conflicts (conflict_id TEXT PRIMARY KEY, branch_id TE
 CREATE INDEX IF NOT EXISTS idx_conflicts_branch_status ON conflicts(branch_id, status, event_seq);
 CREATE TABLE IF NOT EXISTS cas_tombstones (hash TEXT PRIMARY KEY, reason TEXT NOT NULL CHECK(reason IN ('gc','purge')), rel_path TEXT, seq INTEGER, created_ns INTEGER NOT NULL);";
 
+/// Whether `err` comes from [`newer_version_error`].
+pub(crate) fn is_newer_version_error(err: &EpochError) -> bool {
+    matches!(err, EpochError::Storage(msg) if msg.contains(NEWER_VERSION))
+}
+
+const NEWER_VERSION: &str = "was written by a newer version of EpochFS";
+
 /// Tables and columns that v3 adds. Columns need defaults: code that does not know them still inserts.
 ///
 /// `readsets.sources` and `readset_lookups.sources` are [`ReadSources`](crate::model::ReadSources)
@@ -76,16 +85,18 @@ CREATE TABLE readset_lookups (session_id TEXT NOT NULL, branch_id TEXT NOT NULL,
 CREATE TABLE readset_gaps (gap_id INTEGER PRIMARY KEY, branch_id TEXT NOT NULL, start_seq INTEGER NOT NULL, end_seq INTEGER, start_ns INTEGER NOT NULL, end_ns INTEGER, reason TEXT NOT NULL);
 CREATE INDEX idx_readset_gaps_branch ON readset_gaps(branch_id, start_seq);
 CREATE TABLE unstored_content (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, reason TEXT NOT NULL);
+CREATE INDEX idx_events_branch_seq ON events(branch_id, seq);
 UPDATE meta_kv SET value = '3' WHERE key = 'schema_version';";
 
 /// Exact inverse of [`UPGRADE_TO_V3_SQL`]; the content of what v3 added is lost.
 const DOWNGRADE_TO_V2_SQL: &str = "\
+DROP INDEX idx_events_branch_seq;
 DROP TABLE unstored_content;
 DROP TABLE readset_gaps;
 DROP TABLE readset_lookups;
 ALTER TABLE readsets DROP COLUMN first_read_ns;
 ALTER TABLE readsets DROP COLUMN sources;
-DELETE FROM meta_kv WHERE key IN ('snapshot_barrier', 'purge_pending', 'large_file_limit');
+DELETE FROM meta_kv WHERE key IN ('snapshot_barrier', 'large_file_limit');
 UPDATE meta_kv SET value = '2' WHERE key = 'schema_version';";
 
 /// Why ReadSet records may be missing for a range of events (`readset_gaps.reason`).
@@ -148,6 +159,17 @@ fn stored_format(conn: &Connection) -> Result<Option<FormatVersion>> {
             "unsupported meta.db schema_version '{other}'"
         ))),
     }
+}
+
+/// An empty `meta.db` next to a v3 log would hide that the old one is lost.
+fn refuse_to_recreate_v3_db(state_dir: Option<&Path>) -> Result<()> {
+    if fsutil::is_real_dir(&v2_log_path(state_dir.unwrap_or_else(|| Path::new("."))))? {
+        return Err(EpochError::Storage(
+            "meta.db of a format 3 workspace is missing; mount it or run `epochfs fsck` to rebuild it from the snapshot"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// RAII cleanup guard removing the private temporary directory backing an ephemeral [`MetaDb`].
@@ -213,15 +235,21 @@ impl MetaDb {
     pub fn clone_to_ephemeral(&self) -> Result<(Self, EphemeralDbGuard)> {
         let guard = EphemeralDbGuard::create()?;
         let dst_path = guard.dir.join("meta.db");
-        let dst_str = dst_path.to_str().ok_or_else(|| {
-            EpochError::Storage(format!(
-                "non-UTF-8 temporary path for ephemeral meta.db: {}",
-                dst_path.display()
-            ))
-        })?;
-        self.conn.execute("VACUUM INTO ?1", params![dst_str])?;
+        self.vacuum_into(&dst_path)?;
         let db = Self::open(&dst_path)?;
         Ok((db, guard))
+    }
+
+    /// Writes a compact copy of this database, as of now, to the new file `dst`.
+    pub(crate) fn vacuum_into(&self, dst: &Path) -> Result<()> {
+        let dst = dst.to_str().ok_or_else(|| {
+            EpochError::Storage(format!(
+                "non-UTF-8 path for a copy of meta.db: {}",
+                dst.display()
+            ))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![dst])?;
+        Ok(())
     }
 
     /// Opens or creates `meta.db`, enforces mode `0600`, configures WAL PRAGMAs, and initializes schema.
@@ -240,6 +268,7 @@ impl MetaDb {
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                refuse_to_recreate_v3_db(parent)?;
                 precreate_private_db_file(path, parent)?;
             }
             Err(e) => return Err(EpochError::Io(e)),
@@ -346,6 +375,19 @@ impl MetaDb {
     ///
     /// This only changes `meta.db`. Migrating a workspace needs the steps in `docs/format-v3.md`.
     pub fn upgrade_schema_to_v3(&mut self, now_ns: i64) -> Result<()> {
+        self.upgrade_schema_with(now_ns, |_| Ok(()))
+    }
+
+    /// [`Self::upgrade_schema_to_v3`] that also lists the large files that format 2 never stored.
+    pub(crate) fn migrate_schema_to_v3(&mut self, now_ns: i64, cas: &CasStore) -> Result<()> {
+        self.upgrade_schema_with(now_ns, |tx| record_unstored_from_history(tx, cas))
+    }
+
+    fn upgrade_schema_with(
+        &mut self,
+        now_ns: i64,
+        fill: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
         self.durable_tx(|tx| {
             tx.execute_batch(UPGRADE_TO_V3_SQL)?;
             tx.execute(
@@ -354,7 +396,7 @@ impl MetaDb {
                  FROM (SELECT 'main' AS branch_id UNION SELECT branch_id FROM branches) b",
                 params![now_ns, ReadsetGapReason::BeforeMigration.as_str()],
             )?;
-            Ok(())
+            fill(tx)
         })
     }
 

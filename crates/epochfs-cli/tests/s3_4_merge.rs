@@ -54,7 +54,7 @@ impl Ws {
             ws.write("lower", path, text);
         }
         ws.ok(&["init", "--lower", "lower", "--state-dir", "state"]);
-        ws.db().upgrade_schema_to_v3(1).unwrap();
+        ws.ok(&["migrate", "--state-dir", "state"]);
         ws.ok(&["fork", "@head", "--name", "work", "--state-dir", "state"]);
         ws
     }
@@ -433,9 +433,9 @@ fn deleting_a_directory_keeps_ignored_files_in_it() {
 #[test]
 fn v2_workspaces_and_unknown_branches_are_refused() {
     let ws = Ws::new(BASE);
-    ws.db().downgrade_schema_to_v2().unwrap();
+    ws.ok(&["migrate", "--to-v2", "--state-dir", "state"]);
     assert_eq!(ws.merge("work", "main", &[])["refusal"]["code"], "needs_v3");
-    ws.db().upgrade_schema_to_v3(1).unwrap();
+    ws.ok(&["migrate", "--state-dir", "state"]);
     let out = ws.merge_cmd("nope", "main", &[]).output().unwrap();
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     assert_eq!(

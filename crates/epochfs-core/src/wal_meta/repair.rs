@@ -20,19 +20,23 @@ use crate::fsutil;
 use crate::model::{EpochError, Result, Seq, TxId, WorkspaceEvent};
 
 use super::frame::{
-    CRC_HEADER_LEN, FrameKind, FrameSeq, HEADER_LEN, TailState, TornReason, WAL_MAGIC, WalWriter,
-    compute_frame_crc, encode_event, parse_header, scan,
+    CRC_HEADER_LEN, FrameCodec, FrameKind, FrameSeq, HEADER_LEN, SegmentId, TailState, TornReason,
+    WAL_MAGIC, WalWriter, encode_event, scan,
 };
 use super::journal::{Journal, acquire_commit_lock};
 use super::recovery::{
     FSCK_WATERMARK_FILE, SealEvidence, clean_unmount_seal_evidence, collect_cas_references,
 };
-use super::sqlite::MetaDb;
+use super::segment::{
+    LogLayout, Manifest, SegmentHeader, check_successor, scan_sealed, segment_ids, segment_name,
+    v2_log_path,
+};
+use super::snapshot::{metadata_problems, verify_snapshot};
+use super::sqlite::{MetaDb, is_newer_version_error};
 
 const DIR_MODE: u32 = 0o700;
 const READ_BUF: usize = 1024 * 1024;
 const EVENT_PAGE: usize = 4096;
-const MAX_LISTED_GAPS: usize = 20;
 const REBUILD_TMP_NAME: &str = "wal.log.rebuild";
 
 /// First damaged position found in the committed part of `wal.log`.
@@ -40,6 +44,31 @@ const REBUILD_TMP_NAME: &str = "wal.log.rebuild";
 pub struct WalDamage {
     pub offset: u64,
     pub reason: TornReason,
+    /// Damaged file in `wal/v3`; `None` for `wal/wal.log`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+impl WalDamage {
+    fn file(name: impl Into<String>, err: &EpochError) -> Self {
+        let name = name.into();
+        // Only the fixed reason is stored; the detail helps whoever runs the check.
+        eprintln!("epochfs: {name}: {err}");
+        Self {
+            offset: 0,
+            reason: TornReason::BadFile,
+            file: Some(name),
+        }
+    }
+}
+
+impl std::fmt::Display for WalDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(file) = &self.file {
+            write!(f, "{file} ")?;
+        }
+        write!(f, "at offset {}: {:?}", self.offset, self.reason)
+    }
 }
 
 /// Outcome of [`rebuild_damaged_wal`].
@@ -57,27 +86,105 @@ pub struct WalRebuildReport {
     pub backup_dir: Option<String>,
 }
 
-/// Verifies every frame checksum in `wal.log` without decoding or retaining payloads.
+/// Verifies every frame checksum in the log without decoding or retaining payloads; for v3 also the
+/// `MANIFEST`, the snapshot, and how the segments continue each other.
 ///
 /// Returns `None` for an intact log and for an ordinary torn tail past all clean-unmount seals.
 pub fn detect_wal_damage(state_dir: &Path) -> Result<Option<WalDamage>> {
-    let sealed_len = clean_unmount_seal_evidence(state_dir)?
+    detect(state_dir, false)
+}
+
+/// Like [`detect_wal_damage`], but limited to what a clean unmount vouched for and the next open
+/// would write to: the newest file of the log.
+pub(super) fn detect_tail_damage(state_dir: &Path) -> Result<Option<WalDamage>> {
+    detect(state_dir, true)
+}
+
+fn detect(state_dir: &Path, tail_only: bool) -> Result<Option<WalDamage>> {
+    let manifest = match LogLayout::read(state_dir) {
+        Ok(LogLayout::V3(m)) => m,
+        Ok(LogLayout::V2) => {
+            let sealed_len = sealed_len(state_dir, None)?;
+            return check_wal_file(&v2_log_path(state_dir), &FrameCodec::V2, sealed_len);
+        }
+        Ok(LogLayout::Interrupted(_)) => return Ok(None),
+        Err(err @ EpochError::Storage(_)) if !is_newer_version_error(&err) => {
+            return Ok(Some(WalDamage::file("MANIFEST", &err)));
+        }
+        Err(err) => return Err(err),
+    };
+    // A daemon may take a snapshot meanwhile and delete what is being read here.
+    let res = detect_v3(state_dir, &manifest, tail_only);
+    if !matches!(res, Ok(None))
+        && LogLayout::read(state_dir).is_ok_and(|l| l != LogLayout::V3(manifest))
+    {
+        return detect(state_dir, tail_only);
+    }
+    res
+}
+
+fn detect_v3(state_dir: &Path, manifest: &Manifest, tail_only: bool) -> Result<Option<WalDamage>> {
+    let found = |name: String, res: Result<()>| match res {
+        Ok(()) => Ok(None),
+        Err(err @ (EpochError::Storage(_) | EpochError::NotFound(_)))
+            if !is_newer_version_error(&err) =>
+        {
+            Ok(Some(WalDamage::file(name, &err)))
+        }
+        Err(err) => Err(err),
+    };
+    if !tail_only {
+        let file = manifest.snapshot.file.clone();
+        if let Some(d) = found(file, verify_snapshot(state_dir, manifest))? {
+            return Ok(Some(d));
+        }
+    }
+    let ids = match segment_ids(state_dir, manifest) {
+        Ok(ids) => ids,
+        Err(err) => return found("wal/v3".into(), Err(err)),
+    };
+    let mut prev: Option<SegmentHeader> = None;
+    let skip = if tail_only { ids.len() - 1 } else { 0 };
+    for &id in &ids[skip..] {
+        let name = segment_name(id.generation);
+        let header = match SegmentHeader::read(state_dir, id) {
+            Ok(h) => h,
+            Err(err) => return found(name, Err(err)),
+        };
+        if let Some(p) = &prev {
+            let check = scan_sealed(state_dir, p)
+                .and_then(|_| check_successor(state_dir, p, &header).map(drop));
+            if let Some(d) = found(segment_name(p.id.generation), check)? {
+                return Ok(Some(d));
+            }
+        }
+        prev = Some(header);
+    }
+    let Some(last) = prev else { return Ok(None) };
+    let sealed_len = sealed_len(state_dir, Some(last.id))?;
+    let damage = check_wal_file(&last.path(state_dir), &last.codec(), sealed_len)?;
+    Ok(damage.map(|d| WalDamage {
+        file: Some(segment_name(last.id.generation)),
+        ..d
+    }))
+}
+
+/// Length of the prefix of one log file that a clean unmount verified; 0 if none did.
+fn sealed_len(state_dir: &Path, segment: Option<SegmentId>) -> Result<u64> {
+    Ok(clean_unmount_seal_evidence(state_dir)?
         .iter()
+        .filter(|e| e.segment == segment)
         .map(|e| e.wal_len)
         .max()
-        .unwrap_or(0);
-    check_wal_file(&wal_path(state_dir), sealed_len)
+        .unwrap_or(0))
 }
 
-fn wal_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("wal").join("wal.log")
-}
-
-fn check_wal_file(path: &Path, sealed_len: u64) -> Result<Option<WalDamage>> {
+fn check_wal_file(path: &Path, codec: &FrameCodec, sealed_len: u64) -> Result<Option<WalDamage>> {
     let missing = |offset| {
         Ok((offset < sealed_len).then_some(WalDamage {
             offset,
             reason: TornReason::TruncatedHeader,
+            file: None,
         }))
     };
     let file = match fs::symlink_metadata(path) {
@@ -95,7 +202,8 @@ fn check_wal_file(path: &Path, sealed_len: u64) -> Result<Option<WalDamage>> {
     let mut reader = BufReader::with_capacity(READ_BUF, file);
     let mut payload = Vec::new();
     let mut prev_seq: Option<FrameSeq> = None;
-    let mut offset = 0u64;
+    let mut offset = codec.first_frame();
+    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(offset))?;
 
     while offset < file_len {
         let left = file_len - offset;
@@ -104,15 +212,18 @@ fn check_wal_file(path: &Path, sealed_len: u64) -> Result<Option<WalDamage>> {
             Some((TornReason::TruncatedHeader, true))
         } else {
             reader.read_exact(&mut hdr)?;
-            match parse_header(&hdr) {
-                Err(reason) => Some((reason, hdr.iter().all(|&b| b == 0))),
+            match codec.parse_header(&hdr) {
+                Err(reason) => {
+                    codec.refuse_newer(&hdr, reason)?;
+                    Some((reason, hdr.iter().all(|&b| b == 0)))
+                }
                 Ok(h) if left - (HEADER_LEN as u64) < h.payload_len as u64 => {
                     Some((TornReason::TruncatedPayload, true))
                 }
                 Ok(h) => {
                     payload.resize(h.payload_len, 0);
                     reader.read_exact(&mut payload)?;
-                    if compute_frame_crc(&hdr[..CRC_HEADER_LEN], &payload) != h.expected_crc {
+                    if codec.frame_crc(&hdr[..CRC_HEADER_LEN], &payload) != h.expected_crc {
                         Some((TornReason::CrcMismatch, true))
                     } else if prev_seq.is_some_and(|prev| h.seq <= prev) {
                         Some((TornReason::NonMonotonicSeq, false))
@@ -124,6 +235,7 @@ fn check_wal_file(path: &Path, sealed_len: u64) -> Result<Option<WalDamage>> {
                             return Ok(Some(WalDamage {
                                 offset,
                                 reason: TornReason::BadMagic,
+                                file: None,
                             }));
                         }
                         offset = end;
@@ -140,7 +252,11 @@ fn check_wal_file(path: &Path, sealed_len: u64) -> Result<Option<WalDamage>> {
             );
             let torn =
                 offset >= sealed_len && may_be_torn && (truncated || rest_is_zero(&mut reader)?);
-            return Ok((!torn).then_some(WalDamage { offset, reason }));
+            return Ok((!torn).then_some(WalDamage {
+                offset,
+                reason,
+                file: None,
+            }));
         }
     }
     missing(offset)
@@ -178,17 +294,21 @@ pub fn rebuild_damaged_wal(state_dir: &Path) -> Result<WalRebuildReport> {
         return Ok(WalRebuildReport::default());
     };
     let mut report = WalRebuildReport {
-        damage: Some(damage),
+        damage: Some(damage.clone()),
         ..WalRebuildReport::default()
     };
 
-    let wal = wal_path(state_dir);
+    if damage.file.is_some() {
+        return super::snapshot::rebuild_log(state_dir, report);
+    }
+
+    let wal = v2_log_path(state_dir);
     let bytes = match fs::read(&wal) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(EpochError::Io(e)),
     };
-    let salvage = salvage_frames(&bytes);
+    let salvage = salvage_frames(&bytes, &FrameCodec::V2);
     let seals = clean_unmount_seal_evidence(state_dir)?;
 
     let db = match MetaDb::open_read_only(state_dir.join("meta.db")) {
@@ -237,35 +357,54 @@ pub fn rebuild_damaged_wal(state_dir: &Path) -> Result<WalRebuildReport> {
     Ok(report)
 }
 
-struct SalvagedFrame {
+pub(super) struct SalvagedFrame {
     offset: usize,
     end: usize,
-    kind: FrameKind,
-    seq: FrameSeq,
-    tx_id: TxId,
+    pub(super) kind: FrameKind,
+    pub(super) seq: FrameSeq,
+    pub(super) tx_id: TxId,
 }
 
 impl SalvagedFrame {
-    fn payload<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+    pub(super) fn payload<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
         &bytes[self.offset + HEADER_LEN..self.end]
     }
 }
 
-struct Salvage {
-    frames: Vec<SalvagedFrame>,
+pub(super) struct Salvage {
+    pub(super) frames: Vec<SalvagedFrame>,
     /// Byte ranges without a valid frame.
     damaged: Vec<(usize, usize)>,
     /// The last damaged range is an unfinished append rather than corruption.
     torn_tail: bool,
+    /// Highest transaction id known from elsewhere.
+    max_tx: Option<TxId>,
 }
 
-fn frame_at(bytes: &[u8], offset: usize, prev_seq: Option<FrameSeq>) -> Option<SalvagedFrame> {
+impl Salvage {
+    /// No frames, but transaction ids up to `max_tx` are taken.
+    pub(super) fn with_max_tx(max_tx: TxId) -> Self {
+        Self {
+            frames: Vec::new(),
+            damaged: Vec::new(),
+            torn_tail: false,
+            max_tx: (max_tx > 0).then_some(max_tx),
+        }
+    }
+}
+
+fn frame_at(
+    bytes: &[u8],
+    codec: &FrameCodec,
+    offset: usize,
+    prev_seq: Option<FrameSeq>,
+) -> Option<SalvagedFrame> {
     let hdr: &[u8; HEADER_LEN] = bytes.get(offset..offset + HEADER_LEN)?.try_into().ok()?;
-    let h = parse_header(hdr).ok()?;
+    let h = codec.parse_header(hdr).ok()?;
     let end = offset + HEADER_LEN + h.payload_len;
     let payload = bytes.get(offset + HEADER_LEN..end)?;
     if prev_seq.is_some_and(|prev| h.seq <= prev)
-        || compute_frame_crc(&hdr[..CRC_HEADER_LEN], payload) != h.expected_crc
+        || codec.frame_crc(&hdr[..CRC_HEADER_LEN], payload) != h.expected_crc
     {
         return None;
     }
@@ -279,70 +418,54 @@ fn frame_at(bytes: &[u8], offset: usize, prev_seq: Option<FrameSeq>) -> Option<S
 }
 
 /// Collects all valid frames, resynchronizing on the next valid frame after each damaged range.
-fn salvage_frames(bytes: &[u8]) -> Salvage {
+pub(super) fn salvage_frames(bytes: &[u8], codec: &FrameCodec) -> Salvage {
     let mut frames: Vec<SalvagedFrame> = Vec::new();
     let mut damaged = Vec::new();
-    let mut offset = 0usize;
+    let mut offset = usize::try_from(codec.first_frame()).unwrap_or(0);
     while offset < bytes.len() {
         let prev_seq = frames.last().map(|f| f.seq);
-        if let Some(frame) = frame_at(bytes, offset, prev_seq) {
+        if let Some(frame) = frame_at(bytes, codec, offset, prev_seq) {
             offset = frame.end;
             frames.push(frame);
             continue;
         }
         let next = (offset + 1..bytes.len().saturating_sub(HEADER_LEN - 1)).find(|&at| {
-            bytes[at..].starts_with(&WAL_MAGIC) && frame_at(bytes, at, prev_seq).is_some()
+            bytes[at..].starts_with(&WAL_MAGIC) && frame_at(bytes, codec, at, prev_seq).is_some()
         });
         damaged.push((offset, next.unwrap_or(bytes.len())));
         offset = next.unwrap_or(bytes.len());
     }
     let torn_tail = damaged
         .last()
-        .is_some_and(|&(start, end)| end == bytes.len() && is_torn_append(&bytes[start..]));
+        .is_some_and(|&(start, end)| end == bytes.len() && is_torn_append(&bytes[start..], codec));
     Salvage {
         frames,
         damaged,
         torn_tail,
+        max_tx: None,
     }
 }
 
-fn is_torn_append(tail: &[u8]) -> bool {
+fn is_torn_append(tail: &[u8], codec: &FrameCodec) -> bool {
     let Some(hdr) = tail.first_chunk::<HEADER_LEN>() else {
         return true;
     };
     tail.iter().all(|&b| b == 0)
-        || parse_header(hdr).is_ok_and(|h| {
+        || codec.parse_header(hdr).is_ok_and(|h| {
             tail.get(HEADER_LEN + h.payload_len..)
                 .is_none_or(|rest| rest.iter().all(|&b| b == 0))
         })
 }
 
 /// Lists every reason why `meta.db` might lack something the damaged log had committed.
-fn find_gaps(db: &MetaDb, salvage: &Salvage, seals: &[SealEvidence]) -> Result<Vec<String>> {
-    let mut gaps = Vec::new();
-
-    let mut stmt = db
-        .conn()
-        .prepare(&format!("PRAGMA integrity_check({MAX_LISTED_GAPS})"))?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let msg = row?;
-        if msg != "ok" {
-            gaps.push(format!("meta.db integrity check: {msg}"));
-        }
-    }
-    if !gaps.is_empty() {
+pub(super) fn find_gaps(
+    db: &MetaDb,
+    salvage: &Salvage,
+    seals: &[SealEvidence],
+) -> Result<Vec<String>> {
+    let mut gaps = metadata_problems(db)?;
+    if gaps.iter().any(|g| g.contains("integrity check")) {
         return Ok(gaps);
-    }
-
-    // Event seqs are assigned without holes, so a hole is a lost event.
-    let mut stmt = db.conn().prepare(
-        "SELECT prev + 1, seq - 1 FROM (SELECT seq, LAG(seq, 1, 0) OVER (ORDER BY seq) AS prev FROM events) WHERE seq <> prev + 1 LIMIT ?1",
-    )?;
-    for row in stmt.query_map([MAX_LISTED_GAPS as i64], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (from, to) = row?;
-        gaps.push(format!("meta.db has no events for seq {from}..={to}"));
     }
 
     let max_seq = db.max_seq()?.unwrap_or(0);
@@ -406,27 +529,12 @@ fn find_gaps(db: &MetaDb, salvage: &Salvage, seals: &[SealEvidence]) -> Result<V
         }
     }
 
-    let mut stmt = db.conn().prepare(
-        "SELECT DISTINCT branch_id FROM events WHERE branch_id <> 'main' AND branch_id NOT IN (SELECT branch_id FROM branches)",
-    )?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        gaps.push(format!("branch '{}' has events but no record", row?));
-    }
-    for b in db.list_branches()? {
-        if b.branch_id.as_str() != "main" && db.compute_tree_root(&b.branch_id)? != b.head_tree_root
-        {
-            gaps.push(format!(
-                "file tree of branch '{}' does not match its recorded root",
-                b.branch_id
-            ));
-        }
-    }
     // Reconstructs every checkpoint from the current tree and compares roots.
     gaps.extend(collect_cas_references(db, DEFAULT_LARGE_FILE_THRESHOLD, false)?.errors);
     Ok(gaps)
 }
 
-fn write_rebuilt_log(
+pub(super) fn write_rebuilt_log(
     tmp: &Path,
     db: &MetaDb,
     salvage: &Salvage,
@@ -466,7 +574,12 @@ fn write_rebuilt_log(
     }
 
     // Keep ids of aborted transactions reserved: recovery events refer to them.
-    if let Some(max) = salvage.frames.iter().map(|f| f.tx_id).max()
+    if let Some(max) = salvage
+        .frames
+        .iter()
+        .map(|f| f.tx_id)
+        .max()
+        .max(salvage.max_tx)
         && wal.watermark_cursor().max_tx_id.is_none_or(|t| t < max)
     {
         wal.append_frames(&[(FrameKind::Prepare, max, &[]), (FrameKind::Abort, max, &[])])?;
@@ -484,7 +597,8 @@ fn unfinished_txs(db: &MetaDb, salvage: &Salvage) -> Result<BTreeMap<TxId, Vec<u
             FrameKind::Prepare => {
                 open.insert(frame.tx_id, vec![i]);
             }
-            FrameKind::Payload => {
+            FrameKind::Seal => {}
+            FrameKind::Payload | FrameKind::PayloadPart => {
                 if let Some(frames) = open.get_mut(&frame.tx_id) {
                     frames.push(i);
                 }
@@ -563,7 +677,7 @@ fn verify_rebuilt_log(tmp: &Path, db: &MetaDb, (txs, events): (usize, usize)) ->
     Ok(())
 }
 
-fn stale_marker_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn stale_marker_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let watermark = state_dir.join(FSCK_WATERMARK_FILE);
     if fsutil::is_regular_file(&watermark)? {
@@ -586,7 +700,11 @@ fn stale_marker_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn back_up_originals(state_dir: &Path, wal: &Path, stale: &[PathBuf]) -> Result<PathBuf> {
+pub(super) fn back_up_originals(
+    state_dir: &Path,
+    wal: &Path,
+    stale: &[PathBuf],
+) -> Result<PathBuf> {
     let rec_dir = state_dir.join("recovery");
     fsutil::ensure_private_dir(&rec_dir, DIR_MODE)?;
     let dir = rec_dir.join(format!("wal-backup-{}", fsutil::now_unix_ns()));

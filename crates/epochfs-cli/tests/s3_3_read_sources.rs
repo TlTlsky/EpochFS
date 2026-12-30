@@ -63,8 +63,7 @@ impl Ws {
         fs::write(ws.path("pytest"), "import sys\nopen(sys.argv[1]).read()\n").unwrap();
         ws.ok(&["init", "--lower", "lower", "--state-dir", "state"]);
         if v3 {
-            // Only the tables. A migrated workspace also has a segmented WAL, which reads do not use.
-            ws.db().upgrade_schema_to_v3(1).unwrap();
+            ws.ok(&["migrate", "--state-dir", "state"]);
         }
         Some(ws)
     }
