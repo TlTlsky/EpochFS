@@ -132,128 +132,154 @@ impl ViewSessionCore {
         };
 
         let mut inval = CacheInvalidationBatch::default();
-        let res = (|| -> std::result::Result<VfsAttr, VfsErrno> {
+        let res = {
             let _restore_guard = shared.read_restore_barrier();
+            self.setattr_intercepted(&shared, caller_pid, caller_uid, ino, spec, &mut inval)
+        };
+        inval.dispatch(&shared);
+        res
+    }
 
-            if let Some(id) = fh {
+    /// [`Self::setattr_op`] on an intercepted view; the caller holds the restore barrier.
+    pub(super) fn setattr_intercepted(
+        &mut self,
+        shared: &Arc<SharedInterceptRuntime>,
+        caller_pid: u32,
+        caller_uid: u32,
+        ino: u64,
+        spec: SetattrSpec,
+        inval: &mut CacheInvalidationBatch,
+    ) -> std::result::Result<VfsAttr, VfsErrno> {
+        let SetattrSpec {
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+            fh,
+        } = spec;
+        let has_any_time = atime.is_some() || mtime.is_some();
+        if mode.is_some() || size.is_some() || has_any_time {
+            shared.ensure_accepts_changes()?;
+        }
+
+        if let Some(id) = fh {
+            let attr = self.setattr_by_handle_id(caller_pid, caller_uid, ino, id, spec, inval)?;
+            inval.push_inode(Some(&self.view_id), ino);
+            return Ok(attr);
+        }
+
+        // Path-based setattr (fh = None)
+        for attempt in 0..MAX_CREATE_RETRIES {
+            let Some(rel) = self.inodes.get_live_rel(ino) else {
                 let attr =
-                    self.setattr_by_handle_id(caller_pid, caller_uid, ino, id, spec, &mut inval)?;
+                    self.setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec, inval)?;
                 inval.push_inode(Some(&self.view_id), ino);
                 return Ok(attr);
-            }
-
-            // Path-based setattr (fh = None)
-            for attempt in 0..MAX_CREATE_RETRIES {
-                let Some(rel) = self.inodes.get_live_rel(ino) else {
-                    let attr = self
-                        .setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec, &mut inval)?;
-                    inval.push_inode(Some(&self.view_id), ino);
-                    return Ok(attr);
-                };
-                let (rel_path, route) = self.route_for(&rel)?;
-                match route {
-                    PathRoute::Tracked => {
-                        let caller_identity = (mode.is_some() || size.is_some() || has_any_time)
-                            .then(|| {
-                                self.intercept
-                                    .as_ref()
-                                    .expect("intercept checked")
-                                    .resolve_caller(caller_pid, caller_uid)
-                            });
-                        let _session_lock = caller_identity.as_ref().map(|ident| {
-                            shared.session_inode_locks.acquire(
-                                ino,
-                                &ident.actor_id,
-                                &ident.session_id,
-                            )
+            };
+            let (rel_path, route) = self.route_for(&rel)?;
+            match route {
+                PathRoute::Tracked => {
+                    let caller_identity =
+                        (mode.is_some() || size.is_some() || has_any_time).then(|| {
+                            self.intercept
+                                .as_ref()
+                                .expect("intercept checked")
+                                .resolve_caller(caller_pid, caller_uid)
                         });
-                        let _conc_lock = shared
-                            .concurrency
-                            .acquire_with_modes(path_and_inode_lock_keys(&rel_path, ino));
-                        let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                    let _session_lock = caller_identity.as_ref().map(|ident| {
+                        shared
+                            .session_inode_locks
+                            .acquire(ino, &ident.actor_id, &ident.session_id)
+                    });
+                    let _conc_lock = shared
+                        .concurrency
+                        .acquire_with_modes(path_and_inode_lock_keys(&rel_path, ino));
+                    let Some(live_rel) = self.inodes.get_live_rel(ino) else {
+                        drop(_conc_lock);
+                        drop(_session_lock);
+                        let attr = self
+                            .setattr_unlinked_fallback(caller_pid, caller_uid, ino, spec, inval)?;
+                        inval.push_inode(Some(&self.view_id), ino);
+                        return Ok(attr);
+                    };
+                    if live_rel != rel {
+                        drop(_conc_lock);
+                        drop(_session_lock);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let abs = self.lower_dir.join(&rel);
+                    let cur = match fs::symlink_metadata(&abs) {
+                        Ok(m) => m,
+                        Err(e) if io_errno(&e) == errno::ENOENT => {
                             drop(_conc_lock);
                             drop(_session_lock);
+                            if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
+                                std::thread::yield_now();
+                                continue;
+                            }
                             let attr = self.setattr_unlinked_fallback(
-                                caller_pid, caller_uid, ino, spec, &mut inval,
+                                caller_pid, caller_uid, ino, spec, inval,
                             )?;
                             inval.push_inode(Some(&self.view_id), ino);
                             return Ok(attr);
-                        };
-                        if live_rel != rel {
-                            drop(_conc_lock);
-                            drop(_session_lock);
-                            std::thread::yield_now();
-                            continue;
                         }
-                        let abs = self.lower_dir.join(&rel);
-                        let cur = match fs::symlink_metadata(&abs) {
-                            Ok(m) => m,
-                            Err(e) if io_errno(&e) == errno::ENOENT => {
-                                drop(_conc_lock);
-                                drop(_session_lock);
-                                if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
-                                    std::thread::yield_now();
-                                    continue;
-                                }
-                                let attr = self.setattr_unlinked_fallback(
-                                    caller_pid, caller_uid, ino, spec, &mut inval,
-                                )?;
-                                inval.push_inode(Some(&self.view_id), ino);
-                                return Ok(attr);
-                            }
-                            Err(e) => return Err(io_errno(&e)),
-                        };
-                        let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
-                        check_chown_noop(cur_uid, cur_gid, uid, gid)?;
+                        Err(e) => return Err(io_errno(&e)),
+                    };
+                    let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
+                    check_chown_noop(cur_uid, cur_gid, uid, gid)?;
 
-                        if let Some(ref caller_identity) = caller_identity {
-                            self.handles.check_in();
-                            let mut dirty_entries: Vec<_> = shared
-                                .active_handles
-                                .snapshot()
-                                .into_iter()
-                                .filter(|entry| {
-                                    entry.ino == ino
-                                        && !entry.detached.load(Ordering::Acquire)
-                                        && !entry.unlinked.load(Ordering::Acquire)
-                                        && entry.open_identity.actor_id == caller_identity.actor_id
-                                        && entry.open_identity.session_id
-                                            == caller_identity.session_id
-                                })
-                                .collect();
-                            dirty_entries.sort_by_key(|e| e.fh);
-                            for entry in dirty_entries {
-                                let is_dirty = entry
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .as_deref()
-                                    .is_some_and(|tw| tw.dirty && !tw.is_detached());
-                                if is_dirty {
-                                    // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
-                                    // so skip `concurrency.acquire` to avoid same-thread deadlock.
-                                    let entry_ctx = ViewInterceptContext {
-                                        view_id: entry.view_id,
-                                        shared: Arc::clone(&shared),
-                                    };
-                                    seal_shared_tracked_slot(
-                                        &entry.state,
-                                        &entry_ctx,
-                                        (caller_pid, caller_uid),
-                                        (entry.fh, entry.ino),
-                                        (false, false, false),
-                                        &mut inval,
-                                    )?;
-                                }
+                    if let Some(ref caller_identity) = caller_identity {
+                        self.handles.check_in();
+                        let mut dirty_entries: Vec<_> = shared
+                            .active_handles
+                            .snapshot()
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.ino == ino
+                                    && !entry.detached.load(Ordering::Acquire)
+                                    && !entry.unlinked.load(Ordering::Acquire)
+                                    && entry.open_identity.actor_id == caller_identity.actor_id
+                                    && entry.open_identity.session_id == caller_identity.session_id
+                            })
+                            .collect();
+                        dirty_entries.sort_by_key(|e| e.fh);
+                        for entry in dirty_entries {
+                            let is_dirty = entry
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_deref()
+                                .is_some_and(|tw| tw.dirty && !tw.is_detached());
+                            if is_dirty {
+                                // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
+                                // so skip `concurrency.acquire` to avoid same-thread deadlock.
+                                let entry_ctx = ViewInterceptContext {
+                                    view_id: entry.view_id,
+                                    shared: Arc::clone(shared),
+                                };
+                                seal_shared_tracked_slot(
+                                    &entry.state,
+                                    &entry_ctx,
+                                    (caller_pid, caller_uid),
+                                    (entry.fh, entry.ino),
+                                    (false, false, false),
+                                    inval,
+                                )?;
                             }
                         }
-                        let mut broke_link = false;
-                        let updated_after_state = if mode.is_some() || size.is_some() {
-                            let (before_state, after_state, branch_id) = {
-                                shared.flush_path_or_prefix_errno(&rel_path)?;
-                                let before_state =
-                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                                        .map_err(|e| io_errno(&e))?;
+                    }
+                    let mut broke_link = false;
+                    let updated_after_state = if mode.is_some() || size.is_some() {
+                        let (before_state, after_state, branch_id) = {
+                            shared.flush_path_or_prefix_errno(&rel_path)?;
+                            let before_state =
+                                capture_runtime_tracked_state(&abs, &rel_path, shared)
+                                    .map_err(|e| io_errno(&e))?;
+                            shared.ensure_accepts_changes()?;
+                            let changed = (|| -> std::result::Result<FileState, VfsErrno> {
                                 let (trunc_outcome, target_mode) = if let Some(new_size) = size {
                                     let target_mode = mode.unwrap_or(before_state.mode) & 0o7777;
                                     let outcome = shared
@@ -272,7 +298,7 @@ impl ViewSessionCore {
                                     broke_link = break_tracked_hardlink_if_shared(
                                         &abs,
                                         &rel_path,
-                                        &shared,
+                                        shared,
                                         before_state.content_hash,
                                     )?;
                                     shared
@@ -284,7 +310,7 @@ impl ViewSessionCore {
                                     (None, before_state.mode)
                                 };
                                 apply_path_utimens(&abs, atime, mtime)?;
-                                let after_state = if let Some(outcome) = trunc_outcome {
+                                Ok(if let Some(outcome) = trunc_outcome {
                                     FileState {
                                         exists: true,
                                         kind: Some(FileKind::File),
@@ -293,127 +319,127 @@ impl ViewSessionCore {
                                         content_hash: Some(outcome.hash),
                                     }
                                 } else {
-                                    capture_runtime_tracked_state(&abs, &rel_path, &shared)
+                                    capture_runtime_tracked_state(&abs, &rel_path, shared)
                                         .map_err(|e| io_errno(&e))?
-                                };
-                                (before_state, after_state, shared.branch_id.clone())
-                            };
-                            let op = if size.is_some() {
-                                OpKind::Truncate
-                            } else {
-                                OpKind::Chmod
-                            };
-                            self.commit_metadata_event(
-                                caller_pid,
-                                caller_uid,
-                                ino,
-                                op,
-                                branch_id,
-                                rel_path.clone(),
-                                before_state,
-                                after_state.clone(),
-                                None,
-                                None,
-                            )?;
-                            if rel_path.as_str() == ".epochfsignore" && size.is_some() {
-                                shared.reload_router();
-                            }
-                            Some(after_state)
+                                })
+                            })();
+                            let after_state = changed.inspect_err(|_| {
+                                shared.mark_diverged_if_changed(&abs, &rel_path, &before_state);
+                            })?;
+                            (before_state, after_state, shared.branch_id.clone())
+                        };
+                        let op = if size.is_some() {
+                            OpKind::Truncate
                         } else {
-                            if has_any_time {
-                                broke_link = break_tracked_hardlink_if_shared(
-                                    &abs, &rel_path, &shared, None,
+                            OpKind::Chmod
+                        };
+                        self.commit_metadata_event(
+                            caller_pid,
+                            caller_uid,
+                            ino,
+                            op,
+                            branch_id,
+                            rel_path.clone(),
+                            before_state,
+                            after_state.clone(),
+                            None,
+                            None,
+                        )?;
+                        if rel_path.as_str() == ".epochfsignore" && size.is_some() {
+                            shared.reload_router();
+                        }
+                        Some(after_state)
+                    } else {
+                        if has_any_time {
+                            broke_link =
+                                break_tracked_hardlink_if_shared(&abs, &rel_path, shared, None)?;
+                        }
+                        apply_path_utimens(&abs, atime, mtime)?;
+                        None
+                    };
+                    if let Some(ref caller_identity) = caller_identity {
+                        refresh_open_handles_after_path_setattr_shared(
+                            ino,
+                            &abs,
+                            shared,
+                            caller_identity,
+                            mode,
+                            size,
+                            atime,
+                            mtime,
+                            updated_after_state.as_ref(),
+                            broke_link,
+                        );
+                    }
+                    let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                    inval.push_inode(Some(&self.view_id), ino);
+                    return Ok(metadata_to_vfs_attr(ino, &meta));
+                }
+                PathRoute::GitProtected | PathRoute::Bypassed { .. } => {
+                    let abs = self.lower_dir.join(&rel);
+                    let meta_res = (|| -> std::result::Result<fs::Metadata, VfsErrno> {
+                        let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
+                        let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
+                        check_chown_noop(cur_uid, cur_gid, uid, gid)?;
+                        if mode.is_some() || size.is_some() || has_any_time {
+                            crate::fsutil::break_hardlink_if_shared(&abs)
+                                .map_err(|e| io_errno(&e))?;
+                        }
+                        let backing = self
+                            .intercept
+                            .as_ref()
+                            .map(|ctx| ctx.shared.backing.as_ref());
+                        apply_path_setattr(&abs, mode, size, atime, mtime, backing)?;
+                        fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))
+                    })();
+                    let meta = match meta_res {
+                        Ok(m) => m,
+                        Err(err) if err == errno::ENOENT => {
+                            if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
+                                std::thread::yield_now();
+                                continue;
+                            }
+                            let attr = self.setattr_unlinked_fallback(
+                                caller_pid, caller_uid, ino, spec, inval,
+                            )?;
+                            inval.push_inode(Some(&self.view_id), ino);
+                            return Ok(attr);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    match route {
+                        PathRoute::Bypassed {
+                            matched_rule,
+                            group_prefix,
+                        } => {
+                            if (mode.is_some() || size.is_some())
+                                && let Some(ctx) = self.intercept.as_ref()
+                            {
+                                ctx.record_bypass_write(
+                                    group_prefix,
+                                    caller_pid,
+                                    caller_uid,
+                                    None,
+                                    &matched_rule,
                                 )?;
                             }
-                            apply_path_utimens(&abs, atime, mtime)?;
-                            None
-                        };
-                        if let Some(ref caller_identity) = caller_identity {
-                            refresh_open_handles_after_path_setattr_shared(
-                                ino,
-                                &abs,
-                                &shared,
-                                caller_identity,
-                                mode,
-                                size,
-                                atime,
-                                mtime,
-                                updated_after_state.as_ref(),
-                                broke_link,
-                            );
                         }
-                        let meta = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
-                        inval.push_inode(Some(&self.view_id), ino);
-                        return Ok(metadata_to_vfs_attr(ino, &meta));
-                    }
-                    PathRoute::GitProtected | PathRoute::Bypassed { .. } => {
-                        let abs = self.lower_dir.join(&rel);
-                        let meta_res = (|| -> std::result::Result<fs::Metadata, VfsErrno> {
-                            let cur = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
-                            let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
-                            check_chown_noop(cur_uid, cur_gid, uid, gid)?;
-                            if mode.is_some() || size.is_some() || has_any_time {
-                                crate::fsutil::break_hardlink_if_shared(&abs)
-                                    .map_err(|e| io_errno(&e))?;
+                        PathRoute::GitProtected => {
+                            if size.is_some()
+                                && is_relevant_git_file(&rel_path)
+                                && let Some(ctx) = self.intercept.as_ref()
+                            {
+                                ctx.observe_git_change(caller_pid, caller_uid, None, false)?;
                             }
-                            let backing = self
-                                .intercept
-                                .as_ref()
-                                .map(|ctx| ctx.shared.backing.as_ref());
-                            apply_path_setattr(&abs, mode, size, atime, mtime, backing)?;
-                            fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))
-                        })();
-                        let meta = match meta_res {
-                            Ok(m) => m,
-                            Err(err) if err == errno::ENOENT => {
-                                if attempt + 1 < MAX_CREATE_RETRIES && self.inodes.is_live(ino) {
-                                    std::thread::yield_now();
-                                    continue;
-                                }
-                                let attr = self.setattr_unlinked_fallback(
-                                    caller_pid, caller_uid, ino, spec, &mut inval,
-                                )?;
-                                inval.push_inode(Some(&self.view_id), ino);
-                                return Ok(attr);
-                            }
-                            Err(err) => return Err(err),
-                        };
-                        match route {
-                            PathRoute::Bypassed {
-                                matched_rule,
-                                group_prefix,
-                            } => {
-                                if (mode.is_some() || size.is_some())
-                                    && let Some(ctx) = self.intercept.as_ref()
-                                {
-                                    ctx.record_bypass_write(
-                                        group_prefix,
-                                        caller_pid,
-                                        caller_uid,
-                                        None,
-                                        &matched_rule,
-                                    )?;
-                                }
-                            }
-                            PathRoute::GitProtected => {
-                                if size.is_some()
-                                    && is_relevant_git_file(&rel_path)
-                                    && let Some(ctx) = self.intercept.as_ref()
-                                {
-                                    ctx.observe_git_change(caller_pid, caller_uid, None, false)?;
-                                }
-                            }
-                            PathRoute::Tracked => unreachable!("handled in outer match"),
                         }
-                        inval.push_inode(Some(&self.view_id), ino);
-                        return Ok(metadata_to_vfs_attr(ino, &meta));
+                        PathRoute::Tracked => unreachable!("handled in outer match"),
                     }
+                    inval.push_inode(Some(&self.view_id), ino);
+                    return Ok(metadata_to_vfs_attr(ino, &meta));
                 }
             }
-            Err(EAGAIN_ERRNO)
-        })();
-        inval.dispatch(&shared);
-        res
+        }
+        Err(EAGAIN_ERRNO)
     }
 
     fn setattr_unlinked_fallback(
@@ -715,50 +741,66 @@ impl ViewSessionCore {
                                     let before_state =
                                         capture_runtime_tracked_state(&abs, &rel_path, &shared)
                                             .map_err(|e| io_errno(&e))?;
-                                    if break_tracked_hardlink_if_shared(
-                                        &abs,
-                                        &rel_path,
-                                        &shared,
-                                        before_state.content_hash,
-                                    )? {
-                                        if let Ok(reopened) = open_with_raw_flags(
-                                            &abs,
-                                            open_flags::O_RDONLY,
-                                            None,
-                                            open_flags::O_NOFOLLOW,
-                                        ) {
-                                            *file = reopened;
-                                            apply_handle_setattr(
-                                                file,
-                                                Some(m),
-                                                None,
-                                                atime,
-                                                mtime,
-                                            )?;
-                                        } else {
-                                            shared
-                                                .backing
-                                                .set_mode(&abs, m)
-                                                .map_err(|e| epoch_err_errno(&e))?;
-                                            apply_path_utimens(&abs, atime, mtime)?;
-                                            if let Ok(reopened) = open_with_raw_flags(
+                                    shared.ensure_accepts_changes()?;
+                                    let changed =
+                                        (|| -> std::result::Result<FileState, VfsErrno> {
+                                            if break_tracked_hardlink_if_shared(
                                                 &abs,
-                                                open_flags::O_RDONLY,
-                                                None,
-                                                open_flags::O_NOFOLLOW,
-                                            ) {
-                                                *file = reopened;
+                                                &rel_path,
+                                                &shared,
+                                                before_state.content_hash,
+                                            )? {
+                                                if let Ok(reopened) = open_with_raw_flags(
+                                                    &abs,
+                                                    open_flags::O_RDONLY,
+                                                    None,
+                                                    open_flags::O_NOFOLLOW,
+                                                ) {
+                                                    *file = reopened;
+                                                    apply_handle_setattr(
+                                                        file,
+                                                        Some(m),
+                                                        None,
+                                                        atime,
+                                                        mtime,
+                                                    )?;
+                                                } else {
+                                                    shared
+                                                        .backing
+                                                        .set_mode(&abs, m)
+                                                        .map_err(|e| epoch_err_errno(&e))?;
+                                                    apply_path_utimens(&abs, atime, mtime)?;
+                                                    if let Ok(reopened) = open_with_raw_flags(
+                                                        &abs,
+                                                        open_flags::O_RDONLY,
+                                                        None,
+                                                        open_flags::O_NOFOLLOW,
+                                                    ) {
+                                                        *file = reopened;
+                                                    } else {
+                                                        stat_by_path_after_break = true;
+                                                    }
+                                                }
                                             } else {
-                                                stat_by_path_after_break = true;
+                                                apply_handle_setattr(
+                                                    file,
+                                                    Some(m),
+                                                    None,
+                                                    atime,
+                                                    mtime,
+                                                )?;
                                             }
-                                        }
-                                    } else {
-                                        apply_handle_setattr(file, Some(m), None, atime, mtime)?;
-                                    }
-                                    if before_state.exists {
-                                        let after_state =
                                             capture_runtime_tracked_state(&abs, &rel_path, &shared)
-                                                .map_err(|e| io_errno(&e))?;
+                                                .map_err(|e| io_errno(&e))
+                                        })();
+                                    let after_state = changed.inspect_err(|_| {
+                                        shared.mark_diverged_if_changed(
+                                            &abs,
+                                            &rel_path,
+                                            &before_state,
+                                        );
+                                    })?;
+                                    if before_state.exists {
                                         tracked_chmod = Some((
                                             _conc_lock,
                                             rel_path,

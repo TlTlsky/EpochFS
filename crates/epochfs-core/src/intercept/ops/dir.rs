@@ -13,7 +13,7 @@ use crate::intercept::backing::open_flags;
 #[cfg(unix)]
 use crate::intercept::backing::open_with_raw_flags;
 use crate::intercept::backing::{
-    CacheTier, VfsAttr, VfsEntryKind, VfsErrno, errno, io_errno, map_vfs_entry_kind,
+    CacheTier, VfsAttr, VfsEntryKind, VfsErrno, commit_errno, errno, io_errno, map_vfs_entry_kind,
     metadata_to_vfs_attr,
 };
 use crate::intercept::handles::{DirEntryInfo, ViewSessionCore, path_to_relpath};
@@ -42,7 +42,7 @@ impl ViewSessionCore {
             }
             shared
                 .flush_pending_readsets_sync()
-                .map_err(|_| errno::EIO)?;
+                .map_err(|e| commit_errno(&e))?;
         }
         #[cfg(unix)]
         {

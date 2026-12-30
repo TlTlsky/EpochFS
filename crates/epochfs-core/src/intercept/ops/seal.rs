@@ -9,7 +9,8 @@ use crate::coalesce::{DraftEvent, PathRoute};
 use crate::concurrency::{format_conflict_sidecar_rel, materialize_conflict_sidecar};
 use crate::fsutil::hash_file_blake3;
 use crate::intercept::backing::{
-    VfsErrno, epoch_err_errno, errno, io_errno, open_flags, open_with_raw_flags, sync_file_compat,
+    VfsErrno, commit_errno, epoch_err_errno, errno, io_errno, open_flags, open_with_raw_flags,
+    sync_file_compat,
 };
 use crate::intercept::handles::{
     HandleEntry, HandleKind, SharedWritableSlot, TrackedWritableState, ViewSessionCore,
@@ -677,7 +678,7 @@ fn seal_unlinked_tracked_writable(
             .ensure_staged(&shared.staging, fh, false)
             .map_err(|e| io_errno(&e))?;
         st.set_mode(pending_mode);
-        let outcome = st.store_in_cas(&shared.cas).map_err(|_| errno::EIO)?;
+        let outcome = st.store_in_cas(&shared.cas).map_err(|e| commit_errno(&e))?;
         (outcome, st.mode())
     };
     let orphan_rel = fallback_rel
@@ -941,7 +942,7 @@ fn seal_live_tracked_route(
     let (after_hash, after_size, deferred_cas) = if can_defer_cas {
         let deferred = if curr_size == 0 || curr_size > shared.cas.config().large_file_threshold {
             if curr_size == 0 {
-                shared.cas.put_bytes(b"").map_err(|_| errno::EIO)?;
+                shared.cas.put_bytes(b"").map_err(|e| commit_errno(&e))?;
             }
             None
         } else {
@@ -960,7 +961,7 @@ fn seal_live_tracked_route(
             .as_ref()
             .ok_or(errno::EIO)?
             .store_in_cas(&shared.cas)
-            .map_err(|_| errno::EIO)?;
+            .map_err(|e| commit_errno(&e))?;
         (outcome.hash, outcome.size, None)
     };
     let dir_sync_res =

@@ -586,8 +586,49 @@ impl EngineInner {
     }
 }
 
-/// Solidified ticket payload: one inner `Vec` per WAL tx, or the failure message.
-type PreparedTicket = std::result::Result<Vec<Vec<WorkspaceEvent>>, String>;
+/// Cloneable commit failure shared by every ticket of a failed group commit.
+#[derive(Debug, Clone)]
+struct CommitFailure {
+    msg: String,
+    /// The disk or quota is full. Users can cause this, so callers report it as such, not as `EIO`.
+    out_of_space: Option<std::io::ErrorKind>,
+}
+
+impl CommitFailure {
+    /// Failure of a ticket that was refused because an earlier commit already halted the engine.
+    fn halted(prior: &str) -> Self {
+        Self {
+            msg: halted_msg(prior),
+            out_of_space: None,
+        }
+    }
+}
+
+impl From<EpochError> for CommitFailure {
+    fn from(err: EpochError) -> Self {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        let out_of_space = match &err {
+            EpochError::Io(e) if matches!(e.kind(), StorageFull | QuotaExceeded) => Some(e.kind()),
+            _ => None,
+        };
+        Self {
+            msg: err.to_string(),
+            out_of_space,
+        }
+    }
+}
+
+impl From<CommitFailure> for EpochError {
+    fn from(failure: CommitFailure) -> Self {
+        match failure.out_of_space {
+            Some(kind) => Self::Io(std::io::Error::new(kind, failure.msg)),
+            None => Self::Storage(failure.msg),
+        }
+    }
+}
+
+/// Solidified ticket payload: one inner `Vec` per WAL tx, or the failure.
+type PreparedTicket = std::result::Result<Vec<Vec<WorkspaceEvent>>, CommitFailure>;
 
 /// Leader/follower group-commit state. Tickets are issued under `EngineState::inner` in coalescer
 /// drain order, solidified with no lock held, and committed strictly in ticket order.
@@ -601,7 +642,7 @@ struct GroupCommitQueue {
     leader_active: bool,
     in_flight_solidifying: usize,
     ready: BTreeMap<u64, PreparedTicket>,
-    done: HashMap<u64, std::result::Result<(), String>>,
+    done: HashMap<u64, std::result::Result<(), CommitFailure>>,
     /// Active `(branch, rel_path)` write paths currently in flight across tickets/expired flushes.
     in_flight_paths: HashMap<(BranchId, RelPath), usize>,
     ticket_paths: HashMap<u64, Vec<(BranchId, RelPath)>>,
@@ -681,10 +722,12 @@ fn prepare_ticket(cas: Option<&CasStore>, batches: Vec<Vec<CoalescedCommit>>) ->
         for item in batch {
             if let Some(deferred) = item.deferred_cas {
                 let cas = cas.ok_or_else(|| {
-                    "deferred CAS solidification requested on EngineState without CasStore"
-                        .to_string()
+                    EpochError::Storage(
+                        "deferred CAS solidification requested on EngineState without CasStore"
+                            .to_string(),
+                    )
                 })?;
-                solidify_deferred(cas, &deferred).map_err(|e| e.to_string())?;
+                solidify_deferred(cas, &deferred)?;
             }
             events.push(redact_event(item.event));
         }
@@ -770,6 +813,8 @@ pub struct EngineState {
     cv: Condvar,
     gc_cv: Condvar,
     halted: AtomicBool,
+    /// First known case of `lower_dir` holding a change that has no committed event.
+    lower_divergence: OnceLock<String>,
     wal_batches: AtomicU64,
     pending_readsets: Mutex<PendingReadSetBuffer>,
     enqueued_readset_gen: AtomicU64,
@@ -824,6 +869,7 @@ impl EngineState {
             cv: Condvar::new(),
             gc_cv: Condvar::new(),
             halted: AtomicBool::new(false),
+            lower_divergence: OnceLock::new(),
             wal_batches: AtomicU64::new(0),
             pending_readsets: Mutex::new(PendingReadSetBuffer::new(initial_last_ns)),
             enqueued_readset_gen: AtomicU64::new(0),
@@ -920,7 +966,7 @@ impl EngineState {
         }
         loop {
             if let Some(res) = guard.gc.done.remove(&ticket) {
-                return res.map_err(EpochError::Storage);
+                return res.map_err(EpochError::from);
             }
             let head = guard.gc.next_commit;
             if !guard.gc.leader_active && guard.gc.ready.contains_key(&head) {
@@ -996,7 +1042,11 @@ impl EngineState {
         let mut results = Vec::with_capacity(taken.len());
         let mut new_error = None;
         if let Some(msg) = prior_error {
-            results.extend(taken.into_iter().map(|(t, _)| (t, Err(halted_msg(&msg)))));
+            results.extend(
+                taken
+                    .into_iter()
+                    .map(|(t, _)| (t, Err(CommitFailure::halted(&msg)))),
+            );
         } else {
             // Commit the ready prefix up to the first solidification failure, like sequential commits.
             let mut prefix = Vec::new();
@@ -1027,30 +1077,32 @@ impl EngineState {
                 }
             }
             let commit_res = self.commit_ticket_batches(all_batches);
-            if let Err(ref msg) = commit_res {
+            if let Err(ref failure) = commit_res {
+                let msg = &failure.msg;
                 eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
                 new_error = Some(msg.clone());
             }
             results.extend(tickets.into_iter().map(|t| (t, commit_res.clone())));
-            if let Some((t, msg)) = failed {
+            if let Some((t, failure)) = failed {
                 let res = match new_error {
-                    Some(ref prev) => halted_msg(prev),
+                    Some(ref prev) => CommitFailure::halted(prev),
                     None => {
+                        let msg = &failure.msg;
                         eprintln!("epochfs: deferred CAS solidification error: {msg}");
                         new_error = Some(msg.clone());
-                        msg
+                        failure
                     }
                 };
                 results.push((t, Err(res)));
             }
-            if let Some(msg) = expired_err
+            if let Some(CommitFailure { msg, .. }) = expired_err
                 && new_error.is_none()
             {
                 eprintln!("epochfs: deferred CAS solidification error: {msg}");
                 new_error = Some(msg);
             }
             if let Some(ref msg) = new_error {
-                results.extend(tail.map(|(t, _)| (t, Err(halted_msg(msg)))));
+                results.extend(tail.map(|(t, _)| (t, Err(CommitFailure::halted(msg)))));
             }
         }
 
@@ -1075,12 +1127,12 @@ impl EngineState {
     fn commit_ticket_batches(
         &self,
         batches: Vec<Vec<WorkspaceEvent>>,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), CommitFailure> {
         if batches.is_empty() {
             return Ok(());
         }
         if let Some(ref cas) = self.cas {
-            cas.sync_dirty_shards().map_err(|e| e.to_string())?;
+            cas.sync_dirty_shards()?;
         }
         let branches: Vec<BranchId> = batches
             .iter()
@@ -1090,7 +1142,7 @@ impl EngineState {
         let mut journal = self.lock_journal();
         let _held = HeldEngineGuard::enter(self);
         self.wal_batches.fetch_add(1, Ordering::Relaxed);
-        let receipts = journal.commit_batch(batches).map_err(|e| e.to_string())?;
+        let receipts = journal.commit_batch(batches)?;
         drop(journal);
         let mut map = self.branch_seqs.write().unwrap_or_else(|e| e.into_inner());
         for (branch_id, &seq) in branches
@@ -1344,6 +1396,28 @@ impl EngineState {
     pub fn last_error(&self) -> Option<String> {
         let guard = self.lock_inner_raw();
         guard.last_error.clone()
+    }
+
+    /// Records that `lower_dir` may hold a change without a committed event although the engine
+    /// itself is healthy (e.g. an operation failed between changing `lower_dir` and committing).
+    /// Writes stay enabled; [`Self::lower_realign_reason`] keeps the next mount from trusting
+    /// `lower_dir`.
+    pub fn mark_lower_diverged(&self, reason: &str) {
+        if self.lower_divergence.set(reason.to_string()).is_ok() {
+            eprintln!("epochfs: lower dir may differ from committed history: {reason}");
+        }
+    }
+
+    /// Returns why `lower_dir` may disagree with committed history, or `None` when they agree.
+    ///
+    /// The durable side is the `recovery/<branch>.mounted` marker written before the mount starts
+    /// serving: whoever unmounts must leave it in place while this returns `Some`, so the next
+    /// mount realigns `lower_dir`. Relying on a marker that already exists keeps this correct when
+    /// the failure is a full disk, where writing a new marker would fail as well.
+    #[must_use]
+    pub fn lower_realign_reason(&self) -> Option<String> {
+        self.last_error()
+            .or_else(|| self.lower_divergence.get().cloned())
     }
 
     /// Synchronously commits `events` through the underlying [`Journal`].
@@ -3311,6 +3385,25 @@ mod tests {
                 .is_err()
         );
         assert_eq!(committed_events_raw(&engine).len(), 1);
+    }
+
+    #[test]
+    fn full_disk_keeps_its_errno_through_a_failed_group_commit() {
+        use crate::intercept::backing::commit_errno;
+        use crate::intercept::errno;
+        use std::io::{Error, ErrorKind};
+
+        let through_pipeline =
+            |err: EpochError| commit_errno(&EpochError::from(CommitFailure::from(err)));
+        for (kind, expected) in [
+            (ErrorKind::StorageFull, errno::ENOSPC),
+            (ErrorKind::QuotaExceeded, errno::EDQUOT),
+            (ErrorKind::Other, errno::EIO),
+        ] {
+            assert_eq!(through_pipeline(Error::from(kind).into()), expected);
+        }
+        let storage = EpochError::Storage("bad frame".into());
+        assert_eq!(through_pipeline(storage), errno::EIO);
     }
 
     fn committed_events_raw(engine: &EngineState) -> Vec<WorkspaceEvent> {
