@@ -46,6 +46,17 @@ impl MetaDb {
         &self.conn
     }
 
+    /// Runs `read` so that all its queries see the same state, whatever other processes commit.
+    pub(crate) fn read_consistently<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        // Inside of a transaction that is so already.
+        let _tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        read(self)
+    }
+
     fn table_exists(&self, table: &str) -> Result<bool> {
         table_exists_conn(&self.conn, table)
     }
@@ -111,4 +122,37 @@ fn table_columns_conn(conn: &Connection, table: &str) -> Result<HashSet<String>>
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
     rows.map(|r| r.map_err(EpochError::from)).collect()
+}
+
+#[cfg(test)]
+mod consistent_read_tests {
+    use super::*;
+
+    #[test]
+    fn commits_of_others_stay_invisible_until_the_read_is_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("meta.db");
+        let (reader, writer) = (MetaDb::open(&path).unwrap(), MetaDb::open(&path).unwrap());
+        let count = |db: &MetaDb| -> i64 {
+            db.conn()
+                .query_row("SELECT count(*) FROM meta_kv", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = count(&reader);
+        reader
+            .read_consistently(|db| {
+                assert_eq!(count(db), before);
+                writer
+                    .conn()
+                    .execute("INSERT INTO meta_kv(key, value) VALUES ('k', 'v')", [])
+                    .unwrap();
+                assert_eq!(count(db), before);
+                db.read_consistently(|db| {
+                    assert_eq!(count(db), before);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(count(&reader), before + 1);
+    }
 }

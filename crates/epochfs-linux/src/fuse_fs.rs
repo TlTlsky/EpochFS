@@ -340,13 +340,13 @@ impl EpochFuseFs {
             .is_some_and(|c| c.policy() == TtlPolicy::Adaptive)
     }
 
-    /// Maps `ENOENT` on a dead cached inode (`!is_live(ino)`) to `ESTALE` when metadata TTL caching
-    /// is active, prompting Linux VFS (`do_filp_open` / `vfs_statx` / `retry_estale`) to revalidate
-    /// the stale positive dentry via `LOOKUP_REVAL` (`FUSE_LOOKUP`) and proceed cleanly (e.g. into
-    /// `FUSE_CREATE` on cross-view `rm` + `touch`).
+    /// Maps `ENOENT` on a dead inode (`!is_live(ino)`) to `ESTALE`. The kernel looked the name up
+    /// earlier: from its cache, or just before a rename replaced the file. On `ESTALE` the Linux VFS
+    /// (`do_filp_open` / `vfs_statx` / `retry_estale`) looks it up once more via `LOOKUP_REVAL`
+    /// (`FUSE_LOOKUP`) and goes on with the result (e.g. into `FUSE_CREATE` on cross-view `rm` +
+    /// `touch`).
     fn map_stale_cached_enoent(&self, ino: u64, err: libc::c_int) -> libc::c_int {
         if err == libc::ENOENT
-            && self.metadata_cache_enabled()
             && ino != epochfs_core::runtime::ROOT_INODE_ID
             && !self.core.inodes.is_live(ino)
         {

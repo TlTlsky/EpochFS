@@ -178,7 +178,17 @@ impl FromStr for RevisionSpec {
     }
 }
 
+/// Looks up the branch, seq and file tree of a revision. The tree is the one at that seq, even if
+/// the branch is being written to.
 fn resolve_db_revision(
+    db: &MetaDb,
+    current_branch: &BranchId,
+    spec: &RevisionSpec,
+) -> Result<(BranchId, Seq, Vec<TreeEntry>)> {
+    db.read_consistently(|db| resolve_db_revision_in_tx(db, current_branch, spec))
+}
+
+fn resolve_db_revision_in_tx(
     db: &MetaDb,
     current_branch: &BranchId,
     spec: &RevisionSpec,

@@ -594,3 +594,36 @@ fn a_finished_write_is_seen_by_every_thread_of_the_view() {
         env.finish();
     }
 }
+
+/// Linux errno of an open or stat that met a replaced file twice in a row.
+const ESTALE: i32 = 116;
+
+#[test]
+fn a_file_replaced_by_rename_is_never_missing() {
+    let Some(env) = Env::start(0, TtlPolicy::Fixed) else {
+        return;
+    };
+    let _dog = Watchdog::start("replaced_by_rename", Duration::from_secs(120));
+    let (file, tmp) = (env.mnt.join("f"), env.mnt.join("f.tmp"));
+    fs::write(&file, b"0").unwrap();
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    for seen in [fs::read(&file).map(|_| ()), fs::metadata(&file).map(|_| ())] {
+                        if let Err(e) = seen {
+                            assert_eq!(e.raw_os_error(), Some(ESTALE), "{e}");
+                        }
+                    }
+                }
+            });
+        }
+        for i in 0..400 * rounds() {
+            fs::write(&tmp, i.to_string()).unwrap();
+            fs::rename(&tmp, &file).unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+    env.finish();
+}
