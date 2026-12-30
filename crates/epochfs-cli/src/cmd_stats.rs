@@ -24,9 +24,8 @@ pub(crate) fn query_branch_lock_stats(
 ) -> Result<Option<JournalLockStats>> {
     match try_send_branch_daemon_request(state_dir, branch, &DaemonRequest::LockMetrics)? {
         BranchDaemonCall::Responded(DaemonResponse::LockMetrics { metrics }) => Ok(Some(metrics)),
-        BranchDaemonCall::Unreachable | BranchDaemonCall::Responded(DaemonResponse::Error { .. }) => {
-            Ok(None)
-        }
+        BranchDaemonCall::Unreachable
+        | BranchDaemonCall::Responded(DaemonResponse::Error { .. }) => Ok(None),
         BranchDaemonCall::Responded(_) => Ok(None),
     }
 }

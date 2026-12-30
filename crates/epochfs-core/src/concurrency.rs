@@ -148,12 +148,16 @@ impl ConcurrencyManager {
                     // SAFETY: `guard.entries` is a heap-allocated boxed slice that does not move or
                     // drop while `guard.guards` exists, and `MultiLockGuard::drop` clears
                     // `guard.guards` before dropping `guard.entries` or decrementing refcounts.
-                    HeldLockGuard::Read(unsafe { std::mem::transmute::<RwLockReadGuard<'_, ()>, RwLockReadGuard<'a, ()>>(g) })
+                    HeldLockGuard::Read(unsafe {
+                        std::mem::transmute::<RwLockReadGuard<'_, ()>, RwLockReadGuard<'a, ()>>(g)
+                    })
                 }
                 LockMode::Exclusive => {
                     let g = rw.write().unwrap_or_else(|e| e.into_inner());
                     // SAFETY: Same lifetime invariant as `Read` above.
-                    HeldLockGuard::Write(unsafe { std::mem::transmute::<RwLockWriteGuard<'_, ()>, RwLockWriteGuard<'a, ()>>(g) })
+                    HeldLockGuard::Write(unsafe {
+                        std::mem::transmute::<RwLockWriteGuard<'_, ()>, RwLockWriteGuard<'a, ()>>(g)
+                    })
                 }
             };
             guard.guards.push(held);

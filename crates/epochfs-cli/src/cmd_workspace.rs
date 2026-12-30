@@ -18,8 +18,8 @@ use epochfs_core::security_gc::{
 };
 use epochfs_core::wal_meta::{Journal, JournalStatus};
 use epochfs_core::workspace as ws_core;
-#[cfg(target_os = "linux")]
-pub use epochfs_core::workspace::{discover_state_dir, register_workspace};
+#[cfg(not(target_os = "linux"))]
+use epochfs_core::workspace::validate_lower_dir_basic;
 pub use epochfs_core::workspace::{
     WorkspaceMeta, load_workspace_meta, validate_ws_name, verify_workspace_lower,
 };
@@ -28,8 +28,8 @@ use epochfs_core::workspace::{
     register_workspace_in, resolve_init_ws_id, state_base_dir, validate_state_dir_placement,
     verify_reinit_ws_name, write_workspace_json,
 };
-#[cfg(not(target_os = "linux"))]
-use epochfs_core::workspace::validate_lower_dir_basic;
+#[cfg(target_os = "linux")]
+pub use epochfs_core::workspace::{discover_state_dir, register_workspace};
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
     daemon_socket_for_branch, discover_mounted_branch_for_mountpoint, query_daemon_views,

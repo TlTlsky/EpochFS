@@ -197,8 +197,7 @@ impl PathRouter {
                         sensitive_rules.push(pat.to_owned());
                     }
                     Some(IgnoreLine::Bypass(pat))
-                        if self.bypass_enabled
-                            && !rules.iter().any(|existing| existing == pat) =>
+                        if self.bypass_enabled && !rules.iter().any(|existing| existing == pat) =>
                     {
                         rules.push(pat.to_owned());
                     }
@@ -722,7 +721,11 @@ impl WriteCoalescer {
     /// `(branch_id, rel_path, actor_id, session_id)` within the coalesce window (`window > 0`),
     /// returning `None` if buffered or `Some(draft)` when the file was already committed (or has
     /// a different session) and must be flushed & committed synchronously.
-    pub fn try_buffer_ephemeral_unlink(&mut self, draft: DraftEvent, now: Instant) -> Option<DraftEvent> {
+    pub fn try_buffer_ephemeral_unlink(
+        &mut self,
+        draft: DraftEvent,
+        now: Instant,
+    ) -> Option<DraftEvent> {
         if self.window.is_zero() {
             return Some(draft);
         }
