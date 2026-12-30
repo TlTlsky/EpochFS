@@ -2674,10 +2674,16 @@ mod tests {
                 "**/target/**",
             )
             .unwrap();
-        thread::sleep(Duration::from_millis(120));
-
+        // The flusher commits it shortly after the 60 ms deadline; a busy disk can take longer.
         let db = MetaDb::open(state_dir.join("meta.db")).unwrap();
-        let events = db.query_history(&HistoryFilter::default()).unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        let events = loop {
+            let events = db.query_history(&HistoryFilter::default()).unwrap();
+            if events.len() >= 3 || Instant::now() > give_up {
+                break events;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(events.len(), 3);
         // History is returned newest-first (`seq DESC`).
         assert_eq!(events[0].op, OpKind::BypassWrite);
