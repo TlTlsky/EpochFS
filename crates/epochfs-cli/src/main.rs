@@ -12,6 +12,7 @@ mod cmd_fsck;
 mod cmd_gc;
 mod cmd_handoff;
 mod cmd_history;
+mod cmd_migrate;
 mod cmd_mount;
 mod cmd_purge;
 mod cmd_readset;
@@ -179,6 +180,8 @@ enum Command {
         #[arg(long)]
         incremental: bool,
     },
+    /// Convert the workspace to storage format 3, or back
+    Migrate(cmd_migrate::MigrateArgs),
     /// Start synchronous stdio JSON-RPC 2.0 MCP server
     Mcp {
         #[command(flatten)]
@@ -304,6 +307,7 @@ fn main() -> ExitCode {
             Ok(false) => return ExitCode::from(1),
             Err(err) => Err(err),
         },
+        Command::Migrate(args) => cmd_migrate::run_migrate(args),
         Command::Mcp { locator } => {
             let locator_args = epochfs_mcp::build_locator_args(
                 locator.lower.as_deref(),

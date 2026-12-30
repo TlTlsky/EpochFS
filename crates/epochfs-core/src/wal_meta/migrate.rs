@@ -114,7 +114,7 @@ impl WorkspaceLocks {
 pub fn migrate_to_v3(state_dir: &Path) -> Result<MigrateReport> {
     let locks = WorkspaceLocks::acquire(state_dir)?;
     if let LogLayout::V3(m) = settle(state_dir)? {
-        return Ok(report(state_dir, "3", "3", m.v2.as_ref())?);
+        return report(state_dir, "3", "3", m.v2.as_ref());
     }
     let mut db = MetaDb::open(state_dir.join("meta.db"))?;
     refuse_unless_empty(v2_obstacles(state_dir, &db)?, "cannot migrate to format 3")?;

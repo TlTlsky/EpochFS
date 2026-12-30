@@ -11,6 +11,8 @@ mod repair;
 #[cfg(test)]
 mod s2_1_tests;
 #[cfg(test)]
+mod s2_4_log_tests;
+#[cfg(test)]
 mod s2_4_tests;
 mod segment;
 mod snapshot;
