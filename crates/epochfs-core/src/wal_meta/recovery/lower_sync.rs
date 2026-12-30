@@ -71,8 +71,8 @@ enum DriftAction {
     RestoreFromCas {
         quarantine_disk: bool,
     },
-    /// The committed bytes are not in CAS, but the uncommitted extra file `from` still holds them
-    /// (rename interrupted before its commit): move that file back.
+    /// The committed bytes are not in CAS, but the file at `from`, where they do not belong, still
+    /// holds them (rename interrupted before its commit): move that file back.
     RestoreFromExtra {
         from: RelPath,
         quarantine_disk: bool,
@@ -100,6 +100,8 @@ pub(super) struct LowerSyncPlan {
     pub(super) checked_paths: usize,
     pub(super) drifted_paths: usize,
     actions: Vec<(RelPath, DriftAction)>,
+    /// Targets of `RestoreFromExtra`. Each file leaves its path before another one is moved there.
+    move_order: Vec<RelPath>,
     skip_paths: HashSet<RelPath>,
     pub(super) dangling_errors: Vec<String>,
     disk: BTreeMap<RelPath, DiskEntry>,
@@ -204,6 +206,7 @@ pub(super) fn run_lower_sync_phase(
     let threshold = cas.config().large_file_threshold;
     let mut reverted_paths_list = Vec::new();
     let mut lower_quarantined = 0usize;
+    let mut from_disk = HashMap::new();
     let mut move_back = Vec::new();
     let mut keep_events = Vec::new();
     let mut effective: BTreeMap<RelPath, TreeEntry> = target_entries
@@ -219,7 +222,7 @@ pub(super) fn run_lower_sync_phase(
                 from,
                 quarantine_disk,
             } => {
-                move_back.push((work_dir.join(from.as_str()), rel_path, None));
+                from_disk.insert(rel_path, work_dir.join(from.as_str()));
                 *quarantine_disk
             }
             DriftAction::ModeOnly => false,
@@ -230,7 +233,7 @@ pub(super) fn run_lower_sync_phase(
                 let disk = plan.disk.get(rel_path);
                 if let Some((hash, src)) = quarantined_source(cas, &target, disk, lost_found)? {
                     move_back.push((src, rel_path, Some(hash)));
-                    disk.is_some()
+                    disk.is_some_and(|d| d.kind != FileKind::Dir)
                 } else {
                     effective.remove(rel_path);
                     let (events, kept) = keep_disk_state(work_dir, cas, &target, disk)?;
@@ -261,11 +264,59 @@ pub(super) fn run_lower_sync_phase(
         reverted_paths_list.push(rel_path.clone());
     }
 
+    let moves = plan.move_order.iter().filter_map(|to| {
+        let src = from_disk.remove(to)?;
+        Some((src, to, None))
+    });
+    move_back.splice(0..0, moves.collect::<Vec<_>>());
+
+    // Some moves have to wait until everything else is in place: a directory is in the way, or the
+    // target lies below a file that is itself waiting to be moved. Their files are set aside, which
+    // is safe to interrupt: `CleanTemp` takes them to `lost+found`, where the next run finds them.
+    let sources: HashSet<PathBuf> = move_back.iter().map(|(src, ..)| src.clone()).collect();
+    let mut late = Vec::new();
+    for (i, mv) in std::mem::take(&mut move_back).into_iter().enumerate() {
+        let (src, to, quarantined) = mv;
+        let dst = work_dir.join(to.as_str());
+        let waits = plan.disk.get(to).is_some_and(|d| d.kind == FileKind::Dir)
+            || dst.ancestors().skip(1).any(|dir| sources.contains(dir));
+        if !waits {
+            move_back.push((src, to, quarantined));
+            continue;
+        }
+        let aside = if quarantined.is_none() {
+            let aside = work_dir.join(format!("{PROMOTE_PREFIX}back.{}.{i}", std::process::id()));
+            move_file(&src, &aside)?;
+            crash_point()?;
+            aside
+        } else {
+            src
+        };
+        late.push((aside, to, quarantined));
+    }
+
     for (src, to, quarantined) in move_back {
         move_file_back(work_dir, &src, to)?;
         crash_point()?;
         if let Some(hash) = quarantined {
             lost_found.forget(&src, &hash)?;
+        }
+    }
+
+    if !late.is_empty() {
+        let without_late: Vec<TreeEntry> = effective
+            .values()
+            .filter(|e| late.iter().all(|(_, to, _)| **to != e.rel_path))
+            .cloned()
+            .collect();
+        materialize_tree_for_recovery(work_dir, cas, router, &without_late, &plan.skip_paths)?;
+        crash_point()?;
+        for (src, to, quarantined) in late {
+            move_file_back(work_dir, &src, to)?;
+            crash_point()?;
+            if let Some(hash) = quarantined {
+                lost_found.forget(&src, &hash)?;
+            }
         }
     }
 
@@ -319,15 +370,15 @@ pub(super) fn plan_lower_sync(
     plan_lower_sync_with_watermark(work_dir, cas, router, target_entries, None)
 }
 
-pub(super) fn plan_lower_sync_with_watermark(
+pub(super) fn plan_lower_sync_with_watermark<'a>(
     work_dir: &Path,
     cas: &CasStore,
     router: &PathRouter,
-    target_entries: &[TreeEntry],
+    target_entries: &'a [TreeEntry],
     watermark_seq: Option<Seq>,
 ) -> Result<LowerSyncPlan> {
     let threshold = cas.config().large_file_threshold;
-    let mut target_map: BTreeMap<RelPath, &TreeEntry> = BTreeMap::new();
+    let mut target_map: BTreeMap<RelPath, &'a TreeEntry> = BTreeMap::new();
     for entry in target_entries {
         if matches!(router.route(&entry.rel_path), PathRoute::Tracked)
             && !is_conflict_sidecar_name(
@@ -366,43 +417,33 @@ pub(super) fn plan_lower_sync_with_watermark(
     let mut skip_paths = HashSet::new();
     let mut dangling_errors = Vec::new();
 
-    // Uncommitted extras above the threshold, by content: possible sources for never-stored files.
-    let mut large_extras: HashMap<ContentHash, Vec<RelPath>> = HashMap::new();
+    // Files above the threshold whose content does not belong at their path, by content: possible
+    // sources for never-stored files. A rename leaves its file at a path that is not committed, or,
+    // if it replaced or was exchanged with something, at one that is.
+    let mut misplaced: HashMap<ContentHash, Vec<RelPath>> = HashMap::new();
     for (rel_path, disk) in &disk_map {
         if disk.kind == FileKind::File
             && disk.size > threshold
-            && !target_map.contains_key(rel_path)
             && let Some(hash) = disk.content_hash
+            && target_map
+                .get(rel_path)
+                .is_none_or(|t| t.kind != FileKind::File || t.content_hash != Some(hash))
         {
-            large_extras.entry(hash).or_default().push(rel_path.clone());
+            misplaced.entry(hash).or_default().push(rel_path.clone());
         }
     }
-    let mut moved_extras: HashSet<RelPath> = HashSet::new();
+    let mut never_stored: Vec<(&'a TreeEntry, bool)> = Vec::new();
     let mut restore_actions = Vec::new();
 
-    let mut plan_content_restore = |target: &TreeEntry, disk: Option<&DiskEntry>| {
+    let mut plan_content_restore = |target: &'a TreeEntry, disk: Option<&DiskEntry>| {
         let rel_path = target.rel_path.clone();
         let quarantine_disk =
             disk.is_some_and(|d| matches!(d.kind, FileKind::File | FileKind::Symlink));
         let action = match target_content(cas, target) {
             TargetContent::Available => DriftAction::RestoreFromCas { quarantine_disk },
             TargetContent::NeverStored => {
-                // A directory in the way may itself contain the source; do not untangle that.
-                let blocked = disk.is_some_and(|d| d.kind == FileKind::Dir);
-                let source = target
-                    .content_hash
-                    .filter(|_| !blocked)
-                    .and_then(|h| large_extras.get_mut(&h)?.pop());
-                match source {
-                    Some(from) => {
-                        moved_extras.insert(from.clone());
-                        DriftAction::RestoreFromExtra {
-                            from,
-                            quarantine_disk,
-                        }
-                    }
-                    None => DriftAction::KeepDisk,
-                }
+                never_stored.push((target, quarantine_disk));
+                return;
             }
             TargetContent::Dangling(msg) => {
                 skip_paths.insert(rel_path.clone());
@@ -463,21 +504,67 @@ pub(super) fn plan_lower_sync_with_watermark(
         }
     }
 
+    // A committed file may only give up its path if its own content can be put back there.
+    // Otherwise it stays, and what the rename did is committed instead (`KeepDisk`).
+    let mut stays: HashSet<RelPath> = never_stored
+        .iter()
+        .map(|(t, _)| t.rel_path.clone())
+        .chain(skip_paths.iter().cloned())
+        .collect();
+    let mut moved: HashSet<RelPath> = HashSet::new();
+    let mut move_order = Vec::new();
+    loop {
+        let before = never_stored.len();
+        never_stored.retain(|&(target, quarantine_disk)| {
+            let from = target.content_hash.and_then(|hash| {
+                let paths = misplaced.get_mut(&hash)?;
+                let i = paths.iter().rposition(|p| !stays.contains(p))?;
+                Some(paths.remove(i))
+            });
+            let Some(from) = from else {
+                return true;
+            };
+            stays.remove(&target.rel_path);
+            moved.insert(from.clone());
+            move_order.push(target.rel_path.clone());
+            restore_actions.push((
+                target.rel_path.clone(),
+                DriftAction::RestoreFromExtra {
+                    from,
+                    quarantine_disk,
+                },
+            ));
+            false
+        });
+        if never_stored.len() == before {
+            break;
+        }
+    }
+    move_order.reverse();
+    for (target, _) in never_stored {
+        restore_actions.push((target.rel_path.clone(), DriftAction::KeepDisk));
+    }
+
+    actions.extend(restore_actions);
     // The source of a move back leaves its path by the move, not through quarantine.
     for (rel_path, action) in &mut actions {
-        if let DriftAction::RemoveExtra { quarantine_disk } = action
-            && moved_extras.contains(rel_path)
+        if let DriftAction::RemoveExtra { quarantine_disk }
+        | DriftAction::RestoreFromCas { quarantine_disk }
+        | DriftAction::RestoreFromExtra {
+            quarantine_disk, ..
+        } = action
+            && moved.contains(rel_path)
         {
             *quarantine_disk = false;
         }
     }
-    actions.extend(restore_actions);
     actions.sort_by(|a, b| a.0.cmp(&b.0));
 
     Ok(LowerSyncPlan {
         checked_paths,
         drifted_paths,
         actions,
+        move_order,
         skip_paths,
         dangling_errors,
         disk: disk_map,
@@ -578,8 +665,9 @@ fn keep_disk_state(
 
 /// Looks in `lost+found` for the committed bytes of a never-stored file. An interrupted restore
 /// leaves them there: it sets the file aside under a promote name, which `CleanTemp` quarantines.
-/// Only used when the path is empty on disk or holds content that is already stored; otherwise
-/// the disk holds a newer uncommitted write, which is kept.
+/// Only used when the path is empty on disk, holds content that is already stored, or holds a
+/// directory, whose files are quarantined; otherwise the disk holds a newer uncommitted write,
+/// which is kept.
 fn quarantined_source(
     cas: &CasStore,
     target: &TreeEntry,
@@ -587,7 +675,7 @@ fn quarantined_source(
     lost_found: &LostFoundRecorder,
 ) -> Result<Option<(ContentHash, PathBuf)>> {
     let replaceable = disk.is_none_or(|d| {
-        d.kind != FileKind::Dir && d.content_hash.is_some_and(|hash| cas.contains(&hash))
+        d.kind == FileKind::Dir || d.content_hash.is_some_and(|hash| cas.contains(&hash))
     });
     let Some(hash) = target.content_hash else {
         return Ok(None);
@@ -603,9 +691,6 @@ fn quarantined_source(
 /// recreated; `materialize_tree_for_recovery` sets the final modes afterwards.
 fn move_file_back(work_dir: &Path, src: &Path, to: &RelPath) -> Result<()> {
     let dst = work_dir.join(to.as_str());
-    let src_parent = src.parent().unwrap_or(work_dir);
-    let dst_parent = dst.parent().unwrap_or(work_dir);
-
     let mut dir = work_dir.to_path_buf();
     if let Some((parents, _)) = to.as_str().rsplit_once('/') {
         for comp in parents.split('/') {
@@ -624,12 +709,20 @@ fn move_file_back(work_dir: &Path, src: &Path, to: &RelPath) -> Result<()> {
             })?;
         }
     }
+    move_file(src, &dst)
+}
+
+/// Renames `src` over `dst`, or copies it across filesystems, even in read-only directories.
+fn move_file(src: &Path, dst: &Path) -> Result<()> {
+    let (Some(src_parent), Some(dst_parent)) = (src.parent(), dst.parent()) else {
+        return Err(EpochError::Storage("cannot move a root directory".into()));
+    };
     with_writable_dir(src_parent, || {
-        with_writable_dir(dst_parent, || match fs::rename(src, &dst) {
+        with_writable_dir(dst_parent, || match fs::rename(src, dst) {
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                 let tmp = dst_parent.join(format!("{PROMOTE_PREFIX}{}.back", std::process::id()));
                 copy_private_file(src, &tmp).map_err(std::io::Error::other)?;
-                fs::rename(&tmp, &dst)?;
+                fs::rename(&tmp, dst)?;
                 fs::remove_file(src)
             }
             res => res,
@@ -991,12 +1084,21 @@ mod tests {
             let ws = Ws::crashed_after(&mutate);
             let before = files(&ws.work);
             CRASH_IN.set(crash_at);
-            let first = ws.recover();
+            let mut first = ws.recover();
             let crashed = crash_at > 0 && first.is_err();
+            if crashed {
+                // The second run is interrupted as well.
+                CRASH_IN.set(crash_at);
+                first = ws.recover();
+            }
             CRASH_IN.set(0);
             let tag = format!("{name}, crash point {crash_at}");
-            let rep = if crashed { ws.recover() } else { first }
-                .unwrap_or_else(|e| panic!("{tag}: workspace does not open: {e}"));
+            let rep = if crashed && first.is_err() {
+                ws.recover()
+            } else {
+                first
+            }
+            .unwrap_or_else(|e| panic!("{tag}: workspace does not open: {e}"));
             assert!(rep.ok, "{tag}: {:?}", rep.errors);
             assert_eq!(ws.drifted(), 0, "{tag}: tree and disk differ");
 
@@ -1099,6 +1201,91 @@ mod tests {
             |ws| {
                 assert_eq!(ws.read("big").as_deref(), Some(BIG));
                 assert!(ws.lost_found().contains(&NEW.to_vec()));
+            },
+        );
+    }
+
+    /// Exchanges two paths; with a crash in between this is what `RENAME_EXCHANGE` leaves.
+    fn exchange(w: &Path, a: &str, b: &str) {
+        fs::rename(w.join(a), w.join("tmp")).unwrap();
+        fs::rename(w.join(b), w.join(a)).unwrap();
+        fs::rename(w.join("tmp"), w.join(b)).unwrap();
+    }
+
+    #[test]
+    fn unstorable_file_stays_reachable_after_it_replaced_or_was_exchanged() {
+        let big_d = [BIG, b" (d)"].concat();
+        let rolled_back = |ws: &Ws| {
+            assert_eq!(ws.read("big").as_deref(), Some(BIG));
+            assert_eq!(ws.read("small").as_deref(), Some(&b"s"[..]));
+            assert_eq!(ws.read("d/big"), Some([BIG, b" (d)"].concat()));
+            assert_eq!(ws.read("d/small").as_deref(), Some(&b"ds"[..]));
+            assert_eq!(files(&ws.work).len(), 4);
+            let left = ws.lost_found();
+            assert!(!left.iter().any(|f| f.starts_with(BIG)), "{left:?}");
+        };
+        let mv = |a: &'static str, b: &'static str| {
+            move |w: &Path| fs::rename(w.join(a), w.join(b)).unwrap()
+        };
+        check("over a small file", mv("big", "small"), rolled_back);
+        check("into a directory", mv("big", "d/small"), rolled_back);
+        check("out of a directory", mv("d/big", "small"), rolled_back);
+        check(
+            "exchange with a small file",
+            |w| exchange(w, "big", "small"),
+            rolled_back,
+        );
+        check(
+            "exchange across directories",
+            |w| exchange(w, "d/big", "small"),
+            rolled_back,
+        );
+        check(
+            "exchange with a directory",
+            |w| exchange(w, "big", "d"),
+            rolled_back,
+        );
+        check(
+            "chain of two renames",
+            |w| {
+                fs::rename(w.join("d/big"), w.join("small")).unwrap();
+                fs::rename(w.join("big"), w.join("d/big")).unwrap();
+            },
+            rolled_back,
+        );
+        check(
+            "chain that ends outside the tree",
+            |w| {
+                fs::rename(w.join("big"), w.join("new")).unwrap();
+                fs::rename(w.join("d/big"), w.join("big")).unwrap();
+            },
+            rolled_back,
+        );
+        check(
+            "subtree moved below a new directory that took the file's name",
+            |w| {
+                fs::rename(w.join("big"), w.join("d/small")).unwrap();
+                fs::create_dir(w.join("big")).unwrap();
+                fs::rename(w.join("d"), w.join("big/d")).unwrap();
+            },
+            rolled_back,
+        );
+
+        // The replaced content is gone for good, so the rename is completed instead.
+        check(
+            "over another unstorable file",
+            mv("big", "d/big"),
+            |ws: &Ws| {
+                assert_eq!(ws.read("big"), None);
+                assert_eq!(ws.read("d/big").as_deref(), Some(BIG));
+            },
+        );
+        check(
+            "exchange of two unstorable files",
+            |w| exchange(w, "big", "d/big"),
+            |ws: &Ws| {
+                assert_eq!(ws.read("big").as_ref(), Some(&big_d));
+                assert_eq!(ws.read("d/big").as_deref(), Some(BIG));
             },
         );
     }
