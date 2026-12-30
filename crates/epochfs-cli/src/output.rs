@@ -728,10 +728,15 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
         .changed_at_seq
         .map_or_else(|| "-".to_string(), |s| format!("@seq:{s}"));
     let op = reason.op.map_or_else(|| "-".to_string(), op_kind_label);
+    let reverted = match (reason.content_reverted, crate::i18n::chinese()) {
+        (false, _) => "",
+        (true, false) => "; content changed back",
+        (true, true) => "；内容已改回",
+    };
     localized!(
         format,
-        "{} ({}: bound={} curr={} by={} {} op={})",
-        "{}（{}：绑定版本={} 当前版本={} 修改者={} {} 操作={}）",
+        "{} ({}: bound={} curr={} by={} {} op={}{})",
+        "{}（{}：绑定版本={} 当前版本={} 修改者={} {} 操作={}{}）",
         reason.path,
         stale_cause_label(reason.reason),
         short_digest(&reason.bound_hash),
@@ -739,6 +744,7 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
         culprit,
         seq,
         op,
+        reverted,
     )
 }
 
@@ -1299,6 +1305,7 @@ mod tests {
             changed_by_tool: Some("write_file".to_string()),
             changed_at_seq: Some(9),
             op: Some(OpKind::Write),
+            content_reverted: false,
         };
         let formatted = format_stale_reason(&reason);
         assert!(formatted.contains("src/lib.rs"), "{formatted}");
