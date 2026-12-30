@@ -44,6 +44,12 @@ pub struct PurgeReport {
     pub dry_run: bool,
     pub purged_objects: Vec<ContentHash>,
     pub shared_objects_kept: usize,
+    /// Chunks of large files that were wiped.
+    #[serde(default)]
+    pub purged_chunks: usize,
+    /// Parts of the purged large files that stay, because other content contains the same bytes.
+    #[serde(default)]
+    pub shared_chunks_kept: usize,
     pub events_scrubbed: usize,
     pub lost_found_removed: usize,
     pub checkpoints_affected: Vec<String>,
@@ -75,6 +81,8 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
             dry_run: true,
             purged_objects: plan.purged_objects,
             shared_objects_kept: plan.shared_objects_kept,
+            purged_chunks: plan.purged_chunks.len(),
+            shared_chunks_kept: plan.shared_chunks_kept,
             events_scrubbed,
             lost_found_removed,
             checkpoints_affected: plan.checkpoints_affected,
@@ -94,13 +102,7 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
     let cas = CasStore::open(state_dir, CasConfig::default())?;
     let plan = build_purge_plan(journal.db(), state_dir, lower_dir, &cas, &opts.path)?;
 
-    for hash in &plan.purged_objects {
-        secure_wipe_and_remove_file(&cas.object_path(hash))?;
-    }
-
-    let lost_found_removed =
-        process_lost_found_for_purge(state_dir, &opts.path, &plan.to_tombstone_set, false)?;
-    clean_staging_for_purge(state_dir, &opts.path, &plan.to_tombstone_set)?;
+    let lost_found_removed = wipe_purged(state_dir, &cas, &plan.wipe_list(&opts.path))?;
 
     let events_scrubbed = journal.db().scrub_purged_path(&opts.path)?;
 
@@ -153,6 +155,8 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
         dry_run: false,
         purged_objects: plan.purged_objects,
         shared_objects_kept: plan.shared_objects_kept,
+        purged_chunks: plan.purged_chunks.len(),
+        shared_chunks_kept: plan.shared_chunks_kept,
         events_scrubbed,
         lost_found_removed,
         checkpoints_affected: plan.checkpoints_affected,
@@ -160,11 +164,54 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
     })
 }
 
+/// Everything a purge has to wipe, fixed before the first deletion. It can be stored, so that an
+/// interrupted purge can be finished: once a manifest is gone, nothing else names its chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PurgeWipeList {
+    pub(crate) path: RelPath,
+    /// Purged contents, for `lost+found` and staging as well as CAS.
+    pub(crate) contents: Vec<ContentHash>,
+    /// Manifests of unfinished writes that share chunks with the purged files.
+    pub(crate) orphan_manifests: Vec<ContentHash>,
+    pub(crate) chunks: Vec<ContentHash>,
+}
+
+/// Wipes what `list` names and returns the number of files removed from `lost+found`. Repeating it
+/// after an interruption finishes the job, provided nothing was stored in between.
+pub(crate) fn wipe_purged(state_dir: &Path, cas: &CasStore, list: &PurgeWipeList) -> Result<usize> {
+    // Manifests go first: a manifest must never outlive its chunks.
+    for hash in list.contents.iter().chain(&list.orphan_manifests) {
+        wipe_object(cas, &cas.manifest_path(hash))?;
+    }
+    for hash in list.contents.iter().chain(&list.chunks) {
+        wipe_object(cas, &cas.object_path(hash))?;
+    }
+    let contents: HashSet<ContentHash> = list.contents.iter().copied().collect();
+    let lost_found_removed = process_lost_found_for_purge(state_dir, &list.path, &contents, false)?;
+    clean_staging_for_purge(state_dir, &list.path, &contents)?;
+    Ok(lost_found_removed)
+}
+
+impl PurgePlan {
+    fn wipe_list(&self, path: &RelPath) -> PurgeWipeList {
+        PurgeWipeList {
+            path: path.clone(),
+            contents: self.to_tombstone.clone(),
+            orphan_manifests: self.orphan_manifests.iter().copied().collect(),
+            chunks: self.purged_chunks.iter().copied().collect(),
+        }
+    }
+}
+
 struct PurgePlan {
     purged_objects: Vec<ContentHash>,
     to_tombstone: Vec<ContentHash>,
     to_tombstone_set: HashSet<ContentHash>,
     shared_objects_kept: usize,
+    purged_chunks: BTreeSet<ContentHash>,
+    shared_chunks_kept: usize,
+    /// Manifests that nothing refers to, left by a crash, and that contain purged chunks.
+    orphan_manifests: BTreeSet<ContentHash>,
     checkpoints_affected: Vec<String>,
 }
 
@@ -177,7 +224,8 @@ fn build_purge_plan(
 ) -> Result<PurgePlan> {
     ensure_path_absent_everywhere(db, state_dir, lower_dir, target_path)?;
 
-    let threshold = cas.config().large_file_threshold;
+    cas.learn_format(db)?;
+    let threshold = cas.reference_limit()?;
     let mut p_hashes: BTreeSet<ContentHash> = BTreeSet::new();
     let mut other_hashes: HashSet<ContentHash> = HashSet::new();
 
@@ -305,6 +353,12 @@ fn build_purge_plan(
         }
     }
 
+    let ChunkPlan {
+        chunks: purged_chunks,
+        shared: shared_chunks_kept,
+        orphan_manifests,
+    } = plan_chunks(cas, &to_tombstone_set, &other_hashes)?;
+
     let mut checkpoints_affected = Vec::new();
     let mut seen_cps = HashSet::new();
     for (cp_name, cp_hashes) in checkpoint_hashes {
@@ -320,8 +374,95 @@ fn build_purge_plan(
         to_tombstone,
         to_tombstone_set,
         shared_objects_kept,
+        purged_chunks,
+        shared_chunks_kept,
+        orphan_manifests,
         checkpoints_affected,
     })
+}
+
+struct ChunkPlan {
+    chunks: BTreeSet<ContentHash>,
+    shared: usize,
+    orphan_manifests: BTreeSet<ContentHash>,
+}
+
+/// Finds the chunks that only the `purged` files use. Refuses if a manifest cannot be read, because
+/// it might share chunks with them, or be the one that says where their content is.
+fn plan_chunks(
+    cas: &CasStore,
+    purged: &HashSet<ContentHash>,
+    others: &HashSet<ContentHash>,
+) -> Result<ChunkPlan> {
+    let mut manifests = Vec::new();
+    for (hash, manifest) in cas.chunk_references()? {
+        let manifest = manifest.map_err(|err| {
+            EpochError::Conflict(format!(
+                "cannot purge: {err}; without it the parts that large files share are unknown \
+                 (nothing was changed)"
+            ))
+        })?;
+        manifests.push((hash, manifest));
+    }
+    let kept: HashSet<ContentHash> = manifests
+        .iter()
+        .filter(|(hash, _)| others.contains(hash))
+        .flat_map(|(_, m)| m.chunks())
+        .chain(others)
+        .copied()
+        .collect();
+
+    let mut doomed: BTreeSet<ContentHash> = BTreeSet::new();
+    let mut orphan_manifests = BTreeSet::new();
+    for (_, manifest) in manifests.iter().filter(|(hash, _)| purged.contains(hash)) {
+        doomed.extend(manifest.chunks());
+    }
+    // An unfinished write of the same file can hold more of its content. Repeat, because the
+    // chunks found this way may lead to further leftovers.
+    loop {
+        let before = orphan_manifests.len();
+        for (hash, manifest) in &manifests {
+            if !purged.contains(hash)
+                && !others.contains(hash)
+                && !orphan_manifests.contains(hash)
+                && manifest
+                    .chunks()
+                    .iter()
+                    .any(|c| doomed.contains(c) && !kept.contains(c))
+            {
+                orphan_manifests.insert(*hash);
+                doomed.extend(manifest.chunks());
+            }
+        }
+        if orphan_manifests.len() == before {
+            break;
+        }
+    }
+    let all = doomed.len();
+    doomed.retain(|chunk| !kept.contains(chunk));
+    Ok(ChunkPlan {
+        shared: all - doomed.len(),
+        chunks: doomed,
+        orphan_manifests,
+    })
+}
+
+/// Wipes a file inside `cas/`. It loses its name first: a half-wiped object under a valid name
+/// would be taken for the content when the same bytes are stored again.
+fn wipe_object(cas: &CasStore, path: &Path) -> Result<()> {
+    if !fsutil::is_regular_file(path)? {
+        return Ok(());
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("object");
+    let doomed = cas.tmp_dir().join(format!("purge-{name}.part"));
+    fs::rename(path, &doomed)?;
+    if let Some(shard) = path.parent() {
+        fsutil::fsync_dir(shard)?;
+    }
+    secure_wipe_and_remove_file(&doomed)
 }
 
 fn ensure_path_absent_everywhere(

@@ -13,6 +13,7 @@ use crate::wal_meta::frame::{ScanReport, decode_event};
 use super::claims::mark_stale_claims_for_tx;
 use super::history::get_branch_row_conn;
 use super::tree::{apply_tree_event, compute_tree_root_conn};
+use super::unstored::apply_unstored;
 use super::{MetaDb, enum_to_str, from_i64, str_to_enum, to_i64, to_u32};
 
 const INSERT_EVENT_SQL: &str = "INSERT INTO events (seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)";
@@ -135,12 +136,7 @@ impl MetaDb {
 
     /// Queries up to `limit` events with `seq > after_seq`, ordered by `seq ASC`.
     pub fn events_after(&self, after_seq: Seq, limit: usize) -> Result<Vec<WorkspaceEvent>> {
-        let mut stmt = self.conn.prepare_cached(SELECT_EVENTS_SQL)?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![to_i64(after_seq, "after_seq")?, limit_i64], |r| {
-            Ok(decode_row(r))
-        })?;
-        rows.map(|r| r?).collect()
+        events_after_conn(&self.conn, after_seq, limit)
     }
 
     /// Returns the maximum `seq` in `events` for `branch_id`, or `None` if no events exist on that branch.
@@ -168,6 +164,19 @@ impl MetaDb {
         }
         Ok(out)
     }
+}
+
+pub(super) fn events_after_conn(
+    conn: &Connection,
+    after_seq: Seq,
+    limit: usize,
+) -> Result<Vec<WorkspaceEvent>> {
+    let mut stmt = conn.prepare_cached(SELECT_EVENTS_SQL)?;
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![to_i64(after_seq, "after_seq")?, limit_i64], |r| {
+        Ok(decode_row(r))
+    })?;
+    rows.map(|r| r?).collect()
 }
 
 pub(super) fn decode_row(row: &Row<'_>) -> Result<WorkspaceEvent> {
@@ -231,6 +240,7 @@ fn insert_events_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> Result<(
     }
     for ev in events {
         apply_tree_event(tx, ev)?;
+        apply_unstored(tx, ev)?;
     }
     mark_stale_claims_for_tx(tx, events)
 }

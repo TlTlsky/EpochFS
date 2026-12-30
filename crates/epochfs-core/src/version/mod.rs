@@ -12,9 +12,12 @@ mod n6_tests;
 mod restore;
 #[cfg(all(test, unix))]
 mod s1_2_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod s2_8_tests;
 mod stats;
 #[cfg(test)]
 mod tests;
+mod witness;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;

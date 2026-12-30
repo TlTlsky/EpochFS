@@ -77,7 +77,7 @@ enum DriftAction {
         from: RelPath,
         quarantine_disk: bool,
     },
-    /// The committed bytes were never stored (`size > large_file_threshold`) and exist nowhere:
+    /// The committed bytes were never stored (see [`TargetContent::NeverStored`]) and exist nowhere:
     /// commit what is on disk instead of rolling back.
     KeepDisk,
     RemoveExtra {
@@ -90,7 +90,7 @@ enum DriftAction {
 /// Whether the committed content of a tree entry can be written back to `work_dir`.
 enum TargetContent {
     Available,
-    /// Hash-only by design: larger than `large_file_threshold`, so CAS never held it.
+    /// Hash-only by design: a large file in a v2 workspace, or one above the configured limit.
     NeverStored,
     /// Should be in CAS but is not.
     Dangling(String),
@@ -384,7 +384,7 @@ pub(super) fn plan_lower_sync_with_watermark(
         let rel_path = target.rel_path.clone();
         let quarantine_disk =
             disk.is_some_and(|d| matches!(d.kind, FileKind::File | FileKind::Symlink));
-        let action = match target_content(cas, target, threshold) {
+        let action = match target_content(cas, target) {
             TargetContent::Available => DriftAction::RestoreFromCas { quarantine_disk },
             TargetContent::NeverStored => {
                 // A directory in the way may itself contain the source; do not untangle that.
@@ -484,17 +484,30 @@ pub(super) fn plan_lower_sync_with_watermark(
     })
 }
 
-fn target_content(cas: &CasStore, target: &TreeEntry, threshold: u64) -> TargetContent {
+fn target_content(cas: &CasStore, target: &TreeEntry) -> TargetContent {
     if !matches!(target.kind, FileKind::File | FileKind::Symlink) {
         return TargetContent::Available;
     }
-    if target.content_hash.is_some_and(|hash| cas.contains(&hash)) {
-        return TargetContent::Available;
-    }
-    if target.kind == FileKind::File && target.size > threshold {
+    if let Some(hash) = target.content_hash {
+        // Chunks are checked in advance: an error halfway would keep the workspace from opening.
+        if cas.has_single(&hash)
+            || (cas.has_manifest(&hash) && cas.verify(&hash).is_ok_and(|intact| intact))
+        {
+            return TargetContent::Available;
+        }
+        if target.kind == FileKind::File
+            && !cas.has_manifest(&hash)
+            && cas.is_never_stored(&hash, target.size)
+        {
+            return TargetContent::NeverStored;
+        }
+    } else if target.kind == FileKind::File && target.size > cas.config().large_file_threshold {
         return TargetContent::NeverStored;
     }
     let missing = match target.content_hash {
+        Some(hash) if cas.has_manifest(&hash) => {
+            format!("chunks of large file {hash} are missing or damaged")
+        }
         Some(hash) => format!("missing CAS object {hash}"),
         None => "missing content_hash".to_string(),
     };

@@ -5,6 +5,7 @@ mod i18n;
 mod cmd_agent;
 mod cmd_checkpoint;
 mod cmd_claim;
+mod cmd_config;
 mod cmd_conflicts;
 mod cmd_diff;
 mod cmd_fork;
@@ -194,6 +195,11 @@ enum Command {
         #[command(subcommand)]
         action: cmd_agent::AgentCommand,
     },
+    /// Show or change workspace settings
+    Config {
+        #[command(subcommand)]
+        action: cmd_config::ConfigCommand,
+    },
     /// Garbage-collect unreferenced CAS objects
     Gc {
         #[command(flatten)]
@@ -323,6 +329,7 @@ fn main() -> ExitCode {
         }
         Command::Ui(args) => cmd_ui::run_ui(args),
         Command::Agent { action } => cmd_agent::run_agent(action),
+        Command::Config { action } => cmd_config::run_config(action),
         Command::Gc {
             locator,
             branch,

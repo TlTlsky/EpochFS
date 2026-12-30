@@ -222,7 +222,7 @@ impl DeferredCasBlob {
     /// removes `.pending`.
     pub fn solidify(&self, cas: &CasStore) -> Result<PutOutcome> {
         if self.inner.solidified.load(Ordering::Acquire) {
-            let stored = self.inner.expected_size <= cas.config().large_file_threshold;
+            let stored = cas.stores_size(self.inner.expected_size)?;
             return Ok(PutOutcome {
                 hash: self.inner.expected_hash,
                 size: self.inner.expected_size,

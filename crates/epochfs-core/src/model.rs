@@ -842,6 +842,19 @@ pub struct EventMeta {
     pub recovery: Option<RecoveryEventMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeEventMeta>,
+    /// Set when only the hash of `after_state` was recorded (format v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstored: Option<UnstoredReason>,
+}
+
+/// Why the content of a file is not in CAS although nothing was lost (`unstored_content.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnstoredReason {
+    /// The file was larger than the configured `large_file_limit`.
+    SizeLimit,
+    /// Written before the migration from v2, which kept only the hash of large files.
+    FormatV2,
 }
 
 impl EventMeta {

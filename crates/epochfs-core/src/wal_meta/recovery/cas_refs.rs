@@ -219,19 +219,25 @@ pub(super) fn verify_cas_references(
         ref_map,
         damaged_checkpoints: mut damaged_cps,
         mut errors,
-    } = collect_cas_references(db, cas.config().large_file_threshold, true)?;
+    } = {
+        cas.learn_format(db)?;
+        collect_cas_references(db, cas.reference_limit()?, true)?
+    };
     let tombstones = db.tombstoned_hash_set()?;
 
     let objects_scanned = count_cas_objects_on_disk(cas.cas_dir())?;
     let mut objects_verified = 0usize;
     let mut hash_mismatches = 0usize;
     let mut tombstoned_refs = 0usize;
+    let mut unstored_refs = 0usize;
     let mut dangling = Vec::new();
 
     for (hash, info) in &ref_map {
         if !cas.contains(hash) {
             if tombstones.contains(hash) {
                 tombstoned_refs += 1;
+            } else if db.is_unstored(hash)? {
+                unstored_refs += 1;
             } else {
                 for cp in &info.checkpoints {
                     damaged_cps.insert(cp.clone());
@@ -246,6 +252,12 @@ pub(super) fn verify_cas_references(
                     references: refs,
                 });
             }
+        } else if !verify_content && !cas.is_complete(hash) {
+            hash_mismatches += 1;
+            damaged_cps.extend(info.checkpoints.iter().cloned());
+            errors.push(format!(
+                "large file {hash}: its chunk manifest is unreadable or chunks are missing"
+            ));
         } else if verify_content {
             objects_verified += 1;
             match cas.verify(hash) {
@@ -274,6 +286,7 @@ pub(super) fn verify_cas_references(
             objects_scanned,
             objects_verified,
             hash_mismatches,
+            unstored_refs,
         },
         tombstoned_refs,
         dangling,
@@ -415,7 +428,10 @@ pub(super) fn verify_cas_references_incremental(
         ref_map,
         damaged_checkpoints,
         errors,
-    } = collect_cas_references_incremental(db, cas.config().large_file_threshold, after_seq)?;
+    } = {
+        cas.learn_format(db)?;
+        collect_cas_references_incremental(db, cas.reference_limit()?, after_seq)?
+    };
     if !errors.is_empty() || !damaged_checkpoints.is_empty() {
         return verify_cas_references(db, cas, verify_content);
     }
@@ -423,16 +439,22 @@ pub(super) fn verify_cas_references_incremental(
     let tombstones = db.tombstoned_hash_set()?;
     let mut objects_verified = 0usize;
     let mut tombstoned_refs = 0usize;
+    let mut unstored_refs = 0usize;
     let mut found_anomaly = false;
 
     for hash in ref_map.keys() {
         if !cas.contains(hash) {
             if tombstones.contains(hash) {
                 tombstoned_refs += 1;
+            } else if db.is_unstored(hash)? {
+                unstored_refs += 1;
             } else {
                 found_anomaly = true;
                 break;
             }
+        } else if !verify_content && !cas.is_complete(hash) {
+            found_anomaly = true;
+            break;
         } else if verify_content {
             objects_verified += 1;
             match cas.verify(hash) {
@@ -458,6 +480,7 @@ pub(super) fn verify_cas_references_incremental(
             objects_scanned: ref_map.len(),
             objects_verified,
             hash_mismatches: 0,
+            unstored_refs,
         },
         tombstoned_refs,
         dangling: Vec::new(),

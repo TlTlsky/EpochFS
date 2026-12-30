@@ -10,6 +10,8 @@
 //! - [`CHECKPOINT_MID_WRITE`] (`"checkpoint_mid_write"`, alias `"FI-3"`)
 //! - [`RESTORE_MID_APPLY`] (`"restore_mid_apply"`, alias `"FI-4"`)
 //! - [`AFTER_WAL_COMMIT_BEFORE_SQLITE`] (`"after_wal_commit_before_sqlite"`)
+//! - [`CHUNK_TMP_PARTIAL`], [`CHUNK_LINKED`], [`CHUNK_BEFORE_MANIFEST`], [`CHUNK_MANIFEST_PARTIAL`],
+//!   [`CHUNK_AFTER_MANIFEST`]: storing a large file, in this order
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -85,6 +87,16 @@ pub const RESTORE_BACKUP_DB_READY: &str = "restore_backup_db_ready";
 pub const RESTORE_BACKUP_COMMITTED: &str = "restore_backup_committed";
 /// v3 dropping the backup: no longer in the manifest.
 pub const BACKUP_FORGOTTEN: &str = "backup_forgotten";
+/// A chunk of a large file is written, but neither synced nor named.
+pub const CHUNK_TMP_PARTIAL: &str = "chunk_tmp_partial";
+/// A chunk has its name, but the shard directory is not synced yet.
+pub const CHUNK_LINKED: &str = "chunk_linked";
+/// All chunks are durable, there is no manifest yet.
+pub const CHUNK_BEFORE_MANIFEST: &str = "chunk_before_manifest";
+/// The manifest is written, but neither synced nor named.
+pub const CHUNK_MANIFEST_PARTIAL: &str = "chunk_manifest_partial";
+/// The manifest is durable, the WAL event is not written yet.
+pub const CHUNK_AFTER_MANIFEST: &str = "chunk_after_manifest";
 
 /// Every failpoint, with its aliases. New ones are named `<module>_<step>` and only need a line here.
 const FAILPOINTS: &[(&str, &[&str])] = &[
@@ -122,6 +134,11 @@ const FAILPOINTS: &[(&str, &[&str])] = &[
     (RESTORE_BACKUP_DB_READY, &[]),
     (RESTORE_BACKUP_COMMITTED, &[]),
     (BACKUP_FORGOTTEN, &[]),
+    (CHUNK_TMP_PARTIAL, &[]),
+    (CHUNK_LINKED, &[]),
+    (CHUNK_BEFORE_MANIFEST, &[]),
+    (CHUNK_MANIFEST_PARTIAL, &[]),
+    (CHUNK_AFTER_MANIFEST, &[]),
 ];
 const SLOT_COUNT: usize = FAILPOINTS.len();
 
