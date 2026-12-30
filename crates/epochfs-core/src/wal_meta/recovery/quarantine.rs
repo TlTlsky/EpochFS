@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, RelPath, Result, TxId};
 
+use super::lower_sync::crash_point;
 use super::{DIR_MODE, FILE_MODE, os_str_bytes};
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
@@ -39,6 +40,7 @@ pub(super) fn quarantine_lower_entry(
     work_dir: &Path,
     rel_path: &RelPath,
     reason: &str,
+    large_file_threshold: u64,
     lost_found: &mut LostFoundRecorder,
 ) -> Result<()> {
     let abs = work_dir.join(rel_path.as_str());
@@ -50,6 +52,15 @@ pub(super) fn quarantine_lower_entry(
             "lower",
             rel_path.as_str(),
             bytes,
+            "lower_dirty",
+            rel_path.as_str(),
+            reason,
+        )
+    } else if meta.is_file() && meta.len() > large_file_threshold {
+        lost_found.quarantine_large_file(
+            &abs,
+            "lower",
+            rel_path.as_str(),
             "lower_dirty",
             rel_path.as_str(),
             reason,
@@ -147,6 +158,47 @@ impl LostFoundRecorder {
         Ok(())
     }
 
+    /// Moves a large file instead of copying it, so that recoveries interrupted again and again do
+    /// not each leave another full copy. The manifest is written before the move: at any crash
+    /// the bytes are either still at `src` or listed in `lost+found`. Falls back to a copy, which
+    /// leaves `src` for the caller, when `src` shares its inode with another branch or cannot be
+    /// renamed (other filesystem, read-only parent).
+    fn quarantine_large_file(
+        &mut self,
+        src: &Path,
+        subdir: &str,
+        rel_path: &str,
+        kind: &str,
+        original_path: &str,
+        reason: &str,
+    ) -> Result<()> {
+        if fsutil::metadata_nlink(&fs::symlink_metadata(src)?) == 1 {
+            let dst = self.ensure_dest_parent(subdir, rel_path)?;
+            let (blake3, size) = fsutil::hash_path_blake3(src)?;
+            self.items.push(LostFoundItem {
+                kind: kind.to_string(),
+                original_path: original_path.to_string(),
+                branch: self.branch.clone(),
+                size,
+                blake3,
+                reason: reason.to_string(),
+                tx_id: self.tx_id,
+            });
+            self.write_manifest()?;
+            crash_point()?;
+            if fs::rename(src, &dst).is_ok() {
+                crash_point()?;
+                fsutil::set_path_mode(&dst, FILE_MODE)?;
+                for dir in [dst.parent(), src.parent()].into_iter().flatten() {
+                    fsutil::fsync_dir(dir)?;
+                }
+                return Ok(());
+            }
+            self.items.pop();
+        }
+        self.quarantine_copy_file(src, subdir, rel_path, kind, original_path, reason)
+    }
+
     pub(super) fn quarantine_move_file(
         &mut self,
         src: &Path,
@@ -179,7 +231,63 @@ impl LostFoundRecorder {
             reason: reason.to_string(),
             tx_id: self.tx_id,
         });
-        Ok(())
+        crash_point()
+    }
+
+    /// Finds a quarantined file holding exactly the bytes `hash`, left by this or any earlier
+    /// recovery. Directories without a manifest count too: they come from interrupted recoveries.
+    pub(super) fn find_content(&self, hash: &ContentHash, size: u64) -> Result<Option<PathBuf>> {
+        let mut dirs: Vec<PathBuf> = self
+            .base_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        while let Some(dir) = dirs.pop() {
+            if !fsutil::is_real_dir(&dir)? {
+                continue;
+            }
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.is_dir() {
+                    dirs.push(path);
+                } else if meta.is_file()
+                    && meta.len() == size
+                    && fsutil::hash_path_blake3(&path)?.0 == *hash
+                {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drops the manifest entry of a file that was moved from `path` back into the work tree.
+    pub(super) fn forget(&mut self, path: &Path, hash: &ContentHash) -> Result<()> {
+        let drop_one = |items: &mut Vec<LostFoundItem>| {
+            if let Some(i) = items.iter().position(|it| it.blake3 == *hash) {
+                items.remove(i);
+            }
+        };
+        let Some(root) = self.base_dir.parent() else {
+            return Ok(());
+        };
+        let Some(id) = path.strip_prefix(root).ok().and_then(|p| p.iter().next()) else {
+            return Ok(());
+        };
+        let dir = root.join(id);
+        if dir == self.base_dir {
+            drop_one(&mut self.items);
+        }
+        let manifest_path = dir.join("manifest.json");
+        if !fsutil::is_regular_file(&manifest_path)? {
+            return Ok(());
+        }
+        let mut manifest: LostFoundManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        drop_one(&mut manifest.items);
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        fsutil::write_private_file_atomic(&manifest_path, &bytes, FILE_MODE)
     }
 
     pub(super) fn quarantine_bytes_to(
@@ -234,7 +342,7 @@ fn ensure_private_dir_tree(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_private_file(src: &Path, dst: &Path) -> Result<(u64, ContentHash)> {
+pub(super) fn copy_private_file(src: &Path, dst: &Path) -> Result<(u64, ContentHash)> {
     let mut ropts = OpenOptions::new();
     ropts.read(true);
     fsutil::open_nofollow(&mut ropts);
