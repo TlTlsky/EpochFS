@@ -463,7 +463,7 @@ fn stale_temp_files_cleaned_quarantined_and_live_cas_part_skipped() {
     )
     .unwrap();
 
-    assert!(report.ok, "errors: {:?}", report.errors);
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
     assert_eq!(report.temp.cas_tmp_removed, 1);
     #[cfg(unix)]
     assert_eq!(report.temp.skipped_live, 1);
@@ -559,7 +559,7 @@ fn leftover_mounted_marker_offline_check_vs_repair_and_bypass_preservation() {
         },
     )
     .unwrap();
-    assert!(check_report.ok);
+    assert!(!check_report.ok, "unresolved drift must fail the check");
     assert_eq!(check_report.mode, FsckMode::OfflineCheck);
     assert!(check_report.lower_sync.triggered);
     assert!(check_report.lower_sync.drifted_paths >= 3);
@@ -1449,7 +1449,8 @@ fn deferred_cas_window_sigkill_quarantines_lower_cleans_pending_and_leaves_zero_
         },
     )
     .unwrap();
-    assert!(check_rep.ok);
+    assert!(!check_rep.ok, "unresolved drift must fail the check");
+    assert!(check_rep.errors.is_empty());
     assert_eq!(check_rep.dangling_refs, 0);
     assert_eq!(check_rep.temp.residue_remaining, 1);
     assert_eq!(check_rep.lower_sync.drifted_paths, 1);
@@ -2204,7 +2205,8 @@ fn equal_length_lower_drift_blocks_watermark_advance_and_keeps_full_vs_increment
         },
     )
     .unwrap();
-    assert!(full_check.ok && inc_check.ok);
+    assert!(!full_check.ok && !inc_check.ok);
+    assert!(full_check.errors.is_empty() && inc_check.errors.is_empty());
     assert!(!full_check.incremental_used);
     assert!(inc_check.incremental_used);
     assert_eq!(full_check.lower_sync.checked_paths, 2);
@@ -2234,7 +2236,11 @@ fn equal_length_lower_drift_blocks_watermark_advance_and_keeps_full_vs_increment
             },
         )
         .unwrap();
-        assert!(rep.ok, "round {round} errors: {:?}", rep.errors);
+        assert!(
+            !rep.ok && rep.errors.is_empty(),
+            "round {round}: {:?}",
+            rep.errors
+        );
         assert!(rep.incremental_used, "round {round} must use watermark");
         assert_eq!(
             rep.lower_sync.drifted_paths, 1,
@@ -2900,7 +2906,7 @@ fn mount_recovery_falls_back_to_full_repair_on_every_crash_and_tamper_combinatio
             &router,
         )
         .unwrap();
-        assert!(rep.ok);
+        assert!(!rep.ok && rep.errors.is_empty());
         assert!(
             !rep.incremental_used,
             "top-level dir mtime change must bypass fast path"
@@ -2915,7 +2921,7 @@ fn mount_recovery_falls_back_to_full_repair_on_every_crash_and_tamper_combinatio
     fs::write(work_dir.join("sub/b.txt"), b"COMMITTED-B\n").unwrap();
     set_mode(&work_dir.join("sub/b.txt"), 0o644);
     let check_rep = check_offline_read_only(&state_dir, &work_dir, &main_branch, false).unwrap();
-    assert!(check_rep.ok);
+    assert!(!check_rep.ok && check_rep.errors.is_empty());
     assert_eq!(
         check_rep.lower_sync.drifted_paths, 1,
         "explicit offline fsck must still catch equal-length nested file tampering"

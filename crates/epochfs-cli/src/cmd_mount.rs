@@ -259,6 +259,14 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
             recovery_report.errors.join("; ")
         );
     }
+    if !recovery_report.warnings.is_empty() {
+        localized!(
+            eprintln,
+            "epochfs: recovery warnings: {}",
+            "恢复提示：{}",
+            recovery_report.warnings.join("; ")
+        );
+    }
     // Recovery removes the marker only after it has aligned `lower_dir` with committed history.
     let still_misaligned = mounted_marker_exists(&state_dir, &branch_id);
     mark_mounted(&state_dir, &branch_id)?;

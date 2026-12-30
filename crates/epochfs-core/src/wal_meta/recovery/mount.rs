@@ -1,5 +1,6 @@
 //! Mount-time recovery, the clean-unmount seal, and the mounted marker.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
@@ -10,19 +11,25 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::cas::CasStore;
-use crate::coalesce::PathRouter;
+use crate::coalesce::{PathRoute, PathRouter};
+use crate::concurrency::is_conflict_sidecar_name;
 use crate::fsutil;
-use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
+use crate::model::{
+    ActorId, BranchId, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
+    InodeId, OpKind, RelPath, Result, Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+};
 use crate::runtime::validate_ws_id;
 use crate::staging::is_internal_promote_name;
+use crate::version::{TreeEntry, seed_workspace_baseline};
 use crate::wal_meta::frame::{
     ScanReport, TailState, WalWatermarkCursor, scan, scan_from_watermark,
 };
 use crate::wal_meta::journal::{Journal, JournalOpenReport, acquire_commit_lock};
+use crate::wal_meta::repair::detect_wal_damage;
 use crate::wal_meta::sqlite::MetaDb;
 
 use super::cas_refs::verify_cas_references_incremental;
-use super::fsck::{FsckMode, FsckReport, RecoveryOptions, recover_branch};
+use super::fsck::{FsckMode, FsckReport, LOWER_DRIFT_WARNING, RecoveryOptions, recover_branch};
 use super::lower_sync::LowerSyncReport;
 use super::temp_clean::{TempCleanReport, has_state_temp_residue};
 use super::wal_phase::{
@@ -34,6 +41,9 @@ use super::{
 };
 
 const CLEAN_UNMOUNT_VERSION: u32 = 1;
+/// Actor of changes made to the lower directory while no daemon was there to attribute them.
+const OFFLINE_ACTOR: &str = "unknown:offline";
+const OFFLINE_PATHS_LISTED: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DirFingerprint {
@@ -55,6 +65,70 @@ struct CleanUnmountSeal {
     work_dir_root: DirFingerprint,
     top_level_dirs: Vec<DirFingerprint>,
     recorded_at_ns: i64,
+    /// Digest of the `lstat` results of all tracked paths. Seals written before this field existed
+    /// lack it and only cost one full recovery pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracked_stat_root: Option<ContentHash>,
+}
+
+/// What a clean unmount proved about the shared WAL and `meta.db`.
+pub(in crate::wal_meta) struct SealEvidence {
+    pub(in crate::wal_meta) branch: BranchId,
+    pub(in crate::wal_meta) verified_seq: Seq,
+    pub(in crate::wal_meta) wal_len: u64,
+    pub(in crate::wal_meta) tree_root: ContentHash,
+}
+
+/// Reads the clean-unmount seals of all branches that agree with their `fsck` watermark.
+pub(in crate::wal_meta) fn clean_unmount_seal_evidence(
+    state_dir: &Path,
+) -> Result<Vec<SealEvidence>> {
+    let rec_dir = recovery_dir(state_dir);
+    let mut out = Vec::new();
+    if !fsutil::is_real_dir(&rec_dir)? {
+        return Ok(out);
+    }
+    for entry in fs::read_dir(&rec_dir)? {
+        let name = entry?.file_name();
+        let Some(branch) = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".clean_unmount.json"))
+        else {
+            continue;
+        };
+        if validate_ws_id(branch).is_err() {
+            continue;
+        }
+        let branch = BranchId::new(branch);
+        if let Some(seal) = read_clean_unmount_seal(state_dir, &branch)?
+            && read_fsck_watermark(state_dir, &branch).is_some_and(|wm| {
+                wm.verified_seq == seal.verified_seq && wm.wal_cursor() == seal.wal_cursor
+            })
+        {
+            out.push(SealEvidence {
+                branch,
+                verified_seq: seal.verified_seq,
+                wal_len: seal.wal_cursor.valid_len,
+                tree_root: seal.tree_root,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Checks the whole WAL when a clean-unmount seal would otherwise let the mount skip most of it, and
+/// before `Journal::open` could truncate a damaged last frame that the seal proves was committed.
+fn refuse_damaged_sealed_wal(state_dir: &Path) -> Result<()> {
+    if clean_unmount_seal_evidence(state_dir)?.is_empty() {
+        return Ok(());
+    }
+    match detect_wal_damage(state_dir)? {
+        None => Ok(()),
+        Some(d) => Err(EpochError::Storage(format!(
+            "WAL corrupt at offset {}: {:?}; refusing to mount, unmount all branches and run `epochfs fsck` to rebuild it from meta.db",
+            d.offset, d.reason
+        ))),
+    }
 }
 
 /// Returns a verified WAL watermark cursor hint for O(1) `Journal::open_for_branch_with_watermark`
@@ -84,6 +158,9 @@ pub fn clean_unmount_wal_cursor_hint(
 /// mount recovery. If the watermark-accelerated fast path rejects for any reason (including a
 /// lagging/replaced `meta.db`), drops the watermark-opened `Journal`, reopens via full byte-0
 /// `Journal::open_for_branch` so all committed WAL frames replay, and runs full `OfflineRepair`.
+///
+/// Damage in the sealed part of the WAL is an error. Changes made to `work_dir` while the branch was
+/// cleanly unmounted are committed to history and listed in `warnings`.
 pub fn open_and_recover_branch_for_mount(
     state_dir: &Path,
     work_dir: &Path,
@@ -93,6 +170,7 @@ pub fn open_and_recover_branch_for_mount(
 ) -> Result<(Journal, JournalOpenReport, FsckReport)> {
     validate_ws_id(branch_id.as_str())?;
     let start = Instant::now();
+    refuse_damaged_sealed_wal(state_dir)?;
     let wm_cursor = clean_unmount_wal_cursor_hint(state_dir, branch_id);
     let (mut journal, mut open_report, wal_used_wm) =
         Journal::open_for_branch_with_watermark(state_dir, branch_id, wm_cursor)?;
@@ -118,7 +196,7 @@ pub fn open_and_recover_branch_for_mount(
         journal = full_journal;
         open_report = full_open_report;
     }
-    let recovery_report = recover_branch(
+    let mut recovery_report = recover_branch(
         &mut journal,
         &open_report,
         state_dir,
@@ -132,7 +210,163 @@ pub fn open_and_recover_branch_for_mount(
             incremental: false,
         },
     )?;
+    record_offline_changes(
+        &mut journal,
+        work_dir,
+        branch_id,
+        cas,
+        router,
+        &mut recovery_report,
+    )?;
     Ok((journal, open_report, recovery_report))
+}
+
+/// Commits differences between `work_dir` and `meta.db` found after a clean unmount as external
+/// changes, so that a later crash recovery keeps them instead of reverting them.
+///
+/// Does nothing when recovery had a reason to converge `work_dir` (`.mounted`, `.needs_sync`, or an
+/// unfinished transaction): those differences are uncommitted work, not offline edits.
+fn record_offline_changes(
+    journal: &mut Journal,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+    report: &mut FsckReport,
+) -> Result<()> {
+    if report.lower_sync.triggered
+        || report.lower_sync.drifted_paths == 0
+        || !report.errors.is_empty()
+    {
+        return Ok(());
+    }
+    let tracked = |e: &TreeEntry| {
+        let name = e.rel_path.as_str().rsplit('/').next().unwrap_or_default();
+        matches!(router.route(&e.rel_path), PathRoute::Tracked) && !is_conflict_sidecar_name(name)
+    };
+    let by_path = |entries: Vec<TreeEntry>| -> BTreeMap<RelPath, TreeEntry> {
+        entries
+            .into_iter()
+            .filter(|e| tracked(e))
+            .map(|e| (e.rel_path.clone(), e))
+            .collect()
+    };
+    let known = by_path(journal.db().list_tree_entries(branch_id)?);
+    let disk = by_path(seed_workspace_baseline(work_dir, cas, router, branch_id)?);
+
+    if disk.is_empty() && !known.is_empty() {
+        report.warnings.push(format!(
+            "lower directory {} is empty but {} path(s) are tracked; not recorded as an offline change, check that the right directory is in place",
+            work_dir.display(),
+            known.len()
+        ));
+        return Ok(());
+    }
+
+    let mut events = Vec::new();
+    // Children before parents, and removals first so that a path can change its kind.
+    for (path, old) in known.iter().rev() {
+        if disk.get(path).is_none_or(|new| new.kind != old.kind) {
+            let op = match old.kind {
+                FileKind::Dir => OpKind::Rmdir,
+                FileKind::File | FileKind::Symlink => OpKind::Unlink,
+            };
+            events.push(offline_change_event(branch_id, op, path, Some(old), None));
+        }
+    }
+    for (path, new) in &disk {
+        let old = known.get(path).filter(|old| old.kind == new.kind);
+        let op = match (old, new.kind) {
+            (None, FileKind::Dir) => OpKind::Mkdir,
+            (None, FileKind::File) => OpKind::Create,
+            (Some(old), FileKind::File)
+                if old.size != new.size || old.content_hash != new.content_hash =>
+            {
+                OpKind::Write
+            }
+            (None, FileKind::Symlink) => OpKind::Symlink,
+            (Some(old), FileKind::Symlink) if old.content_hash != new.content_hash => {
+                OpKind::Symlink
+            }
+            (Some(old), FileKind::File | FileKind::Dir)
+                if (old.mode & 0o7777) != (new.mode & 0o7777) =>
+            {
+                OpKind::Chmod
+            }
+            (Some(_), _) => continue,
+        };
+        events.push(offline_change_event(branch_id, op, path, old, Some(new)));
+    }
+    if events.is_empty() {
+        return Ok(());
+    }
+
+    let paths: BTreeSet<&str> = events.iter().map(|e| e.rel_path.as_str()).collect();
+    let mut listed: Vec<&str> = paths.iter().copied().take(OFFLINE_PATHS_LISTED).collect();
+    if paths.len() > listed.len() {
+        listed.push("...");
+    }
+    let summary = format!(
+        "{} path(s) changed in the lower directory while branch '{branch_id}' was not mounted; recorded in history as {OFFLINE_ACTOR}: {}",
+        paths.len(),
+        listed.join(", ")
+    );
+    let receipt = journal.commit(events)?;
+    // Replaces the plain drift warning from `recover_branch`: the difference is resolved now.
+    report
+        .warnings
+        .retain(|w| !w.starts_with(LOWER_DRIFT_WARNING));
+    report.warnings.push(summary);
+    report.lower_sync.triggered = true;
+    report.lower_sync.reason = Some("offline_change".to_string());
+    report.lower_sync.recovery_event_seq = receipt.seqs.last().copied();
+    report.ok = report.errors.is_empty();
+    Ok(())
+}
+
+fn offline_change_event(
+    branch_id: &BranchId,
+    op: OpKind,
+    path: &RelPath,
+    before: Option<&TreeEntry>,
+    after: Option<&TreeEntry>,
+) -> WorkspaceEvent {
+    let state = |entry: Option<&TreeEntry>| {
+        entry.map_or_else(FileState::default, |e| FileState {
+            exists: true,
+            kind: Some(e.kind),
+            size: e.size,
+            mode: e.mode,
+            content_hash: e.content_hash,
+        })
+    };
+    WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: fsutil::now_unix_ns(),
+        actor_id: ActorId::new(OFFLINE_ACTOR),
+        session_id: SessionId::new("offline"),
+        tool: ToolContext {
+            tool_name: "unknown".to_string(),
+            pid: 0,
+            ppid: 0,
+            exe_basename: String::new(),
+        },
+        trust_level: TrustLevel::L1,
+        evidence: EvidenceSource::UntrackedUid,
+        op,
+        branch_id: branch_id.clone(),
+        rel_path: path.clone(),
+        dst_path: None,
+        inode_id: InodeId(0),
+        before_state: state(before),
+        after_state: state(after),
+        meta: EventMeta {
+            coalesced_count: 1,
+            audit_reason: Some("offline_change".to_string()),
+            ..EventMeta::default()
+        },
+    }
 }
 
 /// Mount-time recovery entry point: uses the O(1) clean-unmount fast verification path ONLY when
@@ -150,6 +384,7 @@ pub fn recover_branch_for_mount(
 ) -> Result<FsckReport> {
     validate_ws_id(branch_id.as_str())?;
     let start = Instant::now();
+    refuse_damaged_sealed_wal(state_dir)?;
     if let Some(fast_report) = try_clean_unmount_fast_mount(
         journal,
         open_report,
@@ -256,6 +491,7 @@ fn try_clean_unmount_fast_mount(
         if journal.db().max_seq()?.unwrap_or(0) != seal.verified_seq
             || journal.db().event_count()? != seal.event_count
             || compute_tree_root_fast(journal.db(), branch_id)? != seal.tree_root
+            || seal.tracked_stat_root != Some(tracked_stat_root(journal.db(), work_dir, branch_id)?)
         {
             return Ok(None);
         }
@@ -434,6 +670,7 @@ fn record_clean_unmount_locked(
     let verified_seq = db.max_seq()?.unwrap_or(0);
     let event_count = db.event_count()?;
     let tree_root = compute_tree_root_fast(&db, branch_id)?;
+    let tracked_stat_root = Some(tracked_stat_root(&db, work_dir, branch_id)?);
 
     persist_fsck_watermark_locked(state_dir, branch_id, &db, verified_seq, wal_cursor)?;
 
@@ -449,6 +686,7 @@ fn record_clean_unmount_locked(
         work_dir_root,
         top_level_dirs,
         recorded_at_ns: fsutil::now_unix_ns(),
+        tracked_stat_root,
     };
     let bytes = serde_json::to_vec_pretty(&seal)?;
     fsutil::write_private_file_atomic(
@@ -513,6 +751,59 @@ fn compute_tree_root_fast(db: &MetaDb, branch_id: &BranchId) -> Result<ContentHa
         return Ok(ContentHash::of(b""));
     }
     Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+/// Digests the `lstat` result of every tracked path, one syscall per path and no file reads.
+///
+/// `ctime` changes with any write, chmod, rename, or directory update and cannot be set back, so an
+/// equal digest means nothing changed since the seal, including same-length in-place edits.
+fn tracked_stat_root(db: &MetaDb, work_dir: &Path, branch_id: &BranchId) -> Result<ContentHash> {
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT rel_path FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+    )?;
+    let mut rows = stmt.query(params![branch_id.as_str()])?;
+    let mut hasher = blake3::Hasher::new();
+    while let Some(row) = rows.next()? {
+        let rel_path = row_str(row, 0)?;
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        match fs::symlink_metadata(work_dir.join(rel_path)) {
+            Ok(meta) => hash_stat(&mut hasher, &meta),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                hasher.update(b"absent");
+            }
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+    }
+    Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+fn hash_stat(hasher: &mut blake3::Hasher, meta: &fs::Metadata) {
+    #[cfg(unix)]
+    let fields = {
+        use std::os::unix::fs::MetadataExt;
+        [
+            meta.dev(),
+            meta.ino(),
+            u64::from(meta.mode()),
+            meta.size(),
+            meta.ctime() as u64,
+            meta.ctime_nsec() as u64,
+        ]
+    };
+    #[cfg(not(unix))]
+    let fields = {
+        let fp = metadata_dir_fingerprint(String::new(), meta);
+        [
+            meta.len(),
+            u64::from(meta.is_dir()) | (u64::from(meta.permissions().readonly()) << 1),
+            fp.mtime_sec as u64,
+            fp.mtime_nsec as u64,
+        ]
+    };
+    for field in fields {
+        hasher.update(&field.to_le_bytes());
+    }
 }
 
 fn read_clean_unmount_seal(
