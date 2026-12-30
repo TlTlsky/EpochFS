@@ -156,6 +156,28 @@ pub fn diff_revisions_with_context(
     paths: &[RelPath],
     context_lines: usize,
 ) -> Result<DiffResult> {
+    crate::fsutil::with_readable_dirs(lower_dir, || {
+        diff_revisions_once(
+            state_dir,
+            lower_dir,
+            current_branch,
+            from_rev,
+            to_rev,
+            paths,
+            context_lines,
+        )
+    })
+}
+
+fn diff_revisions_once(
+    state_dir: &Path,
+    lower_dir: &Path,
+    current_branch: &BranchId,
+    from_rev: &str,
+    to_rev: &str,
+    paths: &[RelPath],
+    context_lines: usize,
+) -> Result<DiffResult> {
     let from_spec = RevisionSpec::parse(from_rev)?;
     let to_spec = RevisionSpec::parse(to_rev)?;
     let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;

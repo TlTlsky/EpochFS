@@ -25,6 +25,7 @@ use crate::platform::AttributedIdentity;
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{PendingFileTime, apply_file_times};
 
+use super::moved::{record_in_place_change, tracked_name};
 use super::{
     CacheInvalidationBatch, EAGAIN_ERRNO, MAX_CREATE_RETRIES, capture_runtime_tracked_state,
     path_and_inode_lock_keys, push_path_and_ancestors,
@@ -139,6 +140,30 @@ impl ViewSessionCore {
         let live_abs = inodes
             .get_live_rel(ino)
             .map(|rel| shared.lower_dir.join(rel));
+        // Written before the file got its tracked name, or while it got it.
+        let moved = match &mut handle.kind {
+            HandleKind::Passthrough { file, dirty } if *dirty => Some((file, dirty, None)),
+            HandleKind::Bypassed {
+                file,
+                dirty,
+                open_identity,
+                ..
+            } if *dirty => Some((file, dirty, open_identity.as_ref())),
+            _ => None,
+        };
+        if let Some((file, dirty, open_identity)) = moved
+            && tracked_name(&ctx, ino).is_some()
+        {
+            if fsync_requested {
+                sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
+            }
+            let identity = ctx.resolve_with_handle(caller_pid, caller_uid, open_identity);
+            record_in_place_change(&ctx, ino, file, &identity)?;
+            *dirty = false;
+            inval.push_inode(Some(&ctx.view_id), ino);
+            shared.unregister_git_passthrough(fh);
+            return Ok(());
+        }
         let action = match &mut handle.kind {
             HandleKind::Passthrough { file, dirty } => {
                 if fsync_requested {

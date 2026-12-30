@@ -138,7 +138,7 @@ pub(super) fn run_test(
     remove_tree(&copy)?;
     fsutil::ensure_private_dir(&copy, DIR_MODE)?;
     build_copy(&copy, result, cas, work_dir)?;
-    verify_copy(&copy, result)?;
+    fsutil::with_readable_dirs(&copy, || verify_copy(&copy, result))?;
     for path in &spec.copy_paths {
         let to = copy.join(path.as_str());
         if fs::symlink_metadata(&to).is_ok() {

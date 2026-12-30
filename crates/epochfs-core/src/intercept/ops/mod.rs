@@ -2,6 +2,7 @@
 
 mod attr;
 mod dir;
+mod moved;
 mod namespace;
 mod open;
 mod read;

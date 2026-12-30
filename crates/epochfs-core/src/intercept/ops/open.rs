@@ -318,6 +318,57 @@ impl ViewSessionCore {
         open_identity: AttributedIdentity,
     ) -> std::result::Result<(u64, u32), VfsErrno> {
         let fh = self.alloc_fh();
+        let reply_flags = self.insert_tracked_writable(
+            fh,
+            ino,
+            abs,
+            flags,
+            open_mode,
+            before_state,
+            owner_pid,
+            open_identity,
+        )?;
+        Ok((fh, reply_flags))
+    }
+
+    /// Puts a tracked writable handle on the existing file `ino` in the place of handle `fh`. The
+    /// caller holds the session and path locks of an open for writing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replace_with_tracked_writable(
+        &self,
+        fh: u64,
+        ino: u64,
+        abs: &Path,
+        flags: i32,
+        before_state: FileState,
+        owner_pid: u32,
+        open_identity: AttributedIdentity,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.insert_tracked_writable(
+            fh,
+            ino,
+            abs,
+            flags,
+            TrackedOpenMode::Existing,
+            before_state,
+            owner_pid,
+            open_identity,
+        )
+        .map(drop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_tracked_writable(
+        &self,
+        fh: u64,
+        ino: u64,
+        abs: &Path,
+        flags: i32,
+        open_mode: TrackedOpenMode,
+        before_state: FileState,
+        owner_pid: u32,
+        open_identity: AttributedIdentity,
+    ) -> std::result::Result<u32, VfsErrno> {
         let ctx = self.intercept.as_ref().expect("intercept checked");
         let shared = &ctx.shared;
         let acc = flags & open_flags::O_ACCMODE;
@@ -456,7 +507,7 @@ impl ViewSessionCore {
         } else {
             open_flags::VFS_FOPEN_DIRECT_IO
         };
-        Ok((fh, reply_flags))
+        Ok(reply_flags)
     }
 
     /// Opens an existing file at `ino` with `flags`, returning `(fh, open_reply_flags)`.

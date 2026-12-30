@@ -18,8 +18,11 @@ pub fn seed_workspace_baseline(
     router: &PathRouter,
     branch_id: &BranchId,
 ) -> Result<Vec<TreeEntry>> {
-    let mut entries = Vec::new();
-    walk_baseline_dir(lower_dir, "", cas, router, branch_id, &mut entries)?;
+    let mut entries = crate::fsutil::with_readable_dirs(lower_dir, || {
+        let mut entries = Vec::new();
+        walk_baseline_dir(lower_dir, "", cas, router, branch_id, &mut entries)?;
+        Ok(entries)
+    })?;
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(entries)
 }

@@ -605,6 +605,13 @@ impl HandleTable {
         }
     }
 
+    /// Whether `fh` still is `handle`; it can become a tracked writable handle instead. The answer
+    /// stays true for as long as the caller has `handle` locked.
+    pub(crate) fn is_local(&self, fh: u64, handle: &Arc<LocalHandle>) -> bool {
+        self.get_local(fh)
+            .is_some_and(|now| Arc::ptr_eq(&now, handle))
+    }
+
     pub(crate) fn get_shared_writable(&self, fh: u64) -> Option<Arc<SharedWritableHandle>> {
         match self.lock().get(&fh)? {
             HandleEntry::SharedWritable(h) => Some(Arc::clone(h)),

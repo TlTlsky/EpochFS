@@ -1033,6 +1033,7 @@ pub fn resolve_conflict_with_journal(
     strategy: ConflictKeepStrategy,
     actor: Option<(ActorId, SessionId)>,
 ) -> Result<ConflictResolveReport> {
+    let _dirs = fsutil::open_recorded_unreadable_dirs(journal.db(), branch_id, work_dir)?;
     let prepared = prepare_conflict_resolve(
         journal.db(),
         work_dir,

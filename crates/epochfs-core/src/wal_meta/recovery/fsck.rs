@@ -352,6 +352,17 @@ pub fn check_offline_read_only_with_options(
     branch_id: &BranchId,
     opts: &RecoveryOptions,
 ) -> Result<FsckReport> {
+    fsutil::with_readable_dirs(work_dir, || {
+        check_offline_once(state_dir, work_dir, branch_id, opts)
+    })
+}
+
+fn check_offline_once(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    opts: &RecoveryOptions,
+) -> Result<FsckReport> {
     let verify_content = opts.verify_content;
     validate_ws_id(branch_id.as_str())?;
     let start = Instant::now();

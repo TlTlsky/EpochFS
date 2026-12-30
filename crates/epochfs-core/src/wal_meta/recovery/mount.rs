@@ -168,6 +168,33 @@ pub fn open_and_recover_branch_for_mount(
     cas: &CasStore,
     router: &PathRouter,
 ) -> Result<(Journal, JournalOpenReport, FsckReport)> {
+    // Recovery can be repeated at any point, like after a crash.
+    let mut repeated = false;
+    fsutil::with_readable_dirs(work_dir, || {
+        if std::mem::replace(&mut repeated, true) {
+            wait_until_unlocked(state_dir, branch_id)?;
+        }
+        open_and_recover_once(state_dir, work_dir, branch_id, cas, router)
+    })
+}
+
+/// A child process forked meanwhile by another view holds a copy of the lock that this process has
+/// just released, until it executes its program or exits.
+fn wait_until_unlocked(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while Journal::is_branch_locked(state_dir, branch_id)? && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn open_and_recover_once(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+) -> Result<(Journal, JournalOpenReport, FsckReport)> {
     validate_ws_id(branch_id.as_str())?;
     let start = Instant::now();
     refuse_damaged_sealed_wal(state_dir)?;
@@ -192,6 +219,7 @@ pub fn open_and_recover_branch_for_mount(
     }
     if wal_used_wm {
         drop(journal);
+        wait_until_unlocked(state_dir, branch_id)?;
         let (full_journal, full_open_report) = Journal::open_for_branch(state_dir, branch_id)?;
         journal = full_journal;
         open_report = full_open_report;
@@ -544,7 +572,9 @@ fn try_clean_unmount_fast_mount(
 pub fn record_clean_unmount(state_dir: &Path, work_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
     let _commit_lock = acquire_commit_lock(state_dir)?;
-    let res = record_clean_unmount_locked(state_dir, work_dir, branch_id);
+    let res = fsutil::with_readable_dirs(work_dir, || {
+        record_clean_unmount_locked(state_dir, work_dir, branch_id)
+    });
     if res.is_err() {
         let seal_path = clean_unmount_marker_path(state_dir, branch_id);
         if matches!(regular_marker_exists(&seal_path), Ok(true)) {

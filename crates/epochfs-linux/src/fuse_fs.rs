@@ -982,6 +982,7 @@ impl Filesystem for EpochFuseFs {
                 let mut ttl = Duration::ZERO;
                 if name != OsStr::new(".")
                     && name != OsStr::new("..")
+                    && attr.nlink > 0
                     && let Some(ref c) = self.cache
                     && !self.pages().written_since(attr.ino, before.writer_changes)
                 {

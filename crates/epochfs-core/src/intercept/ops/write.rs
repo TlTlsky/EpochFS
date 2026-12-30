@@ -31,67 +31,77 @@ impl ViewSessionCore {
             if let Some(ref shared) = barrier {
                 shared.ensure_accepts_changes()?;
             }
-            let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-            self.seal_dirty_sibling_writers(fh, &mut inval);
-            let handle = match self.handles.get(fh).ok_or(errno::EBADF)? {
-                HandleEntry::Local(h) => h,
-                HandleEntry::SharedWritable(h) => {
-                    let ino_is_live = self.inodes.is_live(h.ino);
-                    let Some(ctx) = self.intercept.as_ref() else {
-                        return Err(errno::EIO);
-                    };
-                    let mut guard = h.lock_slot();
-                    let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
-                    if tw.is_detached() {
-                        return Err(errno::ESTALE);
+            loop {
+                self.adopt_moved_handle(caller_pid, 0, fh)?;
+                let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
+                self.seal_dirty_sibling_writers(fh, &mut inval);
+                let handle = match self.handles.get(fh).ok_or(errno::EBADF)? {
+                    HandleEntry::Local(h) => h,
+                    HandleEntry::SharedWritable(h) => {
+                        let ino_is_live = self.inodes.is_live(h.ino);
+                        let Some(ctx) = self.intercept.as_ref() else {
+                            return Err(errno::EIO);
+                        };
+                        let mut guard = h.lock_slot();
+                        let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+                        if tw.is_detached() {
+                            return Err(errno::ESTALE);
+                        }
+                        if tw.is_unlinked() || !ino_is_live {
+                            tw.mark_unlinked();
+                            tw.wrote_after_unlink = true;
+                        }
+                        let st = tw
+                            .ensure_staged(&ctx.shared.staging, fh, false)
+                            .map_err(|e| io_errno(&e))?;
+                        let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
+                        tw.writer_pids.record(caller_pid);
+                        tw.mark_dirty();
+                        tw.write_ops = tw.write_ops.saturating_add(1);
+                        if written > 0 {
+                            tw.pending_mtime = PendingFileTime::Omit;
+                        }
+                        return Ok(written as u32);
                     }
-                    if tw.is_unlinked() || !ino_is_live {
-                        tw.mark_unlinked();
-                        tw.wrote_after_unlink = true;
-                    }
-                    let st = tw
-                        .ensure_staged(&ctx.shared.staging, fh, false)
-                        .map_err(|e| io_errno(&e))?;
-                    let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
-                    tw.writer_pids.record(caller_pid);
-                    tw.mark_dirty();
-                    tw.write_ops = tw.write_ops.saturating_add(1);
-                    if written > 0 {
-                        tw.pending_mtime = PendingFileTime::Omit;
-                    }
-                    return Ok(written as u32);
+                };
+                let local = handle;
+                let mut handle = local.write();
+                if !self.handles.is_local(fh, &local) {
+                    // Adopted by another thread in the meantime.
+                    continue;
                 }
-            };
-            let mut handle = handle.write();
-            let handle_ino = handle.ino;
-            match &mut handle.kind {
-                HandleKind::Passthrough { file, dirty } => {
-                    let written = write_all_at(file, offset as u64, data)?;
-                    if written > 0 {
+                let handle_ino = handle.ino;
+                return match &mut handle.kind {
+                    HandleKind::Passthrough { file, dirty } => {
+                        let written = write_all_at(file, offset as u64, data)?;
+                        if written > 0 {
+                            *dirty = true;
+                            inval.push_inode(Some(&self.view_id), handle_ino);
+                        }
+                        if let Some(ref shared) = barrier {
+                            shared.mark_git_passthrough_dirty(fh);
+                        }
+                        Ok(written)
+                    }
+                    HandleKind::Bypassed {
+                        file,
+                        dirty,
+                        writer_pids,
+                        ..
+                    } => {
+                        let written = write_all_at(file, offset as u64, data)?;
+                        record_writer_pid(writer_pids, caller_pid);
                         *dirty = true;
-                        inval.push_inode(Some(&self.view_id), handle_ino);
+                        if written > 0 {
+                            inval.push_inode(Some(&self.view_id), handle_ino);
+                        }
+                        Ok(written)
                     }
-                    if let Some(ref shared) = barrier {
-                        shared.mark_git_passthrough_dirty(fh);
+                    HandleKind::TrackedReadOnly { .. } => Err(errno::EBADF),
+                    HandleKind::TrackedWritable(_) => {
+                        unreachable!("handled via SharedWritable above")
                     }
-                    Ok(written)
-                }
-                HandleKind::Bypassed {
-                    file,
-                    dirty,
-                    writer_pids,
-                    ..
-                } => {
-                    let written = write_all_at(file, offset as u64, data)?;
-                    record_writer_pid(writer_pids, caller_pid);
-                    *dirty = true;
-                    if written > 0 {
-                        inval.push_inode(Some(&self.view_id), handle_ino);
-                    }
-                    Ok(written)
-                }
-                HandleKind::TrackedReadOnly { .. } => Err(errno::EBADF),
-                HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
+                };
             }
         })();
         if let Some(ref shared) = barrier {

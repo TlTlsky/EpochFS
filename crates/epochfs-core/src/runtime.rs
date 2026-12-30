@@ -211,6 +211,14 @@ impl SharedInodeTable {
         ino
     }
 
+    /// Returns an inode number that belongs to no path and never will.
+    pub(crate) fn alloc_unnamed(&self) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ino = guard.next_ino;
+        guard.next_ino += 1;
+        ino
+    }
+
     /// Increments the active reference count for `ino` (e.g. when a view's `nlookup` transitions
     /// `0 -> 1` or opens a file handle).
     pub fn pin(&self, ino: u64) {

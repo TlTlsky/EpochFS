@@ -116,6 +116,7 @@ pub fn commit_merge(
     router: &PathRouter,
     merge: &PreparedMerge,
 ) -> Result<CommitOutcome> {
+    let _dirs = fsutil::open_recorded_unreadable_dirs(journal.db(), &merge.target, work_dir)?;
     if let Some(stop) = recheck(journal, work_dir, cas, router, merge)? {
         return Ok(stop);
     }

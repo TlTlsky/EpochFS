@@ -139,6 +139,8 @@ pub(super) fn fork_with_report(
             branch_work_dir(state_dir, lower_dir, &parent_branch),
         )
     };
+    let _dirs =
+        fsutil::open_recorded_unreadable_dirs(journal.db(), &cow_source_branch, &cow_source_dir)?;
     let source_head_entries = journal.db().list_tree_entries(&cow_source_branch)?;
 
     let resolved = Instant::now();

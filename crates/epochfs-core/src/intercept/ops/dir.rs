@@ -157,6 +157,10 @@ impl ViewSessionCore {
 
     /// Streams `readdirplus` entries along with optional adaptive [`CacheTier`] classification.
     /// Never bumps `nlookup` for `"."`, `".."`, or any entry rejected (buffer full) by `visit`.
+    ///
+    /// An entry with `nlink == 0` stands for a file whose attributes cannot be read. Only its kind
+    /// is real, and it must not be cached. Its inode number is new each time, so that these
+    /// attributes never reach the inode of a file that somebody has open.
     pub fn readdirplus_with_tier<F>(
         &self,
         ino: u64,
@@ -205,6 +209,15 @@ impl ViewSessionCore {
                 let meta = match fs::symlink_metadata(&child_abs) {
                     Ok(m) => m,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        // A directory may be readable but not searchable: names can be listed,
+                        // files cannot be examined.
+                        let attr = unknown_attr(self.inodes.alloc_unnamed(), entry.kind, &dir_meta);
+                        if visit(next_off, &entry.name, &attr, CacheTier::Volatile) {
+                            break;
+                        }
+                        continue;
+                    }
                     Err(e) => return Err(io_errno(&e)),
                 };
                 let child_ino = self.inodes.get_or_alloc(child_rel.clone());
@@ -246,5 +259,17 @@ impl ViewSessionCore {
     /// Releases cached directory entries associated with `fh`.
     pub fn releasedir_op(&self, fh: u64) {
         self.remove_dir_handle(fh);
+    }
+}
+
+fn unknown_attr(ino: u64, kind: VfsEntryKind, dir_meta: &fs::Metadata) -> VfsAttr {
+    VfsAttr {
+        kind,
+        perm: 0,
+        size: 0,
+        blocks: 0,
+        nlink: 0,
+        rdev: 0,
+        ..metadata_to_vfs_attr(ino, dir_meta)
     }
 }

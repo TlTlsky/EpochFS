@@ -1682,3 +1682,112 @@ fn readset_show_rejects_an_unknown_branch() {
         describe(&out)
     );
 }
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|e| panic!("SETUP: chmod {}: {e}", path.display()));
+}
+
+/// Saves `path` the way an editor does that writes in place.
+fn save_in_place(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
+}
+
+#[test]
+fn m1_file_in_read_only_directory_can_be_saved() {
+    let mut ws = Workspace::new("m1");
+    fs::create_dir(ws.lower.join("d")).expect("SETUP: create directory");
+    put(&ws.lower.join("d/a"), "one");
+    put(&ws.lower.join("d/b"), "one");
+    ws.init();
+    let mnt = ws.mount(NO_COALESCE);
+    chmod(&mnt.join("d"), 0o555);
+    // Both files are published into the same directory at the same time.
+    thread::scope(|scope| {
+        for name in ["a", "b"] {
+            let path = mnt.join("d").join(name);
+            scope.spawn(move || {
+                for i in 0..50 {
+                    save_in_place(&path, &format!("{name}{i}"))
+                        .unwrap_or_else(|e| panic!("[M1] save {i} of {name} failed: {e}"));
+                }
+            });
+        }
+    });
+    assert_eq!(mode(&mnt.join("d")), 0o555, "[M1] mode changed in the view");
+    ws.unmount();
+    assert_eq!(
+        mode(&ws.lower.join("d")),
+        0o555,
+        "[M1] mode changed on disk"
+    );
+    assert_eq!(show(&ws.lower.join("d/a")), "a49");
+    assert_eq!(show(&ws.lower.join("d/b")), "b49");
+    assert_eq!(ws.drifted_paths("main"), 0);
+}
+
+#[test]
+fn m2_workspace_with_inaccessible_directories_stays_usable() {
+    let mut ws = Workspace::new("m2");
+    for dir in ["list", "closed/sub"] {
+        fs::create_dir_all(ws.lower.join(dir)).expect("SETUP: create directory");
+        put(&ws.lower.join(dir).join("f"), "one");
+    }
+    ws.init();
+    let state = path_str(&ws.state).to_owned();
+    let mnt = ws.mount(NO_COALESCE);
+    chmod(&mnt.join("list"), 0o644);
+    chmod(&mnt.join("closed"), 0o000);
+    let names: Vec<_> = fs::read_dir(mnt.join("list"))
+        .and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect())
+        .unwrap_or_else(|e| panic!("[M2] listing failed: {e}"));
+    assert_eq!(names, ["f"], "[M2]");
+    let modes = |ws: &Workspace| (mode(&ws.lower.join("list")), mode(&ws.lower.join("closed")));
+    ws.unmount();
+    assert_eq!(modes(&ws), (0o644, 0));
+    assert_eq!(ws.drifted_paths("main"), 0);
+
+    // Fast mount after a clean unmount, then a full recovery after a crash.
+    ws.mount(NO_COALESCE);
+    ws.crash();
+    let mnt = ws.mount(NO_COALESCE);
+    ws.ok(&["checkpoint", "create", "base", "--state-dir", &state]);
+    chmod(&mnt.join("closed"), 0o755);
+    put_synced(&mnt.join("closed/sub/f"), "two");
+    chmod(&mnt.join("closed"), 0o000);
+    ws.unmount();
+    assert_eq!(modes(&ws), (0o644, 0));
+
+    let run = |args: &[&str]| {
+        let out = ws.cli(&[args, &["--state-dir", &state]].concat());
+        assert!(out.status.success(), "[M2] {args:?}: {}", describe(&out));
+    };
+    run(&["fork", "--name", "side", "base"]);
+    run(&["diff", "base", "@work"]);
+    run(&["restore", "base"]);
+    assert_eq!(modes(&ws), (0o644, 0));
+    assert_eq!(ws.drifted_paths("main"), 0);
+    chmod(&ws.lower.join("closed"), 0o700);
+    assert_eq!(show(&ws.lower.join("closed/sub/f")), "one", "[M2] restore");
+}
+
+#[test]
+fn m3_writes_after_rename_out_of_a_bypassed_name_are_recorded() {
+    let mut ws = Workspace::new("m3");
+    ws.init();
+    let mnt = ws.mount(NO_COALESCE);
+    let mut file = File::create(mnt.join("x.o")).expect("SETUP: create bypassed file");
+    file.write_all(b"one").expect("SETUP: write");
+    fs::rename(mnt.join("x.o"), mnt.join("kept")).expect("SETUP: rename");
+    file.write_all(b" two").expect("[M3] write after rename");
+    drop(file);
+    ws.unmount();
+    assert_eq!(show(&ws.lower.join("kept")), "one two");
+    assert_eq!(
+        ws.drifted_paths("main"),
+        0,
+        "[M3] the write is missing from the history"
+    );
+}

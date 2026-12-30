@@ -272,34 +272,27 @@ impl FromStr for Op {
     }
 }
 
-/// Operation classes in which the code is known to diverge. The default run leaves them out so
-/// that it stays a regression gate for everything else; each has its own ignored test, to be
-/// enabled together with the fix.
+/// Operation classes that used to diverge and are rare in a random sequence. Each has its own test
+/// that generates them more often.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Quirk {
-    /// Saving an existing writable file fails with EACCES when its directory is not writable.
+enum Focus {
+    /// Saving an existing writable file in a directory that is not writable.
     ReadOnlyDir,
-    /// Listing a directory that is readable but not searchable fails with EACCES.
+    /// Listing a directory that is readable but not searchable, and mounting with one.
     UnsearchableDir,
-    /// A handle opened under a bypassed name and renamed to a tracked one is never recorded.
+    /// Writing through a handle whose file was renamed from a bypassed name to a tracked one.
     RenameAcrossBypassWhileOpen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Case {
     window_ms: u64,
-    /// Execute operations that hit a [`Quirk`]. Off by default, also while shrinking: otherwise a
-    /// new failure could shrink into an already known one.
-    known: bool,
     ops: Vec<Op>,
 }
 
 impl fmt::Display for Case {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "window-ms {}", self.window_ms)?;
-        if self.known {
-            writeln!(f, "allow-known-defects")?;
-        }
         self.ops.iter().try_for_each(|op| writeln!(f, "{op}"))
     }
 }
@@ -309,15 +302,12 @@ impl FromStr for Case {
     fn from_str(text: &str) -> Result<Self, String> {
         let mut case = Self {
             window_ms: 20,
-            known: false,
             ops: Vec::new(),
         };
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if let Some(ms) = line.strip_prefix("window-ms ") {
                 case.window_ms = parse(ms.trim())?;
-            } else if line == "allow-known-defects" {
-                case.known = true;
             } else if !line.is_empty() {
                 let op = line.parse().map_err(|e| format!("line {}: {e}", n + 1))?;
                 case.ops.push(op);
@@ -721,10 +711,7 @@ impl Isolation {
 
     /// `true` when `op` would mix two writers of one file, whose outcome is last-writer-wins on
     /// whole files by design. Such operations are skipped on both sides.
-    fn must_skip(&self, op: &Op, oracle: &Side, known: bool) -> bool {
-        if !known && hits_quirk(op, oracle) {
-            return true;
-        }
+    fn must_skip(&self, op: &Op, oracle: &Side) -> bool {
         let path = match op {
             // Answered with EXDEV by design when only one side is tracked.
             Op::Rename(RenameHow::Exchange, a, b) => return bypassed(a) != bypassed(b),
@@ -798,19 +785,6 @@ impl Isolation {
         for s in self.slots.values_mut().filter(|s| s.0 == ino && !s.1) {
             s.3 = true;
         }
-    }
-}
-
-/// `true` when `op` belongs to one of the [`Quirk`] classes.
-fn hits_quirk(op: &Op, oracle: &Side) -> bool {
-    match op {
-        Op::Chmod(p, mode) => {
-            mode & 0o700 != 0o700 && fs::metadata(oracle.abs(p)).is_ok_and(|m| m.is_dir())
-        }
-        Op::Rename(_, a, b) => {
-            bypassed(a) != bypassed(b) && oracle.slots.iter().flatten().any(|h| h.writable)
-        }
-        _ => false,
     }
 }
 
@@ -1066,7 +1040,7 @@ fn run_case_in(base: &Path, case: &Case, bug: Option<PlantedBug>) -> Option<Dive
                 }
             }
             _ => {
-                if isolation.must_skip(op, &oracle, case.known) {
+                if isolation.must_skip(op, &oracle) {
                     continue;
                 }
                 let skip_value = isolation.value_incomparable(op, &oracle);
@@ -1105,7 +1079,6 @@ fn shrink(case: &Case, original: &Divergence, bug: Option<PlantedBug>) -> (Case,
     let run = |ops: &[Op]| {
         let candidate = Case {
             window_ms: case.window_ms,
-            known: case.known,
             ops: ops.to_vec(),
         };
         run_case(&candidate, bug).filter(|d| d.class == *class)
@@ -1162,12 +1135,8 @@ fn shrink(case: &Case, original: &Divergence, bug: Option<PlantedBug>) -> (Case,
             }
         }
     }
-    let (window_ms, known) = (case.window_ms, case.known);
-    let small = Case {
-        window_ms,
-        known,
-        ops,
-    };
+    let window_ms = case.window_ms;
+    let small = Case { window_ms, ops };
     (small, best)
 }
 
@@ -1228,7 +1197,7 @@ fn random_offset(rng: &mut Rng) -> u64 {
     }
 }
 
-fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
+fn generate(seed: u64, len: usize, focus: Option<Focus>) -> Case {
     let mut rng = Rng(seed);
     let window_ms = rng.pick(&[0, 10, 25, 200]);
     let dir = scratch("gen-");
@@ -1251,7 +1220,7 @@ fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
         let slot = rng.below(SLOTS as u64) as usize;
         let data = random_data(&mut rng);
         let off = random_offset(&mut rng);
-        let roll = if quirk.is_some() && rng.chance(10) {
+        let roll = if focus.is_some() && rng.chance(10) {
             100
         } else {
             rng.below(100)
@@ -1259,10 +1228,10 @@ fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
         let op = match roll {
             100 => {
                 let dir = dirs.first().cloned().unwrap_or_else(|| "a".to_owned());
-                match quirk {
-                    Some(Quirk::ReadOnlyDir) => Op::Chmod(dir, 0o555),
-                    Some(Quirk::UnsearchableDir) => Op::Chmod(dir, 0o644),
-                    Some(Quirk::RenameAcrossBypassWhileOpen) => {
+                match focus {
+                    Some(Focus::ReadOnlyDir) => Op::Chmod(dir, 0o555),
+                    Some(Focus::UnsearchableDir) => Op::Chmod(dir, 0o644),
+                    Some(Focus::RenameAcrossBypassWhileOpen) => {
                         let mut open = oracle.slots.iter().flatten();
                         match open.rfind(|h| h.writable && bypassed(&h.path)) {
                             Some(h) => Op::Rename(RenameHow::Plain, h.path.clone(), "c".to_owned()),
@@ -1338,9 +1307,6 @@ fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
 
             _ => Op::Check,
         };
-        if quirk.is_none() && hits_quirk(&op, &oracle) {
-            continue;
-        }
         // Operations on empty slots are noise.
         if matches!(op, Op::HWrite(s, ..) | Op::HRead(s, ..) | Op::HTruncate(s, _) | Op::HSync(s)
             | Op::HClose(s) if oracle.slots[s].is_none())
@@ -1354,12 +1320,7 @@ fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
         ops.push(op);
     }
     make_removable(dir.path());
-    let known = quirk.is_some();
-    Case {
-        window_ms,
-        known,
-        ops,
-    }
+    Case { window_ms, ops }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1417,7 +1378,7 @@ fn report(seed: Option<u64>, case: &Case, d: &Divergence) -> String {
     out
 }
 
-fn run_many(quirk: Option<Quirk>) {
+fn run_many(focus: Option<Focus>) {
     require_fuse();
     let cases = env_u64("EPOCHFS_MODEL_CASES", 40);
     let len = env_u64("EPOCHFS_MODEL_OPS", 40) as usize;
@@ -1436,7 +1397,7 @@ fn run_many(quirk: Option<Quirk>) {
                         return;
                     }
                     let seed = first + i;
-                    let case = generate(seed, len, quirk);
+                    let case = generate(seed, len, focus);
                     let what = format!("seed {seed}\n{case}");
                     if let Some(d) = with_watchdog(&what, || run_case(&case, None)) {
                         let mut map = failures.lock().unwrap();
@@ -1491,21 +1452,18 @@ fn model_ops_match_ext4() {
 }
 
 #[test]
-#[ignore = "known defect M1"]
-fn model_ops_known_m1_save_in_read_only_directory() {
-    run_many(Some(Quirk::ReadOnlyDir));
+fn model_ops_m1_save_in_read_only_directory() {
+    run_many(Some(Focus::ReadOnlyDir));
 }
 
 #[test]
-#[ignore = "known defect M2"]
-fn model_ops_known_m2_list_unsearchable_directory() {
-    run_many(Some(Quirk::UnsearchableDir));
+fn model_ops_m2_list_unsearchable_directory() {
+    run_many(Some(Focus::UnsearchableDir));
 }
 
 #[test]
-#[ignore = "known defect M3"]
-fn model_ops_known_m3_rename_open_file_out_of_bypass() {
-    run_many(Some(Quirk::RenameAcrossBypassWhileOpen));
+fn model_ops_m3_rename_open_file_out_of_bypass() {
+    run_many(Some(Focus::RenameAcrossBypassWhileOpen));
 }
 
 /// Replays `EPOCHFS_MODEL_REPLAY`; does nothing when it is unset.

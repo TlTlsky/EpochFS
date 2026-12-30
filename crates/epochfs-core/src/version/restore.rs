@@ -59,6 +59,7 @@ pub fn restore_with_journal(
     }
 
     check_git_locks(work_dir)?;
+    let _dirs = crate::fsutil::open_recorded_unreadable_dirs(journal.db(), branch_id, work_dir)?;
 
     let (target_branch, target_seq, target_all) =
         resolve_db_revision(journal.db(), branch_id, &spec)?;

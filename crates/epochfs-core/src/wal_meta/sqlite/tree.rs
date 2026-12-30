@@ -76,6 +76,16 @@ impl MetaDb {
         get_tree_entry_conn(&self.conn, branch_id, rel_path)
     }
 
+    /// Directories of `branch_id` that their owner may not list or enter, parents first.
+    #[cfg(unix)]
+    pub(crate) fn list_unreadable_dirs(&self, branch_id: &BranchId) -> Result<Vec<RelPath>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path FROM tree_entries WHERE branch_id = ?1 AND kind = 'Dir' AND (mode & 320) != 320 ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![branch_id.as_str()], |r| r.get::<_, String>(0))?;
+        rows.map(|r| RelPath::new(&r?)).collect()
+    }
+
     /// Lists all materialized tree entries for `branch_id` ordered by `rel_path ASC`.
     pub fn list_tree_entries(&self, branch_id: &BranchId) -> Result<Vec<TreeEntry>> {
         let mut stmt = self

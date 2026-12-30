@@ -475,6 +475,9 @@ impl ViewSessionCore {
         let has_any_time = atime.is_some() || mtime.is_some();
 
         let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+        if mode.is_some() || size.is_some() || has_any_time {
+            self.adopt_moved_handle(caller_pid, caller_uid, id)?;
+        }
         let _session_lock = self.lock_handle_session_inode(Some(&shared), id);
         let entry = self.handles.get(id).ok_or(errno::EBADF)?;
         if let HandleEntry::SharedWritable(h) = &entry
@@ -622,7 +625,13 @@ impl ViewSessionCore {
         } else if let HandleEntry::Local(handle) = &entry {
             let inodes = Arc::clone(&self.inodes);
             let lower_dir = self.lower_dir.clone();
-            let mut handle = handle.write();
+            let local = handle;
+            let mut handle = local.write();
+            if !self.handles.is_local(id, local) {
+                // Adopted by another thread in the meantime.
+                drop(handle);
+                return self.setattr_by_handle_id(caller_pid, caller_uid, ino, id, spec, inval);
+            }
             match &mut handle.kind {
                 HandleKind::Passthrough { file, .. } => {
                     let will_mutate = mode.is_some() || size.is_some() || has_any_time;
