@@ -33,7 +33,7 @@ use epochfs_core::workspace::{
     paths_overlap, validate_lower_dir_basic,
     validate_state_dir_placement_for_branch as core_validate_state_dir_placement_for_branch,
 };
-use fuser::{Session, SessionUnmounter};
+use fuser::SessionUnmounter;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 
@@ -41,8 +41,7 @@ pub use crate::LinuxBackingIo;
 use crate::cache::LinuxFuseCacheInvalidator;
 pub use crate::fuse_fs::TtlPolicy;
 use crate::fuse_fs::{
-    EpochFuseFs, InterceptConfig, SharedInterceptRuntime, fuse_threads, mount_options,
-    session_result,
+    EpochFuseFs, InterceptConfig, SharedInterceptRuntime, open_session, session_result,
 };
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 use crate::release_fence::ReleaseFence;
@@ -966,12 +965,7 @@ impl DaemonControlState {
                 EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id)
                     .with_cache(self.cache.clone());
             let fence = fs_view.release_fence();
-            let mut session = Session::new(
-                fs_view,
-                &canon_view_mnt,
-                &mount_options(&self.ws_id, fence.threads()),
-            )
-            .map_err(|e| {
+            let mut session = open_session(fs_view, &canon_view_mnt, &self.ws_id).map_err(|e| {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
                 format!(
                     "failed to mount view '{}' at '{}': {e}",
@@ -1431,11 +1425,7 @@ pub fn run_mount_multiview_with_ttl_policy(
     let primary_fs =
         EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary").with_cache(cache.clone());
     let primary_fence = primary_fs.release_fence();
-    let mut session = match Session::new(
-        primary_fs,
-        &canon_mnt,
-        &mount_options(ws_id, primary_fence.threads()),
-    ) {
+    let mut session = match open_session(primary_fs, &canon_mnt, ws_id) {
         Ok(s) => s,
         Err(e) => {
             shared.shutdown();
@@ -1830,7 +1820,7 @@ where
         }
     };
 
-    let mut session = match Session::new(fs_impl, mnt, &mount_options(ws_id, fuse_threads())) {
+    let mut session = match open_session(fs_impl, mnt, ws_id) {
         Ok(s) => s,
         Err(e) => {
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);

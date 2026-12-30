@@ -8,6 +8,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::request_turns::RequestTurns;
+
 /// Makes all request threads of one view meet.
 ///
 /// The kernel hands requests out in queue order, but with several threads an earlier request may
@@ -16,9 +18,13 @@ use std::time::{Duration, Instant};
 /// that picks one up in [`Self::meet`] until all of them are there. A thread is there only once it
 /// is done with whatever it read before, and it read everything queued ahead of the probes before
 /// the last probe was picked up. With one thread this is a single synchronous request.
+///
+/// Threads parked by [`RequestTurns`] have finished what they read, and are brought back for the
+/// whole round so that every thread can pick up a probe.
 #[derive(Debug)]
 pub(crate) struct ReleaseFence {
     threads: usize,
+    turns: RequestTurns,
     /// Serializes rounds. Taken before `round`.
     waiter: Mutex<()>,
     /// Leaf lock.
@@ -39,6 +45,7 @@ impl ReleaseFence {
     pub(crate) fn new(threads: usize) -> Self {
         Self {
             threads,
+            turns: RequestTurns::new(threads),
             waiter: Mutex::default(),
             round: Mutex::new(Round {
                 over: true,
@@ -50,6 +57,10 @@ impl ReleaseFence {
 
     pub(crate) fn threads(&self) -> usize {
         self.threads
+    }
+
+    pub(crate) fn turns(&self) -> &RequestTurns {
+        &self.turns
     }
 
     fn lock(&self) -> MutexGuard<'_, Round> {
@@ -84,6 +95,7 @@ impl ReleaseFence {
             return false;
         };
         let _turn = self.waiter.lock().unwrap_or_else(|e| e.into_inner());
+        let _all = self.turns.serve_with_all();
         // Held until all probes are registered: a probe that is already picked up waits in `meet`.
         let mut round = self.lock();
         *round = Round {

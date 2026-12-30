@@ -99,7 +99,7 @@ agent 之间不能直接通信,**GitHub issue 是唯一的任务板**。聊天�
 2. **`lower_dir` 不受 WAL 先行保护**:封口和删除会先改 `lower_dir`,后提交事件。改这类路径时,必须说明事件提交失败后如何补偿。现有约定:引擎停写后,改动在碰 `lower_dir` 之前就返回 EROFS(`ensure_accepts_changes`);已改动却没提交时,保留 `recovery/<branch>.mounted` 或写 `.needs_sync`,由下次挂载对齐。两个标记都不存在时,挂载会把差异当作离线改动记入历史,所以漏标记等于把半成品写进历史。
 3. **`meta.db` 不可随意删除**:基线树、ReadSet、claim 和 CAS 墓碑只写进 SQLite,v2 无法由 `wal.log` 重建。v3 可由快照加日志重建,但最后一次快照之后的 ReadSet 和 claim 会丢。
 4. **WAL 尾部**:`TailState::Torn` 可以截断,`TailState::Corrupt` 必须拒绝并报告,两者不能合并处理。干净卸载封条覆盖范围内的坏帧一律算损坏,校验必须在 `Journal::open` 之前。
-5. **lock ordering**:`wal/gc.lock` → 分支锁 → `wal/snapshot.lock`(只 try,从不等待)→ `inner` → `pending_readsets` → `journal` → `wal/commit.lock`。持有 `journal` 时不得再取 `inner`。FUSE 操作在引擎锁之前依次取:restore barrier(读)→ 会话 inode 锁 → 句柄状态 → path/inode 锁 → 可写句柄的 slot。同一线程不得两次取 restore barrier 的读锁(debug 构建会 panic)。新增的锁要写明在其中的位置。
+5. **lock ordering**:`wal/gc.lock` → 分支锁 → `wal/snapshot.lock`(只 try,从不等待)→ `inner` → `pending_readsets` → `journal` → `wal/commit.lock`。持有 `journal` 时不得再取 `inner`。FUSE 操作在引擎锁之前依次取:restore barrier(读)→ 会话 inode 锁 → 句柄状态 → path/inode 锁 → 可写句柄的 slot。同一线程不得两次取 restore barrier 的读锁(debug 构建会 panic)。`RequestTurns` 的锁是叶子锁;请求线程只在回复之后、不持有任何锁时才停在那里,所以每个 `Filesystem` 方法的第一行必须是 `let _turn = self.fence.turns().begin(req.pid());`。新增的锁要写明在其中的位置。
 6. **路径锁和 inode 锁**:一次操作所需的锁通过 `ConcurrencyManager::acquire` 或 `acquire_with_modes` 一次取齐,由它统一排序。已持有时不要在同一线程再次获取相同的键,否则会自死锁。
 7. **内核缓存失效**:向 `/dev/fuse` 写通知时,不得持有 core 锁或 registry 锁。
 8. **单一实现**:`tree_root` 的字节格式只在 `wal_meta/tree_root.rs`,事件倒放只在 `wal_meta/unwind.rs`。不要再写第二份;改格式或新增 `OpKind` 时先看 `s2_1_tests.rs` 的 golden 测试。

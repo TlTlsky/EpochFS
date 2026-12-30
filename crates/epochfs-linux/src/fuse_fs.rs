@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +25,8 @@ use fuser::{
     AccessFlags, BackgroundSession, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType,
     Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
     OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, Session, TimeOrNow,
+    WriteFlags,
 };
 use nix::sys::statvfs::statvfs;
 
@@ -99,10 +101,21 @@ pub fn session_result(res: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Mounts `view` at `mnt`. The returned session has yet to be run.
+pub(crate) fn open_session(
+    view: EpochFuseFs,
+    mnt: &Path,
+    ws_id: &str,
+) -> io::Result<Session<EpochFuseFs>> {
+    let fence = view.release_fence();
+    let session = Session::new(view, mnt, &mount_options(ws_id, fence.threads()))?;
+    fence.turns().watch_device(session.as_fd())?;
+    Ok(session)
+}
+
 /// Mounts `view` at `mnt` and serves it on background threads.
 pub fn spawn_view(view: EpochFuseFs, mnt: &Path, ws_id: &str) -> io::Result<BackgroundSession> {
-    let threads = view.fence.threads();
-    fuser::spawn_mount(view, mnt, &mount_options(ws_id, threads))
+    open_session(view, mnt, ws_id)?.spawn()
 }
 
 /// Default [`AttributionProbe`] adapter wrapping [`crate::proc_probe::probe_caller`].
@@ -606,6 +619,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         match self.lookup_with_ttl(parent, name) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
@@ -619,7 +633,8 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+    fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         self.core.forget_op(ino, nlookup);
         let mut pages = self.pages();
@@ -631,6 +646,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
         match self.getattr_with_ttl(req.pid(), ino, fh) {
@@ -661,6 +677,7 @@ impl Filesystem for EpochFuseFs {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
         let spec = SetattrSpec {
@@ -682,7 +699,8 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         match self.core.readlink_op(ino) {
             Ok(target) => reply.data(target.as_os_str().as_bytes()),
@@ -699,6 +717,7 @@ impl Filesystem for EpochFuseFs {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         match self.mkdir_with_ttl(req.pid(), req.uid(), parent, name, mode, umask) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
@@ -707,6 +726,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         match self
             .core
@@ -718,6 +738,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         match self
             .core
@@ -736,6 +757,7 @@ impl Filesystem for EpochFuseFs {
         target: &Path,
         reply: ReplyEntry,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         match self.symlink_with_ttl(req.pid(), req.uid(), parent, link_name, target) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
@@ -753,6 +775,7 @@ impl Filesystem for EpochFuseFs {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         let newparent = newparent.0;
         let flags = flags.bits();
@@ -770,11 +793,13 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn link(&self, _: &Request, _: INodeNo, _: INodeNo, _: &OsStr, reply: ReplyEntry) {
+    fn link(&self, req: &Request, _: INodeNo, _: INodeNo, _: &OsStr, reply: ReplyEntry) {
+        let _turn = self.fence.turns().begin(req.pid());
         reply.error(Errno::ENOSYS);
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let flags = flags.0;
         match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
@@ -823,6 +848,7 @@ impl Filesystem for EpochFuseFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let parent = parent.0;
         match self
             .core
@@ -852,7 +878,7 @@ impl Filesystem for EpochFuseFs {
 
     fn read(
         &self,
-        _: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -861,6 +887,7 @@ impl Filesystem for EpochFuseFs {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let fh = fh.0;
         {
@@ -894,6 +921,7 @@ impl Filesystem for EpochFuseFs {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let fh = fh.0;
         match self
             .core
@@ -908,6 +936,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn flush(&self, req: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        let _turn = self.fence.turns().begin(req.pid());
         let fh = fh.0;
         match self.core.flush_handle(req.pid(), req.uid(), fh) {
             Ok(()) => {
@@ -931,6 +960,7 @@ impl Filesystem for EpochFuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let (ino, fh) = (ino.0, fh.0);
         let res = self.core.release_handle(req.pid(), req.uid(), fh);
         // Untracked only after the seal, so no reply in between caches the pre-seal size.
@@ -954,6 +984,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn fsync(&self, req: &Request, _: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
+        let _turn = self.fence.turns().begin(req.pid());
         let fh = fh.0;
         match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
             Ok(()) => {
@@ -968,6 +999,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let probe = ino == epochfs_core::runtime::ROOT_INODE_ID && self.fence.meet(req.pid());
         match self.core.opendir_op(ino) {
@@ -985,12 +1017,13 @@ impl Filesystem for EpochFuseFs {
 
     fn readdir(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let fh = fh.0;
         let res = self.core.readdir_op(
@@ -1020,6 +1053,7 @@ impl Filesystem for EpochFuseFs {
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let fh = fh.0;
         let before = self.sample_cache();
@@ -1063,7 +1097,15 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
+    fn releasedir(
+        &self,
+        req: &Request,
+        _: INodeNo,
+        fh: FileHandle,
+        _: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let fh = fh.0;
         self.core.releasedir_op(fh);
         reply.ok();
@@ -1071,12 +1113,13 @@ impl Filesystem for EpochFuseFs {
 
     fn fsyncdir(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _turn = self.fence.turns().begin(req.pid());
         let ino = ino.0;
         let fh = fh.0;
         match self.core.fsyncdir_op(ino, fh, datasync) {
@@ -1085,7 +1128,8 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+    fn statfs(&self, req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _turn = self.fence.turns().begin(req.pid());
         match statvfs(self.core.lower_dir()) {
             Ok(st) => reply.statfs(
                 st.blocks(),
@@ -1101,7 +1145,8 @@ impl Filesystem for EpochFuseFs {
         }
     }
 
-    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+    fn access(&self, req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        let _turn = self.fence.turns().begin(req.pid());
         reply.ok();
     }
 }
