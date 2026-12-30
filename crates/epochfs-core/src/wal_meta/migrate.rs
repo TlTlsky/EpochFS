@@ -89,8 +89,11 @@ pub(crate) fn lock_branches_except(state_dir: &Path, own: Option<&BranchId>) -> 
     let db_path = state_dir.join("meta.db");
     // Missing if going back to the backup was interrupted: [`settle_all`] finishes that first.
     if fsutil::is_regular_file(&db_path)? {
-        for b in MetaDb::open_read_only(&db_path)?.list_branches()? {
-            names.push(b.branch_id.as_str().to_owned());
+        // Only the names: a damaged file tree must not get in the way here.
+        let db = MetaDb::open_read_only(&db_path)?;
+        let mut stmt = db.conn().prepare("SELECT branch_id FROM branches")?;
+        for name in stmt.query_map([], |r| r.get(0))? {
+            names.push(name?);
         }
     }
     if fsutil::is_real_dir(&locks_dir)? {

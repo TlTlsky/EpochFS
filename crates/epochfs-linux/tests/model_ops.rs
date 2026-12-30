@@ -38,8 +38,8 @@ use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::BranchId;
 use epochfs_core::wal_meta::{
-    FsckMode, RecoveryOptions, check_offline_read_only_with_options, clear_mounted, mark_mounted,
-    migrate_to_v3, open_and_recover_branch_for_mount, record_clean_unmount,
+    FsckMode, Journal, RecoveryOptions, check_offline_read_only_with_options, clear_mounted,
+    mark_mounted, migrate_to_v3, open_and_recover_branch_for_mount, record_clean_unmount,
 };
 use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, spawn_view};
 
@@ -851,6 +851,14 @@ impl EpochMount {
         if v3 {
             this.unmount(&this.lower())?;
             migrate_to_v3(&this.state()).map_err(|e| format!("migrate: {e}"))?;
+            // Another case may just have forked a child, which holds copies of the locks for a moment.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Journal::is_branch_locked(&this.state(), &BranchId::new("main"))
+                .map_err(|e| e.to_string())?
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
             this.mount()?;
         }
         Ok(this)
@@ -895,7 +903,7 @@ impl EpochMount {
                 .map_err(|e| format!("unmount: {e}"))?;
         }
         let (lower, state, branch) = (self.lower(), self.state(), BranchId::new("main"));
-        clear_mounted(&state, &branch).map_err(|e| e.to_string())?;
+        clear_mounted(&state, &lower, &branch).map_err(|e| e.to_string())?;
         // The branch lock is released by a background thread shortly after the session ends.
         let deadline = Instant::now() + Duration::from_secs(5);
         while let Err(e) = record_clean_unmount(&state, &lower, &branch) {

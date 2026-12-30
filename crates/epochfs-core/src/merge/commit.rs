@@ -177,7 +177,7 @@ pub fn commit_merge(
         if marked_before {
             Ok(())
         } else {
-            clear_needs_sync(state_dir, target)
+            clear_needs_sync(state_dir, work_dir, target)
         }
     };
     match (committed, applied) {

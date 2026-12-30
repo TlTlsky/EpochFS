@@ -320,6 +320,9 @@ fn recover(
     if repair && lower_sync_ok {
         remove_resolved_sidecars(journal.db(), work_dir, branch_id)?;
         crash_point()?;
+        if needs_sync_exists || mounted_exists {
+            fsutil::sync_filesystem(work_dir)?;
+        }
         if needs_sync_exists {
             fsutil::remove_if_exists(&needs_sync_path)?;
             crash_point()?;

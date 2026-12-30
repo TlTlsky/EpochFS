@@ -271,6 +271,27 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes everything below `dir`, and the rest of its filesystem, to disk.
+///
+/// Files get their final names by rename and, unless the application asked for it, without `fsync`.
+/// ext4 may keep the name and lose the content if the power fails. That is repaired from the stored
+/// content as long as a marker says that `dir` may lag behind, so call this before removing one.
+/// Does nothing where the system has no such call.
+pub(crate) fn sync_filesystem(dir: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let file = File::open(dir)?;
+        // SAFETY: `file` keeps the descriptor open during the call.
+        if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = dir;
+    Ok(())
+}
+
 fn fsync_existing_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {

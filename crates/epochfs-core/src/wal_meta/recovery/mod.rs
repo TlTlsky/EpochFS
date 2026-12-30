@@ -53,7 +53,9 @@ pub use wal_phase::{
     FSCK_WATERMARK_FILE, FsckBranchWatermark, FsckWatermarkFile, WalCheckReport,
     read_fsck_watermark,
 };
-pub(crate) use wal_phase::{clear_needs_sync, needs_sync_is_set, touch_needs_sync};
+pub(crate) use wal_phase::{
+    clear_needs_sync, needs_sync_is_set, sync_unless_mounted, touch_needs_sync,
+};
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;

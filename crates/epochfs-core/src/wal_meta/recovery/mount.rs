@@ -704,8 +704,10 @@ pub fn mark_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
 }
 
 /// Removes `state_dir/recovery/<branch>.mounted` on clean daemon shutdown after final WAL commit.
-pub fn clear_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
+/// Without it nothing repairs `work_dir` after a power failure, so that is written to disk first.
+pub fn clear_mounted(state_dir: &Path, work_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
+    fsutil::sync_filesystem(work_dir)?;
     let path = mounted_marker_path(state_dir, branch_id);
     fsutil::remove_if_exists(&path)
 }

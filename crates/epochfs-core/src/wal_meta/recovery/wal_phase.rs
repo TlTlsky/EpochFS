@@ -18,7 +18,10 @@ use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
 use super::lower_sync::crash_point;
 use super::mount::{OFFLINE_ACTOR, OFFLINE_CHANGE_REASON};
-use super::{DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir, regular_marker_exists};
+use super::{
+    DIR_MODE, FILE_MODE, mounted_marker_path, needs_sync_marker_path, recovery_dir,
+    regular_marker_exists,
+};
 
 /// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
 pub const FSCK_WATERMARK_FILE: &str = "fsck_watermark.json";
@@ -557,9 +560,26 @@ pub(crate) fn needs_sync_is_set(state_dir: &Path, branch_id: &BranchId) -> Resul
     regular_marker_exists(&needs_sync_marker_path(state_dir, branch_id))
 }
 
+/// Writes `work_dir` to disk, unless the next mount repairs it anyway.
+pub(crate) fn sync_unless_mounted(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+) -> Result<()> {
+    if regular_marker_exists(&mounted_marker_path(state_dir, branch_id))? {
+        return Ok(());
+    }
+    fsutil::sync_filesystem(work_dir)
+}
+
 /// Takes back [`touch_needs_sync`]. Only for whoever set the marker, once the work directory and the
 /// WAL are known to agree.
-pub(crate) fn clear_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
+pub(crate) fn clear_needs_sync(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
+    sync_unless_mounted(state_dir, work_dir, branch_id)?;
     fsutil::remove_if_exists(&needs_sync_marker_path(state_dir, branch_id))
 }

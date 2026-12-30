@@ -14,7 +14,9 @@ use crate::model::{
     TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::security_gc::redact::redact_str;
-use crate::wal_meta::{FormatVersion, Journal, RestoreApplyError, RestoreIntent, touch_needs_sync};
+use crate::wal_meta::{
+    FormatVersion, Journal, RestoreApplyError, RestoreIntent, sync_unless_mounted, touch_needs_sync,
+};
 
 use super::availability::unavailable_content_error;
 use super::materialize::{ancestor_rel_paths, materialize_tree, plan_content_sources};
@@ -230,6 +232,10 @@ pub fn restore_with_journal(
             }
         };
         applied = Some(log);
+        if let Some(state_dir) = cas.cas_dir().parent() {
+            sync_unless_mounted(state_dir, work_dir, branch_id)
+                .map_err(RestoreApplyError::Diverged)?;
+        }
         skipped_git = mat.skipped_git;
         skipped_bypass = mat.skipped_bypass;
 

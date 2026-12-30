@@ -329,7 +329,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
     if still_misaligned {
         return Ok(());
     }
-    clear_mounted(&state_dir, &branch_id)?;
+    clear_mounted(&state_dir, &canon_branch_lower, &branch_id)?;
     let mount_started_clean_or_repaired = recovery_report.ok
         && (recovery_report.lower_sync.triggered || recovery_report.lower_sync.drifted_paths == 0);
     if mount_started_clean_or_repaired

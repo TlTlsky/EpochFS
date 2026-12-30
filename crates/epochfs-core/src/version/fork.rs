@@ -229,6 +229,9 @@ pub(super) fn fork_with_report(
         &source_head_entries,
         &plan,
     )?;
+    // Linked files may not be on disk yet. After a power failure the source is repaired, since it is
+    // marked as mounted, but the fork would be taken for edited.
+    fsutil::sync_filesystem(&tmp_fork_dir)?;
     let materialized = Instant::now();
 
     let fork_ev = WorkspaceEvent {

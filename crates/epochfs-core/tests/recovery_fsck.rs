@@ -621,7 +621,7 @@ fn leftover_mounted_marker_offline_check_vs_repair_and_bypass_preservation() {
     assert!(!state_dir.join("recovery/main.mounted").exists());
 
     // clear_mounted is idempotent.
-    clear_mounted(&state_dir, &main_branch).unwrap();
+    clear_mounted(&state_dir, &work_dir, &main_branch).unwrap();
 }
 
 #[test]
@@ -2611,7 +2611,7 @@ fn clean_unmount_seal_enables_fast_remount_on_large_tree_and_mark_mounted_clears
     assert!(!seal_path.exists());
 
     // Refuses while `cas/tmp/*.part` or `staging/main/*.stage` or `staging/deferred/main/*.pending` exist.
-    clear_mounted(&state_dir, &main_branch).unwrap();
+    clear_mounted(&state_dir, &work_dir, &main_branch).unwrap();
     let cas_part = state_dir.join("cas/tmp/999999-1.part");
     fs::create_dir_all(cas_part.parent().unwrap()).unwrap();
     fs::write(&cas_part, b"part").unwrap();
