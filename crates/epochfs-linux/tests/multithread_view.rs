@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
 use epochfs_core::intercept::SharedInterceptRuntime;
-use epochfs_core::model::{BranchId, ConflictMode, ContentHash, FileKind, Result as CoreResult};
+use epochfs_core::model::{
+    BranchId, ConflictMode, ContentHash, EpochError, FileKind, Result as CoreResult,
+};
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
 use epochfs_core::wal_meta::Journal;
 use epochfs_linux::fuse_fs::{
@@ -264,7 +266,17 @@ impl Env {
             .expect("daemon returned error");
         let state_dir = self.root.path().join("state");
         let main = BranchId::new("main");
-        let (journal, _) = Journal::open(&state_dir).unwrap();
+        // A child forked by a test running in parallel may hold a copy of the lock for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let journal = loop {
+            match Journal::open(&state_dir) {
+                Ok((journal, _)) => break journal,
+                Err(EpochError::Conflict(_)) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("reopen: {e}"),
+            }
+        };
         let recorded: BTreeMap<String, ContentHash> = journal
             .db()
             .list_tree_entries(&main)
@@ -281,8 +293,16 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // A failed test may still have files open for a moment. Joining a daemon that is still
+        // mounted would hang and hide the failure.
         if let Some(d) = self.daemon.take() {
-            let _ = unmount(&self.mnt);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while unmount(&self.mnt).is_err() {
+                if Instant::now() > deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
             let _ = d.join();
         }
     }
@@ -446,6 +466,44 @@ fn operations_on_one_handle_stay_in_order() {
         for i in 1..=100u64 {
             assert_eq!(bytes[8 * i as usize..][..8], i.to_le_bytes());
         }
+    }
+    env.finish();
+}
+
+/// The first open after a change is told to drop the old cached pages, but an open answered right
+/// after it may read before that has happened.
+#[test]
+fn simultaneous_opens_after_a_change_never_read_old_pages() {
+    const READERS: usize = 8;
+    const LEN: usize = 8192;
+    let _dog = Watchdog::start("old pages", Duration::from_secs(60 + 5 * rounds() as u64));
+    let Some(env) = Env::start(0, TtlPolicy::Fixed) else {
+        return;
+    };
+    let path = env.mnt.join("file.txt");
+    fs::write(&path, [0u8; LEN]).unwrap();
+    for v in 1..=rounds() * 200 {
+        let byte = (v % 251) as u8;
+        // Reading through a handle that is older than the change caches old pages after it.
+        let old = File::open(&path).unwrap();
+        fs::write(&path, [byte; LEN]).unwrap();
+        old.read_at(&mut [0u8; LEN], 0).unwrap();
+        drop(old);
+        let start = Barrier::new(READERS);
+        thread::scope(|s| {
+            for _ in 0..READERS {
+                s.spawn(|| {
+                    start.wait();
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        bytes.len() == LEN && bytes.iter().all(|&b| b == byte),
+                        "version {v}: read {} bytes starting with {}, want {byte}",
+                        bytes.len(),
+                        bytes[0],
+                    );
+                });
+            }
+        });
     }
     env.finish();
 }

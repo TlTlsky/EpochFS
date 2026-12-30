@@ -136,9 +136,53 @@ struct PageCacheState {
     page_cached_inodes: HashSet<u64>,
     /// Last `TrackedReadOnly` content hash observed in this view's page cache per inode.
     cached_content_hash: HashMap<u64, ContentHash>,
+    /// Inodes whose cached pages may still be of older content than `cached_content_hash`, with the
+    /// open handles that were told to drop them.
+    outdated_pages: HashMap<u64, HashSet<u64>>,
 }
 
 impl PageCacheState {
+    /// Records that `fh` is opened on content `hash` and returns whether it may keep cached pages.
+    ///
+    /// The kernel drops pages only when the opening process gets to run again. Another open answered
+    /// after this one can be faster and must not trust the pages either, so all opens drop them until
+    /// [`Self::note_read`] shows that one of them has.
+    fn may_keep_pages(&mut self, ino: u64, fh: u64, hash: ContentHash) -> bool {
+        let changed = self
+            .cached_content_hash
+            .insert(ino, hash)
+            .is_some_and(|cached| cached != hash);
+        if changed {
+            self.outdated_pages.insert(ino, HashSet::from([fh]));
+        } else if let Some(dropping) = self.outdated_pages.get_mut(&ino) {
+            dropping.insert(fh);
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// Records that pages of content `hash` are about to be cached for a read through `fh`.
+    fn note_read(&mut self, ino: u64, fh: u64, hash: Option<ContentHash>) {
+        self.page_cached_inodes.insert(ino);
+        if let Some(hash) = hash {
+            self.cached_content_hash.insert(ino, hash);
+        }
+        // A handle reads only after its open has dropped the pages.
+        if self
+            .outdated_pages
+            .get(&ino)
+            .is_some_and(|dropping| dropping.contains(&fh))
+        {
+            self.outdated_pages.remove(&ino);
+        }
+    }
+
+    fn forget_pages(&mut self, ino: u64) {
+        self.cached_content_hash.remove(&ino);
+        self.outdated_pages.remove(&ino);
+    }
+
     fn note_writer_change(&mut self, ino: u64) {
         self.writer_changes += 1;
         if self.recent_writers.len() == RECENT_WRITER_CHANGES {
@@ -331,7 +375,7 @@ impl EpochFuseFs {
             // An open or read that started meanwhile may have cached pages again; keep the hash
             // they came from, so that a later open on other content drops them.
             if !pages.page_cached_inodes.contains(&ino) {
-                pages.cached_content_hash.remove(&ino);
+                pages.forget_pages(ino);
             }
         }
     }
@@ -565,7 +609,7 @@ impl Filesystem for EpochFuseFs {
         // Checked under the lock: a lookup served meanwhile may have made the inode known again.
         if !self.core.has_nlookup(ino) {
             pages.page_cached_inodes.remove(&ino);
-            pages.cached_content_hash.remove(&ino);
+            pages.forget_pages(ino);
         }
     }
 
@@ -735,10 +779,7 @@ impl Filesystem for EpochFuseFs {
                     reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
                     && let Some(live_hash) = self.core.handle_content_hash(fh)
-                    && pages
-                        .cached_content_hash
-                        .insert(ino, live_hash)
-                        .is_some_and(|cached| cached != live_hash)
+                    && !pages.may_keep_pages(ino, fh, live_hash)
                 {
                     reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 }
@@ -810,10 +851,7 @@ impl Filesystem for EpochFuseFs {
             // the inode here or waits in the kernel for this read's pages.
             let mut pages = self.pages();
             if !pages.direct_io_fhs.contains(&fh) {
-                pages.page_cached_inodes.insert(ino);
-                if let Some(h) = self.core.handle_content_hash(fh) {
-                    pages.cached_content_hash.insert(ino, h);
-                }
+                pages.note_read(ino, fh, self.core.handle_content_hash(fh));
             }
         }
         READ_BUF.with_borrow_mut(|buf| {
@@ -869,19 +907,22 @@ impl Filesystem for EpochFuseFs {
     fn release(
         &self,
         req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let fh = fh.0;
+        let (ino, fh) = (ino.0, fh.0);
         let res = self.core.release_handle(req.pid(), req.uid(), fh);
         // Untracked only after the seal, so no reply in between caches the pre-seal size.
         let dirty_ino = {
             let mut pages = self.pages();
             pages.direct_io_fhs.remove(&fh);
+            if let Some(dropping) = pages.outdated_pages.get_mut(&ino) {
+                dropping.remove(&fh);
+            }
             pages
                 .untrack_writer(fh)
                 .and_then(|(ino, was_dirty)| was_dirty.then_some(ino))
@@ -1064,6 +1105,30 @@ mod tests {
     use epochfs_core::wal_meta::MetaDb;
 
     use super::*;
+
+    #[test]
+    fn all_opens_drop_changed_pages_until_one_of_them_reads() {
+        let (old, new) = (ContentHash::of(b"old"), ContentHash::of(b"new"));
+        let mut pages = PageCacheState::default();
+        assert!(pages.may_keep_pages(7, 1, old));
+        pages.note_read(7, 1, Some(old));
+        assert!(pages.may_keep_pages(7, 2, old));
+
+        assert!(!pages.may_keep_pages(7, 3, new));
+        assert!(
+            !pages.may_keep_pages(7, 4, new),
+            "3 may not have dropped them yet"
+        );
+        pages.note_read(7, 4, Some(new));
+        assert!(pages.may_keep_pages(7, 5, new));
+
+        // A late read through an old handle brings old pages back.
+        pages.note_read(7, 2, Some(old));
+        assert!(!pages.may_keep_pages(7, 6, new));
+        // It does not count as proof that they are gone either.
+        pages.note_read(7, 5, Some(new));
+        assert!(!pages.may_keep_pages(7, 8, new));
+    }
 
     #[test]
     fn linux_backing_io_exercises_all_trait_methods() {
