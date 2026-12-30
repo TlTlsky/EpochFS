@@ -140,6 +140,8 @@ epochfs unmount --mountpoint ~/ws
 - **只读状态查询**：`epochfs status` 仅执行只读检查（`Journal::inspect`），不获取状态目录锁，不截断或重放 WAL，也不创建或修改目录/文件权限，并输出 `locked`、`unmaterialized_txs`、`tail` 与 `wal_file_len` 等字段。
 
 - **离线命令会先对齐受控目录**：没有挂载时执行 `restore`、`rollback` 或 `conflicts resolve`，会先做一次与挂载相同的恢复，把未记录的改动写入历史，再替换文件。
+- **离线 `checkpoint create` 也先对齐**：没有挂载时的改动先写入历史，再进检查点。如果守护进程曾被强杀，未提交的内容会按崩溃恢复规则回滚；这时命令会失败，不建检查点，并给出回滚的文件数和副本位置（`lost+found`）。核对文件后重新执行即可。
+- **守护进程已退出的挂载点无法识别分支**：工作区有派生分支时，对这种挂载点执行以单个分支为目标的命令，要加 `--branch`，否则报错。
 - **修复损坏的日志**：挂载报 `WAL corrupt at offset …` 时，先卸载所有分支，再运行 `epochfs fsck --lower ~/ws_lower`（不带 `--check-only`）。原日志备份在 `<state_dir>/recovery/wal-backup-<时间戳>/`，不会自动清理。
 
 运行测试的要求：

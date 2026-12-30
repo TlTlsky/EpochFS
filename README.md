@@ -36,7 +36,7 @@
 
 - **工作区透明拦截与多视图强归因**：普通用户零 `sudo` 挂载，覆盖动态/静态编译程序及 Shell 嵌套子进程；针对共享同一后台守护进程 PID 的多会话（如 Antigravity `language_server`、Cursor、Windsurf、VS Code 等），支持 `epochfs view create` 独立挂载视图实现内核级 L3 会话区分，同时支持 `epochfs run` 结合 `cgroup v2 scope` / `subreaper` 自动识别主流编码智能体与子进程工具链。
 - **零配置自动发现与会话筛选**：在挂载目录（含独立视图子目录）或受控 `lower` 目录内执行 `status`/`history`/`diff`/`checkpoint`/`restore`/`fsck`/`mcp` 等命令时，自动定位对应工作区（挂载目录内同时定位活跃分支；支持 `EPOCHFS_MOUNT`、`EPOCHFS_STATE_DIR`、`EPOCHFS_WORKSPACE`、`EPOCHFS_LOWER` 或显式参数覆盖），但当前目录不会将记录隐式筛选为该视图的会话。`ReadSet` 与 `Claim` 可显式指定 `--session`/`session` 或使用 `EPOCHFS_SESSION`（两者都没有时 `ReadSet` 会列出所有会话，登记 `Claim` 则需补充会话；`EPOCHFS_ACTOR` 可补充默认主体），按会话查询 `History` 请显式传入 `--session`/`session`。
-- **崩溃恢复与损坏修复**：挂载时先对齐受控目录与已提交历史；没有挂载期间的改动会在下次挂载或离线恢复前以 `unknown:offline` 记入历史，不会被后续恢复悄悄撤销。干净卸载后的首次挂载会校验整份 `wal.log`，发现中段损坏即拒绝挂载并指出偏移；`epochfs fsck` 在 `meta.db` 完整时用它重建日志（原文件先备份），不完整时拒绝并列出缺口。
+- **崩溃恢复与损坏修复**：挂载时先对齐受控目录与已提交历史；没有挂载期间的改动会在下次挂载、离线恢复或离线建检查点前以 `unknown:offline` 记入历史，不会被后续恢复悄悄撤销。干净卸载后的首次挂载会校验整份 `wal.log`，发现中段损坏即拒绝挂载并指出偏移；`epochfs fsck` 在 `meta.db` 完整时用它重建日志（原文件先备份），不完整时拒绝并列出缺口。
 - **高频自动版本与时间旅行**：句柄生命周期 `staging` 隔离暂存、默认 200ms 突发写折叠、同会话 `O_APPEND` 追加保留、命名检查点（`checkpoint`）、差异对比（`diff`）、可审计回滚（`restore`/`rollback`）及写时派生隔离分支（`fork`）。
 - **并发控制与只读安全自检**：支持 `sidecar`（保留 `.epochfs-conflict.<session>.<ts>` 旁路副本）与 `reject`（`EAGAIN`）两种冲突策略；通过 `EPOCHFS_FAILPOINT` 与 `SIGKILL` 验证 `RPO = 0`，`epochfs fsck --check-only` 通过临时内存/只读 `MetaDb` 视图检查未重放的已提交 WAL 事务，保证检测过程对磁盘 `meta.db` 零副作用。
 - **ReadSet 因果绑定与通用 MCP 协作**：精确记录文件读取版本并在保留的 `O_RDONLY` FD 发生 `A -> B -> A` 跨会话变更后支持重绑定，底层文件内容变更时在同事务将关联 `Claim` 标记为 `Stale` 并拒绝过期交接包（`handoff verify` 返回码 `3`）；内建兼容 `2024-11-05` 至 `2025-11-25` 的 Stdio MCP Server（14 项协作工具）与 `epochfs agent config` 一键配置生成器（支持 13 类客户端）。

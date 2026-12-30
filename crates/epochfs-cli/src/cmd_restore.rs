@@ -7,7 +7,7 @@ use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::version::{RestoreOptions, RevisionSpec, RevisionTarget, restore_with_journal};
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, parse_rel_paths, resolve_workspace, run_branch_daemon_or_offline,
+    OfflineUse, WorkspaceLocator, parse_rel_paths, resolve_workspace, run_branch_daemon_or_offline,
     validate_identity_pair,
 };
 use crate::output::print_restore_report;
@@ -76,7 +76,8 @@ pub fn run_restore(args: RestoreArgs, is_rollback: bool) -> Result<()> {
         &ws.state_dir,
         &branch_id,
         &req,
-        Some(&work_dir),
+        &work_dir,
+        OfflineUse::ReplaceFiles,
         |resp| match resp {
             DaemonResponse::Restored { report } => Ok(report),
             other => bail!("unexpected daemon response to Restore: {other:?}"),

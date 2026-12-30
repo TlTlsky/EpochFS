@@ -9,8 +9,8 @@ use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline, try_flush_branch_daemon,
-    validate_identity_pair,
+    OfflineUse, WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline,
+    try_flush_branch_daemon, validate_identity_pair,
 };
 use crate::output::{print_conflict_record, print_conflict_resolve_report, print_conflicts_list};
 
@@ -134,7 +134,8 @@ fn resolve_conflict_for_args(args: &ConflictResolveArgs) -> Result<ConflictResol
         &ws.state_dir,
         &branch_id,
         &req,
-        Some(&work_dir),
+        &work_dir,
+        OfflineUse::ReplaceFiles,
         |resp| match resp {
             DaemonResponse::ConflictResolved { report } => Ok(report),
             other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
