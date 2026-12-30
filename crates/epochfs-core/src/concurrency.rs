@@ -12,12 +12,12 @@ use crate::cas::CasStore;
 use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, ConflictKeepStrategy, ConflictMode, ConflictResolutionMeta,
-    ConflictResolveReport, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
-    InodeId, OpKind, RelPath, RestoreEventMeta, Result, Seq, SessionId, ToolContext,
-    TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
+    ConflictResolveReport, ConflictStatusFilter, ContentHash, EpochError, EventMeta,
+    EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath, RestoreEventMeta, Result, Seq,
+    SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::staging::metadata_mode;
-use crate::wal_meta::{Journal, MetaDb, PrepareIntent, RestoreIntent, touch_needs_sync};
+use crate::wal_meta::{Journal, MetaDb, PrepareIntent, RestoreIntent};
 
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
 const CONFLICT_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.conflict.";
@@ -834,11 +834,13 @@ pub fn commit_prepared_conflict_resolve(
         .zip(prepared.after_snap.as_ref())
         .is_some_and(|(b, a)| b.kind != a.kind);
     let deleted_target = prepared.target_bytes.is_none();
-    let mut removed_sidecar = None;
-    let mut touched_work_dir = false;
+    // Recovery rolls back `rel_path` only: sidecars are not tracked. So the sidecar must survive
+    // until the resolution is committed; `remove_resolved_sidecars` finishes an interrupted removal.
+    let mut removed_sidecar = prepared.sidecar_path.clone().filter(|rel| {
+        fs::symlink_metadata(work_dir.join(rel.as_str())).is_ok_and(|meta| meta.is_file())
+    });
 
-    let committed = journal.commit_with_prepare(&prepared.intent, |_db, audit_seq| {
-        touched_work_dir = true;
+    let receipt = journal.commit_with_prepare(&prepared.intent, |_db, audit_seq| {
         let mut dir_guard = DirModeRestoreGuard::default();
         let target_abs = work_dir.join(prepared.rel_path.as_str());
         if let Some(ref bytes) = prepared.target_bytes {
@@ -855,18 +857,6 @@ pub fn commit_prepared_conflict_resolve(
             remove_non_dir_if_exists(&target_abs)?;
         }
 
-        if let Some(ref sidecar_rel) = prepared.sidecar_path {
-            let sidecar_abs = work_dir.join(sidecar_rel.as_str());
-            if let Ok(meta) = fs::symlink_metadata(&sidecar_abs)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                ensure_existing_parent_writable(work_dir, sidecar_rel, &mut dir_guard.0)?;
-            }
-            if remove_regular_nonsymlink_if_exists(&sidecar_abs)? {
-                removed_sidecar = Some(sidecar_rel.clone());
-            }
-        }
         dir_guard.restore_all()?;
 
         let before_state = prepared
@@ -940,22 +930,13 @@ pub fn commit_prepared_conflict_resolve(
                 ..EventMeta::default()
             },
         })
-    });
-    let receipt = match committed {
-        Ok(receipt) => receipt,
-        Err(err) => {
-            // The aborted transaction no longer tells recovery that `work_dir` was changed. Without
-            // this marker the next mount would record the half-applied result as an offline edit.
-            if touched_work_dir
-                && let Err(mark_err) = touch_needs_sync(journal.state_dir(), &prepared.branch_id)
-            {
-                return Err(EpochError::Storage(format!(
-                    "{err}; the next mount could not be told to realign the work directory ({mark_err})"
-                )));
-            }
-            return Err(err);
-        }
-    };
+    })?;
+    if let Some(rel) = &removed_sidecar
+        && let Err(err) = remove_sidecar(work_dir, rel)
+    {
+        eprintln!("warning: cannot remove '{rel}' of a resolved conflict: {err}");
+        removed_sidecar = None;
+    }
 
     Ok((
         ConflictResolveReport {
@@ -972,6 +953,41 @@ pub fn commit_prepared_conflict_resolve(
         },
         kind_changed,
     ))
+}
+
+fn remove_sidecar(work_dir: &Path, rel: &RelPath) -> Result<bool> {
+    let mut dir_guard = DirModeRestoreGuard::default();
+    ensure_existing_parent_writable(work_dir, rel, &mut dir_guard.0)?;
+    let removed = remove_regular_nonsymlink_if_exists(&work_dir.join(rel.as_str()))?;
+    dir_guard.restore_all()?;
+    Ok(removed)
+}
+
+/// Removes sidecars left behind when a resolution was interrupted after its commit. A sidecar that
+/// no longer holds the recorded content was edited since and is kept.
+pub(crate) fn remove_resolved_sidecars(
+    db: &MetaDb,
+    work_dir: &Path,
+    branch_id: &BranchId,
+) -> Result<()> {
+    let resolved = db.list_conflicts(Some(branch_id), ConflictStatusFilter::Resolved, None)?;
+    for conflict in resolved {
+        let (Some(rel), Some(hash)) = (conflict.sidecar_path, conflict.prev_hash) else {
+            continue;
+        };
+        if !is_conflict_sidecar_name(rel.as_str())
+            || validate_existing_ancestors_under_work_dir(work_dir, &rel).is_err()
+        {
+            continue;
+        }
+        let path = work_dir.join(rel.as_str());
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && ContentHash::of(&fs::read(&path)?) == hash
+        {
+            remove_sidecar(work_dir, &rel)?;
+        }
+    }
+    Ok(())
 }
 
 /// Resolves an open conflict on `branch_id` (by `conflict_id`, `@seq:<n>`, or `event_seq`),

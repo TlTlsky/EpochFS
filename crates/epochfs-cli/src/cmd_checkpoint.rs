@@ -8,8 +8,8 @@ use epochfs_core::version::{
 use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline, try_flush_branch_daemon,
-    validate_identity_pair,
+    OfflineUse, WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline,
+    try_flush_branch_daemon, validate_identity_pair,
 };
 use crate::output::{print_checkpoint_list, print_checkpoint_record};
 
@@ -106,11 +106,13 @@ fn run_checkpoint_create(
         actor_id: actor_id.clone(),
         session_id: session_id.clone(),
     };
+    let work_dir = ws.work_dir(&target_branch)?;
     let cp = run_branch_daemon_or_offline(
         &ws.state_dir,
         &branch_id,
         &req,
-        None,
+        &work_dir,
+        OfflineUse::RecordFiles,
         |resp| match resp {
             DaemonResponse::CheckpointCreated { checkpoint } => Ok(checkpoint),
             other => bail!("unexpected daemon response to CheckpointCreate: {other:?}"),

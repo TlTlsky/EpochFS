@@ -213,6 +213,14 @@ impl Workspace {
         }
     }
 
+    /// SIGKILLs every daemon but leaves the dead mounts in place.
+    fn kill_daemons(&mut self) {
+        for daemon in &mut self.daemons {
+            let _ = daemon.child.kill();
+            let _ = daemon.child.wait();
+        }
+    }
+
     /// SIGKILLs every daemon and detaches the dead mounts.
     fn crash(&mut self) {
         for mut daemon in std::mem::take(&mut self.daemons) {
@@ -1290,6 +1298,15 @@ impl Ui {
         (status, body.to_string())
     }
 
+    fn csrf_token(&self) -> String {
+        let (status, page) = self.request("GET /", &[("Host", &self.addr)], "");
+        page.split_once("name=\"epochfs-ui-token\"")
+            .and_then(|(_, rest)| rest.split_once("content=\""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(token, _)| token.to_string())
+            .unwrap_or_else(|| panic!("SETUP: no token in own page (HTTP {status})"))
+    }
+
     fn create_checkpoint(&self, name: &str, token: &str, host: &str, origin: &str) -> u16 {
         let headers = [
             ("Host", host),
@@ -1311,13 +1328,8 @@ fn a5_workbench_rejects_foreign_host_and_origin() {
     let (own_host, own_origin) = (ui.addr.as_str(), format!("http://{}", ui.addr));
     let (evil_host, evil_origin) = ("evil.example", "http://evil.example");
 
-    let (status, page) = ui.request("GET /", &[("Host", own_host)], "");
-    let token = page
-        .split_once("name=\"epochfs-ui-token\"")
-        .and_then(|(_, rest)| rest.split_once("content=\""))
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map(|(token, _)| token)
-        .unwrap_or_else(|| panic!("SETUP: no token in own page (HTTP {status})"));
+    let token = ui.csrf_token();
+    let token = token.as_str();
     assert_eq!(
         ui.create_checkpoint("own", token, own_host, &own_origin),
         200,
@@ -1501,6 +1513,157 @@ fn offline_restore_records_offline_edits_before_replacing_them() {
         show(&ws.lower.join("a")),
         "edited offline",
         "the replaced edit must stay recoverable"
+    );
+}
+
+/// Leaves a killed daemon's dead mount behind, with uncommitted versions of `a` and `new` on disk.
+fn dead_mount_with_uncommitted_files(tag: &str) -> (Workspace, PathBuf) {
+    let mut ws = Workspace::new(tag);
+    put(&ws.lower.join("a"), "v1");
+    ws.init();
+    // The window is long enough that nothing is committed before the kill.
+    let mnt = ws.mount(60_000);
+    put(&mnt.join("a"), "v2");
+    put(&mnt.join("new"), "n1");
+    let start = Instant::now();
+    while show(&ws.lower.join("new")) != "n1" || show(&ws.lower.join("a")) != "v2" {
+        assert!(
+            start.elapsed() < DAEMON_TIMEOUT,
+            "SETUP: writes not applied"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    ws.kill_daemons();
+    (ws, mnt)
+}
+
+/// [C1] A checkpoint used to succeed with `v1` while the user still saw `v2`, which the next mount
+/// then rolled back.
+#[test]
+fn c1_checkpoint_after_a_killed_daemon_does_not_silently_miss_files() {
+    let (mut ws, mnt) = dead_mount_with_uncommitted_files("c1-main");
+    let args = ["checkpoint", "create", "cp", "--mount", path_str(&mnt)];
+
+    let out = ws.cli(&args);
+    let text = describe(&out);
+    assert!(!out.status.success(), "[C1] reported success: {text}");
+    assert!(
+        text.contains("2 path(s)") && text.contains("rolled back") && text.contains("lost+found"),
+        "[C1] must say what happened to the files: {text}"
+    );
+    let state = path_str(&ws.state).to_string();
+    let list = ws.ok(&["checkpoint", "list", "--state-dir", &state, "--json"]);
+    assert_eq!(list.trim(), "[]", "[C1] a refused checkpoint was recorded");
+    assert_eq!(show(&ws.lower.join("a")), "v1");
+    assert_eq!(show(&ws.lower.join("new")), "<NotFound>");
+
+    // The files now match history, so the same command records exactly what is on disk.
+    ws.ok(&args);
+    ws.crash();
+    let mnt = ws.mount(NO_COALESCE);
+    assert_eq!(show(&mnt.join("a")), "v1");
+    put_synced(&mnt.join("a"), "v3");
+    ws.ok(&["restore", "cp", "--mount", path_str(&mnt)]);
+    assert_eq!(show(&mnt.join("a")), "v1");
+}
+
+/// The web workbench creates checkpoints through the same offline path.
+#[test]
+fn c1_workbench_checkpoint_after_a_killed_daemon_is_refused() {
+    let (ws, _mnt) = dead_mount_with_uncommitted_files("c1-ui");
+    let ui = Ui::start(&ws);
+    let (token, origin) = (ui.csrf_token(), format!("http://{}", ui.addr));
+    let headers = [
+        ("Host", ui.addr.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-EpochFS-UI-Token", token.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let body = json!({"branch": "main", "name": "cp"}).to_string();
+    let (status, body) = ui.request("POST /api/checkpoints", &headers, &body);
+    assert!(
+        status != 200 && body.contains("rolled back"),
+        "[C1] the workbench must refuse and say why: HTTP {status}: {body}"
+    );
+}
+
+/// A dead mountpoint cannot tell its branch; the command must not run against `main` instead.
+#[test]
+fn c1_dead_mount_of_a_fork_is_not_taken_for_main() {
+    let mut ws = Workspace::new("c1-fork");
+    put(&ws.lower.join("a"), "v1");
+    ws.init();
+    let state = path_str(&ws.state).to_string();
+    ws.ok(&["checkpoint", "create", "base", "--state-dir", &state]);
+    ws.ok(&["fork", "base", "--name", "dev", "--state-dir", &state]);
+    let mnt = ws.mount_as("dev", NO_COALESCE, &[]);
+    put_synced(&mnt.join("a"), "dev version");
+    ws.kill_daemons();
+
+    let mnt = path_str(&mnt);
+    for args in [
+        ["checkpoint", "create", "cp", "--mount", mnt].as_slice(),
+        ["restore", "base", "--mount", mnt].as_slice(),
+    ] {
+        let out = ws.cli(args);
+        let text = describe(&out);
+        assert!(
+            !out.status.success() && text.contains("--branch"),
+            "{args:?} must ask for the branch: {text}"
+        );
+    }
+    ws.ok(&[
+        "checkpoint",
+        "create",
+        "cp",
+        "--mount",
+        mnt,
+        "--branch",
+        "dev",
+    ]);
+    let shown = ws.ok(&[
+        "checkpoint",
+        "list",
+        "--branch",
+        "dev",
+        "--state-dir",
+        &state,
+    ]);
+    assert!(shown.contains("cp"), "{shown}");
+}
+
+/// An offline checkpoint used to leave out edits made without a mount.
+#[test]
+fn offline_checkpoint_includes_offline_edits() {
+    let mut ws = Workspace::new("offline-checkpoint");
+    put(&ws.lower.join("a"), "v1");
+    ws.init();
+    ws.mount(NO_COALESCE);
+    ws.unmount();
+    let state = path_str(&ws.state).to_string();
+
+    put(&ws.lower.join("a"), "edited offline");
+    ws.ok(&["checkpoint", "create", "cp", "--state-dir", &state]);
+    put(&ws.lower.join("a"), "later");
+    ws.ok(&["restore", "cp", "--state-dir", &state]);
+    assert_eq!(show(&ws.lower.join("a")), "edited offline");
+}
+
+/// Swapping in an empty directory is not an edit, so there is nothing sensible to record.
+#[test]
+fn offline_checkpoint_refuses_an_unexpectedly_empty_directory() {
+    let mut ws = Workspace::new("offline-empty");
+    put(&ws.lower.join("a"), "v1");
+    ws.init();
+    ws.mount(NO_COALESCE);
+    ws.unmount();
+    fs::remove_file(ws.lower.join("a")).expect("SETUP: empty the directory");
+    let state = path_str(&ws.state).to_string();
+    let out = ws.cli(&["checkpoint", "create", "cp", "--state-dir", &state]);
+    assert!(
+        !out.status.success() && describe(&out).contains("is empty"),
+        "{}",
+        describe(&out)
     );
 }
 

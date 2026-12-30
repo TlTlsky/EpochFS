@@ -42,9 +42,9 @@ use crate::cmd_fsck::execute_fsck_with_options;
 use crate::cmd_history::parse_op_kind;
 use crate::cmd_stats::{dedup_metrics, query_branch_lock_stats};
 use crate::cmd_workspace::{
-    BranchDaemonCall, WorkspaceLocator, branch_work_dir, parse_rel_paths, resolve_workspace,
-    run_branch_daemon_or_offline, try_flush_all_reachable_daemons, try_send_branch_daemon_request,
-    validate_ws_name,
+    BranchDaemonCall, OfflineUse, WorkspaceLocator, branch_work_dir, parse_rel_paths,
+    resolve_workspace, run_branch_daemon_or_offline, try_flush_all_reachable_daemons,
+    try_send_branch_daemon_request, validate_ws_name,
 };
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../assets/ui/index.html");
@@ -1981,11 +1981,14 @@ fn api_checkpoints_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Resul
         actor_id: None,
         session_id: None,
     };
+    let work_dir =
+        branch_work_dir(&app.state_dir, &app.meta, &branch).map_err(ApiError::from_anyhow)?;
     let cp = run_branch_daemon_or_offline(
         &app.state_dir,
         &branch_id,
         &req,
-        None,
+        &work_dir,
+        OfflineUse::RecordFiles,
         |resp| match resp {
             DaemonResponse::CheckpointCreated { checkpoint } => Ok(checkpoint),
             other => bail!("unexpected daemon response to CheckpointCreate: {other:?}"),
@@ -2065,7 +2068,8 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
         &app.state_dir,
         &branch_id,
         &req,
-        Some(&work_dir),
+        &work_dir,
+        OfflineUse::ReplaceFiles,
         |resp| match resp {
             DaemonResponse::Restored { report } => Ok(report),
             other => bail!("unexpected daemon response to Restore: {other:?}"),
@@ -2149,7 +2153,8 @@ fn api_conflicts_resolve_post(
         &app.state_dir,
         &branch_id,
         &req,
-        Some(&work_dir),
+        &work_dir,
+        OfflineUse::ReplaceFiles,
         |resp| match resp {
             DaemonResponse::ConflictResolved { report } => Ok(report),
             other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
