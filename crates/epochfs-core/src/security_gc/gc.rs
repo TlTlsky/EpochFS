@@ -10,12 +10,16 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::cas::{CasConfig, CasStore};
+use crate::failpoint;
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 use crate::runtime::validate_ws_id;
 use crate::wal_meta::{
-    Journal, MetaDb, TombstoneReason, collect_cas_references, collect_event_cas_hashes,
+    Journal, MetaDb, SnapshotReport, TombstoneReason, collect_cas_references,
+    collect_event_cas_hashes, v2_backup_references,
 };
+
+use super::purge::resume_purge;
 
 const DEFAULT_GRACE_SECS: u64 = 300;
 const HISTORY_PAGE_SIZE: usize = 1000;
@@ -61,6 +65,9 @@ pub struct GcReport {
     /// Chunk manifests that could not be read. If there are any, no object was deleted.
     #[serde(default)]
     pub unreadable_manifests: usize,
+    /// Snapshot taken before the deletions, for a v3 workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotReport>,
 }
 
 /// Executes reference-counted CAS garbage collection for the workspace at `state_dir`.
@@ -77,7 +84,7 @@ pub fn run_gc(state_dir: &Path, opts: &GcOptions) -> Result<GcReport> {
     if opts.dry_run {
         let db = MetaDb::open_read_only(state_dir.join("meta.db"))?;
         let cas = CasStore::open_read_only(state_dir, CasConfig::default());
-        run_gc_with_db(&db, &cas, opts)
+        Ok(plan_gc(&db, &cas, opts)?.report)
     } else {
         let status = Journal::inspect(state_dir)?;
         if status.locked {
@@ -86,13 +93,38 @@ pub fn run_gc(state_dir: &Path, opts: &GcOptions) -> Result<GcReport> {
                     .into(),
             ));
         }
-        let (journal, _open_report) = Journal::open(state_dir)?;
+        let (mut journal, _open_report) = Journal::open(state_dir)?;
         let cas = CasStore::open(state_dir, CasConfig::default())?;
-        run_gc_with_db(journal.db(), &cas, opts)
+        resume_purge(&mut journal, state_dir, &cas)?;
+        let mut plan = plan_gc(journal.db(), &cas, opts)?;
+        let now_ns = fsutil::now_unix_ns();
+        for (hash, seq) in &plan.tombstones {
+            journal
+                .db()
+                .insert_tombstone(hash, TombstoneReason::Gc, None, Some(*seq), now_ns)?;
+        }
+        failpoint::hit(failpoint::GC_TOMBSTONED);
+        // The tombstones are only in `meta.db`. Without them in the snapshot too, a rebuilt
+        // `meta.db` would report the deleted objects as lost.
+        plan.report.snapshot = journal.snapshot_before_delete()?;
+        // Manifests go first: a manifest must never outlive its chunks.
+        remove_and_sync(&plan.dead_manifests)?;
+        failpoint::hit(failpoint::GC_MID_DELETE);
+        remove_and_sync(&plan.dead_objects)?;
+        Ok(plan.report)
     }
 }
 
-fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcReport> {
+/// What a collection will delete, fixed before the first change.
+struct GcPlan {
+    report: GcReport,
+    /// With the newest pruned event that refers to the object.
+    tombstones: BTreeMap<ContentHash, Seq>,
+    dead_manifests: Vec<PathBuf>,
+    dead_objects: Vec<PathBuf>,
+}
+
+fn plan_gc(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcPlan> {
     if let Some(ref branch_id) = opts.branch
         && db.get_branch(branch_id)?.is_none()
     {
@@ -122,6 +154,10 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
     }
     for (_rel, hash) in db.list_all_claim_dep_hashes()? {
         live_hashes.insert(hash);
+    }
+
+    if let Some(state_dir) = cas.cas_dir().parent() {
+        live_hashes.extend(v2_backup_references(state_dir)?);
     }
 
     let cutoff_seq = opts
@@ -164,14 +200,13 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
     pruned_event_refs.retain(|hash, _| !live_hashes.contains(hash));
 
     let now = SystemTime::now();
-    let now_ns = fsutil::now_unix_ns();
 
     let mut objects_scanned = 0usize;
     let mut live_objects = 0usize;
     let mut deleted_objects = 0usize;
     let mut deleted_bytes = 0u64;
     let mut skipped_recent = 0usize;
-    let mut tombstones: BTreeSet<ContentHash> = BTreeSet::new();
+    let mut tombstones: BTreeMap<ContentHash, Seq> = BTreeMap::new();
     let mut dead_objects: Vec<PathBuf> = Vec::new();
     let mut dead_manifests: Vec<PathBuf> = Vec::new();
     let chunks = ChunkReachability::collect(cas, &live_hashes, now, opts.grace_secs)?;
@@ -251,8 +286,8 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
 
                 deleted_objects += 1;
                 deleted_bytes = deleted_bytes.saturating_add(obj_meta.len());
-                if pruned_event_refs.contains_key(&hash) {
-                    tombstones.insert(hash);
+                if let Some(&seq) = pruned_event_refs.get(&hash) {
+                    tombstones.insert(hash, seq);
                 }
                 dead_objects.push(obj_path);
             }
@@ -261,33 +296,30 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
     for hash in &chunks.dead {
         let path = cas.manifest_path(hash);
         deleted_bytes = deleted_bytes.saturating_add(fs::symlink_metadata(&path)?.len());
-        if pruned_event_refs.contains_key(hash) && !cas.has_single(hash) {
-            tombstones.insert(*hash);
+        if let Some(&seq) = pruned_event_refs.get(hash)
+            && !cas.has_single(hash)
+        {
+            tombstones.insert(*hash, seq);
         }
         dead_manifests.push(path);
     }
 
-    if !opts.dry_run {
-        for hash in &tombstones {
-            let seq = pruned_event_refs.get(hash).copied();
-            db.insert_tombstone(hash, TombstoneReason::Gc, None, seq, now_ns)?;
-        }
-        // S2-4: snapshot here, so that the tombstones cannot be lost after the objects are gone.
-        // Manifests go first: a manifest must never outlive its chunks.
-        remove_and_sync(&dead_manifests)?;
-        remove_and_sync(&dead_objects)?;
-    }
-
-    Ok(GcReport {
-        dry_run: opts.dry_run,
-        objects_scanned,
-        live_objects,
-        deleted_objects,
-        deleted_bytes,
-        skipped_recent,
-        tombstoned: tombstones.len(),
-        deleted_manifests: dead_manifests.len(),
-        unreadable_manifests: chunks.unreadable,
+    Ok(GcPlan {
+        report: GcReport {
+            dry_run: opts.dry_run,
+            objects_scanned,
+            live_objects,
+            deleted_objects,
+            deleted_bytes,
+            skipped_recent,
+            tombstoned: tombstones.len(),
+            deleted_manifests: dead_manifests.len(),
+            unreadable_manifests: chunks.unreadable,
+            snapshot: None,
+        },
+        tombstones,
+        dead_manifests,
+        dead_objects,
     })
 }
 

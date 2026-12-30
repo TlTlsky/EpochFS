@@ -28,6 +28,11 @@ impl MetaDb {
         from_i64(count, "event_count")
     }
 
+    /// Whether `events` has any row. Unlike [`Self::event_count`], this does not read all of them.
+    pub(crate) fn has_events(&self) -> Result<bool> {
+        Ok(self.max_seq()?.is_some())
+    }
+
     /// Returns the maximum `seq` in `events`, or `None` if empty.
     pub fn max_seq(&self) -> Result<Option<Seq>> {
         let val: Option<i64> = self
@@ -149,9 +154,15 @@ impl MetaDb {
         if !self.table_exists("events")? {
             return Ok(HashMap::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT branch_id, MAX(seq) FROM events GROUP BY branch_id")?;
+        // One index lookup per branch. `GROUP BY` would read an entry of every event.
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE b(id) AS ( \
+                 SELECT MIN(branch_id) FROM events \
+                 UNION ALL \
+                 SELECT (SELECT MIN(branch_id) FROM events WHERE branch_id > b.id) FROM b WHERE b.id IS NOT NULL \
+             ) \
+             SELECT id, (SELECT MAX(seq) FROM events WHERE branch_id = id) FROM b WHERE id IS NOT NULL",
+        )?;
         let rows = stmt.query_map([], |r| {
             let b: String = r.get(0)?;
             let s: i64 = r.get(1)?;

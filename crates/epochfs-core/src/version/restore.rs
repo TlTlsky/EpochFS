@@ -14,7 +14,7 @@ use crate::model::{
     TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::security_gc::redact::redact_str;
-use crate::wal_meta::{Journal, RestoreApplyError, RestoreIntent, touch_needs_sync};
+use crate::wal_meta::{FormatVersion, Journal, RestoreApplyError, RestoreIntent, touch_needs_sync};
 
 use super::availability::unavailable_content_error;
 use super::materialize::{ancestor_rel_paths, materialize_tree, plan_content_sources};
@@ -200,6 +200,8 @@ pub fn restore_with_journal(
         paths: opts.paths.clone(),
     };
 
+    check_event_fits(journal, &deltas, &opts.rev)?;
+
     let mut skipped_git = false;
     let mut skipped_bypass = false;
     let mut applied: Option<MutationLog> = None;
@@ -332,6 +334,30 @@ pub fn restore_workspace(
     let cas = CasStore::open(state_dir, CasConfig::default())?;
     let router = PathRouter::load(work_dir)?;
     restore_with_journal(&mut journal, work_dir, branch_id, &cas, &router, opts)
+}
+
+/// Refuses a restore whose event the log cannot hold, before the work directory is touched.
+fn check_event_fits(journal: &Journal, deltas: &[TreeDeltaEntry], rev: &str) -> Result<()> {
+    // Everything else in the event: `target_rev` and the reason, which names it again.
+    const REST: usize = 64 * 1024;
+    // No path is longer than `PATH_MAX`, so fewer entries than this always fit.
+    if deltas.len() < 500 {
+        return Ok(());
+    }
+    let len = serde_json::to_vec(deltas)?.len();
+    if len.saturating_add(REST) <= journal.max_event_len() {
+        return Ok(());
+    }
+    let hint = match journal.format() {
+        FormatVersion::V2 => "; `epochfs migrate` raises the limit",
+        FormatVersion::V3 => "",
+    };
+    Err(EpochError::InvalidArgument(format!(
+        "restore '{rev}' changes {} paths, too many for one history record ({} MiB of at most {}); restore fewer paths at a time with `--path`{hint}",
+        deltas.len(),
+        len >> 20,
+        journal.max_event_len() >> 20
+    )))
 }
 
 /// Undoes a failed restore. If that fails too, the next mount is told to converge the work

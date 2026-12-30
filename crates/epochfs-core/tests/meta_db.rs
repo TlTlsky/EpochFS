@@ -423,7 +423,7 @@ fn lock_injection_queues_pending_and_drains_in_order() {
     let mut wal_seqs = Vec::new();
     for (_tx_id, payloads) in scan_report.committed_tx_payloads() {
         for payload in payloads {
-            wal_seqs.push(decode_event(payload).unwrap().seq);
+            wal_seqs.push(decode_event(&payload).unwrap().seq);
         }
     }
     let unique_seqs: BTreeSet<Seq> = wal_seqs.iter().copied().collect();

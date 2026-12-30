@@ -8,7 +8,7 @@ use epochfs_core::model::{
 };
 use epochfs_core::readset::read_evidence;
 use epochfs_core::runtime::EngineState;
-use epochfs_core::wal_meta::{Journal, MetaDb, ReadBatch, ReadsetGapReason};
+use epochfs_core::wal_meta::{Journal, MetaDb, ReadBatch, ReadsetGapReason, migrate_to_v3};
 
 fn rel(path: &str) -> RelPath {
     RelPath::new(path).unwrap()
@@ -160,8 +160,8 @@ fn failed_flush_becomes_a_gap_that_stays_open_until_recovery() {
     let main = BranchId::new("main");
     {
         drop(Journal::open(&state).unwrap());
-        let mut db = MetaDb::open(state.join("meta.db")).unwrap();
-        db.upgrade_schema_to_v3(1).unwrap();
+        migrate_to_v3(&state).unwrap();
+        let db = MetaDb::open(state.join("meta.db")).unwrap();
         db.conn().execute("DELETE FROM readset_gaps", []).unwrap();
     }
     let (journal, _) = Journal::open(&state).unwrap();

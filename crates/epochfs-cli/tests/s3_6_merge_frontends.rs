@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use epochfs_core::wal_meta::MetaDb;
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,10 +28,7 @@ impl Ws {
     /// `main` with `files`, and a fork `work` of it.
     fn new(files: &[(&str, &str)]) -> Self {
         let ws = Self::v2(files);
-        MetaDb::open(ws.path("state/meta.db"))
-            .unwrap()
-            .upgrade_schema_to_v3(1)
-            .unwrap();
+        ws.ok(&["migrate", "--state-dir", "state"]);
         ws.ok(&["fork", "@head", "--name", "work", "--state-dir", "state"]);
         ws
     }

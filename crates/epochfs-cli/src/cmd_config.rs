@@ -78,7 +78,7 @@ mod tests {
         let db = || MetaDb::open(state.join("meta.db")).unwrap();
 
         assert!(set("100000000").unwrap_err().to_string().contains("v2"));
-        db().upgrade_schema_to_v3(0).unwrap();
+        epochfs_core::wal_meta::migrate_to_v3(&state).unwrap();
         for refused in ["1024", "1G", "-1"] {
             assert!(set(refused).is_err(), "{refused}");
         }

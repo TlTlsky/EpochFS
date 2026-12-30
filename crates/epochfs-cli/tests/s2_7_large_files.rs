@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use epochfs_core::hash_file_blake3;
 use epochfs_core::model::ContentHash;
-use epochfs_core::wal_meta::MetaDb;
 
 const MIB: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,10 +40,7 @@ impl Ws {
         fs::write(ws.path("lower/a"), b"1").unwrap();
         ws.ok(&["init", "--lower", "lower", "--state-dir", "state"]);
         if v3 {
-            MetaDb::open(ws.path("state/meta.db"))
-                .unwrap()
-                .upgrade_schema_to_v3(0)
-                .unwrap();
+            ws.ok(&["migrate", "--state-dir", "state"]);
         }
         ws
     }

@@ -39,6 +39,8 @@ Options:
   --cases <N>        Cases per mode (default: 100)
   --seed <S>         First seed; case i uses S+i (default: 1)
   --scenario <s>     small | big (files above the 64 MiB CAS limit) (default: small)
+  --format <2|3>     Workspace format. 3 also starts a new log segment every 4 KiB, takes snapshots
+                     while mounted, and finally rebuilds meta.db from the log (default: 2)
   --jobs <N>         Parallel cases (default: 4, or 2 for big)
   --replay <file>    Run one saved case instead of random ones
   --no-shrink        Report failures without shrinking them
@@ -69,7 +71,7 @@ while [[ $# -gt 0 ]]; do
         exit 2
     fi
     case "$1" in
-        --mode|--cases|--seed|--scenario|--jobs|--plant|--run-as) PASS_ARGS+=("$1" "$2") ;;
+        --mode|--format|--cases|--seed|--scenario|--jobs|--plant|--run-as) PASS_ARGS+=("$1" "$2") ;;
         --replay) PASS_ARGS+=("$1" "$(absolute "$2")") ;;
         --bin) BIN="$(absolute "$2")" ;;
         --workdir) WORK_PARENT="$(absolute "$2")" ;;
@@ -137,6 +139,19 @@ FAILPOINTS = (
     "restore_mid_apply",
     "after_wal_commit_before_sqlite",
 )
+FAILPOINTS_V3 = (
+    "segment_tmp_written",
+    "segment_renamed",
+    "segment_seal_written",
+    "segment_sealed",
+    "snapshot_cut",
+    "snapshot_copied",
+    "snapshot_file_written",
+    "snapshot_file_ready",
+    "snapshot_barrier",
+    "snapshot_committed",
+    "snapshot_mid_delete",
+)
 CASE_TIMEOUT = 90
 SHRINK_SECONDS = 90
 EXT4_IOC_SHUTDOWN = 0x8004587D
@@ -149,7 +164,8 @@ class Case:
     """Text form: `key value` header lines, then one operation per line. The crash happens at the
     end, or earlier when a failpoint or `crash-in <us>` fires."""
 
-    HEADER = {"scenario": "small", "coalesce-ms": "50", "failpoint": "", "recovery-crash-ms": ""}
+    HEADER = {"scenario": "small", "coalesce-ms": "50", "failpoint": "", "recovery-crash-ms": "",
+              "format": ""}
 
     def __init__(self, header=None, ops=()):
         self.header = {**self.HEADER, **(header or {})}
@@ -361,10 +377,11 @@ def options(states):
     return " | ".join(dict.fromkeys(show(s) for s in states))
 
 
-def generate(seed, scenario):
+def generate(seed, scenario, fmt="2"):
     rng = random.Random(f"{scenario}-{seed}")
     model = Model(scenario)
-    header = {"scenario": scenario, "coalesce-ms": rng.choice(["0", "20", "200"])}
+    header = {"scenario": scenario, "coalesce-ms": rng.choice(["0", "20", "200"]),
+              "format": "3" if fmt == "3" else ""}
     names = ["n1", "n2", "dir/n3", "dir/n4", "keep/n5"]
     length = rng.randint(3, 9 if scenario == "big" else 28)
     ops = []
@@ -381,7 +398,7 @@ def generate(seed, scenario):
     }
     failing = rng.random() < 0.3
     if failing:
-        point = rng.choice(FAILPOINTS)
+        point = rng.choice(FAILPOINTS_V3 if header["format"] and rng.random() < 0.7 else FAILPOINTS)
         header["failpoint"] = f"{point}@{rng.choice([1, 1, 2, 3, 5])}"
         for verb, name in (("restore", "restore_mid_apply"), ("checkpoint", "checkpoint_mid_write")):
             if point == name:
@@ -478,6 +495,8 @@ class Worker:
         ready = self.root / "ready"
         ready.unlink(missing_ok=True)
         env = dict(self.env)
+        if self.case.header["format"]:
+            failpoint = ",".join(filter(None, ["segment_small", failpoint]))
         if failpoint:
             env["EPOCHFS_FAILPOINT"] = failpoint
         if self.args.preload:
@@ -686,6 +705,8 @@ class Worker:
         for extra in (self.mnt, self.root / "run"):
             extra.mkdir()
         self.cli("init", "--lower", self.lower, "--state-dir", self.state, "--name", "crash")
+        if self.case.header["format"]:
+            self.cli("migrate", "--state-dir", self.state)
         model = Model(self.case.header["scenario"])
         self.mount("first mount failed")
         self.unmount()
@@ -727,10 +748,15 @@ class Worker:
         self.fsck()
         if self.tree(self.lower) != first:
             raise Violation("lower differs from mount", self.changed(first, self.tree(self.lower)))
+        if self.case.header["format"]:
+            for leftover in self.state.glob("meta.db*"):
+                leftover.unlink()
         self.mount("second mount failed")
         if (again := self.tree(self.mnt)) != first:
             raise Violation("changed by a clean remount", self.changed(first, again))
         self.unmount()
+        if self.case.header["format"]:
+            self.fsck()
 
     @staticmethod
     def changed(a, b):
@@ -982,7 +1008,7 @@ class Driver:
             cases = [("replay", Case.parse(pathlib.Path(args.replay).read_text()))]
         else:
             seeds = range(args.seed, args.seed + args.cases)
-            cases = [(str(s), generate(s, args.scenario)) for s in seeds]
+            cases = [(str(s), generate(s, args.scenario, args.format)) for s in seeds]
         results = []
         for mode in modes:
             start = time.monotonic()
@@ -1009,6 +1035,7 @@ class Driver:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("sigkill", "powerloss", "both"), default="sigkill")
+    ap.add_argument("--format", choices=("2", "3"), default="2")
     ap.add_argument("--cases", type=int, default=100)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--scenario", choices=("small", "big"), default="small")
