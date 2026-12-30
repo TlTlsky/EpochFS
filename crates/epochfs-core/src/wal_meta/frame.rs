@@ -42,7 +42,7 @@ pub const HEADER_LEN: usize = 32;
 /// Maximum permitted frame payload size (16 MiB).
 pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
-const CRC_HEADER_LEN: usize = 28;
+pub(super) const CRC_HEADER_LEN: usize = 28;
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const ZERO_SCAN_BUF: usize = 8192;
@@ -181,12 +181,12 @@ impl ScanReport {
     }
 }
 
-struct ParsedHeader {
-    kind: FrameKind,
-    seq: FrameSeq,
-    tx_id: TxId,
-    payload_len: usize,
-    expected_crc: u32,
+pub(super) struct ParsedHeader {
+    pub(super) kind: FrameKind,
+    pub(super) seq: FrameSeq,
+    pub(super) tx_id: TxId,
+    pub(super) payload_len: usize,
+    pub(super) expected_crc: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -847,7 +847,9 @@ fn all_zero_from(file: &mut File, start: u64) -> Result<bool> {
     }
 }
 
-fn parse_header(hdr: &[u8; HEADER_LEN]) -> std::result::Result<ParsedHeader, TornReason> {
+pub(super) fn parse_header(
+    hdr: &[u8; HEADER_LEN],
+) -> std::result::Result<ParsedHeader, TornReason> {
     if hdr[0..4] != WAL_MAGIC {
         return Err(TornReason::BadMagic);
     }
@@ -893,7 +895,7 @@ fn compute_hdr_check(hdr: &[u8]) -> u16 {
     crc32c::crc32c_append(crc, &hdr[8..CRC_HEADER_LEN]) as u16
 }
 
-fn compute_frame_crc(header_prefix: &[u8], payload: &[u8]) -> u32 {
+pub(super) fn compute_frame_crc(header_prefix: &[u8], payload: &[u8]) -> u32 {
     crc32c::crc32c_append(crc32c::crc32c(header_prefix), payload)
 }
 

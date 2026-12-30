@@ -15,6 +15,7 @@ use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 use crate::runtime::validate_ws_id;
 use crate::wal_meta::frame::{TailState, scan, scan_from_watermark};
 use crate::wal_meta::journal::{Journal, JournalOpenReport, try_acquire_commit_read_lock};
+use crate::wal_meta::repair::detect_wal_damage;
 use crate::wal_meta::sqlite::MetaDb;
 
 use super::cas_refs::{CasPhaseResult, verify_cas_references, verify_cas_references_incremental};
@@ -30,6 +31,9 @@ use super::wal_phase::{
     replay_unreplayed_to_ephemeral, run_wal_recovery_phase,
 };
 use super::{mounted_marker_path, needs_sync_marker_path, regular_marker_exists};
+
+/// Start of the warning emitted when `work_dir` and `tree_entries` disagree.
+pub(super) const LOWER_DRIFT_WARNING: &str = "lower work tree differs from committed metadata";
 
 /// Execution mode for [`recover_branch`] and [`verify_online`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -149,6 +153,9 @@ pub fn recover_branch(
     errors.extend(wal_phase.errors);
     warnings.extend(wal_phase.warnings);
     let active_wm = wal_phase.active_wm;
+    if active_wm.is_some() {
+        report_wal_damage(state_dir, &mut errors)?;
+    }
 
     let recovery_id = allocate_recovery_id(state_dir, branch_id);
     let mounted_path = mounted_marker_path(state_dir, branch_id);
@@ -227,7 +234,7 @@ pub fn recover_branch(
                     " (check-only; not reverted)"
                 };
                 warnings.push(format!(
-                    "lower work tree differs from committed metadata on {} path(s){suffix}",
+                    "{LOWER_DRIFT_WARNING} on {} path(s){suffix}",
                     plan.drifted_paths
                 ));
             }
@@ -243,7 +250,9 @@ pub fn recover_branch(
         }
     }
 
-    let ok = errors.is_empty();
+    // Drift that this run did not converge is an inconsistency, even though nothing is broken.
+    let ok =
+        errors.is_empty() && (lower_sync.drifted_paths == 0 || (repair && lower_sync.triggered));
     if repair && ok && lower_sync.drifted_paths == 0 {
         let (verified_seq, verified_wal_cursor) = match recovery_commit {
             Some((ref receipt, rec_cursor))
@@ -395,10 +404,10 @@ pub fn check_offline_read_only_with_options(
                 "WAL torn tail at offset {offset}: {reason:?} (check-only; not truncated)"
             ));
         }
-        TailState::Corrupt { offset, reason } => {
-            errors.push(format!("WAL corrupt at offset {offset}: {reason:?}"));
-        }
+        // Reported by `report_wal_damage` below.
+        TailState::Corrupt { .. } => {}
     }
+    report_wal_damage(state_dir, &mut errors)?;
     if !invalid_txs.is_empty() {
         errors.push(format!(
             "WAL contains {} invalid transaction(s): {:?}",
@@ -517,7 +526,7 @@ pub fn check_offline_read_only_with_options(
             }
             if plan.drifted_paths > 0 {
                 warnings.push(format!(
-                    "lower work tree differs from committed metadata on {} path(s) (check-only; not reverted)",
+                    "{LOWER_DRIFT_WARNING} on {} path(s) (check-only; not reverted)",
                     plan.drifted_paths
                 ));
             }
@@ -533,14 +542,14 @@ pub fn check_offline_read_only_with_options(
             lower_sync.drifted_paths = plan.drifted_paths;
             if plan.drifted_paths > 0 {
                 warnings.push(format!(
-                    "lower work tree differs from committed metadata on {} path(s) (check-only; not reverted)",
+                    "{LOWER_DRIFT_WARNING} on {} path(s) (check-only; not reverted)",
                     plan.drifted_paths
                 ));
             }
         }
     }
 
-    let ok = errors.is_empty();
+    let ok = errors.is_empty() && lower_sync.drifted_paths == 0;
     Ok(FsckReport {
         ws_id: None,
         state_dir: state_dir.display().to_string(),
@@ -611,6 +620,9 @@ pub fn verify_online(
         )?
     };
     let active_wm = if wal_inc_used { candidate_wm } else { None };
+    if errors.is_empty() {
+        report_wal_damage(state_dir, &mut errors)?;
+    }
 
     let unreplayed_committed = count_unreplayed_committed(scan_report.as_ref(), db_opt.as_ref())?;
     if unreplayed_committed > 0 {
@@ -654,13 +666,9 @@ pub fn verify_online(
         let event_count = db.event_count()?;
         if !target_entries.is_empty() || event_count > 0 {
             let router = PathRouter::load(work_dir)?;
-            let plan = plan_lower_sync_with_watermark(
-                work_dir,
-                &cas,
-                &router,
-                &target_entries,
-                active_wm.as_ref().map(|wm| wm.verified_seq),
-            )?;
+            let wm_seq = active_wm.as_ref().map(|wm| wm.verified_seq);
+            let plan =
+                plan_lower_sync_with_watermark(work_dir, &cas, &router, &target_entries, wm_seq)?;
             lower_sync.checked_paths = plan.checked_paths;
             lower_sync.drifted_paths = plan.drifted_paths;
             if plan.drifted_paths > 0 {
@@ -672,6 +680,8 @@ pub fn verify_online(
         }
     }
 
+    // Unlike offline, drift alone is no failure: a write inside the coalesce window is on disk before
+    // its event is committed, and nothing here can tell the two apart.
     let ok = errors.is_empty();
     Ok(FsckReport {
         ws_id: None,
@@ -694,6 +704,18 @@ pub fn verify_online(
         ok,
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+/// Adds an error if any committed WAL frame is damaged, including frames that an incremental scan
+/// skipped or that a full scan would take for a torn tail.
+fn report_wal_damage(state_dir: &Path, errors: &mut Vec<String>) -> Result<()> {
+    if let Some(d) = detect_wal_damage(state_dir)? {
+        errors.push(format!(
+            "WAL corrupt at offset {}: {:?}; unmount all branches and run `epochfs fsck` to rebuild it from meta.db",
+            d.offset, d.reason
+        ));
+    }
+    Ok(())
 }
 
 fn allocate_recovery_id(state_dir: &Path, branch_id: &BranchId) -> String {

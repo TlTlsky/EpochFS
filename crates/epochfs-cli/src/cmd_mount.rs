@@ -251,6 +251,14 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
             recovery_report.errors.join("; ")
         );
     }
+    if !recovery_report.warnings.is_empty() {
+        localized!(
+            eprintln,
+            "epochfs: recovery warnings: {}",
+            "恢复提示：{}",
+            recovery_report.warnings.join("; ")
+        );
+    }
     mark_mounted(&state_dir, &branch_id)?;
 
     let seeded = if args.branch == "main" && !recovery_report.incremental_used {
