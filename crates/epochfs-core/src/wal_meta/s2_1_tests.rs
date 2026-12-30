@@ -1,22 +1,21 @@
-//! S2-1: the single tree-root encoder and the single unwind against the implementations they replaced.
+//! Pins the tree-root encoding and event unwinding (S2-1).
 //!
-//! The golden digests were produced by the old implementations on the same fixed-seed inputs.
+//! The golden digests were produced by the three tree-root and two unwind implementations that
+//! `tree_root.rs` and `unwind.rs` replaced, on the same fixed-seed inputs. A changed digest means that
+//! roots stored by existing workspaces no longer match, or that history is reconstructed differently.
 
 use std::collections::BTreeMap;
 
 use rusqlite::params;
 
 use crate::model::{
-    ActorId, BranchId, ContentHash, EventMeta, EvidenceSource, FileKind, FileState, InodeId,
-    OpKind, RelPath, RestoreEventMeta, SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot,
-    TrustLevel, WorkspaceEvent,
+    ActorId, BranchId, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
+    InodeId, OpKind, RelPath, RestoreEventMeta, SessionId, ToolContext, TreeDeltaEntry,
+    TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::version::TreeEntry;
 
-use super::recovery::s2_1_oracle;
-use super::sqlite::{
-    MetaDb, s2_1_oracle_root_conn, s2_1_oracle_unwind_event, unified_tree_root_conn,
-};
+use super::sqlite::MetaDb;
 use super::tree_root::tree_root_of_entries;
 use super::unwind::{UnwindEvent, op_changes_tree, unwind_event};
 
@@ -241,51 +240,24 @@ fn sparse(ev: &WorkspaceEvent) -> UnwindEvent<'_> {
     }
 }
 
-/// Unwinds `ev` with every implementation and requires the same result, error and resulting map.
-fn unwind_all(tree: &mut Tree, branch: &BranchId, ev: &WorkspaceEvent) -> Result<(), String> {
-    let run = |f: &dyn Fn(&mut Tree) -> crate::model::Result<()>| {
+/// Unwinds `ev`, requiring that a sparsely decoded event gives the same result, error and map.
+fn unwind_checked(tree: &mut Tree, branch: &BranchId, ev: &WorkspaceEvent) -> Result<(), String> {
+    let run = |ev: &UnwindEvent<'_>| {
         let mut map = tree.clone();
-        let result = f(&mut map).map_err(|e| format!("{e:?}"));
+        let result = unwind_event(&mut map, branch, ev).map_err(|e| format!("{e:?}"));
         (map, result)
     };
-    let new = run(&|m| unwind_event(m, branch, &UnwindEvent::from(ev)));
-    let new_sparse = run(&|m| unwind_event(m, branch, &sparse(ev)));
-    let old_event = run(&|m| s2_1_oracle_unwind_event(m, branch, ev));
-    let old_fields = run(&|m| s2_1_oracle::unwind_fields(m, branch, &sparse(ev)));
-    assert_eq!(new, old_event, "{ev:?}");
-    assert_eq!(new, old_fields, "{ev:?}");
-    assert_eq!(new, new_sparse, "{ev:?}");
+    let full = run(&UnwindEvent::from(ev));
+    assert_eq!(full, run(&sparse(ev)), "{ev:?}");
     if !op_changes_tree(ev.op) {
-        assert_eq!(&new.0, tree, "{ev:?}");
+        assert_eq!(&full.0, tree, "{ev:?}");
     }
-    *tree = new.0;
-    new.1
+    *tree = full.0;
+    full.1
 }
 
 fn map_root(tree: &Tree) -> ContentHash {
-    let root = tree_root_of_entries(tree.values());
-    assert_eq!(root, s2_1_oracle::root_from_map(tree));
-    root
-}
-
-/// Root of the stored rows; errors must agree in kind (message wording differed between the old two).
-fn db_root(db: &MetaDb, branch: &BranchId) -> Option<ContentHash> {
-    let new = unified_tree_root_conn(db.conn(), branch);
-    let old_conn = s2_1_oracle_root_conn(db.conn(), branch);
-    let old_fast = s2_1_oracle::root_fast(db, branch);
-    match new {
-        Ok(root) => {
-            assert_eq!(root, old_conn.unwrap());
-            assert_eq!(root, old_fast.unwrap());
-            Some(root)
-        }
-        Err(err) => {
-            for e in [err, old_conn.unwrap_err(), old_fast.unwrap_err()] {
-                assert!(matches!(e, crate::model::EpochError::Storage(_)), "{e:?}");
-            }
-            None
-        }
-    }
+    tree_root_of_entries(tree.values())
 }
 
 fn load_tree(db: &MetaDb, branch: &BranchId) -> Tree {
@@ -297,7 +269,7 @@ fn load_tree(db: &MetaDb, branch: &BranchId) -> Tree {
 }
 
 #[test]
-fn tree_root_matches_old_implementations_on_random_trees() {
+fn tree_root_golden() {
     let mut rng = Rng(1);
     let mut golden = blake3::Hasher::new();
     let mut db = MetaDb::open_in_memory().unwrap();
@@ -307,7 +279,7 @@ fn tree_root_matches_old_implementations_on_random_trees() {
         db.replace_baseline_entries(&main_branch(), &entries)
             .unwrap();
         let root = map_root(&tree);
-        assert_eq!(db_root(&db, &main_branch()), Some(root));
+        assert_eq!(db.compute_tree_root(&main_branch()).unwrap(), root);
         golden.update(root.as_bytes());
     }
     assert_eq!(golden.finalize().to_hex().as_str(), TREE_ROOT_GOLDEN);
@@ -315,7 +287,7 @@ fn tree_root_matches_old_implementations_on_random_trees() {
 
 /// Rows a damaged or foreign `meta.db` may hold are hashed as stored, not normalized.
 #[test]
-fn tree_root_matches_old_implementations_on_raw_rows() {
+fn tree_root_hashes_rows_as_stored() {
     let hex = ContentHash::of(b"x").to_hex();
     let upper = hex.to_uppercase();
     let max = i64::from(u32::MAX);
@@ -323,19 +295,44 @@ fn tree_root_matches_old_implementations_on_raw_rows() {
     let null = rusqlite::types::Value::Null;
     let blob = rusqlite::types::Value::Blob(vec![0xff, 0xfe]);
     let int = rusqlite::types::Value::Integer;
+    let upper_record = format!("a\0File\x00644\0{upper}\n");
     let cases = [
-        (text("a"), text("File"), int(0o644), text(&upper), true),
-        (text("a"), text("Bogus"), int(0), text("nothex"), true),
-        (text("a//../b"), text(""), int(max), text(""), true),
-        (text(""), text("Dir"), int(0o755), null.clone(), true),
-        (text("a"), text("File"), int(max + 1), null.clone(), false),
-        (text("a"), text("File"), int(-1), null.clone(), false),
-        (text("a"), text("File"), text("x"), null.clone(), false),
-        (blob.clone(), text("File"), int(1), null.clone(), false),
-        (text("a"), blob.clone(), int(1), null.clone(), false),
-        (text("a"), text("File"), int(1), blob, false),
+        (
+            text("a"),
+            text("File"),
+            int(0o644),
+            text(&upper),
+            Some(upper_record.as_str()),
+        ),
+        (
+            text("a"),
+            text("Bogus"),
+            int(0),
+            text("nothex"),
+            Some("a\0Bogus\x000\0nothex\n"),
+        ),
+        (
+            text("a//../b"),
+            text(""),
+            int(max),
+            text(""),
+            Some("a//../b\0\x0037777777777\0\n"),
+        ),
+        (
+            text(""),
+            text("Dir"),
+            int(0o755),
+            null.clone(),
+            Some("\0Dir\x00755\0\n"),
+        ),
+        (text("a"), text("File"), int(max + 1), null.clone(), None),
+        (text("a"), text("File"), int(-1), null.clone(), None),
+        (text("a"), text("File"), text("x"), null.clone(), None),
+        (blob.clone(), text("File"), int(1), null.clone(), None),
+        (text("a"), blob.clone(), int(1), null.clone(), None),
+        (text("a"), text("File"), int(1), blob, None),
     ];
-    for (rel_path, kind, mode, blake3, ok) in cases {
+    for (rel_path, kind, mode, blake3, record) in cases {
         let db = MetaDb::open_in_memory().unwrap();
         db.conn()
             .execute(
@@ -343,16 +340,27 @@ fn tree_root_matches_old_implementations_on_raw_rows() {
                 params![rel_path, kind, mode, blake3],
             )
             .unwrap();
-        assert_eq!(
-            db_root(&db, &main_branch()).is_some(),
-            ok,
-            "{rel_path:?} {kind:?} {mode:?}"
-        );
+        let root = db.compute_tree_root(&main_branch());
+        if let Some(record) = record {
+            let bytes = format!("{record}zz\0File\x00644\0\n");
+            assert_eq!(
+                root.unwrap(),
+                ContentHash::of(bytes.as_bytes()),
+                "{record:?}"
+            );
+        } else {
+            assert!(matches!(root, Err(EpochError::Storage(_))), "{root:?}");
+        }
     }
+    let empty = MetaDb::open_in_memory().unwrap();
+    assert_eq!(
+        empty.compute_tree_root(&main_branch()).unwrap(),
+        ContentHash::of(b"")
+    );
 }
 
 #[test]
-fn unwind_matches_old_implementations_on_arbitrary_events() {
+fn unwind_golden() {
     let mut rng = Rng(2);
     let mut golden = blake3::Hasher::new();
     let mut errors = 0;
@@ -360,7 +368,7 @@ fn unwind_matches_old_implementations_on_arbitrary_events() {
         let mut tree = rng.tree(14);
         for _ in 0..=rng.below(4) {
             let ev = rng.arbitrary_event();
-            let result = unwind_all(&mut tree, &main_branch(), &ev);
+            let result = unwind_checked(&mut tree, &main_branch(), &ev);
             errors += usize::from(result.is_err());
             golden.update(format!("{result:?}").as_bytes());
         }
@@ -374,8 +382,8 @@ fn unwind_matches_old_implementations_on_arbitrary_events() {
     assert_eq!(golden.finalize().to_hex().as_str(), UNWIND_GOLDEN);
 }
 
-/// Unwinds every event of every branch from the materialized head, checking all implementations at
-/// each step, and every checkpoint root reached on the way.
+/// Unwinds every event of every branch from the materialized head, checking every
+/// checkpoint root reached on the way.
 fn check_db(db: &MetaDb) -> (usize, usize) {
     let mut events_checked = 0;
     let mut checkpoints_checked = 0;
@@ -393,7 +401,7 @@ fn check_db(db: &MetaDb) -> (usize, usize) {
     for branch in branches {
         let branch = BranchId::new(branch);
         let mut tree = load_tree(db, &branch);
-        assert_eq!(db_root(db, &branch), Some(map_root(&tree)));
+        assert_eq!(db.compute_tree_root(&branch).unwrap(), map_root(&tree));
         let on_branch = events.iter().rev().filter(|e| e.branch_id == branch);
         for ev in on_branch {
             for cp in checkpoints
@@ -403,7 +411,7 @@ fn check_db(db: &MetaDb) -> (usize, usize) {
                 assert_eq!(map_root(&tree), cp.tree_root, "checkpoint {}", cp.name);
                 checkpoints_checked += 1;
             }
-            unwind_all(&mut tree, &branch, ev).unwrap();
+            unwind_checked(&mut tree, &branch, ev).unwrap();
             map_root(&tree);
             events_checked += 1;
         }

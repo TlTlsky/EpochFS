@@ -1,17 +1,18 @@
 //! Checkpoint tree reconstruction by unwinding events in a single pass.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::str::FromStr;
 
 use rusqlite::params;
 
 use crate::model::{
     BranchId, BranchRecord, CheckpointRecord, ContentHash, EpochError, EventMeta, FileKind,
-    FileState, OpKind, RelPath, Result, Seq, TreeItemSnapshot,
+    FileState, OpKind, RelPath, Result, Seq,
 };
 use crate::version::TreeEntry;
 use crate::wal_meta::sqlite::MetaDb;
+use crate::wal_meta::tree_root::tree_root_of_entries;
+use crate::wal_meta::unwind::{UnwindEvent, op_changes_tree, unwind_event};
 
 use super::cas_refs::{
     CasRefInfo, collect_restore_meta_cas_refs, collect_tracked_event_cas_refs,
@@ -61,22 +62,6 @@ pub(super) fn parse_op_kind(raw: &str) -> Result<OpKind> {
             "invalid OpKind in meta.db: '{other}'"
         ))),
     }
-}
-
-const fn op_mutates_tree_on_unwind(op: OpKind) -> bool {
-    matches!(
-        op,
-        OpKind::Create
-            | OpKind::Write
-            | OpKind::Truncate
-            | OpKind::Unlink
-            | OpKind::Rename
-            | OpKind::Mkdir
-            | OpKind::Rmdir
-            | OpKind::Symlink
-            | OpKind::Chmod
-            | OpKind::Restore
-    )
 }
 
 pub(super) fn prepare_checkpoint_unwind_states(
@@ -274,7 +259,7 @@ fn emit_ready_checkpoints(
         {
             break;
         }
-        let computed_root = compute_tree_root_from_map(&st.tree);
+        let computed_root = tree_root_of_entries(st.tree.values());
         if computed_root != cp.tree_root {
             damaged_cps.insert(cp.name.clone());
             errors.push(format!(
@@ -326,7 +311,7 @@ fn process_event_row_for_refs_and_unwind(
     let do_unwind = unwind_state
         .as_ref()
         .is_some_and(|st| !st.failed && st.next_cp < st.checkpoints.len())
-        && op_mutates_tree_on_unwind(op);
+        && op_changes_tree(op);
     if !needs_event_refs && !do_unwind {
         return Ok(());
     }
@@ -381,16 +366,18 @@ fn process_event_row_for_refs_and_unwind(
 
     if do_unwind
         && let Some(st) = unwind_state
-        && let Err(err) = unwind_tree_event_fields(
+        && let Err(err) = unwind_event(
             &mut st.tree,
             &st.branch_id,
-            seq,
-            op,
-            &rel_path,
-            dst_path.as_ref(),
-            before_state.as_ref(),
-            after_state.as_ref(),
-            meta.as_ref(),
+            &UnwindEvent {
+                seq,
+                op,
+                rel_path: &rel_path,
+                dst_path: dst_path.as_ref(),
+                before_state: before_state.as_ref(),
+                after_state: after_state.as_ref(),
+                meta: meta.as_ref(),
+            },
         )
     {
         st.failed = true;
@@ -514,226 +501,4 @@ pub(super) fn unwind_checkpoints_only(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn unwind_tree_event_fields(
-    map: &mut BTreeMap<RelPath, TreeEntry>,
-    branch_id: &BranchId,
-    seq: Seq,
-    op: OpKind,
-    rel_path: &RelPath,
-    dst_path: Option<&RelPath>,
-    before_state: Option<&FileState>,
-    after_state: Option<&FileState>,
-    meta: Option<&EventMeta>,
-) -> Result<()> {
-    let prev_seq = seq.saturating_sub(1);
-    let make_entry = |rp: &RelPath, default_kind: FileKind, state: &FileState| TreeEntry {
-        branch_id: branch_id.clone(),
-        rel_path: rp.clone(),
-        kind: state.kind.unwrap_or(default_kind),
-        mode: state.mode,
-        size: state.size,
-        content_hash: state.content_hash,
-        updated_seq: prev_seq,
-    };
-    let make_snap_entry = |rp: &RelPath, snap: &TreeItemSnapshot| TreeEntry {
-        branch_id: branch_id.clone(),
-        rel_path: rp.clone(),
-        kind: snap.kind,
-        mode: snap.mode,
-        size: snap.size,
-        content_hash: snap.content_hash,
-        updated_seq: prev_seq,
-    };
-
-    match op {
-        OpKind::Create
-        | OpKind::Write
-        | OpKind::Truncate
-        | OpKind::Chmod
-        | OpKind::Mkdir
-        | OpKind::Symlink => {
-            if matches!(op, OpKind::Create | OpKind::Write | OpKind::Truncate)
-                && !after_state.is_some_and(|s| s.exists)
-            {
-                return Ok(());
-            }
-            if !rel_path.is_root() {
-                if let Some(before) = before_state.filter(|s| s.exists) {
-                    let default_kind = match op {
-                        OpKind::Mkdir => FileKind::Dir,
-                        OpKind::Symlink => FileKind::Symlink,
-                        _ => FileKind::File,
-                    };
-                    map.insert(rel_path.clone(), make_entry(rel_path, default_kind, before));
-                } else {
-                    map.remove(rel_path);
-                }
-            }
-        }
-        OpKind::Unlink | OpKind::Rmdir => {
-            if !rel_path.is_root()
-                && let Some(before) = before_state.filter(|s| s.exists)
-            {
-                let default_kind = if op == OpKind::Rmdir {
-                    FileKind::Dir
-                } else {
-                    FileKind::File
-                };
-                map.insert(rel_path.clone(), make_entry(rel_path, default_kind, before));
-            }
-        }
-        OpKind::Rename => {
-            let dst = dst_path.ok_or_else(|| {
-                EpochError::InvalidArgument("Rename event missing dst_path".into())
-            })?;
-            let is_exchange =
-                meta.and_then(|m| m.audit_reason.as_deref()) == Some("rename_exchange");
-            if is_exchange {
-                if rel_path == dst {
-                    if let Some(before) = before_state.filter(|s| s.exists)
-                        && !rel_path.is_root()
-                    {
-                        map.insert(
-                            rel_path.clone(),
-                            make_entry(rel_path, FileKind::File, before),
-                        );
-                    }
-                    return Ok(());
-                }
-                let src_desc = extract_descendants_from_map(map, rel_path);
-                let dst_desc = extract_descendants_from_map(map, dst);
-                let src_entry = map.remove(rel_path);
-                let dst_entry = map.remove(dst);
-                if let Some(mut e) = dst_entry {
-                    e.rel_path = rel_path.clone();
-                    map.insert(rel_path.clone(), e);
-                }
-                if let Some(mut e) = src_entry {
-                    e.rel_path = dst.clone();
-                    map.insert(dst.clone(), e);
-                }
-                insert_descendants_into_map(map, rel_path, dst_desc)?;
-                insert_descendants_into_map(map, dst, src_desc)?;
-            } else if rel_path == dst {
-                if let Some(before) = before_state.filter(|s| s.exists)
-                    && !rel_path.is_root()
-                {
-                    map.insert(
-                        rel_path.clone(),
-                        make_entry(rel_path, FileKind::File, before),
-                    );
-                }
-            } else {
-                let moved_desc = extract_descendants_from_map(map, dst);
-                map.remove(dst);
-                let _ = extract_descendants_from_map(map, rel_path);
-                map.remove(rel_path);
-                insert_descendants_into_map(map, rel_path, moved_desc)?;
-
-                if let Some(after) = after_state.filter(|s| s.exists)
-                    && !rel_path.is_root()
-                {
-                    map.insert(
-                        rel_path.clone(),
-                        make_entry(rel_path, FileKind::File, after),
-                    );
-                }
-                if let Some(before) = before_state.filter(|s| s.exists)
-                    && !dst.is_root()
-                {
-                    map.insert(dst.clone(), make_entry(dst, FileKind::File, before));
-                }
-            }
-        }
-        OpKind::Restore => {
-            if let Some(rm) = meta.and_then(|m| m.restore.as_ref()) {
-                for delta in &rm.deltas {
-                    if delta.rel_path.is_root() {
-                        continue;
-                    }
-                    if let Some(ref before) = delta.before {
-                        map.insert(
-                            delta.rel_path.clone(),
-                            make_snap_entry(&delta.rel_path, before),
-                        );
-                    } else {
-                        map.remove(&delta.rel_path);
-                    }
-                }
-            }
-        }
-        OpKind::Read
-        | OpKind::BypassWrite
-        | OpKind::Checkpoint
-        | OpKind::Fork
-        | OpKind::GitTransition
-        | OpKind::RecoverySync
-        | OpKind::Purge => {}
-    }
-    Ok(())
-}
-
-fn extract_descendants_from_map(
-    map: &mut BTreeMap<RelPath, TreeEntry>,
-    prefix: &RelPath,
-) -> Vec<(String, TreeEntry)> {
-    let slash = format!("{}/", prefix.as_str());
-    let keys: Vec<RelPath> = map
-        .keys()
-        .filter(|k| k.as_str().starts_with(&slash))
-        .cloned()
-        .collect();
-    let mut out = Vec::with_capacity(keys.len());
-    for key in keys {
-        if let Some(entry) = map.remove(&key)
-            && let Some(suffix) = key.as_str().strip_prefix(&slash)
-        {
-            out.push((suffix.to_owned(), entry));
-        }
-    }
-    out
-}
-
-fn insert_descendants_into_map(
-    map: &mut BTreeMap<RelPath, TreeEntry>,
-    new_prefix: &RelPath,
-    items: Vec<(String, TreeEntry)>,
-) -> Result<()> {
-    for (suffix, mut entry) in items {
-        let new_rel = RelPath::new(&format!("{}/{}", new_prefix.as_str(), suffix))?;
-        entry.rel_path = new_rel.clone();
-        map.insert(new_rel, entry);
-    }
-    Ok(())
-}
-
-pub(super) fn compute_tree_root_from_map(tree: &BTreeMap<RelPath, TreeEntry>) -> ContentHash {
-    if tree.is_empty() {
-        return ContentHash::of(b"");
-    }
-    let mut hasher = blake3::Hasher::new();
-    let mut mode_buf = String::with_capacity(16);
-    for entry in tree.values() {
-        let kind_str = match entry.kind {
-            FileKind::File => "File",
-            FileKind::Dir => "Dir",
-            FileKind::Symlink => "Symlink",
-        };
-        mode_buf.clear();
-        let _ = write!(&mut mode_buf, "{:o}", entry.mode);
-        hasher.update(entry.rel_path.as_str().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(kind_str.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(mode_buf.as_bytes());
-        hasher.update(b"\0");
-        if let Some(ref h) = entry.content_hash {
-            hasher.update(h.to_hex().as_bytes());
-        }
-        hasher.update(b"\n");
-    }
-    ContentHash::from_bytes(*hasher.finalize().as_bytes())
 }

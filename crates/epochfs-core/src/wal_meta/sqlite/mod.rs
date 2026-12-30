@@ -8,11 +8,6 @@ mod schema;
 mod tombstones;
 mod tree;
 
-#[cfg(test)]
-pub(super) use history::unwind_tree_event as s2_1_oracle_unwind_event;
-#[cfg(test)]
-pub(super) use tree::{compute_tree_root_conn as s2_1_oracle_root_conn, unified_tree_root_conn};
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
