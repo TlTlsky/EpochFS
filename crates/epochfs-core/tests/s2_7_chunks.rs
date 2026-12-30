@@ -533,9 +533,10 @@ fn killed_at_any_step_of_a_chunked_write_loses_nothing_committed() {
             assert!(cas.verify(&ContentHash::of(&old)).unwrap(), "{failpoint}");
 
             let report = ws.settle();
-            // An unfinished transaction in the log makes recovery go back to the committed version
-            // and move the newer file to lost+found, whatever its size.
-            let rolled_back = name == "before_wal_commit";
+            // An unfinished commit of the offline edit either lets recovery record the edit again or
+            // makes it go back to the committed version. The newer file is then in lost+found.
+            let rolled_back = file_hash(&ws.lower.join("db")) == ContentHash::of(&old);
+            assert!(!rolled_back || name == "before_wal_commit", "{failpoint}");
             let (db, files) = if rolled_back {
                 let dir = report.lower_sync.lost_found_dir.unwrap();
                 assert_eq!(
