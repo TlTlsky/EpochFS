@@ -124,9 +124,7 @@ fn windows_chinese_error(err: &anyhow::Error) -> Option<String> {
                     _ => "",
                 };
                 if !reason.is_empty() {
-                    return Some(format!(
-                        "错误：{reason}（Windows 错误码: {code}）\n{err:#}"
-                    ));
+                    return Some(format!("错误：{reason}（Windows 错误码: {code}）\n{err:#}"));
                 }
             }
             let kind_reason = match io_err.kind() {

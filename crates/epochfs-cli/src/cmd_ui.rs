@@ -146,9 +146,8 @@ pub fn run_ui(args: UiArgs) -> Result<()> {
 
     let dev_assets = match args.dev_assets {
         Some(dir) => {
-            let meta = fs::metadata(&dir).with_context(|| {
-                format!("invalid --dev-assets directory '{}'", dir.display())
-            })?;
+            let meta = fs::metadata(&dir)
+                .with_context(|| format!("invalid --dev-assets directory '{}'", dir.display()))?;
             if !meta.is_dir() {
                 bail!("--dev-assets '{}' must be a directory", dir.display());
             }
@@ -260,7 +259,9 @@ fn handle_connection(mut stream: TcpStream, app: &UiAppState) -> io::Result<()> 
     write_http_response(&mut stream, &resp)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end;
@@ -624,7 +625,8 @@ fn serve_static_asset(app: &UiAppState, path: &str) -> HttpResponse {
                 },
                 None => EMBEDDED_INDEX_HTML.to_string(),
             };
-            let rendered = inject_ui_bootstrap_html(&raw_html, &app.csrf_token, &app.default_branch);
+            let rendered =
+                inject_ui_bootstrap_html(&raw_html, &app.csrf_token, &app.default_branch);
             HttpResponse::text(200, "text/html; charset=utf-8", rendered.into_bytes())
         }
         "/styles.css" => {
@@ -804,8 +806,15 @@ fn wrap_api_result(res: std::result::Result<Value, ApiError>) -> HttpResponse {
     }
 }
 
-fn resolve_query_branch(app: &UiAppState, query: &BTreeMap<String, String>) -> std::result::Result<String, ApiError> {
-    match query.get("branch").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+fn resolve_query_branch(
+    app: &UiAppState,
+    query: &BTreeMap<String, String>,
+) -> std::result::Result<String, ApiError> {
+    match query
+        .get("branch")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         Some(b) => {
             validate_ws_name(b).map_err(|e| ApiError::bad_request(e.to_string()))?;
             Ok(b.to_string())
@@ -941,10 +950,7 @@ fn stale_cause_zh(r: &StaleReason) -> String {
         StaleCause::NotAFile => "变更为非普通文件",
     };
     if let Some(seq) = r.changed_at_seq {
-        let session = r
-            .changed_by_session
-            .as_ref()
-            .map_or("-", SessionId::as_str);
+        let session = r.changed_by_session.as_ref().map_or("-", SessionId::as_str);
         let actor = r.changed_by_actor.as_ref().map_or("-", |a| a.as_str());
         let tool = r.changed_by_tool.as_deref().unwrap_or("-");
         format!(
@@ -1009,8 +1015,8 @@ fn api_overview(
         branch_work_dir(&app.state_dir, &app.meta, &branch).map_err(ApiError::from_anyhow)?;
     let ws_stats = collect_workspace_stats(&app.state_dir, &branch_id)
         .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
-    let dedup =
-        dedup_metrics(&app.state_dir, ws_stats.cas_physical_bytes).map_err(ApiError::from_anyhow)?;
+    let dedup = dedup_metrics(&app.state_dir, ws_stats.cas_physical_bytes)
+        .map_err(ApiError::from_anyhow)?;
 
     let dedup_total_pct = dedup["dedup_saving_total_pct"].as_f64();
     let dedup_delta_pct = dedup["dedup_saving_delta_pct"].as_f64();
@@ -1187,18 +1193,13 @@ fn api_history(
             ev.meta.conflict_status,
             ConflictStatus::WriteWriteConflict { .. }
         );
-        let audit_reason = ev
-            .meta
-            .audit_reason
-            .as_deref()
-            .map(redact_str)
-            .or_else(|| {
-                ev.meta
-                    .checkpoint
-                    .as_ref()
-                    .and_then(|c| c.note.as_deref())
-                    .map(redact_str)
-            });
+        let audit_reason = ev.meta.audit_reason.as_deref().map(redact_str).or_else(|| {
+            ev.meta
+                .checkpoint
+                .as_ref()
+                .and_then(|c| c.note.as_deref())
+                .map(redact_str)
+        });
 
         events_json.push(json!({
             "seq": ev.seq,
@@ -1322,18 +1323,13 @@ fn api_diff(
         };
 
         let sbs = compute_side_by_side_diff(&old_bytes, &new_bytes);
-        let audit_reason = ev
-            .meta
-            .audit_reason
-            .as_deref()
-            .map(redact_str)
-            .or_else(|| {
-                ev.meta
-                    .checkpoint
-                    .as_ref()
-                    .and_then(|c| c.note.as_deref())
-                    .map(redact_str)
-            });
+        let audit_reason = ev.meta.audit_reason.as_deref().map(redact_str).or_else(|| {
+            ev.meta
+                .checkpoint
+                .as_ref()
+                .and_then(|c| c.note.as_deref())
+                .map(redact_str)
+        });
 
         return Ok(json!({
             "seq": ev.seq,
@@ -1474,7 +1470,9 @@ fn api_claims(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(ClaimStatus::from_str(raw).map_err(|e| ApiError::bad_request(e.to_string()))?),
+        Some(raw) => {
+            Some(ClaimStatus::from_str(raw).map_err(|e| ApiError::bad_request(e.to_string()))?)
+        }
         None => None,
     };
 
@@ -1498,9 +1496,9 @@ fn api_claims(
                 .get_tree_entry(&c.branch_id, &dep.rel_path)
                 .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
             let current_hash = live.as_ref().and_then(|te| te.content_hash);
-            let is_stale = !live
-                .as_ref()
-                .is_some_and(|te| te.kind == FileKind::File && te.content_hash == Some(dep.bound_hash));
+            let is_stale = !live.as_ref().is_some_and(|te| {
+                te.kind == FileKind::File && te.content_hash == Some(dep.bound_hash)
+            });
             deps_json.push(json!({
                 "rel_path": dep.rel_path,
                 "bound_hash": dep.bound_hash.to_hex(),
@@ -1584,11 +1582,7 @@ fn api_readsets(
     }))
 }
 
-fn truncate_inline_conflict_utf8(
-    present: bool,
-    bytes: &[u8],
-    max_bytes: usize,
-) -> Option<String> {
+fn truncate_inline_conflict_utf8(present: bool, bytes: &[u8], max_bytes: usize) -> Option<String> {
     if !present || bytes.contains(&0) {
         return None;
     }
@@ -1934,8 +1928,8 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
     )
     .map_err(ApiError::from_restore_anyhow)?;
 
-    let mut payload = serde_json::to_value(&report)
-        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    let mut payload =
+        serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("ok".to_string(), Value::Bool(true));
         obj.insert("restore_event_seq".to_string(), json!(report.audit_seq));
@@ -1964,8 +1958,8 @@ fn api_conflicts_resolve_post(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad_request("缺少裁决策略字段 'keep'（prev / curr / base）"))?;
-    let keep =
-        ConflictKeepStrategy::from_str(keep_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let keep = ConflictKeepStrategy::from_str(keep_raw)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
 
     let branch_id = BranchId::new(&branch);
@@ -1995,8 +1989,8 @@ fn api_conflicts_resolve_post(
     )
     .map_err(ApiError::from_restore_anyhow)?;
 
-    let mut payload = serde_json::to_value(&report)
-        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    let mut payload =
+        serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("ok".to_string(), Value::Bool(true));
     }
@@ -2036,8 +2030,8 @@ fn api_fsck_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Value
         report.ws_id = Some(app.meta.ws_id.clone());
     }
 
-    let mut payload = serde_json::to_value(&report)
-        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+    let mut payload =
+        serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("online_mounted".to_string(), Value::Bool(online_mounted));
         obj.insert("elapsed_ms".to_string(), json!(report.duration_ms));
@@ -2117,7 +2111,10 @@ mod tests {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 if !self.interrupted {
                     self.interrupted = true;
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
                 }
                 let rem = &self.payload[self.pos..];
                 let n = rem.len().min(buf.len());

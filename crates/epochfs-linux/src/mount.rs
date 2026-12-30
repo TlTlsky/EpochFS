@@ -3293,13 +3293,13 @@ mod tests {
 
     #[test]
     fn flush_readsets_daemon_request_does_not_flush_pending_write_coalescer() {
-        use std::ffi::OsStr;
         use crate::fuse_fs::DefaultProcProbe;
         use epochfs_core::cas::CasConfig;
         use epochfs_core::coalesce::PathRouter;
         use epochfs_core::intercept::{ViewSessionCore, open_flags};
         use epochfs_core::model::BranchId;
         use epochfs_core::runtime::ROOT_INODE_ID;
+        use std::ffi::OsStr;
         use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
@@ -3332,7 +3332,9 @@ mod tests {
         )
         .unwrap();
         let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
-        let attr = view.lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt")).unwrap();
+        let attr = view
+            .lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt"))
+            .unwrap();
         let uid = nix::unistd::Uid::current().as_raw();
         let pid = std::process::id();
 
@@ -3344,7 +3346,12 @@ mod tests {
         view.release_handle(pid, uid, fh_r).unwrap();
 
         let (fh_w, _) = view
-            .open_existing(pid, uid, attr.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .open_existing(
+                pid,
+                uid,
+                attr.ino,
+                open_flags::O_WRONLY | open_flags::O_TRUNC,
+            )
             .unwrap();
         view.write_handle(pid, fh_w, 0, b"v1\n").unwrap();
         view.release_handle(pid, uid, fh_w).unwrap();
@@ -3365,9 +3372,12 @@ mod tests {
             DaemonResponse::Flushed
         );
 
-        let db = epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
+        let db =
+            epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
         assert_eq!(
-            db.list_readset(None, Some(&BranchId::new("main"))).unwrap().len(),
+            db.list_readset(None, Some(&BranchId::new("main")))
+                .unwrap()
+                .len(),
             1,
             "FlushReadSets must persist pending ReadSet entries"
         );

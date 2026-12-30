@@ -678,10 +678,7 @@ impl SharedInterceptRuntime {
             return false;
         }
         let guard = self.conflict_dirs.read().unwrap_or_else(|e| e.into_inner());
-        guard.contains(rel)
-            || rel
-                .parent()
-                .is_some_and(|parent| guard.contains(parent))
+        guard.contains(rel) || rel.parent().is_some_and(|parent| guard.contains(parent))
     }
 
     /// Resolves caller attribution for `(view_id, pid, uid)`, falling back safely on probe errors.

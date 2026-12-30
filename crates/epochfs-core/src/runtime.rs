@@ -752,7 +752,8 @@ pub struct OpenCreatePin {
 
 impl Drop for OpenCreatePin {
     fn drop(&mut self) {
-        self.engine.unpin_open_create(&self.branch_id, &self.rel_path);
+        self.engine
+            .unpin_open_create(&self.branch_id, &self.rel_path);
     }
 }
 
@@ -900,10 +901,7 @@ impl EngineState {
             guard.gc.track_paths(&paths);
             guard.gc.ticket_paths.insert(ticket, paths);
         }
-        let has_deferred_cas = batches
-            .iter()
-            .flatten()
-            .any(|c| c.deferred_cas.is_some());
+        let has_deferred_cas = batches.iter().flatten().any(|c| c.deferred_cas.is_some());
         if has_deferred_cas {
             guard.gc.in_flight_solidifying += 1;
         }

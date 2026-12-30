@@ -330,11 +330,7 @@ impl CasStore {
     /// Returns `Ok(None)` (temp removed) when the kernel/filesystem cannot copy or the file outgrew
     /// the threshold, so the caller falls back to the streaming path.
     #[cfg(target_os = "linux")]
-    fn put_file_copy_range(
-        &self,
-        path: &Path,
-        sync_shard_now: bool,
-    ) -> Result<Option<PutOutcome>> {
+    fn put_file_copy_range(&self, path: &Path, sync_shard_now: bool) -> Result<Option<PutOutcome>> {
         use std::os::fd::AsRawFd;
 
         let src = open_regular_source(path)?;

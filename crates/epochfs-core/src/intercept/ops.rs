@@ -984,7 +984,9 @@ impl ViewSessionCore {
         };
         let ino = handle.ino;
 
-        let live_abs = inodes.get_live_rel(ino).map(|rel| shared.lower_dir.join(rel));
+        let live_abs = inodes
+            .get_live_rel(ino)
+            .map(|rel| shared.lower_dir.join(rel));
         let action = match &mut handle.kind {
             HandleKind::Passthrough { file, dirty } => {
                 if fsync_requested {
@@ -2535,7 +2537,12 @@ impl ViewSessionCore {
         }
         if matches!(
             s,
-            ".epochfsignore" | ".git" | ".git/HEAD" | ".git/index" | ".git/packed-refs" | ".git/refs"
+            ".epochfsignore"
+                | ".git"
+                | ".git/HEAD"
+                | ".git/index"
+                | ".git/packed-refs"
+                | ".git/refs"
         ) || s.starts_with(".git/refs/")
         {
             return CacheTier::Volatile;
@@ -2941,8 +2948,8 @@ impl ViewSessionCore {
         }
         #[cfg(unix)]
         {
-            let dir_file =
-                open_with_raw_flags(&abs, open_flags::O_RDONLY, None, 0).map_err(|e| io_errno(&e))?;
+            let dir_file = open_with_raw_flags(&abs, open_flags::O_RDONLY, None, 0)
+                .map_err(|e| io_errno(&e))?;
             if datasync {
                 dir_file.sync_data().map_err(|e| io_errno(&e))?;
             } else {
@@ -6823,7 +6830,10 @@ mod tests {
             .into_iter()
             .filter(|e| e.op == OpKind::Read)
             .count();
-        assert_eq!(reads, 1, "concurrent-writer Read event must be emitted at open");
+        assert_eq!(
+            reads, 1,
+            "concurrent-writer Read event must be emitted at open"
+        );
         assert_eq!(reader.read_handle(fh2, 0, 16).unwrap(), b"v1\n");
         reader.release_handle(12, 1000, fh2).unwrap();
         writer.release_handle(21, 1000, wfh).unwrap();
@@ -6841,7 +6851,9 @@ mod tests {
         let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
         let target = view.lookup_op(ROOT_INODE_ID, OsStr::new("target")).unwrap();
         let obj_ino = view.lookup_op(target.ino, OsStr::new("app.o")).unwrap().ino;
-        let (fh, flags) = view.open_existing(1, 1000, obj_ino, open_flags::O_RDONLY).unwrap();
+        let (fh, flags) = view
+            .open_existing(1, 1000, obj_ino, open_flags::O_RDONLY)
+            .unwrap();
         assert_eq!(flags, open_flags::VFS_FOPEN_KEEP_CACHE);
         view.release_handle(1, 1000, fh).unwrap();
 
@@ -6849,12 +6861,16 @@ mod tests {
         let objs = view.lookup_op(git.ino, OsStr::new("objects")).unwrap();
         let ab = view.lookup_op(objs.ino, OsStr::new("ab")).unwrap();
         let blob = view.lookup_op(ab.ino, OsStr::new("cdef")).unwrap();
-        let (fh, flags) = view.open_existing(1, 1000, blob.ino, open_flags::O_RDONLY).unwrap();
+        let (fh, flags) = view
+            .open_existing(1, 1000, blob.ino, open_flags::O_RDONLY)
+            .unwrap();
         assert_eq!(flags, open_flags::VFS_FOPEN_KEEP_CACHE);
         view.release_handle(1, 1000, fh).unwrap();
 
         let t = view.lookup_op(ROOT_INODE_ID, OsStr::new("t.txt")).unwrap();
-        let (fh, flags) = view.open_existing(1, 1000, t.ino, open_flags::O_WRONLY).unwrap();
+        let (fh, flags) = view
+            .open_existing(1, 1000, t.ino, open_flags::O_WRONLY)
+            .unwrap();
         assert_eq!(flags, open_flags::VFS_FOPEN_DIRECT_IO);
         view.release_handle(1, 1000, fh).unwrap();
     }
@@ -6874,14 +6890,20 @@ mod tests {
             if accepted.len() == 4 {
                 return true; // buffer full: this entry must not be linked
             }
-            assert_eq!(attr.kind == VfsEntryKind::Directory, name == "." || name == "..");
+            assert_eq!(
+                attr.kind == VfsEntryKind::Directory,
+                name == "." || name == ".."
+            );
             accepted.push((name.to_os_string(), attr.ino));
             next = off;
             false
         })
         .unwrap();
         assert_eq!(accepted.len(), 4);
-        assert!(!core.nlookup.contains_key(&ROOT_INODE_ID), "'.'/'..' must not bump nlookup");
+        assert!(
+            !core.nlookup.contains_key(&ROOT_INODE_ID),
+            "'.'/'..' must not bump nlookup"
+        );
         let real: Vec<u64> = accepted
             .iter()
             .filter(|(n, _)| n != "." && n != "..")
@@ -6891,7 +6913,11 @@ mod tests {
         for ino in &real {
             assert_eq!(core.nlookup.get(ino), Some(&1));
         }
-        assert_eq!(core.nlookup.len(), 2, "rejected entry must not bump nlookup");
+        assert_eq!(
+            core.nlookup.len(),
+            2,
+            "rejected entry must not bump nlookup"
+        );
 
         let mut rest = Vec::new();
         core.readdirplus_op(ROOT_INODE_ID, fh, next, |_, name, attr| {
@@ -6902,10 +6928,17 @@ mod tests {
         assert_eq!(rest.len(), 1);
         assert_eq!(core.nlookup.len(), 3);
         assert!(core.nlookup.values().all(|&n| n == 1));
-        for (_, ino) in accepted.iter().chain(&rest).filter(|(n, _)| n != "." && n != "..") {
+        for (_, ino) in accepted
+            .iter()
+            .chain(&rest)
+            .filter(|(n, _)| n != "." && n != "..")
+        {
             core.forget_op(*ino, 1);
         }
-        assert!(core.nlookup.is_empty(), "FORGET must balance readdirplus lookups");
+        assert!(
+            core.nlookup.is_empty(),
+            "FORGET must balance readdirplus lookups"
+        );
         core.releasedir_op(fh);
     }
 
@@ -6919,17 +6952,30 @@ mod tests {
             .lookup_op(ROOT_INODE_ID, OsStr::new("blob.bin"))
             .unwrap()
             .ino;
-        let (fh, _) = core.open_existing(1, 1000, ino, open_flags::O_RDONLY).unwrap();
+        let (fh, _) = core
+            .open_existing(1, 1000, ino, open_flags::O_RDONLY)
+            .unwrap();
         let mut buf = Vec::new();
         let n = core.read_handle_into(fh, 0, 131_072, &mut buf).unwrap();
         assert_eq!(&buf[..n], &payload[..131_072]);
         let ptr = buf.as_ptr();
-        let n = core.read_handle_into(fh, 131_072, 131_072, &mut buf).unwrap();
+        let n = core
+            .read_handle_into(fh, 131_072, 131_072, &mut buf)
+            .unwrap();
         assert_eq!(&buf[..n], &payload[131_072..262_144]);
-        assert_eq!(buf.as_ptr(), ptr, "steady-state reads must reuse the same allocation");
-        let n = core.read_handle_into(fh, 262_144, 131_072, &mut buf).unwrap();
+        assert_eq!(
+            buf.as_ptr(),
+            ptr,
+            "steady-state reads must reuse the same allocation"
+        );
+        let n = core
+            .read_handle_into(fh, 262_144, 131_072, &mut buf)
+            .unwrap();
         assert_eq!(&buf[..n], &payload[262_144..]);
-        assert_eq!(core.read_handle_into(fh, 400_000, 4096, &mut buf).unwrap(), 0);
+        assert_eq!(
+            core.read_handle_into(fh, 400_000, 4096, &mut buf).unwrap(),
+            0
+        );
         core.release_handle(1, 1000, fh).unwrap();
     }
 
@@ -6949,7 +6995,11 @@ mod tests {
         let hits = shared.tracked_hash_cache.hits();
         let s1b = capture_runtime_tracked_state(&abs, &rel, &shared).unwrap();
         assert_eq!(s1b, s1);
-        assert_eq!(shared.tracked_hash_cache.hits(), hits + 1, "unchanged file must hit");
+        assert_eq!(
+            shared.tracked_hash_cache.hits(),
+            hits + 1,
+            "unchanged file must hit"
+        );
 
         // Same-size replacement via rename with the original mtime restored.
         let old = fs::metadata(&abs).unwrap();
@@ -6957,7 +7007,12 @@ mod tests {
         let tmp = lower.join("big.tmp");
         fs::write(&tmp, &v2).unwrap();
         let mtime = filetime_from(old.mtime(), old.mtime_nsec());
-        fs::File::options().write(true).open(&tmp).unwrap().set_modified(mtime).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
         fs::rename(&tmp, &abs).unwrap();
         let s2 = capture_runtime_tracked_state(&abs, &rel, &shared).unwrap();
         assert_eq!(s2.content_hash, Some(ContentHash::of(&v2)));
@@ -7023,10 +7078,18 @@ mod tests {
         ] {
             assert_eq!(tier(volatile), CacheTier::Volatile, "{volatile}");
         }
-        for stable in [".git/objects/ab/cdef", ".git/objects/pack/p.pack", "target/debug/app"] {
+        for stable in [
+            ".git/objects/ab/cdef",
+            ".git/objects/pack/p.pack",
+            "target/debug/app",
+        ] {
             assert_eq!(tier(stable), CacheTier::Stable, "{stable}");
         }
-        assert_eq!(view.cache_tier(9_999_999), CacheTier::Volatile, "unknown inode");
+        assert_eq!(
+            view.cache_tier(9_999_999),
+            CacheTier::Volatile,
+            "unknown inode"
+        );
     }
 
     #[test]
@@ -7053,10 +7116,20 @@ mod tests {
         )
         .unwrap();
         let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
-        let s_ino = view.lookup_op(ROOT_INODE_ID, OsStr::new("small.bin")).unwrap().ino;
-        let l_ino = view.lookup_op(ROOT_INODE_ID, OsStr::new("large.bin")).unwrap().ino;
-        let (s_fh, s_flags) = view.open_existing(1, 1000, s_ino, open_flags::O_RDONLY).unwrap();
-        let (l_fh, l_flags) = view.open_existing(1, 1000, l_ino, open_flags::O_RDONLY).unwrap();
+        let s_ino = view
+            .lookup_op(ROOT_INODE_ID, OsStr::new("small.bin"))
+            .unwrap()
+            .ino;
+        let l_ino = view
+            .lookup_op(ROOT_INODE_ID, OsStr::new("large.bin"))
+            .unwrap()
+            .ino;
+        let (s_fh, s_flags) = view
+            .open_existing(1, 1000, s_ino, open_flags::O_RDONLY)
+            .unwrap();
+        let (l_fh, l_flags) = view
+            .open_existing(1, 1000, l_ino, open_flags::O_RDONLY)
+            .unwrap();
         assert_eq!(s_flags, open_flags::VFS_FOPEN_KEEP_CACHE);
         assert_eq!(l_flags, open_flags::VFS_FOPEN_DIRECT_IO);
         assert_eq!(shared.engine.pending_readset_len(), 2);
@@ -7119,8 +7192,14 @@ mod tests {
         // Write is still buffered in the 10s coalescer window before unlink.
         assert!(shared.engine.has_pending_write(&branch, &rel));
 
-        view.remove_entry_op(10, 1000, ROOT_INODE_ID, OsStr::new("short_lived.txt"), false)
-            .unwrap();
+        view.remove_entry_op(
+            10,
+            1000,
+            ROOT_INODE_ID,
+            OsStr::new("short_lived.txt"),
+            false,
+        )
+        .unwrap();
         assert!(!lower_dir.join("short_lived.txt").exists());
         // Within the 10s coalesce window, both Create(v2-final) and Unlink stay buffered
         // without forcing a synchronous per-unlink WAL fsync, and flush cleanly on shutdown.

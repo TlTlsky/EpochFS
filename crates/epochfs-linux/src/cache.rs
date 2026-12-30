@@ -392,9 +392,7 @@ impl LinuxFuseCacheInvalidator {
                     let sole = sole_reg
                         .as_deref()
                         .or_else(|| epochs.per_view.keys().next().map(String::as_str));
-                    raw_groups
-                        .iter()
-                        .all(|(ex, _)| ex.is_some() && *ex == sole)
+                    raw_groups.iter().all(|(ex, _)| ex.is_some() && *ex == sole)
                 }
             };
             if skip_all {
@@ -632,9 +630,8 @@ mod tests {
             .count();
         assert_eq!(entry_count, 1001);
 
-        let cache =
-            LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
-                .unwrap();
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
         cache.ensure_view("primary");
         cache.invalidate_batch(&ops);
         cache.sync_barrier();

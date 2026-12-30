@@ -296,12 +296,7 @@ fn apply_snapshot_delta_via_vfs(
             .get(&packed_key)
             .is_none_or(|old| old.is_dir || old.bytes != packed_entry.bytes);
         if should_write_packed {
-            vfs_atomic_write_via_lock(
-                view,
-                pid,
-                &packed_key,
-                &packed_entry.bytes,
-            );
+            vfs_atomic_write_via_lock(view, pid, &packed_key, &packed_entry.bytes);
         }
     }
 

@@ -3473,7 +3473,12 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     let reflog = view_b.lookup_op(logs_dir.ino, OsStr::new("HEAD")).unwrap();
     inv.inodes.lock().unwrap().clear();
     let (fh_git, _) = view_b
-        .open_existing(202, 1000, reflog.ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .open_existing(
+            202,
+            1000,
+            reflog.ino,
+            open_flags::O_WRONLY | open_flags::O_APPEND,
+        )
         .unwrap();
     view_b.write_handle(202, fh_git, 9, b"reflog-1\n").unwrap();
     view_b.release_handle(202, 1000, fh_git).unwrap();
@@ -3493,10 +3498,20 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     let item_b = view_b.lookup_op(sub_b.ino, OsStr::new("item.txt")).unwrap();
 
     let (fh_a, _) = view_a
-        .open_existing(101, 1000, item_a.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .open_existing(
+            101,
+            1000,
+            item_a.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
         .unwrap();
     let (fh_b, _) = view_b
-        .open_existing(202, 1000, item_b.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .open_existing(
+            202,
+            1000,
+            item_b.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
         .unwrap();
     view_a.write_handle(101, fh_a, 0, b"150\n").unwrap();
     view_a.release_handle(101, 1000, fh_a).unwrap();

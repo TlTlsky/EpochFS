@@ -247,11 +247,7 @@ fn io_error_kind_errno(kind: io::ErrorKind) -> VfsErrno {
 
 /// Flushes file data/metadata to disk, transparently handling read-only handles on Windows
 /// where Win32 `FlushFileBuffers` requires `GENERIC_WRITE` (`ERROR_ACCESS_DENIED`).
-pub(crate) fn sync_file_compat(
-    file: &File,
-    abs: Option<&Path>,
-    datasync: bool,
-) -> io::Result<()> {
+pub(crate) fn sync_file_compat(file: &File, abs: Option<&Path>, datasync: bool) -> io::Result<()> {
     let res = if datasync {
         file.sync_data()
     } else {
@@ -493,7 +489,9 @@ impl BackingIo for LocalBackingIo {
                     #[cfg(unix)]
                     return Err(EpochError::Io(io::Error::from_raw_os_error(errno::EEXIST)));
                     #[cfg(not(unix))]
-                    return Err(EpochError::Io(io::Error::from(io::ErrorKind::AlreadyExists)));
+                    return Err(EpochError::Io(io::Error::from(
+                        io::ErrorKind::AlreadyExists,
+                    )));
                 }
                 Ok(())
             }
@@ -868,7 +866,8 @@ pub(crate) fn advise_sequential_read(file: &File, size: u64) {
         use std::os::unix::io::AsRawFd;
         if size >= 1024 * 1024 {
             // SAFETY: valid open file descriptor; advisory hint only.
-            let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+            let _ =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1320,7 +1319,10 @@ mod tests {
             assert_eq!(io_errno(&io::Error::from_raw_os_error(5)), errno::EACCES);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(32)), errno::EACCES);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(33)), errno::EACCES);
-            assert_eq!(io_errno(&io::Error::from_raw_os_error(145)), errno::ENOTEMPTY);
+            assert_eq!(
+                io_errno(&io::Error::from_raw_os_error(145)),
+                errno::ENOTEMPTY
+            );
             assert_eq!(io_errno(&io::Error::from_raw_os_error(183)), errno::EEXIST);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(267)), errno::ENOTDIR);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(1314)), errno::EPERM);

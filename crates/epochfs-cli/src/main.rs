@@ -349,7 +349,9 @@ mod tests {
 
     #[test]
     fn workspace_locator_allows_omission_and_enforces_four_way_mutual_exclusion() {
-        for sub in ["status", "history", "stats", "branches", "mcp", "fsck", "ui"] {
+        for sub in [
+            "status", "history", "stats", "branches", "mcp", "fsck", "ui",
+        ] {
             assert!(Cli::try_parse_from(["epochfs", sub]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l"]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s"]).is_ok());

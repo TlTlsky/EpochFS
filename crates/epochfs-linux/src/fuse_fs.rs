@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use epochfs_core::cas::CasStore;
-pub use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime, ViewInterceptContext};
 use epochfs_core::intercept::{
     CacheTier, SetattrSpec, VfsAttr, VfsEntryKind, ViewSessionCore, open_flags,
 };
+pub use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime, ViewInterceptContext};
 use epochfs_core::model::{ContentHash, Result as CoreResult};
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
 pub use epochfs_core::runtime::EngineState;
@@ -1732,10 +1732,14 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(
-            fs_a.lookup_with_ttl(git.ino, OsStr::new("index")).unwrap().0,
+            fs_a.lookup_with_ttl(git.ino, OsStr::new("index"))
+                .unwrap()
+                .0,
             Duration::ZERO
         );
-        let (_, objs) = fs_a.lookup_with_ttl(git.ino, OsStr::new("objects")).unwrap();
+        let (_, objs) = fs_a
+            .lookup_with_ttl(git.ino, OsStr::new("objects"))
+            .unwrap();
         let (_, ab) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("ab")).unwrap();
         assert_eq!(
             fs_a.lookup_with_ttl(ab.ino, OsStr::new("cdef")).unwrap().0,
@@ -1778,8 +1782,12 @@ mod tests {
             .core_mut()
             .open_existing(201, 1000, conf_b.ino, libc::O_WRONLY | libc::O_TRUNC)
             .unwrap();
-        fs_a.core_mut().write_handle(101, fh_a, 0, b"from-a\n").unwrap();
-        fs_b.core_mut().write_handle(201, fh_b, 0, b"from-b\n").unwrap();
+        fs_a.core_mut()
+            .write_handle(101, fh_a, 0, b"from-a\n")
+            .unwrap();
+        fs_b.core_mut()
+            .write_handle(201, fh_b, 0, b"from-b\n")
+            .unwrap();
         fs_a.core_mut().release_handle(101, 1000, fh_a).unwrap();
         fs_b.core_mut().release_handle(201, 1000, fh_b).unwrap();
 
@@ -1929,7 +1937,11 @@ mod tests {
         // 2. `open(O_RDONLY)` and `chmod` (`setattr`) on `mnt_b` must revalidate via `LOOKUP_REVAL`
         //    -> `FUSE_LOOKUP` -> surface `NotFound` (`ENOENT`, never `ESTALE`) and evict the stale dentry.
         let open_err = File::open(mnt_b.join("deleted_open.txt")).unwrap_err();
-        assert_eq!(open_err.kind(), std::io::ErrorKind::NotFound, "{open_err:?}");
+        assert_eq!(
+            open_err.kind(),
+            std::io::ErrorKind::NotFound,
+            "{open_err:?}"
+        );
         assert_eq!(
             fs::metadata(mnt_b.join("deleted_open.txt"))
                 .unwrap_err()

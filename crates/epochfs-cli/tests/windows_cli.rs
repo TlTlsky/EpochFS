@@ -229,7 +229,8 @@ fn windows_cli_init_stats_history_fsck_run_offline_ui_and_fuse_guardrails() {
     assert!(!mount_out.status.success());
     let mount_stderr = String::from_utf8_lossy(&mount_out.stderr);
     assert!(
-        mount_stderr.contains("仅支持 Linux 平台") || mount_stderr.contains("only supported on Linux"),
+        mount_stderr.contains("仅支持 Linux 平台")
+            || mount_stderr.contains("only supported on Linux"),
         "unexpected mount error: {mount_stderr}"
     );
 }

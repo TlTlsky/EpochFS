@@ -21,9 +21,7 @@ use epochfs_core::model::{
 };
 use epochfs_core::platform::{AttributionProbe, LaunchSpec, LauncherRuntime};
 use epochfs_core::runtime::{ViewKind, ViewRegistration};
-use epochfs_core::version::{
-    ForkOptions, HistoryFilter, collect_workspace_stats, fork_branch,
-};
+use epochfs_core::version::{ForkOptions, HistoryFilter, collect_workspace_stats, fork_branch};
 use epochfs_core::wal_meta::{
     FSCK_WATERMARK_FILE, FsckMode, Journal, MetaDb, RecoveryOptions, RestoreIntent,
     check_offline_read_only_with_options, read_fsck_watermark, recover_branch,
@@ -1238,7 +1236,11 @@ fn windows_ntfs_git_worktree_pointer_resolution_and_verbatim_stripping() {
     let sha2 = "2222222222222222222222222222222222222222";
     fs::write(wt_git.join("commondir"), "../..\n").unwrap();
     fs::write(wt_git.join("HEAD"), "ref: refs/heads/win-wt\n").unwrap();
-    fs::write(main_git.join("refs").join("heads").join("win-wt"), format!("{sha1}\n")).unwrap();
+    fs::write(
+        main_git.join("refs").join("heads").join("win-wt"),
+        format!("{sha1}\n"),
+    )
+    .unwrap();
     fs::write(
         wt_work.join(".git"),
         "gitdir: ../../main_repo/.git/worktrees/wt-ntfs\r\n",
@@ -1270,7 +1272,11 @@ fn windows_ntfs_git_worktree_pointer_resolution_and_verbatim_stripping() {
         format!("{sha1} {sha2} Win User <w@e.com> 1700000000 +0000\tcommit: advance on ntfs\n"),
     )
     .unwrap();
-    fs::write(main_git.join("refs").join("heads").join("win-wt"), format!("{sha2}\n")).unwrap();
+    fs::write(
+        main_git.join("refs").join("heads").join("win-wt"),
+        format!("{sha2}\n"),
+    )
+    .unwrap();
     let tr = tracker
         .check_transition(false)
         .expect("GitHeadTracker must detect commit transition in NTFS worktree");

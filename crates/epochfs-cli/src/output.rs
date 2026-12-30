@@ -1407,7 +1407,10 @@ mod tests {
         print_handoff_verify_report(&hv_rep);
 
         assert_eq!(op_kind_zh(OpKind::Write), "修改写入");
-        assert_eq!(evidence_source_zh(EvidenceSource::MountView), "独立挂载视图");
+        assert_eq!(
+            evidence_source_zh(EvidenceSource::MountView),
+            "独立挂载视图"
+        );
         assert_eq!(claim_kind_zh(ClaimKind::TestResult), "测试结果");
         assert_eq!(conflict_status_zh(&ConflictStatus::None), "无冲突");
         assert_eq!(conflict_record_status_zh("Open"), "待裁决");

@@ -134,7 +134,13 @@ fn mount_errors_keep_errno_and_exit_status() {
     fs::create_dir(ws.0.join("non_empty_mnt")).unwrap();
     fs::write(ws.0.join("non_empty_mnt/item"), b"x").unwrap();
     let non_empty = ws.run(
-        &["mount", "--workspace", "demo", "--mountpoint", "non_empty_mnt"],
+        &[
+            "mount",
+            "--workspace",
+            "demo",
+            "--mountpoint",
+            "non_empty_mnt",
+        ],
         "zh",
         1,
     );
@@ -217,7 +223,10 @@ fn incremental_fsck_and_offline_lock_stats_cli_contract() {
         "en",
         0,
     );
-    assert!(zh_inc.contains("增量巡检：已请求=true 实际启用=true"), "{zh_inc}");
+    assert!(
+        zh_inc.contains("增量巡检：已请求=true 实际启用=true"),
+        "{zh_inc}"
+    );
 
     // 3. Offline `stats` exposes null/0 lock metrics in JSON and localized status in En/Zh.
     let stats = ws.stats();
@@ -229,9 +238,15 @@ fn incremental_fsck_and_offline_lock_stats_cli_contract() {
     assert_eq!(stats["lock_wait_max_us"], Value::Null);
 
     let stats_zh = ws.run(&["--lang", "zh", "stats", "--workspace", "demo"], "en", 0);
-    assert!(stats_zh.contains("日志锁等待：状态=离线未挂载"), "{stats_zh}");
+    assert!(
+        stats_zh.contains("日志锁等待：状态=离线未挂载"),
+        "{stats_zh}"
+    );
     let stats_en = ws.run(&["--lang", "en", "stats", "--workspace", "demo"], "zh", 0);
-    assert!(stats_en.contains("journal_lock: status=offline"), "{stats_en}");
+    assert!(
+        stats_en.contains("journal_lock: status=offline"),
+        "{stats_en}"
+    );
 }
 
 #[test]
@@ -303,19 +318,43 @@ fn fusermount_errno_mapping_agent_list_zh_and_localized_enum_labels() {
     assert!(!status_zh.contains("(none)"), "{status_zh}");
 
     ws.run(
-        &["--lang", "zh", "checkpoint", "create", "--workspace", "demo", "cp0"],
+        &[
+            "--lang",
+            "zh",
+            "checkpoint",
+            "create",
+            "--workspace",
+            "demo",
+            "cp0",
+        ],
         "en",
         0,
     );
     let cp_zh = ws.run(
-        &["--lang", "zh", "checkpoint", "inspect", "--workspace", "demo", "cp0"],
+        &[
+            "--lang",
+            "zh",
+            "checkpoint",
+            "inspect",
+            "--workspace",
+            "demo",
+            "cp0",
+        ],
         "en",
         0,
     );
     assert!(cp_zh.contains("备注：无"), "{cp_zh}");
     assert!(!cp_zh.contains("(none)"), "{cp_zh}");
     let cp_en = ws.run(
-        &["--lang", "en", "checkpoint", "inspect", "--workspace", "demo", "cp0"],
+        &[
+            "--lang",
+            "en",
+            "checkpoint",
+            "inspect",
+            "--workspace",
+            "demo",
+            "cp0",
+        ],
         "zh",
         0,
     );
@@ -445,7 +484,11 @@ fn fusermount_errno_mapping_agent_list_zh_and_localized_enum_labels() {
         "{hist_en}"
     );
 
-    let claims_zh = ws.run(&["--lang", "zh", "claim", "list", "--workspace", "demo"], "en", 0);
+    let claims_zh = ws.run(
+        &["--lang", "zh", "claim", "list", "--workspace", "demo"],
+        "en",
+        0,
+    );
     assert!(
         claims_zh.contains("[已过期]") && claims_zh.contains("类别=测试结果"),
         "{claims_zh}"
@@ -483,7 +526,15 @@ fn fusermount_errno_mapping_agent_list_zh_and_localized_enum_labels() {
     assert!(!cfl_list_zh.contains("[Open]"), "{cfl_list_zh}");
 
     let cfl_insp_zh = ws.run(
-        &["--lang", "zh", "conflicts", "inspect", "--workspace", "demo", "cfl-zh-1"],
+        &[
+            "--lang",
+            "zh",
+            "conflicts",
+            "inspect",
+            "--workspace",
+            "demo",
+            "cfl-zh-1",
+        ],
         "en",
         0,
     );
@@ -497,14 +548,28 @@ fn fusermount_errno_mapping_agent_list_zh_and_localized_enum_labels() {
     );
 
     let fsck_zh = ws.run(
-        &["--lang", "zh", "fsck", "--workspace", "demo", "--check-only"],
+        &[
+            "--lang",
+            "zh",
+            "fsck",
+            "--workspace",
+            "demo",
+            "--check-only",
+        ],
         "en",
         0,
     );
     assert!(fsck_zh.contains("模式=离线只读检查"), "{fsck_zh}");
     assert!(!fsck_zh.contains("offline_check"), "{fsck_zh}");
     let fsck_en = ws.run(
-        &["--lang", "en", "fsck", "--workspace", "demo", "--check-only"],
+        &[
+            "--lang",
+            "en",
+            "fsck",
+            "--workspace",
+            "demo",
+            "--check-only",
+        ],
         "zh",
         0,
     );
@@ -577,24 +642,57 @@ fn fusermount_errno_mapping_agent_list_zh_and_localized_enum_labels() {
         );
         assert!(create_zh.contains("模式：隔离"), "{create_zh}");
 
-        let list_zh = ws.run(&["--lang", "zh", "view", "list", "--workspace", "demo"], "en", 0);
+        let list_zh = ws.run(
+            &["--lang", "zh", "view", "list", "--workspace", "demo"],
+            "en",
+            0,
+        );
         assert!(
             list_zh.contains("模式=共享") && list_zh.contains("模式=隔离"),
             "{list_zh}"
         );
-        let list_en = ws.run(&["--lang", "en", "view", "list", "--workspace", "demo"], "zh", 0);
+        let list_en = ws.run(
+            &["--lang", "en", "view", "list", "--workspace", "demo"],
+            "zh",
+            0,
+        );
         assert!(
             list_en.contains("mode=shared") && list_en.contains("mode=isolated"),
             "{list_en}"
         );
-        let list_json_zh =
-            ws.run(&["--lang", "zh", "view", "list", "--workspace", "demo", "--json"], "en", 0);
-        let list_json_en =
-            ws.run(&["--lang", "en", "view", "list", "--workspace", "demo", "--json"], "zh", 0);
+        let list_json_zh = ws.run(
+            &[
+                "--lang",
+                "zh",
+                "view",
+                "list",
+                "--workspace",
+                "demo",
+                "--json",
+            ],
+            "en",
+            0,
+        );
+        let list_json_en = ws.run(
+            &[
+                "--lang",
+                "en",
+                "view",
+                "list",
+                "--workspace",
+                "demo",
+                "--json",
+            ],
+            "zh",
+            0,
+        );
         assert_eq!(list_json_zh, list_json_en);
 
         // Hold open file in `view_dir` -> both `view remove` and `unmount` fail with EBUSY (errno=16)!
-        let busy_fh = OpenOptions::new().read(true).open(view_dir.join("a")).unwrap();
+        let busy_fh = OpenOptions::new()
+            .read(true)
+            .open(view_dir.join("a"))
+            .unwrap();
         let busy_rm = ws.run(
             &[
                 "--lang",
@@ -631,7 +729,14 @@ fn fusermount_errno_mapping_agent_list_zh_and_localized_enum_labels() {
         drop(busy_fh);
 
         let _ = ws.run(
-            &["view", "remove", "--workspace", "demo", "--view-id", "v-zh-1"],
+            &[
+                "view",
+                "remove",
+                "--workspace",
+                "demo",
+                "--view-id",
+                "v-zh-1",
+            ],
             "en",
             0,
         );
