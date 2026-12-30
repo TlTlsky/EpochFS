@@ -1,12 +1,12 @@
 //! Merge base, repeated merges and undone merges; following renames along the way.
 
-use crate::model::{BranchId, Seq};
+use epochfs_core::model::{BranchId, Seq};
 
-use super::lineage::{BaseError, Leg, Lineage, MergeParent, Turn, Version};
-use super::renames::{PathStep, track_renames};
-use super::replay_tests::Memory;
-use super::tree::Renames;
-use super::tree_tests::{p, tree};
+use crate::replay_tests::Memory;
+use crate::tree_tests::{p, tree};
+use epochfs_core::merge::lineage::{BaseError, Leg, Lineage, MergeParent, Turn, Version};
+use epochfs_core::merge::renames::{PathStep, track_renames};
+use epochfs_core::merge::tree::Renames;
 
 fn v(branch: &str, seq: Seq) -> Version {
     Version {

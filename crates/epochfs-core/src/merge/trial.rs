@@ -18,7 +18,6 @@ use crate::{failpoint, fsutil};
 use super::tree::Tree;
 
 const DIR_MODE: u32 = 0o700;
-const FILE_MODE: u32 = 0o600;
 const POLL: Duration = Duration::from_millis(20);
 
 /// The test to run before a merge is committed.
@@ -85,7 +84,7 @@ fn open_lock(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(FILE_MODE);
+        opts.mode(0o600);
     }
     fsutil::open_nofollow(&mut opts);
     Ok(opts.open(path)?)

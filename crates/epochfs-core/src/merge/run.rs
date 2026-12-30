@@ -360,7 +360,12 @@ fn bind_resolutions(
     router: &PathRouter,
     request: &mut MergeRequest,
 ) -> Result<()> {
-    if request.options.resolutions.values().all(|r| r.token.is_some()) {
+    if request
+        .options
+        .resolutions
+        .values()
+        .all(|r| r.token.is_some())
+    {
         return Ok(());
     }
     let mut undecided = request.clone();

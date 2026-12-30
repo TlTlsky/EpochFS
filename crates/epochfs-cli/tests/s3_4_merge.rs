@@ -106,8 +106,8 @@ impl Ws {
     /// Runs a merge and returns its report. The exit code must fit the status.
     fn merge(&self, source: &str, target: &str, more: &[&str]) -> Value {
         let out = self.merge_cmd(source, target, more).output().unwrap();
-        let report: Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
         let success = matches!(
             report["status"].as_str().unwrap(),
             "merged" | "up_to_date" | "ready"
@@ -264,11 +264,7 @@ const BASE: &[(&str, &str)] = &[
 fn edit_both(ws: &Ws) {
     let work = ws.work();
     ws.write("lower", "a.txt", "ONE\ntwo\nthree\nfour\nfive\n");
-    ws.write(
-        "state/forks/work",
-        "a.txt",
-        "one\ntwo\nthree\nfour\nFIVE\n",
-    );
+    ws.write("state/forks/work", "a.txt", "one\ntwo\nthree\nfour\nFIVE\n");
     ws.write("state/forks/work", "new/deep/file.txt", "new\n");
     fs::remove_file(work.join("gone.txt")).unwrap();
     fs::remove_dir_all(work.join("olddir")).unwrap();
@@ -310,6 +306,16 @@ fn a_merge_brings_every_kind_of_change_and_can_be_undone_and_repeated() {
     let undo = report["undo_revision"].as_str().unwrap();
     ws.ok(&["restore", undo, "--branch", "main", "--state-dir", "state"]);
     assert_eq!(snapshot(&ws.path("lower")), before, "undone");
+
+    // The history of a file shows the merge and the restore, although both are events of the tree.
+    let history = |path: &str| {
+        let args = ["history", "--branch", "main", "--path", path, "--json"];
+        let out = ws.ok(&[&args[..], &["--state-dir", "state"]].concat());
+        let events: Vec<WorkspaceEvent> = serde_json::from_slice(&out.stdout).unwrap();
+        events.iter().map(|ev| ev.op).collect::<Vec<_>>()
+    };
+    assert_eq!(history("gone.txt"), [OpKind::Restore, OpKind::Merge]);
+    assert_eq!(history("keep.txt"), []);
 
     assert_eq!(ws.merge("work", "main", &[])["status"], "merged");
     assert_eq!(snapshot(&ws.path("lower")), after, "merged again");
@@ -387,7 +393,11 @@ fn the_test_runs_on_a_private_copy_and_decides() {
     assert_eq!(snapshot(&ws.work()), source);
     assert!(ws.merges("main").is_empty());
 
-    let slow = ws.merge("work", "main", &["--test", "sleep 60", "--test-timeout", "1"]);
+    let slow = ws.merge(
+        "work",
+        "main",
+        &["--test", "sleep 60", "--test-timeout", "1"],
+    );
     assert_eq!(slow["status"], "test_failed");
     assert_eq!(slow["test"]["timed_out"], true);
     assert!(!copy.exists(), "the next merge removes the old copy");
@@ -424,10 +434,7 @@ fn deleting_a_directory_keeps_ignored_files_in_it() {
 fn v2_workspaces_and_unknown_branches_are_refused() {
     let ws = Ws::new(BASE);
     ws.db().downgrade_schema_to_v2().unwrap();
-    assert_eq!(
-        ws.merge("work", "main", &[])["refusal"]["code"],
-        "needs_v3"
-    );
+    assert_eq!(ws.merge("work", "main", &[])["refusal"]["code"], "needs_v3");
     ws.db().upgrade_schema_to_v3(1).unwrap();
     let out = ws.merge_cmd("nope", "main", &[]).output().unwrap();
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
@@ -530,7 +537,10 @@ fn a_mounted_target_is_merged_through_its_daemon() {
         .unwrap();
     std::io::Write::write_all(&mut unsaved, b"more\n").unwrap();
     let report = ws.merge("work", "main", &[]);
-    assert_eq!(report["refusal"]["code"], "open_files_in_source", "{report}");
+    assert_eq!(
+        report["refusal"]["code"], "open_files_in_source",
+        "{report}"
+    );
     drop(unsaved);
 
     let report = ws.merge("work", "main", &[]);
@@ -613,7 +623,11 @@ fn commits_made_during_a_merge_are_never_lost() {
                 n += 1;
                 fs::write(mnt.join(format!("log-{n}.txt")), format!("{n}\n")).unwrap();
                 // Long enough that a merge gets through now and then.
-                sleep(Duration::from_millis(if n.is_multiple_of(10) { 150 } else { 5 }));
+                sleep(Duration::from_millis(if n.is_multiple_of(10) {
+                    150
+                } else {
+                    5
+                }));
             }
             n
         });
@@ -686,4 +700,115 @@ fn gc_keeps_what_the_merge_refers_to() {
     ws.ok(&["restore", undo, "--branch", "main", "--state-dir", "state"]);
     assert_eq!(ws.merge("work", "main", &[])["status"], "merged");
     assert_eq!(snapshot(&ws.path("lower")), after);
+}
+
+#[test]
+fn dropped_changes_only_come_back_on_request() {
+    let ws = Ws::new(BASE);
+    // `late` starts from a version of `main` that `main` itself then gives up.
+    ws.write("lower", "a.txt", "bad idea\n");
+    ws.recover("main");
+    ws.ok(&["fork", "@head", "--name", "late", "--state-dir", "state"]);
+    ws.ok(&["restore", "@seq:0", "--state-dir", "state"]);
+    assert_eq!(text(&ws, "lower/a.txt"), BASE[0].1);
+    ws.write("state/forks/late", "fine.txt", "fine\n");
+
+    let report = ws.merge("late", "main", &[]);
+    assert_eq!(report["refusal"]["code"], "reintroduces", "{report}");
+    assert_eq!(report["refusal"]["paths"], serde_json::json!(["a.txt"]));
+    assert!(!ws.path("lower/fine.txt").exists());
+
+    let report = ws.merge("late", "main", &["--allow-reintroduce"]);
+    assert_eq!(report["status"], "merged", "{report}");
+    assert_eq!(report["reintroduced"], serde_json::json!(["a.txt"]));
+    assert_eq!(text(&ws, "lower/a.txt"), "bad idea\n");
+}
+
+#[test]
+fn paths_restored_one_by_one_are_named_when_they_stay_away() {
+    let ws = Ws::new(BASE);
+    edit_work_only(&ws);
+    let first = ws.merge("work", "main", &[]);
+    assert_eq!(first["status"], "merged");
+    let undo = first["undo_revision"].as_str().unwrap();
+    let args = ["restore", undo, "--paths", "gone.txt", "--branch", "main"];
+    ws.ok(&[&args[..], &["--state-dir", "state"]].concat());
+    ws.write("state/forks/work", "more.txt", "more\n");
+
+    let report = ws.merge("work", "main", &[]);
+    assert_eq!(report["status"], "merged", "{report}");
+    assert_eq!(report["not_brought_back"], serde_json::json!(["gone.txt"]));
+    assert_eq!(text(&ws, "lower/gone.txt"), BASE[1].1);
+    assert_eq!(text(&ws, "lower/more.txt"), "more\n");
+}
+
+#[test]
+fn removed_names_are_reported_with_who_read_them() {
+    let mut ws = Ws::new(&[
+        ("lib.py", "def fetch_rows(n):\n    return n\n"),
+        ("app.py", "import lib\n"),
+    ]);
+    ws.write(
+        "state/forks/work",
+        "lib.py",
+        "def load_rows(n):\n    return n\n",
+    );
+    if ws.mount("main", &[]).is_none() {
+        return;
+    }
+    let edit = "cat mnt/lib.py >/dev/null; printf 'import lib\\nlib.fetch_rows(3)\\n' > mnt/app.py";
+    let session = ["run", "--session", "s1", "--actor", "agent:t", "--"];
+    ws.ok(&[&session[..], &["sh", "-c", edit]].concat());
+
+    let report = ws.merge("work", "main", &[]);
+    assert_eq!(
+        report["status"], "merged",
+        "a warning must not block: {report}"
+    );
+    let alert = &report["alerts"][0];
+    assert_eq!(alert["name"], "fetch_rows");
+    assert_eq!(alert["removed_by_source"], true);
+    assert_eq!(alert["used_in"], "app.py");
+    let read = &report["stale_reads"][0];
+    assert_eq!(
+        (&read["path"], &read["session_id"]),
+        (&"lib.py".into(), &"s1".into())
+    );
+    // The workspace was migrated, so older reads may be missing.
+    assert_eq!(report["readset_coverage"], "incomplete");
+    ws.unmount();
+}
+
+#[test]
+fn merging_both_ways_at_once_never_leaves_the_branches_unmergeable() {
+    let mut ws = Ws::new(BASE);
+    if ws.mount("main", &[]).is_none() || ws.mount("work", &[]).is_none() {
+        return;
+    }
+    let mut both = 0;
+    for round in 0..12 {
+        ws.write("mnt", &format!("main-{round}.txt"), "m\n");
+        ws.write("work-mnt", &format!("work-{round}.txt"), "w\n");
+        let start = |from, to| {
+            let mut cmd = ws.merge_cmd(from, to, &[]);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.spawn().unwrap()
+        };
+        let running = [start("work", "main"), start("main", "work")];
+        let reports = running.map(|child| {
+            let out = child.wait_with_output().unwrap();
+            let report: Value =
+                serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+            assert_eq!(report["status"], "merged", "{report}");
+            report
+        });
+        both += usize::from(reports.iter().any(|r| r["attempts"] != 1));
+        for (from, to) in [("work", "main"), ("main", "work")] {
+            let status = ws.merge(from, to, &[])["status"].clone();
+            assert!(status == "merged" || status == "up_to_date", "{status}");
+        }
+        assert_eq!(snapshot(&ws.path("mnt")), snapshot(&ws.path("work-mnt")));
+    }
+    eprintln!("{both} of 12 rounds had to plan again");
+    ws.unmount();
 }

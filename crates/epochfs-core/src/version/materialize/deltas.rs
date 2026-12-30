@@ -10,8 +10,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::cas::CasStore;
-use crate::model::{ContentHash, EpochError, FileKind, RelPath, Result, TreeDeltaEntry};
 use crate::model::{BranchId, TreeItemSnapshot};
+use crate::model::{ContentHash, EpochError, FileKind, RelPath, Result, TreeDeltaEntry};
 use crate::staging::{is_internal_promote_name, metadata_mode};
 use crate::version::TreeEntry;
 use crate::version::availability::verified_content_availability;
@@ -207,8 +207,8 @@ fn apply(
             }
             FileKind::File => {
                 let hash = hash()?;
-                let mode_only = same_kind
-                    && delta.before.as_ref().and_then(|b| b.content_hash) == Some(hash);
+                let mode_only =
+                    same_kind && delta.before.as_ref().and_then(|b| b.content_hash) == Some(hash);
                 if mode_only {
                     converge_file_mode(&abs, parent, after.mode, &hash, log)?;
                     // Makes the new mode durable.
@@ -253,9 +253,8 @@ fn apply(
 
 /// Whether the path was a directory and is none afterwards.
 fn loses_dir(delta: &TreeDeltaEntry) -> bool {
-    let is_dir = |item: &Option<TreeItemSnapshot>| {
-        item.as_ref().is_some_and(|i| i.kind == FileKind::Dir)
-    };
+    let is_dir =
+        |item: &Option<TreeItemSnapshot>| item.as_ref().is_some_and(|i| i.kind == FileKind::Dir);
     is_dir(&delta.before) && !is_dir(&delta.after)
 }
 

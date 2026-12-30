@@ -7,16 +7,16 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::model::{BranchId, FileKind, RelPath, Seq, TreeItemSnapshot};
+use epochfs_core::model::{BranchId, FileKind, RelPath, Seq, TreeItemSnapshot};
 
-use super::lineage::{Leg, Lineage, MergeParent, Turn, Version};
-use super::renames::{PathStep, track_renames};
-use super::replay_tests::Memory;
-use super::text_tests::Rng;
-use super::tree::{
+use crate::replay_tests::Memory;
+use crate::text_tests::Rng;
+use crate::tree_tests::p;
+use epochfs_core::merge::lineage::{Leg, Lineage, MergeParent, Turn, Version};
+use epochfs_core::merge::renames::{PathStep, track_renames};
+use epochfs_core::merge::tree::{
     ConflictKind, Entry, MergeOptions, Renames, Sides, Tree, TreeMerge, merge_trees,
 };
-use super::tree_tests::p;
 
 const DIR: TreeItemSnapshot = TreeItemSnapshot {
     kind: FileKind::Dir,
@@ -296,7 +296,7 @@ impl World {
         for data in merge.new_contents.values() {
             self.store.put(data);
         }
-        let moves = |pick: fn(&crate::model::MergeMove) -> &Option<RelPath>| {
+        let moves = |pick: fn(&epochfs_core::model::MergeMove) -> &Option<RelPath>| {
             let moved = merge
                 .moves
                 .iter()

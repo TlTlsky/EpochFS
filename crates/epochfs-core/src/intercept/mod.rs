@@ -20,12 +20,12 @@ use crate::concurrency::{
     ConcurrencyManager, commit_prepared_conflict_resolve, prepare_conflict_resolve,
 };
 use crate::git_bridge::{GitHeadTracker, build_git_transition_event, is_linked_worktree_dot_git};
+use crate::merge::commit::{CommitOutcome, PreparedMerge, commit_merge};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
     ConflictStatusFilter, ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath,
     RestoreReport, Result as CoreResult, SessionId, TreeItemSnapshot, WorkspaceEvent,
 };
-use crate::merge::commit::{CommitOutcome, PreparedMerge, commit_merge};
 use crate::platform::{
     AttributedIdentity, AttributionProbe, BackingIo, CacheInvalidationOp, KernelCacheInvalidator,
 };

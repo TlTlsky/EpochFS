@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::text::{Labels, OnOverlap, merge_text};
+use epochfs_core::merge::text::{Labels, OnOverlap, merge_text};
 
 const LABELS: Labels<'static> = Labels {
     source: "source",

@@ -4,7 +4,7 @@ use crate::model::RelPath;
 
 /// How two versions of one file are merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Driver {
+pub enum Driver {
     Text,
     /// `merge=union`: where both sides changed the same lines, keep both.
     Union,
@@ -15,15 +15,15 @@ pub(super) enum Driver {
 }
 
 /// A `.gitattributes` file and the directory it applies to (`""` for the top).
-pub(super) struct AttributesFile {
-    pub(super) dir: String,
-    pub(super) content: Vec<u8>,
+pub struct AttributesFile {
+    pub dir: String,
+    pub content: Vec<u8>,
 }
 
 /// The driver for `path`. `files` must be ordered from the top directory down.
 ///
 /// User-defined macros (`[attr]name`) are not expanded.
-pub(super) fn merge_driver(files: &[AttributesFile], path: &RelPath) -> Driver {
+pub fn merge_driver(files: &[AttributesFile], path: &RelPath) -> Driver {
     let mut driver = Driver::Text;
     for file in files {
         let relative = if file.dir.is_empty() {

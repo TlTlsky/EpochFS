@@ -467,7 +467,12 @@ fn print_checks(report: &MergeReport) {
     }
     if report.alerts.len() > MAX_LISTED {
         let more = report.alerts.len() - MAX_LISTED;
-        localized!(println, "warning: {} more like this", "提醒：另有 {} 条", more);
+        localized!(
+            println,
+            "warning: {} more like this",
+            "提醒：另有 {} 条",
+            more
+        );
     }
     if !report.alerts_not_checked.is_empty() {
         localized!(
@@ -562,7 +567,10 @@ fn print_alert(alert: &NameAlert, source: &BranchId, target: &BranchId) {
 
 fn print_evidence(report: &MergeReport) {
     let files: BTreeSet<&RelPath> = report.alerts.iter().map(|a| &a.removed_in).collect();
-    let reads = report.stale_reads.iter().filter(|r| files.contains(&r.path));
+    let reads = report
+        .stale_reads
+        .iter()
+        .filter(|r| files.contains(&r.path));
     for read in reads.take(MAX_LISTED) {
         let when = i64::max(read.first_read_ns, 0) / 1_000_000_000;
         localized!(
@@ -628,7 +636,11 @@ fn print_conflict(conflict: &Conflict) {
             }
         }
         ConflictKind::BothAdded => {
-            localized!(format, "both added it, differently", "两边都新增了它，内容不同")
+            localized!(
+                format,
+                "both added it, differently",
+                "两边都新增了它，内容不同"
+            )
         }
         ConflictKind::Type => localized!(format, "its type was changed", "类型被改变"),
         ConflictKind::Mode => {
@@ -640,7 +652,11 @@ fn print_conflict(conflict: &Conflict) {
             "两边改了符号链接的目标"
         ),
         ConflictKind::BothRenamed => {
-            localized!(format, "both renamed it, differently", "两边改成了不同的名字")
+            localized!(
+                format,
+                "both renamed it, differently",
+                "两边改成了不同的名字"
+            )
         }
         ConflictKind::SamePath => localized!(
             format,
@@ -653,7 +669,12 @@ fn print_conflict(conflict: &Conflict) {
             "一边是文件，另一边是有内容的目录"
         ),
         ConflictKind::ContentUnavailable { reason } => {
-            localized!(format, "content unavailable: {}", "内容取不回来：{}", reason)
+            localized!(
+                format,
+                "content unavailable: {}",
+                "内容取不回来：{}",
+                reason
+            )
         }
         ConflictKind::IgnoreRules => localized!(
             format,
@@ -666,7 +687,13 @@ fn print_conflict(conflict: &Conflict) {
             "两边都是有效的 JSON，合并后却不是"
         ),
     };
-    localized!(println, "conflict: {}: {}", "冲突：{}：{}", conflict.path, what);
+    localized!(
+        println,
+        "conflict: {}: {}",
+        "冲突：{}：{}",
+        conflict.path,
+        what
+    );
     if conflict.kind.can_be_resolved_by_choice() {
         println!(
             "  --resolve '{}=source|target|base|file:…@{}'",

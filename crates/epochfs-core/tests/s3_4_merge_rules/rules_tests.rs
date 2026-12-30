@@ -3,12 +3,12 @@
 use std::fs;
 use std::process::Command;
 
-use super::alerts::name_alerts;
-use super::attributes::{AttributesFile, Driver, merge_driver};
-use super::replay_tests::Memory;
-use super::source_code::{identifiers, language_of};
-use super::tree::{Renames, Sides, Tree};
-use super::tree_tests::{p, tree};
+use crate::replay_tests::Memory;
+use crate::tree_tests::{p, tree};
+use epochfs_core::merge::alerts::name_alerts;
+use epochfs_core::merge::attributes::{AttributesFile, Driver, merge_driver};
+use epochfs_core::merge::source_code::{identifiers, language_of};
+use epochfs_core::merge::tree::{Renames, Sides, Tree};
 
 #[test]
 fn attributes_mean_what_git_says() {
@@ -142,7 +142,7 @@ fn alerts(base: &str, source: &str, target: &str, renamed: &[(&str, &str)]) -> V
     };
     let report = name_alerts(sides, &store);
     assert!(report.not_checked.is_empty());
-    let show = |a: &super::alerts::NameAlert| {
+    let show = |a: &epochfs_core::merge::alerts::NameAlert| {
         let by = if a.removed_by_source {
             "source"
         } else {

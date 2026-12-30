@@ -7,8 +7,8 @@ use std::path::Path;
 use crate::cas::CasStore;
 use crate::coalesce::{PathRoute, PathRouter};
 use crate::model::{
-    BranchId, ConflictStatusFilter, ContentHash, EpochError, FileKind, MERGE_META_VERSION, MergeAlert,
-    MergeEventMeta, ReadsetCoverage, RelPath, Result,
+    BranchId, ConflictStatusFilter, ContentHash, EpochError, FileKind, MERGE_META_VERSION,
+    MergeAlert, MergeEventMeta, ReadsetCoverage, RelPath, Result,
 };
 use crate::wal_meta::{FormatVersion, MetaDb};
 
@@ -36,16 +36,26 @@ pub enum Refusal {
     NeedsV3,
     SameBranch,
     /// Several merge bases, none of which contains the others.
-    CrissCross { bases: Vec<Version> },
+    CrissCross {
+        bases: Vec<Version>,
+    },
     Unrelated,
     /// The source still has conflict files that nobody has settled.
-    OpenConflictsInSource { paths: Vec<RelPath> },
+    OpenConflictsInSource {
+        paths: Vec<RelPath>,
+    },
     /// The target dropped these changes by a restore, and the merge would bring them back.
-    Reintroduces { paths: Vec<RelPath> },
+    Reintroduces {
+        paths: Vec<RelPath>,
+    },
     /// Files of the source are open and have unsaved changes.
-    OpenFilesInSource { paths: Vec<RelPath> },
+    OpenFilesInSource {
+        paths: Vec<RelPath>,
+    },
     /// Something about the target on disk stands in the way.
-    TargetNotReady { reason: String },
+    TargetNotReady {
+        reason: String,
+    },
     TestRequired,
 }
 
@@ -76,7 +86,10 @@ pub struct MergePlan {
 #[derive(Debug)]
 pub enum Planned {
     /// The target already has everything.
-    UpToDate { source: Version, target: Version },
+    UpToDate {
+        source: Version,
+        target: Version,
+    },
     Refused(Refusal),
     Ready(Box<MergePlan>),
 }

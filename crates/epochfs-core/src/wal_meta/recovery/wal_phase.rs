@@ -17,9 +17,7 @@ use crate::wal_meta::frame::{
 use crate::wal_meta::journal::{Journal, JournalOpenReport, PrepareIntent, acquire_commit_lock};
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
-use super::{
-    DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir, regular_marker_exists,
-};
+use super::{DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir, regular_marker_exists};
 
 /// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
 pub const FSCK_WATERMARK_FILE: &str = "fsck_watermark.json";

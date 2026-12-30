@@ -16,7 +16,7 @@ struct Quote {
 
 /// The lexical rules of a family of languages.
 #[derive(Debug)]
-pub(super) struct Language {
+pub struct Language {
     extensions: &'static [&'static str],
     line_comment: Option<&'static str>,
     block_comments: bool,
@@ -25,7 +25,7 @@ pub(super) struct Language {
     keywords: &'static [&'static str],
     is_rust: bool,
     /// Whether the alert rule was tried on real changes in this language.
-    pub(super) verified: bool,
+    pub verified: bool,
 }
 
 const fn quote(q: &'static str, multiline: bool) -> Quote {
@@ -228,7 +228,7 @@ const LANGUAGES: &[Language] = &[
 ];
 
 /// The language of a code file; `None` for documents, configuration and data.
-pub(super) fn language_of(path: &RelPath) -> Option<&'static Language> {
+pub fn language_of(path: &RelPath) -> Option<&'static Language> {
     let name = path.as_str().rsplit('/').next()?;
     let (stem, extension) = name.rsplit_once('.')?;
     if stem.is_empty() {
@@ -241,12 +241,12 @@ pub(super) fn language_of(path: &RelPath) -> Option<&'static Language> {
 }
 
 impl Language {
-    pub(super) fn is_keyword(&self, name: &str) -> bool {
+    pub fn is_keyword(&self, name: &str) -> bool {
         self.keywords.contains(&name)
     }
 
     /// Replaces comments and the insides of strings by a space. Line numbers stay the same.
-    pub(super) fn without_comments(&self, text: &str) -> String {
+    pub fn without_comments(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(c) = rest.chars().next() {
@@ -357,7 +357,7 @@ fn char_literal_len(rest: &str) -> Option<usize> {
 }
 
 /// Identifiers of at least [`MIN_NAME_LEN`] characters, with repetitions.
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+pub fn identifiers(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|word| {
             word.chars().count() >= MIN_NAME_LEN

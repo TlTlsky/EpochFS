@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{ContentHash, FileKind, RelPath, TreeItemSnapshot};
+use epochfs_core::model::{ContentHash, FileKind, RelPath, TreeItemSnapshot};
 
-use super::replay_tests::Memory;
-use super::tree::{
+use crate::replay_tests::Memory;
+use epochfs_core::merge::tree::{
     Choice, Conflict, ConflictKind, MergeOptions, Notice, Renames, Resolution, Sides, Tree,
     TreeMerge, deltas, merge_trees,
 };
@@ -183,7 +183,7 @@ fn binary_and_large_files_conflict() {
     let mut store = Memory::default();
     let [base, mut source, target] =
         ["a=1\\n2\\n3\\n", "a=X\\n2\\n3\\n", "a=1\\n2\\nY\\n"].map(|t| tree(&mut store, t));
-    source.get_mut(&p("a")).unwrap().size = super::tree::MAX_TEXT_BYTES + 1;
+    source.get_mut(&p("a")).unwrap().size = epochfs_core::merge::tree::MAX_TEXT_BYTES + 1;
     let none = Renames::new();
     let sides = Sides {
         base: &base,

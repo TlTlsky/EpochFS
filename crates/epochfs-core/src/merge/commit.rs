@@ -50,11 +50,17 @@ pub struct PreparedMerge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum CommitOutcome {
-    Committed { seq: Seq },
+    Committed {
+        seq: Seq,
+    },
     /// A branch has moved on since the merge was worked out. Nothing was changed; plan again.
-    Outdated { reason: String },
+    Outdated {
+        reason: String,
+    },
     /// Nothing was changed, and planning again would not help.
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
 }
 
 impl PreparedMerge {
@@ -79,7 +85,11 @@ impl PreparedMerge {
     /// Paths of the target that the merge changes.
     #[must_use]
     pub fn paths(&self) -> Vec<RelPath> {
-        self.meta.deltas.iter().map(|d| d.rel_path.clone()).collect()
+        self.meta
+            .deltas
+            .iter()
+            .map(|d| d.rel_path.clone())
+            .collect()
     }
 }
 
@@ -188,7 +198,7 @@ pub fn commit_merge(
         (Err(err), None) => {
             // `Abort` is durable and the files are as they were.
             unmark()?;
-            stopped.map_or(Err(err), Ok)
+            stopped.ok_or(err)
         }
         (Err(err), Some(applied)) => {
             if journal.is_poisoned() {

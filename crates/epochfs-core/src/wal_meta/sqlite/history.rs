@@ -146,7 +146,13 @@ impl MetaDb {
         if let Some(ref path) = filter.path {
             args.push(Value::Text(path.as_str().to_owned()));
             let idx = args.len();
-            clauses.push(format!("(rel_path = ?{idx} OR dst_path = ?{idx})"));
+            // A restore or merge of a whole tree is recorded at the root, and names what it changed
+            // in its deltas.
+            clauses.push(format!(
+                "(rel_path = ?{idx} OR dst_path = ?{idx} OR (op IN ('Restore', 'Merge') AND EXISTS (\
+                 SELECT 1 FROM json_each(events.meta, CASE op WHEN 'Merge' THEN '$.merge.deltas' ELSE '$.restore.deltas' END) AS d \
+                 WHERE json_extract(d.value, '$.rel_path') = ?{idx})))"
+            ));
         }
         if let Some(ref actor) = filter.actor {
             args.push(Value::Text(actor.clone()));

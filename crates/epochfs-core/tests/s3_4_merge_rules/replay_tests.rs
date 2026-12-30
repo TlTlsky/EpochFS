@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::model::{ContentHash, FileKind, RelPath, TreeItemSnapshot};
+use epochfs_core::model::{ContentHash, FileKind, RelPath, TreeItemSnapshot};
 
-use super::alerts::name_alerts;
-use super::tree::{Content, MergeOptions, Renames, Sides, Tree, merge_trees};
+use epochfs_core::merge::alerts::name_alerts;
+use epochfs_core::merge::tree::{Content, MergeOptions, Renames, Sides, Tree, merge_trees};
 
 #[derive(Default)]
 pub(super) struct Memory(pub(super) HashMap<ContentHash, Vec<u8>>);
