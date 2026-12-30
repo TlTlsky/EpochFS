@@ -684,6 +684,14 @@ pub fn print_fsck_report(report: &FsckReport) {
             .recovery_event_seq
             .map_or_else(|| "-".to_string(), |s| s.to_string()),
     );
+    if report.cas.unstored_refs > 0 {
+        localized!(
+            println,
+            "cas: unstored_refs={} (large files kept as a hash only, not lost)",
+            "CAS：只保存哈希的大文件引用={}（按设置或旧格式没有保存内容，不是丢失）",
+            report.cas.unstored_refs
+        );
+    }
     if !report.damaged_checkpoints.is_empty() {
         localized!(
             println,
@@ -1259,6 +1267,7 @@ mod tests {
                 objects_scanned: 3,
                 objects_verified: 3,
                 hash_mismatches: 0,
+                unstored_refs: 0,
             },
             dangling_refs: 1,
             tombstoned_refs: 0,

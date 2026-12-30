@@ -81,6 +81,13 @@ pub struct CasVerifyReport {
     pub objects_scanned: usize,
     pub objects_verified: usize,
     pub hash_mismatches: usize,
+    /// Large files of which only the hash was kept, by setting or from before the v3 migration.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unstored_refs: usize,
+}
+
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Missing CAS object referenced by committed metadata.

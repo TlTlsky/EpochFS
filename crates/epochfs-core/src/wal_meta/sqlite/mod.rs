@@ -7,6 +7,7 @@ mod readset;
 mod schema;
 mod tombstones;
 mod tree;
+mod unstored;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ use crate::model::{EpochError, Result};
 pub(crate) use schema::newer_version_error;
 pub use schema::{EphemeralDbGuard, FormatVersion, ReadsetGapReason};
 pub use tombstones::{CasTombstone, TombstoneReason};
+pub(crate) use unstored::mark_unstored;
+pub use unstored::record_unstored_from_history;
 
 /// Materialized SQLite WAL index (`meta.db`) backing fast event queries and future tables.
 pub struct MetaDb {

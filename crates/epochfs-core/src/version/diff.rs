@@ -14,11 +14,12 @@ use crate::model::{BranchId, ContentHash, EpochError, FileKind, FileState, RelPa
 use crate::staging::{is_internal_promote_name, metadata_mode};
 use crate::wal_meta::MetaDb;
 
-use super::availability::read_cas_object_ro;
+use super::availability::{read_cas_object_ro, read_large_prefix_ro};
 use super::{
     RevisionSpec, RevisionTarget, TreeEntry, branch_work_dir, matches_path_filter,
     resolve_db_revision,
 };
+use crate::chunk::has_manifest_in;
 
 const MAX_MYERS_D: usize = 2048;
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -80,6 +81,8 @@ pub(super) enum ByteSource<'a> {
 enum EntryPayload {
     Bytes(Vec<u8>),
     Purged,
+    /// Stored in chunks. Reported like a binary file instead of being loaded and compared.
+    Large,
 }
 
 impl<'a> ByteSource<'a> {
@@ -94,6 +97,9 @@ impl<'a> ByteSource<'a> {
                 })?;
                 match read_cas_object_ro(cas_dir, &hash) {
                     Ok(bytes) => Ok(EntryPayload::Bytes(bytes)),
+                    Err(EpochError::NotFound(_)) if has_manifest_in(cas_dir, &hash) => {
+                        Ok(EntryPayload::Large)
+                    }
                     Err(EpochError::NotFound(_)) if tombstones.contains(&hash) => {
                         Ok(EntryPayload::Purged)
                     }
@@ -476,6 +482,10 @@ pub(super) fn build_added_diff(r: &TreeEntry, right_src: &ByteSource<'_>) -> Res
             let _ = writeln!(patch, "[purged]");
             false
         }
+        EntryPayload::Large => {
+            let _ = writeln!(patch, "Binary files /dev/null and {b_path} differ");
+            true
+        }
         EntryPayload::Bytes(new_bytes) => match r.kind {
             FileKind::File | FileKind::Symlink => {
                 if is_binary_payload(&new_bytes) {
@@ -533,6 +543,10 @@ pub(super) fn build_deleted_diff(l: &TreeEntry, left_src: &ByteSource<'_>) -> Re
             let _ = writeln!(patch, "+++ /dev/null");
             let _ = writeln!(patch, "[purged]");
             false
+        }
+        EntryPayload::Large => {
+            let _ = writeln!(patch, "Binary files {a_path} and /dev/null differ");
+            true
         }
         EntryPayload::Bytes(old_bytes) => match l.kind {
             FileKind::File | FileKind::Symlink => {
@@ -697,6 +711,10 @@ pub(super) fn build_both_diff(
             let _ = writeln!(patch, "+++ {b_path}");
             let _ = writeln!(patch, "[purged]");
             false
+        }
+        (EntryPayload::Large, _) | (_, EntryPayload::Large) => {
+            let _ = writeln!(patch, "Binary files {a_path} and {b_path} differ");
+            true
         }
         (EntryPayload::Bytes(old_bytes), EntryPayload::Bytes(new_bytes)) => match l.kind {
             FileKind::File | FileKind::Symlink => {
@@ -1204,6 +1222,10 @@ pub fn diff_revisions_side_by_side(
             let bytes = match src.read_entry_payload(te)? {
                 EntryPayload::Bytes(b) => b,
                 EntryPayload::Purged => b"[PURGED]\n".to_vec(),
+                EntryPayload::Large => match te.content_hash {
+                    Some(hash) => read_large_prefix_ro(&cas_dir, &hash)?,
+                    None => Vec::new(),
+                },
             };
             Ok((state, bytes))
         };

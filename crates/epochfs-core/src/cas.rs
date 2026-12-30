@@ -4,9 +4,11 @@
 //! - `cas/` (`0700`): sharded immutable object store
 //! - `cas/tmp/` (`0700`): staging area for `<pid>-<nanos>-<seq>.part` files
 //! - `cas/<xx>/<64-hex>` (`0400`): content-addressed object keyed by lowercase BLAKE3 hex digest
+//! - `cas/<xx>/<64-hex>.chunks` (`0400`): list of the objects that make up a large file
 //!
-//! Files larger than [`CasConfig::large_file_threshold`] (default 64 MiB) are hashed only so
-//! callers can record metadata-only markers without copying their payload bytes.
+//! Files larger than [`CasConfig::large_file_threshold`] (default 64 MiB) are stored in chunks in a
+//! v3 workspace (see `chunk.rs`). In a v2 workspace they are hashed only, so callers record
+//! metadata-only markers without copying their payload bytes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -16,11 +18,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chunk::{DEFAULT_CHUNK_SIZE, LargeFilesCell, ObjectReader};
 use crate::failpoint;
 use crate::fsutil;
 use crate::model::{ContentHash, EpochError, Result};
 
-/// Default threshold above which files are metadata-hashed only and not copied into CAS (64 MiB).
+/// Default threshold above which files are not stored as a single object (64 MiB).
 pub const DEFAULT_LARGE_FILE_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
@@ -38,6 +41,8 @@ static TMP_PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct CasConfig {
     /// Maximum payload size (in bytes) stored as a physical CAS object.
     pub large_file_threshold: u64,
+    /// Chunk size (in bytes) for larger files in a v3 workspace.
+    pub chunk_size: u32,
 }
 
 impl CasConfig {
@@ -46,6 +51,7 @@ impl CasConfig {
     pub const fn new(large_file_threshold: u64) -> Self {
         Self {
             large_file_threshold,
+            chunk_size: DEFAULT_CHUNK_SIZE,
         }
     }
 }
@@ -70,7 +76,7 @@ pub struct PutOutcome {
 }
 
 impl PutOutcome {
-    const fn stored(hash: ContentHash, size: u64, deduped: bool) -> Self {
+    pub(crate) const fn stored(hash: ContentHash, size: u64, deduped: bool) -> Self {
         Self {
             hash,
             size,
@@ -98,6 +104,7 @@ pub struct CasStore {
     /// 256-bit mask of `00..ff` shard directories linked via `put_file_deferred_shard_sync`
     /// awaiting batched `fsync_dir` prior to the next group-commit WAL `fsync`.
     dirty_shards: std::sync::Arc<[AtomicU64; 4]>,
+    pub(crate) large_files: LargeFilesCell,
 }
 
 impl CasStore {
@@ -115,6 +122,7 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            large_files: LargeFilesCell::default(),
         })
     }
 
@@ -128,6 +136,7 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            large_files: LargeFilesCell::default(),
         }
     }
 
@@ -156,9 +165,16 @@ impl CasStore {
         self.cas_dir.join(&hex[..2]).join(&hex)
     }
 
-    /// Returns `true` if the CAS object for `hash` exists on disk as a regular non-symlink file.
+    /// Returns `true` if `hash` is stored, as a single object or through a chunk manifest.
+    ///
+    /// For a manifest this does not check that it is readable or that its chunks exist; see
+    /// [`Self::is_complete`].
     #[must_use]
     pub fn contains(&self, hash: &ContentHash) -> bool {
+        self.has_single(hash) || self.has_manifest(hash)
+    }
+
+    pub(crate) fn has_single(&self, hash: &ContentHash) -> bool {
         fsutil::is_regular_file(&self.object_path(hash)).unwrap_or(false)
     }
 
@@ -175,7 +191,7 @@ impl CasStore {
         self.put_file_inner(path, true)
     }
 
-    /// Like [`Self::put_file`], but with a caller-known `(hash, size)`: above-threshold sizes are
+    /// Like [`Self::put_file`], but with a caller-known `(hash, size)`: sizes that are not stored are
     /// skipped and already-stored hashes deduplicated in `O(1)` without opening `path`; otherwise the
     /// bytes are copied (Linux `copy_file_range` when possible) and the object is keyed by the BLAKE3
     /// of the bytes actually copied, so a stale hint can never mislabel content.
@@ -218,7 +234,7 @@ impl CasStore {
         Ok(())
     }
 
-    fn mark_shard_dirty(&self, hash: &ContentHash) {
+    pub(crate) fn mark_shard_dirty(&self, hash: &ContentHash) {
         let shard = hash.as_bytes()[0] as usize;
         self.dirty_shards[shard / 64].fetch_or(1u64 << (shard % 64), Ordering::Release);
     }
@@ -230,13 +246,19 @@ impl CasStore {
         if (slot.load(Ordering::Acquire) & mask) != 0
             && (slot.fetch_and(!mask, Ordering::AcqRel) & mask) != 0
         {
-            let shard_dir = self.cas_dir.join(format!("{shard:02x}"));
-            if let Err(err) = fsutil::fsync_dir(&shard_dir) {
-                slot.fetch_or(mask, Ordering::Release);
-                return Err(err);
-            }
+            self.sync_shard(shard as u8)?;
         }
         Ok(())
+    }
+
+    /// `fsync`s one shard directory. On failure it stays marked for the next group commit.
+    pub(crate) fn sync_shard(&self, shard: u8) -> Result<()> {
+        let slot = &self.dirty_shards[usize::from(shard) / 64];
+        let mask = 1u64 << (shard % 64);
+        slot.fetch_and(!mask, Ordering::AcqRel);
+        fsutil::fsync_dir(&self.cas_dir.join(format!("{shard:02x}"))).inspect_err(|_| {
+            slot.fetch_or(mask, Ordering::Release);
+        })
     }
 
     fn put_file_with_hint_inner(
@@ -249,7 +271,14 @@ impl CasStore {
             return self.put_file_inner(path, sync_shard_now);
         };
         if size > self.cfg.large_file_threshold {
-            return Ok(PutOutcome::skipped(hash, size));
+            if !self.stores_size(size)? {
+                return Ok(PutOutcome::skipped(hash, size));
+            }
+            if self.is_complete(&hash) {
+                self.sync_shard(hash.as_bytes()[0])?;
+                return Ok(PutOutcome::stored(hash, size, true));
+            }
+            return self.put_file_inner(path, sync_shard_now);
         }
         if fsutil::is_regular_file(&self.object_path(&hash))? {
             if sync_shard_now {
@@ -280,11 +309,10 @@ impl CasStore {
             src.seek(SeekFrom::Start(0))?;
         }
 
-        let mut hasher = blake3::Hasher::new();
         if len > self.cfg.large_file_threshold {
-            let (hash, size) = hash_reader_from(&mut src, hasher, 0)?;
-            return Ok(PutOutcome::skipped(hash, size));
+            return self.put_large(&mut src, len);
         }
+        let mut hasher = blake3::Hasher::new();
 
         let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
         let mut guard = TempPartGuard::new(tmp_path);
@@ -297,8 +325,10 @@ impl CasStore {
         if !within_threshold {
             drop(tmp_file);
             guard.remove_now()?;
-            let (hash, full_size) = hash_reader_from(&mut src, hasher, copied)?;
-            return Ok(PutOutcome::skipped(hash, full_size));
+            // The file grew past the threshold while it was being read.
+            let len = src.metadata()?.len().max(copied);
+            src.seek(SeekFrom::Start(0))?;
+            return self.put_large(&mut src, len);
         }
 
         let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
@@ -306,12 +336,21 @@ impl CasStore {
         Ok(PutOutcome::stored(hash, copied, deduped))
     }
 
+    /// Stores a file above the threshold in chunks, or only hashes it where that is not done.
+    fn put_large(&self, src: &mut impl Read, len: u64) -> Result<PutOutcome> {
+        if self.stores_size(len)? {
+            return self.put_chunked(src);
+        }
+        let (hash, size) = hash_reader_from(src, blake3::Hasher::new(), 0)?;
+        Ok(PutOutcome::skipped(hash, size))
+    }
+
     fn put_bytes_inner(&self, data: &[u8], sync_shard_now: bool) -> Result<PutOutcome> {
         let size = data.len() as u64;
-        let hash = ContentHash::of(data);
         if size > self.cfg.large_file_threshold {
-            return Ok(PutOutcome::skipped(hash, size));
+            return self.put_large(&mut &data[..], size);
         }
+        let hash = ContentHash::of(data);
         if fsutil::is_regular_file(&self.object_path(&hash))? {
             if sync_shard_now {
                 self.sync_shard_if_dirty(&hash)?;
@@ -386,14 +425,23 @@ impl CasStore {
 
     /// Reads the full raw bytes of the stored object identified by `hash`.
     pub fn get(&self, hash: &ContentHash) -> Result<Vec<u8>> {
-        let mut file = self.open_object(hash)?;
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        self.open_reader(hash)?.read_to_end(&mut buf)?;
         Ok(buf)
     }
 
-    /// Opens a read-only handle to the stored object identified by `hash`.
+    /// Opens a read-only handle to the stored content identified by `hash`.
+    ///
+    /// A chunked file is first put together in an unnamed temporary file. To read it once from start
+    /// to end, [`Self::open_reader`] is cheaper.
     pub fn open_object(&self, hash: &ContentHash) -> Result<File> {
+        match self.open_reader(hash)? {
+            ObjectReader::Single(file) => Ok(file),
+            ObjectReader::Chunked(reader) => self.assemble(hash, reader),
+        }
+    }
+
+    pub(crate) fn open_single(&self, hash: &ContentHash) -> Result<File> {
         let obj_path = self.object_path(hash);
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -414,10 +462,11 @@ impl CasStore {
         }
     }
 
-    /// Re-hashes the on-disk CAS object for `hash` and returns `true` iff it matches.
+    /// Re-hashes the stored content of `hash` and returns `true` iff it matches. Fails if a chunk
+    /// manifest or one of its chunks is missing or damaged.
     pub fn verify(&self, hash: &ContentHash) -> Result<bool> {
-        let mut file = self.open_object(hash)?;
-        let (actual, _) = hash_reader_from(&mut file, blake3::Hasher::new(), 0)?;
+        let mut reader = self.open_reader(hash)?;
+        let (actual, _) = hash_reader_from(&mut reader, blake3::Hasher::new(), 0)?;
         Ok(actual == *hash)
     }
 
@@ -439,7 +488,7 @@ impl CasStore {
         Ok(removed)
     }
 
-    fn create_tmp_part(&self) -> Result<(PathBuf, File)> {
+    pub(crate) fn create_tmp_part(&self) -> Result<(PathBuf, File)> {
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -467,10 +516,48 @@ impl CasStore {
         sync_shard_now: bool,
     ) -> Result<bool> {
         failpoint::hit(failpoint::CAS_TMP_PARTIAL);
-        fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
+        self.seal_tmp(tmp_file)?;
         self.commit_tmp_object(&mut guard, hash, sync_shard_now)
+    }
+
+    /// Makes a finished temporary file read-only and syncs it. Only then may it get its name.
+    pub(crate) fn seal_tmp(&self, tmp_file: File) -> Result<()> {
+        fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
+        Ok(tmp_file.sync_all()?)
+    }
+
+    /// Gives a sealed temporary file its name in a shard directory, which the caller must sync.
+    /// An existing file of that name stays if `keep` accepts it and is replaced otherwise.
+    pub(crate) fn link_tmp(
+        &self,
+        guard: &mut TempPartGuard,
+        path: &Path,
+        keep: impl Fn(&fs::Metadata) -> bool,
+    ) -> Result<()> {
+        let shard_dir = path
+            .parent()
+            .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
+        fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
+        let tmp_path = guard
+            .path()
+            .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && keep(&meta) => return guard.remove_now(),
+            Ok(meta) if !meta.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "CAS object path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EpochError::Io(err)),
+        }
+        // Everything under this name has the same content, so replacing a file that another writer
+        // linked in the meantime is harmless.
+        fs::rename(tmp_path, path)?;
+        guard.disarm();
+        Ok(())
     }
 
     fn commit_tmp_object(
@@ -643,12 +730,12 @@ fn hash_reader_from(
     Ok((ContentHash::from_bytes(*hasher.finalize().as_bytes()), size))
 }
 
-struct TempPartGuard {
+pub(crate) struct TempPartGuard {
     path: Option<PathBuf>,
 }
 
 impl TempPartGuard {
-    const fn new(path: PathBuf) -> Self {
+    pub(crate) const fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
@@ -656,12 +743,11 @@ impl TempPartGuard {
         self.path.as_deref()
     }
 
-    #[cfg(not(unix))]
     fn disarm(&mut self) {
         self.path = None;
     }
 
-    fn remove_now(&mut self) -> Result<()> {
+    pub(crate) fn remove_now(&mut self) -> Result<()> {
         if let Some(path) = self.path.take() {
             match fs::remove_file(path) {
                 Ok(()) => {}

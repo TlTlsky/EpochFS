@@ -471,8 +471,8 @@ where
                             converge_file_mode(&abs, parent, entry.mode, &hash, log)?
                         }
                         ContentSource::Cas => {
-                            if cas.contains(&hash) || cow_source.is_none() {
-                                let src = cas.open_object(&hash)?;
+                            if cas.is_complete(&hash) || cow_source.is_none() {
+                                let src = cas.open_reader(&hash)?;
                                 // A planned restore and a fork can still be refused here.
                                 // Recovery cannot, or one damaged object would block mounting.
                                 let refuse_damage = planned.is_some() || cow_source.is_some();
@@ -893,12 +893,12 @@ impl Drop for StagedFile {
 }
 
 /// Reads through to `src` and hashes what was read.
-struct HashingReader {
-    src: fs::File,
+struct HashingReader<R> {
+    src: R,
     hasher: blake3::Hasher,
 }
 
-impl io::Read for HashingReader {
+impl<R: io::Read> io::Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.src.read(buf)?;
         self.hasher.update(&buf[..n]);
@@ -908,7 +908,7 @@ impl io::Read for HashingReader {
 
 /// Like [`stage_file`] for a CAS object, refusing one whose bytes do not match its hash.
 fn stage_object(
-    src: fs::File,
+    src: impl io::Read,
     parent: &Path,
     entry: &TreeEntry,
     hash: &ContentHash,

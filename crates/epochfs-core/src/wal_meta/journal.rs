@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cas::CasStore;
+use crate::cas::{CasStore, DEFAULT_LARGE_FILE_THRESHOLD};
 use crate::coalesce::PathRouter;
 use crate::failpoint;
 use crate::fsutil;
@@ -28,7 +28,7 @@ use crate::wal_meta::frame::{
     FrameKind, ScanReport, TailState, WalWatermarkCursor, WalWriter, decode_event, encode_event,
     scan,
 };
-use crate::wal_meta::sqlite::{FormatVersion, MetaDb, newer_version_error};
+use crate::wal_meta::sqlite::{FormatVersion, MetaDb, mark_unstored, newer_version_error};
 
 const DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
@@ -368,6 +368,7 @@ impl Journal {
                 ev.seq = seq;
                 ev.tx_id = tx_id;
                 seq += 1;
+                self.mark_unstored(ev)?;
                 encoded.push(self.encode_checked(ev)?);
             }
             payloads.push(encoded);
@@ -593,6 +594,17 @@ impl Journal {
             seqs: vec![seq],
             materialized,
         })
+    }
+
+    /// Records in the event itself that its new content is above the limit and was not stored.
+    fn mark_unstored(&self, ev: &mut WorkspaceEvent) -> Result<()> {
+        if self.format == FormatVersion::V3
+            && ev.after_state.size > DEFAULT_LARGE_FILE_THRESHOLD
+            && let Some(limit) = self.db.large_file_limit()?
+        {
+            mark_unstored(ev, limit);
+        }
+        Ok(())
     }
 
     fn encode_checked(&self, ev: &WorkspaceEvent) -> Result<Vec<u8>> {
@@ -823,7 +835,11 @@ impl Journal {
     ) -> Result<usize> {
         if self.db.event_count()? == 0 && !self.db.has_any_tree_entries(branch_id)? {
             let entries = seed_workspace_baseline(lower_dir, cas, router, branch_id)?;
-            return self.db.replace_baseline_entries(branch_id, &entries);
+            let seeded = self.db.replace_baseline_entries(branch_id, &entries)?;
+            if self.format == FormatVersion::V3 {
+                self.db.record_unstored_baseline(&entries)?;
+            }
+            return Ok(seeded);
         }
         Ok(0)
     }

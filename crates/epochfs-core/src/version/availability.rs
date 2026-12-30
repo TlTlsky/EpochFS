@@ -5,12 +5,13 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use crate::cas::CasStore;
+use crate::cas::{CasConfig, CasStore};
+use crate::chunk::has_manifest_in;
 use crate::fsutil;
 use crate::model::{ContentHash, EpochError, FileKind, RelPath, Result};
 use crate::wal_meta::MetaDb;
 
-use super::TreeEntry;
+use super::{MAX_SIDE_BY_SIDE_DIFF_BYTES, TreeEntry};
 
 pub(super) fn read_cas_object_ro(cas_dir: &Path, hash: &ContentHash) -> Result<Vec<u8>> {
     let hex = hash.to_hex();
@@ -36,7 +37,26 @@ pub(super) fn read_cas_object_ro(cas_dir: &Path, hash: &ContentHash) -> Result<V
     }
 }
 
-/// Reads an optional CAS object read-only, substituting `b"[PURGED]\n"` when `hash` is tombstoned.
+/// Reads the start of a chunked file, as much as the side-by-side diff looks at. One byte more is
+/// read, so that the diff reports the text as truncated.
+pub(super) fn read_large_prefix_ro(cas_dir: &Path, hash: &ContentHash) -> Result<Vec<u8>> {
+    let state_dir = cas_dir.parent().unwrap_or(cas_dir);
+    let cas = CasStore::open_read_only(state_dir, CasConfig::default());
+    let mut buf = Vec::new();
+    cas.open_reader(hash)?
+        .take(MAX_SIDE_BY_SIDE_DIFF_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    // Do not let a character cut in half make text look like a binary file.
+    if let Err(err) = std::str::from_utf8(&buf)
+        && err.error_len().is_none()
+    {
+        buf.truncate(err.valid_up_to());
+    }
+    Ok(buf)
+}
+
+/// Reads an optional CAS object read-only for display, substituting `b"[PURGED]\n"` when `hash` is
+/// tombstoned. Of a file stored in chunks only the start is returned.
 pub fn read_cas_or_tombstone_ro(
     state_dir: &Path,
     db: &MetaDb,
@@ -48,6 +68,9 @@ pub fn read_cas_or_tombstone_ro(
     let cas_dir = state_dir.join("cas");
     match read_cas_object_ro(&cas_dir, h) {
         Ok(bytes) => Ok(bytes),
+        Err(EpochError::NotFound(_)) if has_manifest_in(&cas_dir, h) => {
+            read_large_prefix_ro(&cas_dir, h)
+        }
         Err(EpochError::NotFound(_)) if db.is_tombstoned(h)? => Ok(b"[PURGED]\n".to_vec()),
         Err(err) => Err(err),
     }
@@ -58,11 +81,13 @@ pub fn read_cas_or_tombstone_ro(
 pub enum ContentAvailability {
     /// Directories carry no content.
     NotNeeded,
-    /// The object is present in CAS. Its bytes are not re-hashed here; see [`CasStore::verify`].
+    /// The object is present in CAS, for a large file with all its chunks. Its bytes are not
+    /// re-hashed here; see [`CasStore::verify`].
     Stored,
     /// The object was removed on purpose by `gc` or `purge`.
     Tombstoned,
-    /// The file is larger than `large_file_threshold`, so only its hash was ever recorded.
+    /// Only the hash of this large file was ever recorded: the workspace has format v2 (or had it
+    /// when the file was written), or the file is above the configured limit.
     NeverStored,
     /// The object should be in CAS but is not there.
     Missing,
@@ -109,11 +134,13 @@ pub fn content_availability(
     let Some(hash) = entry.content_hash else {
         return ContentAvailability::NoHash;
     };
-    if cas.contains(&hash) {
+    if cas.is_complete(&hash) {
         ContentAvailability::Stored
+    } else if cas.has_manifest(&hash) {
+        ContentAvailability::Damaged
     } else if tombstones.contains(&hash) {
         ContentAvailability::Tombstoned
-    } else if entry.kind == FileKind::File && entry.size > cas.config().large_file_threshold {
+    } else if entry.kind == FileKind::File && cas.is_never_stored(&hash, entry.size) {
         ContentAvailability::NeverStored
     } else {
         ContentAvailability::Missing
@@ -166,7 +193,6 @@ pub(super) fn unavailable_content_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cas::CasConfig;
     use crate::model::BranchId;
 
     #[test]
