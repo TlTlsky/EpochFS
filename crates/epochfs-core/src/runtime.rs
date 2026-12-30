@@ -608,6 +608,11 @@ struct GroupCommitQueue {
 }
 
 impl GroupCommitQueue {
+    /// Returns `true` while any issued ticket has no published result yet.
+    fn has_open_tickets(&self) -> bool {
+        self.completed < self.next_ticket
+    }
+
     fn track_paths(&mut self, paths: &[(BranchId, RelPath)]) {
         for key in paths {
             *self.in_flight_paths.entry(key.clone()).or_insert(0) += 1;
@@ -1620,7 +1625,10 @@ impl EngineState {
     {
         let _held = HeldEngineGuard::enter(self);
         // Drain coalescer and wait for all in-flight tickets until `inner` stays held with zero
-        // pending drafts or tickets.
+        // pending drafts or tickets. `lock_inner` alone is not enough: it releases `inner` while
+        // waiting, and the flusher can then move expired drafts out of the coalescer into a newer
+        // ticket. Those writes are in neither the coalescer nor the journal yet, so a checkpoint
+        // taken now would silently miss them.
         let mut guard = loop {
             let mut guard = self.lock_inner();
             guard.check_healthy()?;
@@ -1628,6 +1636,9 @@ impl EngineState {
                 let remaining = guard.coalescer.drain_all_commits();
                 if !remaining.is_empty() {
                     self.run_pipeline(guard, coalescer_txs(remaining))?;
+                    continue;
+                }
+                if guard.gc.has_open_tickets() {
                     continue;
                 }
             }
@@ -1668,12 +1679,14 @@ impl EngineState {
         rel_path: &RelPath,
         expected_size: u64,
     ) -> Option<ContentHash> {
-        let mut guard = self.lock_inner();
+        // Check buffered and in-flight writes under one lock hold, before any wait: a write that
+        // moves from the coalescer into a ticket during a wait would otherwise be missed.
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         let flushed = guard
             .coalescer
             .flush_path_or_prefix_commits(branch_id, rel_path);
-        if !flushed.is_empty() {
+        if !flushed.is_empty() || guard.gc.has_open_tickets() {
             if guard.check_healthy().is_err()
                 || self.run_pipeline(guard, coalescer_txs(flushed)).is_err()
             {
@@ -3487,5 +3500,75 @@ mod tests {
         // Sibling prefix `dir2` must stay completely intact.
         assert_eq!(table.get_ino(Path::new("dir2/keep.txt")), Some(ino_sibling));
         assert!(table.is_live(ino_sibling));
+    }
+
+    /// Runs `op` on another thread while group commit goes through the interleaving behind N5:
+    /// `op` starts waiting for ticket 0, and ticket 1 (carrying `late`) is already issued by the
+    /// time ticket 0 completes. Ticket 1 is only committed afterwards. Returns what `op` returned.
+    fn run_across_late_ticket<T: Send + 'static>(
+        engine: &Arc<EngineState>,
+        late: WorkspaceEvent,
+        op: impl FnOnce(&EngineState) -> T + Send + 'static,
+    ) -> T {
+        engine.lock_inner_raw().gc.next_ticket = 1;
+        let waiter = {
+            let engine = Arc::clone(engine);
+            thread::spawn(move || op(&engine))
+        };
+        // The pauses only give `op` time to reach its wait (and, if the wait is wrong, to finish
+        // too early). Slow scheduling can hide a defect here but never fail correct code.
+        thread::sleep(Duration::from_millis(100));
+        {
+            let paths = vec![(late.branch_id.clone(), late.rel_path.clone())];
+            let mut guard = engine.lock_inner_raw();
+            guard.gc.next_ticket = 2;
+            guard.gc.track_paths(&paths);
+            guard.gc.ticket_paths.insert(1, paths);
+            guard.gc.next_commit = 1;
+            guard.gc.completed = 1;
+            engine.gc_cv.notify_all();
+        }
+        thread::sleep(Duration::from_millis(100));
+        {
+            let mut guard = engine.lock_inner_raw();
+            guard.gc.ready.insert(1, Ok(vec![vec![late]]));
+            let mut guard = engine.lead_group_commit(guard);
+            assert!(guard.gc.done.remove(&1).unwrap().is_ok());
+        }
+        waiter.join().unwrap()
+    }
+
+    #[test]
+    fn flushing_journal_access_waits_for_tickets_issued_while_it_was_waiting() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(10));
+
+        let late = write_event("late.txt", "s1", b"late", 7);
+        let seen = run_across_late_ticket(&engine, late, |e| {
+            e.with_journal_mut(true, |j| j.db().max_seq())
+        });
+        assert_eq!(
+            seen.unwrap(),
+            Some(1),
+            "journal was handed out before late.txt"
+        );
+    }
+
+    #[test]
+    fn lookup_tree_hash_waits_for_path_ticket_issued_while_it_was_waiting() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(10));
+
+        let late = write_event("late.txt", "s1", b"late", 7);
+        let hash = run_across_late_ticket(&engine, late, |e| {
+            e.lookup_tree_hash(
+                &BranchId::new("main"),
+                &RelPath::new("late.txt").unwrap(),
+                4,
+            )
+        });
+        assert_eq!(hash, Some(ContentHash::of(b"late")));
     }
 }
