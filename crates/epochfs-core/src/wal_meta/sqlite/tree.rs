@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 
+use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::model::{
@@ -9,6 +10,7 @@ use crate::model::{
     Result, Seq, TreeItemSnapshot, WorkspaceEvent,
 };
 use crate::version::TreeEntry;
+use crate::wal_meta::tree_root::TreeRootHasher;
 
 use super::history::{insert_conflict_record, reconstruct_tree_at_seq_conn};
 use super::{MetaDb, enum_to_str, from_i64, str_to_enum, to_i64, to_u32};
@@ -491,27 +493,23 @@ pub(super) fn compute_tree_root_conn(
     conn: &Connection,
     branch_id: &BranchId,
 ) -> Result<ContentHash> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
-        )?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+    )?;
     let mut rows = stmt.query(params![branch_id.as_str()])?;
-    let mut hasher = blake3::Hasher::new();
-    let mut count = 0usize;
+    let mut root = TreeRootHasher::default();
     while let Some(row) = rows.next()? {
-        let rel_path: String = row.get(0)?;
-        let kind_str: String = row.get(1)?;
-        let mode = to_u32(row.get(2)?)?;
-        let blake3_hex: Option<String> = row.get(3)?;
-        let blake3_or_empty = blake3_hex.as_deref().unwrap_or("");
-        let record = format!("{rel_path}\0{kind_str}\0{mode:o}\0{blake3_or_empty}\n");
-        hasher.update(record.as_bytes());
-        count += 1;
+        let bad_text = |e: FromSqlError| EpochError::Storage(e.to_string());
+        let rel_path = row.get_ref(0)?.as_str().map_err(bad_text)?;
+        let kind = row.get_ref(1)?.as_str().map_err(bad_text)?;
+        let mode_raw: i64 = row.get(2)?;
+        let mode = u32::try_from(mode_raw).map_err(|_| {
+            EpochError::Storage(format!("invalid mode in tree_entries: {mode_raw}"))
+        })?;
+        let blake3_hex = row.get_ref(3)?.as_str_or_null().map_err(bad_text)?;
+        root.push(rel_path, kind, mode, blake3_hex.unwrap_or(""));
     }
-    if count == 0 {
-        return Ok(ContentHash::of(b""));
-    }
-    Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+    Ok(root.finish())
 }
 
 pub(super) fn decode_tree_entry_row(row: &Row<'_>) -> Result<TreeEntry> {
