@@ -2,7 +2,6 @@
 //! and multi-view `<state_dir>/daemon.sock` control protocol.
 
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -41,76 +40,16 @@ pub use crate::LinuxBackingIo;
 use crate::cache::LinuxFuseCacheInvalidator;
 pub use crate::fuse_fs::TtlPolicy;
 use crate::fuse_fs::{
-    EpochFuseFs, InterceptConfig, SerialFuseFs, SharedInterceptRuntime, mount_options,
+    EpochFuseFs, InterceptConfig, SharedInterceptRuntime, fuse_threads, mount_options,
 };
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
+use crate::release_fence::ReleaseFence;
 
 const DAEMON_SOCK_NAME: &str = "daemon.sock";
 const DAEMON_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const RELEASE_FENCE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Opens the root of each FUSE mount in a forked child and waits until the child is done, at most
-/// `timeout`.
-///
-/// The daemon must not make such a request itself. If it is killed after reading its own request,
-/// the requesting thread waits for an answer uninterruptibly, keeps the process and thereby
-/// `/dev/fuse` open, and the kernel never aborts the connection: the daemon cannot die and keeps
-/// the workspace locked. The child holds none of the daemon's descriptors, so the connection is
-/// aborted as soon as the daemon dies, which ends the child's request too.
-fn open_roots_in_child(mountpoints: &[PathBuf], timeout: Duration) {
-    let roots: Vec<CString> = mountpoints
-        .iter()
-        .filter_map(|m| CString::new(m.as_os_str().as_bytes()).ok())
-        .collect();
-    if roots.is_empty() {
-        return;
-    }
-    // SAFETY: `sysconf` has no preconditions.
-    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(1024, 1 << 20) as libc::c_int;
-    // SAFETY: this process has several threads, so until `_exit` the child makes only
-    // async-signal-safe calls and does not allocate; `roots` was built before the fork.
-    let pid = unsafe { libc::fork() };
-    if pid == 0 {
-        unsafe {
-            if libc::syscall(libc::SYS_close_range, 0, libc::c_uint::MAX, 0) != 0 {
-                for fd in 0..max_fd {
-                    libc::close(fd);
-                }
-            }
-            for root in &roots {
-                let fd = libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
-                if fd >= 0 {
-                    libc::close(fd);
-                }
-            }
-            libc::_exit(0);
-        }
-    }
-    if pid < 0 {
-        return;
-    }
-    let deadline = Instant::now() + timeout;
-    loop {
-        // SAFETY: `pid` is our own child and has not been reaped yet; a null status is allowed.
-        match unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } {
-            0 if Instant::now() < deadline => thread::sleep(Duration::from_micros(200)),
-            0 => break,
-            _ => return,
-        }
-    }
-    // The view does not answer. Reap the child in the background, whenever its request ends.
-    let _ = thread::Builder::new()
-        .name("epochfs-fence-reap".to_string())
-        .spawn(move || {
-            // SAFETY: as above; nothing else waits for this child.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, std::ptr::null_mut(), 0);
-            }
-        });
-}
 const MAX_DAEMON_FRAME_BYTES: u64 = 64 * 1024;
 const UNIX_PATH_DIRECT_MAX: usize = 96;
 
@@ -629,6 +568,7 @@ struct SecondaryViewSession {
 
 struct ManagedView {
     info: ActiveViewInfo,
+    fence: Arc<ReleaseFence>,
     session: Option<SecondaryViewSession>,
 }
 
@@ -835,19 +775,25 @@ impl DaemonControlState {
     ///
     /// The kernel sends `FUSE_RELEASE` asynchronously: `close()` returns once the request is
     /// queued, not once the handle is dropped here. A request on `daemon.sock` could overtake it
-    /// and be refused for a file nobody has open. Each view serves its queue in order on a single
-    /// thread, so when a synchronous request (`FUSE_OPENDIR` on the root) sent now is answered, the
-    /// releases queued before it are done. Handles that are really open still block the restore.
+    /// and be refused for a file nobody has open. [`ReleaseFence`] waits for the releases queued
+    /// before now, on every thread of the view. Handles that are really open still block the
+    /// restore.
     ///
     /// Must be called without core locks, because the views need them to answer. The wait is
     /// bounded, so a view that no longer answers cannot hang the control thread; the handle check
     /// under the restore barrier stays authoritative either way.
     fn wait_for_queued_releases(&self) {
-        let mountpoints: Vec<PathBuf> = {
+        let views: Vec<(PathBuf, Arc<ReleaseFence>)> = {
             let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|v| v.info.mountpoint.clone()).collect()
+            guard
+                .iter()
+                .map(|v| (v.info.mountpoint.clone(), Arc::clone(&v.fence)))
+                .collect()
         };
-        open_roots_in_child(&mountpoints, RELEASE_FENCE_TIMEOUT);
+        let deadline = Instant::now() + RELEASE_FENCE_TIMEOUT;
+        for (mountpoint, fence) in views {
+            fence.wait(&mountpoint, deadline);
+        }
     }
 
     fn handle_restore(
@@ -985,10 +931,11 @@ impl DaemonControlState {
             let fs_view =
                 EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id)
                     .with_cache(self.cache.clone());
+            let fence = fs_view.release_fence();
             let mut session = Session::new(
-                SerialFuseFs::from(fs_view),
+                fs_view,
                 &canon_view_mnt,
-                &mount_options(&self.ws_id),
+                &mount_options(&self.ws_id, fence.threads()),
             )
             .map_err(|e| {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
@@ -1023,6 +970,7 @@ impl DaemonControlState {
             let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
             guard.push(ManagedView {
                 info: view_info.clone(),
+                fence,
                 session: Some(SecondaryViewSession {
                     unmounter,
                     join_handle,
@@ -1448,10 +1396,11 @@ pub fn run_mount_multiview_with_ttl_policy(
     }
     let primary_fs =
         EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary").with_cache(cache.clone());
+    let primary_fence = primary_fs.release_fence();
     let mut session = match Session::new(
-        SerialFuseFs::from(primary_fs),
+        primary_fs,
         &canon_mnt,
-        &mount_options(ws_id),
+        &mount_options(ws_id, primary_fence.threads()),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -1495,6 +1444,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         callbacks,
         views: Mutex::new(vec![ManagedView {
             info: primary_info,
+            fence: primary_fence,
             session: None,
         }]),
     });
@@ -1846,7 +1796,7 @@ where
         }
     };
 
-    let mut session = match Session::new(SerialFuseFs::from(fs_impl), mnt, &mount_options(ws_id)) {
+    let mut session = match Session::new(fs_impl, mnt, &mount_options(ws_id, fuse_threads())) {
         Ok(s) => s,
         Err(e) => {
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
@@ -1974,94 +1924,6 @@ fn write_ready_file(ready_file: &Path, mnt: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A daemon that waits on its own mount cannot be killed, so the request must come from another
-    /// process, and that process must not keep the daemon's `/dev/fuse` or lock files open.
-    #[test]
-    fn release_fence_request_comes_from_a_child_without_inherited_descriptors() {
-        struct Recorder(std::sync::mpsc::Sender<(u32, usize)>, Duration);
-        impl fuser::Filesystem for Recorder {
-            fn getattr(
-                &self,
-                req: &fuser::Request,
-                ino: fuser::INodeNo,
-                _fh: Option<fuser::FileHandle>,
-                reply: fuser::ReplyAttr,
-            ) {
-                let epoch = std::time::UNIX_EPOCH;
-                let attr = fuser::FileAttr {
-                    ino,
-                    size: 0,
-                    blocks: 0,
-                    atime: epoch,
-                    mtime: epoch,
-                    ctime: epoch,
-                    crtime: epoch,
-                    kind: fuser::FileType::Directory,
-                    perm: 0o755,
-                    nlink: 2,
-                    uid: req.uid(),
-                    gid: req.gid(),
-                    rdev: 0,
-                    blksize: 4096,
-                    flags: 0,
-                };
-                reply.attr(&Duration::ZERO, &attr);
-            }
-
-            fn opendir(
-                &self,
-                req: &fuser::Request,
-                _ino: fuser::INodeNo,
-                _flags: fuser::OpenFlags,
-                reply: fuser::ReplyOpen,
-            ) {
-                let fds = fs::read_dir(format!("/proc/{}/fd", req.pid())).map_or(0, |d| d.count());
-                let _ = self.0.send((req.pid(), fds));
-                thread::sleep(self.1);
-                reply.opened(fuser::FileHandle(1), fuser::FopenFlags::empty());
-            }
-        }
-        let fuse_ok = Path::new("/dev/fuse").exists()
-            && Command::new("fusermount3")
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success());
-        if !fuse_ok {
-            eprintln!("skipping release fence test: FUSE unavailable");
-            return;
-        }
-        let dir = tempfile::TempDir::new().unwrap();
-        for (name, delay, timeout) in [
-            ("prompt", Duration::ZERO, Duration::from_secs(20)),
-            (
-                "stalled",
-                Duration::from_secs(2),
-                Duration::from_millis(100),
-            ),
-        ] {
-            let mnt = dir.path().join(name);
-            fs::create_dir(&mnt).unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let session =
-                fuser::spawn_mount(Recorder(tx, delay), &mnt, &mount_options("fence")).unwrap();
-            let started = Instant::now();
-            open_roots_in_child(std::slice::from_ref(&mnt), timeout);
-            if delay.is_zero() {
-                assert!(started.elapsed() < timeout, "the answer was not noticed");
-            } else {
-                assert!(started.elapsed() < delay, "the wait is not bounded");
-            }
-            let (pid, fds) = rx.recv_timeout(Duration::from_secs(20)).unwrap();
-            assert_ne!(pid, std::process::id());
-            assert!(
-                !Path::new(&format!("/proc/self/task/{pid}")).exists(),
-                "requested by a thread of the serving process"
-            );
-            assert_eq!(fds, 0, "inherited descriptors");
-            session.umount_and_join().unwrap();
-        }
-    }
 
     #[test]
     fn is_wsl_drvfs_path_matches_drive_mounts() {

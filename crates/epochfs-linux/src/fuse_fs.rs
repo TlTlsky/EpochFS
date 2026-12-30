@@ -1,7 +1,8 @@
 //! Thin Linux `fuser::Filesystem` protocol adapter delegating VFS handle/staging state and write
 //! interception to [`epochfs_core::intercept::ViewSessionCore`].
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -31,6 +32,7 @@ pub use crate::LinuxBackingIo;
 use crate::proc_probe::probe_caller;
 
 use crate::cache::LinuxFuseCacheInvalidator;
+use crate::release_fence::ReleaseFence;
 const _: () = assert!(open_flags::VFS_FOPEN_DIRECT_IO == FopenFlags::FOPEN_DIRECT_IO.bits());
 const _: () = assert!(open_flags::VFS_FOPEN_KEEP_CACHE == FopenFlags::FOPEN_KEEP_CACHE.bits());
 
@@ -45,9 +47,37 @@ pub enum TtlPolicy {
     Adaptive,
 }
 
-/// Returns the standard mount options for an EpochFS workspace view.
+/// Environment variable overriding the number of request threads per view. `1` serves requests
+/// strictly one at a time.
+pub const FUSE_THREADS_ENV: &str = "EPOCHFS_FUSE_THREADS";
+const DEFAULT_FUSE_THREADS: usize = 4;
+const MAX_FUSE_THREADS: usize = 64;
+
+/// Returns the number of threads that serve each view.
 #[must_use]
-pub fn mount_options(ws_id: &str) -> Config {
+pub fn fuse_threads() -> usize {
+    parse_fuse_threads(std::env::var(FUSE_THREADS_ENV).ok().as_deref())
+}
+
+fn parse_fuse_threads(value: Option<&str>) -> usize {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_FUSE_THREADS;
+    };
+    match value.parse::<usize>() {
+        Ok(n) if (1..=MAX_FUSE_THREADS).contains(&n) => n,
+        _ => {
+            eprintln!(
+                "epochfs: ignoring {FUSE_THREADS_ENV}='{value}' (expected 1..={MAX_FUSE_THREADS}), \
+                 using {DEFAULT_FUSE_THREADS}"
+            );
+            DEFAULT_FUSE_THREADS
+        }
+    }
+}
+
+/// Returns the standard mount options for an EpochFS workspace view served by `threads` threads.
+#[must_use]
+pub fn mount_options(ws_id: &str, threads: usize) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName(format!("epochfs:{ws_id}")),
@@ -55,13 +85,14 @@ pub fn mount_options(ws_id: &str) -> Config {
         MountOption::DefaultPermissions,
         MountOption::RW,
     ];
-    config.n_threads = Some(1);
+    config.n_threads = Some(threads);
     config
 }
 
 /// Mounts `view` at `mnt` and serves it on background threads.
 pub fn spawn_view(view: EpochFuseFs, mnt: &Path, ws_id: &str) -> io::Result<BackgroundSession> {
-    fuser::spawn_mount(SerialFuseFs::from(view), mnt, &mount_options(ws_id))
+    let threads = view.fence.threads();
+    fuser::spawn_mount(view, mnt, &mount_options(ws_id, threads))
 }
 
 /// Default [`AttributionProbe`] adapter wrapping [`crate::proc_probe::probe_caller`].
@@ -84,23 +115,105 @@ impl AttributionProbe for DefaultProcProbe {
 /// `FOPEN_NOFLUSH` (Linux >= 6.0; ignored on older kernels).
 const FUSE_FOPEN_NOFLUSH: u32 = FopenFlags::FOPEN_NOFLUSH.bits();
 
-/// FUSE filesystem adapter backed by `lower_dir` (pass-through via `new`, write-intercepted via
-/// `with_interception` or `with_shared_runtime`).
-#[derive(Debug)]
-pub struct EpochFuseFs {
-    core: ViewSessionCore,
-    cache: Option<Arc<LinuxFuseCacheInvalidator>>,
+/// Number of latest writer changes [`PageCacheState`] remembers by inode.
+const RECENT_WRITER_CHANGES: usize = 64;
+
+/// What this view's kernel page cache and metadata cache may hold.
+///
+/// Its lock is never held across an operation on [`ViewSessionCore`] that can block, nor across a
+/// cache notification. Handle-table lookups may be made under it.
+#[derive(Debug, Default)]
+struct PageCacheState {
     /// Maps open writable handle `fh` -> `(ino, needs_same_view_page_evict)`.
     writer_fhs: HashMap<u64, (u64, bool)>,
     writing_inodes: HashMap<u64, usize>,
+    /// Counts opens and releases of writable handles; `recent_writers` has the latest inodes.
+    writer_changes: u64,
+    recent_writers: VecDeque<u64>,
     /// Open handles opened with `FOPEN_DIRECT_IO` (never populate this view's page cache).
     direct_io_fhs: HashSet<u64>,
     /// Inodes that have had at least one non-`DIRECT_IO` open/read since last eviction.
     page_cached_inodes: HashSet<u64>,
     /// Last `TrackedReadOnly` content hash observed in this view's page cache per inode.
     cached_content_hash: HashMap<u64, ContentHash>,
-    /// Reusable read buffer eliminating per-`FUSE_READ` `mmap`/zero-fill/`munmap` overhead.
-    read_buf: Vec<u8>,
+}
+
+impl PageCacheState {
+    fn note_writer_change(&mut self, ino: u64) {
+        self.writer_changes += 1;
+        if self.recent_writers.len() == RECENT_WRITER_CHANGES {
+            self.recent_writers.pop_front();
+        }
+        self.recent_writers.push_back(ino);
+    }
+
+    /// Whether `ino` has a writable handle now, or gained or lost one since `before`.
+    fn written_since(&self, ino: u64, before: u64) -> bool {
+        let changes = usize::try_from(self.writer_changes - before).unwrap_or(usize::MAX);
+        self.writing_inodes.contains_key(&ino)
+            || changes > RECENT_WRITER_CHANGES
+            || self
+                .recent_writers
+                .iter()
+                .rev()
+                .take(changes)
+                .any(|&i| i == ino)
+    }
+
+    fn track_writer(&mut self, fh: u64, ino: u64, dirty: bool) {
+        if self.writer_fhs.insert(fh, (ino, dirty)).is_none() {
+            *self.writing_inodes.entry(ino).or_insert(0) += 1;
+            self.note_writer_change(ino);
+        }
+    }
+
+    fn mark_writer_dirty(&mut self, fh: u64) {
+        if let Some((_, dirty)) = self.writer_fhs.get_mut(&fh) {
+            *dirty = true;
+        }
+    }
+
+    fn clear_writer_dirty(&mut self, fh: u64) -> Option<u64> {
+        let (ino, dirty) = self.writer_fhs.get_mut(&fh)?;
+        std::mem::take(dirty).then_some(*ino)
+    }
+
+    fn untrack_writer(&mut self, fh: u64) -> Option<(u64, bool)> {
+        let (ino, was_dirty) = self.writer_fhs.remove(&fh)?;
+        if let Some(count) = self.writing_inodes.get_mut(&ino) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.writing_inodes.remove(&ino);
+            }
+        }
+        self.note_writer_change(ino);
+        Some((ino, was_dirty))
+    }
+}
+
+/// Cache state sampled before an operation. Its reply may carry a TTL only if nothing that could
+/// make the reply stale happened since.
+#[derive(Debug, Clone, Copy)]
+struct CacheSample {
+    epoch: u64,
+    writer_changes: u64,
+}
+
+thread_local! {
+    /// Per-thread read buffer eliminating per-`FUSE_READ` `mmap`/zero-fill/`munmap` overhead.
+    static READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// FUSE filesystem adapter backed by `lower_dir` (pass-through via `new`, write-intercepted via
+/// `with_interception` or `with_shared_runtime`).
+///
+/// Several `fuser` threads serve one view at once; see [`ViewSessionCore`] for the lock order.
+#[derive(Debug)]
+pub struct EpochFuseFs {
+    core: ViewSessionCore,
+    cache: Option<Arc<LinuxFuseCacheInvalidator>>,
+    pages: Mutex<PageCacheState>,
+    fence: Arc<ReleaseFence>,
 }
 
 impl EpochFuseFs {
@@ -109,12 +222,8 @@ impl EpochFuseFs {
     pub fn new(lower_dir: PathBuf) -> Self {
         Self {
             cache: None,
-            writer_fhs: HashMap::new(),
-            writing_inodes: HashMap::new(),
-            direct_io_fhs: HashSet::new(),
-            page_cached_inodes: HashSet::new(),
-            cached_content_hash: HashMap::new(),
-            read_buf: Vec::new(),
+            pages: Mutex::default(),
+            fence: Arc::new(ReleaseFence::new(fuse_threads())),
             core: ViewSessionCore::new(lower_dir),
         }
     }
@@ -127,12 +236,8 @@ impl EpochFuseFs {
     ) -> Self {
         Self {
             cache: None,
-            writer_fhs: HashMap::new(),
-            writing_inodes: HashMap::new(),
-            direct_io_fhs: HashSet::new(),
-            page_cached_inodes: HashSet::new(),
-            cached_content_hash: HashMap::new(),
-            read_buf: Vec::new(),
+            pages: Mutex::default(),
+            fence: Arc::new(ReleaseFence::new(fuse_threads())),
             core: ViewSessionCore::with_shared_runtime(shared, view_id),
         }
     }
@@ -197,52 +302,37 @@ impl EpochFuseFs {
         }
     }
 
-    fn is_writing(&self, ino: u64) -> bool {
-        self.writing_inodes.contains_key(&ino)
+    fn pages(&self) -> MutexGuard<'_, PageCacheState> {
+        self.pages.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn track_writer(&mut self, fh: u64, ino: u64, dirty: bool) {
-        if self.cache.is_some() && self.writer_fhs.insert(fh, (ino, dirty)).is_none() {
-            *self.writing_inodes.entry(ino).or_insert(0) += 1;
+    fn sample_cache(&self) -> CacheSample {
+        CacheSample {
+            epoch: self.epoch(),
+            writer_changes: self.pages().writer_changes,
         }
     }
 
-    fn mark_writer_dirty(&mut self, fh: u64) {
-        if let Some((_, dirty)) = self.writer_fhs.get_mut(&fh) {
-            *dirty = true;
+    fn track_writer(&self, fh: u64, ino: u64, dirty: bool) {
+        if self.cache.is_some() {
+            self.pages().track_writer(fh, ino, dirty);
         }
     }
 
-    fn clear_writer_dirty(&mut self, fh: u64) -> Option<u64> {
-        let (ino, dirty) = self.writer_fhs.get_mut(&fh)?;
-        if *dirty {
-            *dirty = false;
-            Some(*ino)
-        } else {
-            None
-        }
-    }
-
-    fn untrack_writer(&mut self, fh: u64) -> Option<(u64, bool)> {
-        let (ino, was_dirty) = self.writer_fhs.remove(&fh)?;
-        if let Some(count) = self.writing_inodes.get_mut(&ino) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.writing_inodes.remove(&ino);
-            }
-        }
-        Some((ino, was_dirty))
-    }
-
-    fn evict_self_page_cache(&mut self, ino: u64) {
-        if !self.page_cached_inodes.remove(&ino) {
+    fn evict_self_page_cache(&self, ino: u64) {
+        if !self.pages().page_cached_inodes.remove(&ino) {
             return;
         }
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
         if cache.invalidate_self_inode(self.core.view_id(), ino) {
-            self.cached_content_hash.remove(&ino);
+            let mut pages = self.pages();
+            // An open or read that started meanwhile may have cached pages again; keep the hash
+            // they came from, so that a later open on other content drops them.
+            if !pages.page_cached_inodes.contains(&ino) {
+                pages.cached_content_hash.remove(&ino);
+            }
         }
     }
 
@@ -250,39 +340,46 @@ impl EpochFuseFs {
         &self,
         ino: u64,
         parent_ino: Option<u64>,
-        before: u64,
+        before: CacheSample,
         reply: impl FnOnce(Duration),
     ) {
         // Keep inodes with an active open writer on this view uncached so a linker renaming an
         // unsealed file never caches pre-seal lower size, without degrading unrelated files.
         if let Some(cache) = &self.cache
-            && !self.is_writing(ino)
+            && !self.pages().written_since(ino, before.writer_changes)
         {
             let tier = if cache.policy() == TtlPolicy::Adaptive {
                 self.core.cache_tier(ino)
             } else {
                 CacheTier::Normal
             };
-            cache.publish_with_tier(self.core.view_id(), ino, parent_ino, tier, before, reply);
+            cache.publish_with_tier(
+                self.core.view_id(),
+                ino,
+                parent_ino,
+                tier,
+                before.epoch,
+                reply,
+            );
         } else {
             reply(Duration::ZERO);
         }
     }
 
     #[cfg(test)]
-    fn publish(&self, ino: u64, before: u64, reply: impl FnOnce(Duration)) {
+    fn publish(&self, ino: u64, before: CacheSample, reply: impl FnOnce(Duration)) {
         self.publish_with_parent(ino, None, before, reply);
     }
 
     fn lookup_with_ttl(
-        &mut self,
+        &self,
         parent: u64,
         name: &OsStr,
     ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
-        let epoch = self.epoch();
+        let before = self.sample_cache();
         let attr = self.core.lookup_op(parent, name)?;
         let mut ttl = Duration::ZERO;
-        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), before, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -292,39 +389,39 @@ impl EpochFuseFs {
         ino: u64,
         fh: Option<u64>,
     ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
-        let epoch = self.epoch();
+        let before = self.sample_cache();
         let attr = self.core.getattr_op(pid, ino, fh)?;
         // Per-handle staged metadata must not leak into shared kernel attributes.
         let mut ttl = Duration::ZERO;
         if fh.is_none() {
-            self.publish_with_parent(ino, None, epoch, |d| ttl = d);
+            self.publish_with_parent(ino, None, before, |d| ttl = d);
         }
         Ok((ttl, attr))
     }
 
     fn setattr_with_ttl(
-        &mut self,
+        &self,
         pid: u32,
         uid: u32,
         ino: u64,
         spec: SetattrSpec,
     ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
-        let epoch = self.epoch();
+        let before = self.sample_cache();
         let fh = spec.fh;
         let mutated_size = spec.size.is_some();
         let attr = self.core.setattr_op(pid, uid, ino, spec)?;
         if mutated_size && let Some(id) = fh {
-            self.mark_writer_dirty(id);
+            self.pages().mark_writer_dirty(id);
         }
         let mut ttl = Duration::ZERO;
-        if fh.is_none() && !self.is_writing(ino) && self.core.inodes.is_live(ino) {
-            self.publish_with_parent(ino, None, epoch, |d| ttl = d);
+        if fh.is_none() && self.core.inodes.is_live(ino) {
+            self.publish_with_parent(ino, None, before, |d| ttl = d);
         }
         Ok((ttl, attr))
     }
 
     fn mkdir_with_ttl(
-        &mut self,
+        &self,
         pid: u32,
         uid: u32,
         parent: u64,
@@ -332,25 +429,25 @@ impl EpochFuseFs {
         mode: u32,
         umask: u32,
     ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
-        let epoch = self.epoch();
+        let before = self.sample_cache();
         let attr = self.core.mkdir_op(pid, uid, parent, name, mode, umask)?;
         let mut ttl = Duration::ZERO;
-        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), before, |d| ttl = d);
         Ok((ttl, attr))
     }
 
     fn symlink_with_ttl(
-        &mut self,
+        &self,
         pid: u32,
         uid: u32,
         parent: u64,
         link_name: &OsStr,
         target: &Path,
     ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
-        let epoch = self.epoch();
+        let before = self.sample_cache();
         let attr = self.core.symlink_op(pid, uid, parent, link_name, target)?;
         let mut ttl = Duration::ZERO;
-        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), before, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -364,6 +461,11 @@ impl EpochFuseFs {
     #[must_use]
     pub fn core(&self) -> &ViewSessionCore {
         &self.core
+    }
+
+    /// The fence that waits until this view has processed the closes that already returned.
+    pub(crate) fn release_fence(&self) -> Arc<ReleaseFence> {
+        Arc::clone(&self.fence)
     }
 
     /// Mutably borrows the underlying OS-neutral [`ViewSessionCore`].
@@ -412,22 +514,6 @@ fn to_pending_time(ts: Option<TimeOrNow>) -> PendingFileTime {
     }
 }
 
-/// Serves one view through `fuser`, handling one request at a time.
-#[derive(Debug)]
-pub struct SerialFuseFs(Mutex<EpochFuseFs>);
-
-impl SerialFuseFs {
-    fn view(&self) -> MutexGuard<'_, EpochFuseFs> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl From<EpochFuseFs> for SerialFuseFs {
-    fn from(view: EpochFuseFs) -> Self {
-        Self(Mutex::new(view))
-    }
-}
-
 /// The core takes signed offsets; one beyond `i64::MAX` turns negative and is refused as `EINVAL`.
 fn file_offset(offset: u64) -> i64 {
     offset as i64
@@ -437,9 +523,8 @@ fn fopen_flags(flags: u32) -> FopenFlags {
     FopenFlags::from_bits_retain(flags)
 }
 
-impl Filesystem for SerialFuseFs {
+impl Filesystem for EpochFuseFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let this = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         let _ = config.add_capabilities(InitFlags::FUSE_FILE_OPS);
         let _ = config.add_capabilities(InitFlags::FUSE_ASYNC_READ);
@@ -447,7 +532,7 @@ impl Filesystem for SerialFuseFs {
         let _ = config.add_capabilities(InitFlags::FUSE_CACHE_SYMLINKS);
         let _ = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS);
         let _ = config.add_capabilities(InitFlags::FUSE_READDIRPLUS_AUTO);
-        if this.metadata_cache_enabled() {
+        if self.metadata_cache_enabled() {
             let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         }
         if let Err(max_ra) = config.set_max_readahead(u32::MAX) {
@@ -462,15 +547,12 @@ impl Filesystem for SerialFuseFs {
     }
 
     fn destroy(&mut self) {
-        let this = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        this.core.destroy();
+        self.core.destroy();
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let parent = parent.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.lookup_with_ttl(parent, name) {
+        match self.lookup_with_ttl(parent, name) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
             Err(err) => reply.error(Errno::from_i32(err)),
         }
@@ -478,24 +560,22 @@ impl Filesystem for SerialFuseFs {
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
         let ino = ino.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        this.core.forget_op(ino, nlookup);
-        if !this.core.has_nlookup(ino) {
-            this.page_cached_inodes.remove(&ino);
-            this.cached_content_hash.remove(&ino);
+        self.core.forget_op(ino, nlookup);
+        let mut pages = self.pages();
+        // Checked under the lock: a lookup served meanwhile may have made the inode known again.
+        if !self.core.has_nlookup(ino) {
+            pages.page_cached_inodes.remove(&ino);
+            pages.cached_content_hash.remove(&ino);
         }
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.getattr_with_ttl(req.pid(), ino, fh) {
+        match self.getattr_with_ttl(req.pid(), ino, fh) {
             Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
             Err(err) => reply.error(Errno::from_i32(if fh.is_none() {
-                this.map_stale_cached_enoent(ino, err)
+                self.map_stale_cached_enoent(ino, err)
             } else {
                 err
             })),
@@ -522,8 +602,6 @@ impl Filesystem for SerialFuseFs {
     ) {
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
-        let mut view = self.view();
-        let this = &mut *view;
         let spec = SetattrSpec {
             mode,
             uid,
@@ -533,10 +611,10 @@ impl Filesystem for SerialFuseFs {
             mtime: to_pending_time(mtime),
             fh,
         };
-        match this.setattr_with_ttl(req.pid(), req.uid(), ino, spec) {
+        match self.setattr_with_ttl(req.pid(), req.uid(), ino, spec) {
             Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
             Err(err) => reply.error(Errno::from_i32(if fh.is_none() {
-                this.map_stale_cached_enoent(ino, err)
+                self.map_stale_cached_enoent(ino, err)
             } else {
                 err
             })),
@@ -545,11 +623,9 @@ impl Filesystem for SerialFuseFs {
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         let ino = ino.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.readlink_op(ino) {
+        match self.core.readlink_op(ino) {
             Ok(target) => reply.data(target.as_os_str().as_bytes()),
-            Err(err) => reply.error(Errno::from_i32(this.map_stale_cached_enoent(ino, err))),
+            Err(err) => reply.error(Errno::from_i32(self.map_stale_cached_enoent(ino, err))),
         }
     }
 
@@ -563,9 +639,7 @@ impl Filesystem for SerialFuseFs {
         reply: ReplyEntry,
     ) {
         let parent = parent.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.mkdir_with_ttl(req.pid(), req.uid(), parent, name, mode, umask) {
+        match self.mkdir_with_ttl(req.pid(), req.uid(), parent, name, mode, umask) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
             Err(err) => reply.error(Errno::from_i32(err)),
         }
@@ -573,9 +647,7 @@ impl Filesystem for SerialFuseFs {
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let parent = parent.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this
+        match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, false)
         {
@@ -586,9 +658,7 @@ impl Filesystem for SerialFuseFs {
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let parent = parent.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this
+        match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, true)
         {
@@ -606,9 +676,7 @@ impl Filesystem for SerialFuseFs {
         reply: ReplyEntry,
     ) {
         let parent = parent.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.symlink_with_ttl(req.pid(), req.uid(), parent, link_name, target) {
+        match self.symlink_with_ttl(req.pid(), req.uid(), parent, link_name, target) {
             Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
             Err(err) => reply.error(Errno::from_i32(err)),
         }
@@ -627,9 +695,7 @@ impl Filesystem for SerialFuseFs {
         let parent = parent.0;
         let newparent = newparent.0;
         let flags = flags.bits();
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.rename_op(
+        match self.core.rename_op(
             req.pid(),
             req.uid(),
             parent,
@@ -650,41 +716,42 @@ impl Filesystem for SerialFuseFs {
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let ino = ino.0;
         let flags = flags.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.open_existing(req.pid(), req.uid(), ino, flags) {
+        match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
             Ok((fh, mut reply_flags)) => {
-                if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 {
-                    this.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
-                } else if !this.core.is_linked_worktree_mode() {
+                let read_only =
+                    flags & libc::O_ACCMODE == libc::O_RDONLY && flags & libc::O_TRUNC == 0;
+                if read_only && !self.core.is_linked_worktree_mode() {
                     // Read-only handles carry zero flush state outside linked-worktree mode;
                     // skip synchronous FUSE_FLUSH on close.
                     reply_flags |= FUSE_FOPEN_NOFLUSH;
                 }
-                if this.cache.is_none() {
+                if !read_only {
+                    self.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
+                }
+                let mut pages = self.pages();
+                if self.cache.is_none() {
                     // Mounts without a cache Notifier cannot push page invalidations; drop
                     // FOPEN_KEEP_CACHE so open() revalidates the inode's page cache.
                     reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
-                    && let Some(live_hash) = this.core.handle_content_hash(fh)
-                {
-                    if this
+                    && let Some(live_hash) = self.core.handle_content_hash(fh)
+                    && pages
                         .cached_content_hash
-                        .get(&ino)
-                        .is_some_and(|&cached| cached != live_hash)
-                    {
-                        reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
-                    }
-                    this.cached_content_hash.insert(ino, live_hash);
+                        .insert(ino, live_hash)
+                        .is_some_and(|cached| cached != live_hash)
+                {
+                    reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 }
                 if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
-                    this.direct_io_fhs.insert(fh);
+                    pages.direct_io_fhs.insert(fh);
                 } else {
-                    this.page_cached_inodes.insert(ino);
+                    pages.page_cached_inodes.insert(ino);
                 }
+                // Reply under the lock: the open that drops stale pages must reach the kernel
+                // before one that then finds the new hash and keeps them.
                 reply.opened(FileHandle(fh), fopen_flags(reply_flags));
             }
-            Err(err) => reply.error(Errno::from_i32(this.map_stale_cached_enoent(ino, err))),
+            Err(err) => reply.error(Errno::from_i32(self.map_stale_cached_enoent(ino, err))),
         }
     }
 
@@ -699,18 +766,19 @@ impl Filesystem for SerialFuseFs {
         reply: ReplyCreate,
     ) {
         let parent = parent.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this
+        match self
             .core
             .create_file(req.pid(), req.uid(), parent, name, mode, umask, flags)
         {
             Ok((attr, fh, reply_flags)) => {
-                this.track_writer(fh, attr.ino, true);
-                if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
-                    this.direct_io_fhs.insert(fh);
-                } else {
-                    this.page_cached_inodes.insert(attr.ino);
+                self.track_writer(fh, attr.ino, true);
+                {
+                    let mut pages = self.pages();
+                    if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
+                        pages.direct_io_fhs.insert(fh);
+                    } else {
+                        pages.page_cached_inodes.insert(attr.ino);
+                    }
                 }
                 reply.created(
                     &Duration::ZERO,
@@ -737,23 +805,26 @@ impl Filesystem for SerialFuseFs {
     ) {
         let ino = ino.0;
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this
-            .core
-            .read_handle_into(fh, file_offset(offset), size, &mut this.read_buf)
         {
-            Ok(n) => {
-                if !this.direct_io_fhs.contains(&fh) {
-                    this.page_cached_inodes.insert(ino);
-                    if let Some(h) = this.core.handle_content_hash(fh) {
-                        this.cached_content_hash.insert(ino, h);
-                    }
+            // Recorded before the data is read: an eviction that runs in between then either sees
+            // the inode here or waits in the kernel for this read's pages.
+            let mut pages = self.pages();
+            if !pages.direct_io_fhs.contains(&fh) {
+                pages.page_cached_inodes.insert(ino);
+                if let Some(h) = self.core.handle_content_hash(fh) {
+                    pages.cached_content_hash.insert(ino, h);
                 }
-                reply.data(&this.read_buf[..n]);
             }
-            Err(err) => reply.error(Errno::from_i32(err)),
         }
+        READ_BUF.with_borrow_mut(|buf| {
+            match self
+                .core
+                .read_handle_into(fh, file_offset(offset), size, buf)
+            {
+                Ok(n) => reply.data(&buf[..n]),
+                Err(err) => reply.error(Errno::from_i32(err)),
+            }
+        });
     }
 
     fn write(
@@ -769,14 +840,12 @@ impl Filesystem for SerialFuseFs {
         reply: ReplyWrite,
     ) {
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this
+        match self
             .core
             .write_handle(req.pid(), fh, file_offset(offset), data)
         {
             Ok(written) => {
-                this.mark_writer_dirty(fh);
+                self.pages().mark_writer_dirty(fh);
                 reply.written(written);
             }
             Err(err) => reply.error(Errno::from_i32(err)),
@@ -785,12 +854,11 @@ impl Filesystem for SerialFuseFs {
 
     fn flush(&self, req: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.flush_handle(req.pid(), req.uid(), fh) {
+        match self.core.flush_handle(req.pid(), req.uid(), fh) {
             Ok(()) => {
-                if let Some(ino) = this.clear_writer_dirty(fh) {
-                    this.evict_self_page_cache(ino);
+                let dirty_ino = self.pages().clear_writer_dirty(fh);
+                if let Some(ino) = dirty_ino {
+                    self.evict_self_page_cache(ino);
                 }
                 reply.ok();
             }
@@ -809,15 +877,17 @@ impl Filesystem for SerialFuseFs {
         reply: ReplyEmpty,
     ) {
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        this.direct_io_fhs.remove(&fh);
-        let dirty_ino = this
-            .untrack_writer(fh)
-            .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
-        let res = this.core.release_handle(req.pid(), req.uid(), fh);
+        let res = self.core.release_handle(req.pid(), req.uid(), fh);
+        // Untracked only after the seal, so no reply in between caches the pre-seal size.
+        let dirty_ino = {
+            let mut pages = self.pages();
+            pages.direct_io_fhs.remove(&fh);
+            pages
+                .untrack_writer(fh)
+                .and_then(|(ino, was_dirty)| was_dirty.then_some(ino))
+        };
         if let Some(ino) = dirty_ino {
-            this.evict_self_page_cache(ino);
+            self.evict_self_page_cache(ino);
         }
         match res {
             Ok(()) => reply.ok(),
@@ -827,12 +897,11 @@ impl Filesystem for SerialFuseFs {
 
     fn fsync(&self, req: &Request, _: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
+        match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
             Ok(()) => {
-                if let Some(ino) = this.clear_writer_dirty(fh) {
-                    this.evict_self_page_cache(ino);
+                let dirty_ino = self.pages().clear_writer_dirty(fh);
+                if let Some(ino) = dirty_ino {
+                    self.evict_self_page_cache(ino);
                 }
                 reply.ok();
             }
@@ -840,13 +909,14 @@ impl Filesystem for SerialFuseFs {
         }
     }
 
-    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let ino = ino.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.opendir_op(ino) {
+        if ino == epochfs_core::runtime::ROOT_INODE_ID {
+            self.fence.meet(req.pid());
+        }
+        match self.core.opendir_op(ino) {
             Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
-            Err(err) => reply.error(Errno::from_i32(this.map_stale_cached_enoent(ino, err))),
+            Err(err) => reply.error(Errno::from_i32(self.map_stale_cached_enoent(ino, err))),
         }
     }
 
@@ -860,9 +930,7 @@ impl Filesystem for SerialFuseFs {
     ) {
         let ino = ino.0;
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        let res = this.core.readdir_op(
+        let res = self.core.readdir_op(
             ino,
             fh,
             file_offset(offset),
@@ -891,14 +959,9 @@ impl Filesystem for SerialFuseFs {
     ) {
         let ino = ino.0;
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        let epoch = this.epoch();
-        let compute_tier = this.is_adaptive();
-        let cache = this.cache.clone();
-        let view_id = this.core.view_id().to_owned();
-        let writing_inodes = &this.writing_inodes;
-        let res = this.core.readdirplus_with_tier(
+        let before = self.sample_cache();
+        let compute_tier = self.is_adaptive();
+        let res = self.core.readdirplus_with_tier(
             ino,
             fh,
             file_offset(offset),
@@ -908,10 +971,17 @@ impl Filesystem for SerialFuseFs {
                 let mut ttl = Duration::ZERO;
                 if name != OsStr::new(".")
                     && name != OsStr::new("..")
-                    && !writing_inodes.contains_key(&attr.ino)
-                    && let Some(ref c) = cache
+                    && let Some(ref c) = self.cache
+                    && !self.pages().written_since(attr.ino, before.writer_changes)
                 {
-                    c.publish_with_tier(&view_id, attr.ino, Some(ino), tier, epoch, |d| ttl = d);
+                    c.publish_with_tier(
+                        self.core.view_id(),
+                        attr.ino,
+                        Some(ino),
+                        tier,
+                        before.epoch,
+                        |d| ttl = d,
+                    );
                 }
                 reply.add(
                     INodeNo(attr.ino),
@@ -931,9 +1001,7 @@ impl Filesystem for SerialFuseFs {
 
     fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        this.core.releasedir_op(fh);
+        self.core.releasedir_op(fh);
         reply.ok();
     }
 
@@ -947,18 +1015,14 @@ impl Filesystem for SerialFuseFs {
     ) {
         let ino = ino.0;
         let fh = fh.0;
-        let mut view = self.view();
-        let this = &mut *view;
-        match this.core.fsyncdir_op(ino, fh, datasync) {
+        match self.core.fsyncdir_op(ino, fh, datasync) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        let mut view = self.view();
-        let this = &mut *view;
-        match statvfs(this.core.lower_dir()) {
+        match statvfs(self.core.lower_dir()) {
             Ok(st) => reply.statfs(
                 st.blocks(),
                 st.blocks_free(),
@@ -1663,14 +1727,14 @@ mod tests {
             .with_cache(Some(Arc::clone(&cache)));
 
         // 1. `mkdir` on `fs_a` returns `ttl == 1000ms` on `fs_a` and advances `fs_b`'s epoch!
-        let b_epoch_before_mkdir = fs_b.epoch();
+        let b_epoch_before_mkdir = fs_b.sample_cache();
         let (mkdir_ttl, dir_attr) = fs_a
             .mkdir_with_ttl(101, 1000, ROOT_INODE_ID, OsStr::new("new_dir"), 0o755, 0)
             .unwrap();
         assert_eq!(mkdir_ttl, ttl, "mkdir must publish configured attr_ttl");
         assert_ne!(
             fs_b.epoch(),
-            b_epoch_before_mkdir,
+            b_epoch_before_mkdir.epoch,
             "sibling view epoch must advance on mkdir"
         );
         let mut stale_b_ttl = None;
@@ -1774,7 +1838,7 @@ mod tests {
         );
 
         // Release active writer -> subsequent path-based `setattr` publishes `ttl` again!
-        fs_a.untrack_writer(w_fh);
+        fs_a.pages().untrack_writer(w_fh);
         fs_a.core_mut().release_handle(101, 1000, w_fh).unwrap();
         let (setattr_after_close_ttl, _) = fs_a
             .setattr_with_ttl(
