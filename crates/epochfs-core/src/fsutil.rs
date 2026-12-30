@@ -104,7 +104,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result
         Ok(())
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_if_exists(&tmp);
     }
     res
 }
@@ -412,7 +412,12 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
 }
 
 /// Best-effort grants owner `rwx` (`0o700`) recursively across non-symlink directories under `dir`.
+/// On non-Unix targets, also clears `readonly` on regular files so cleanup `remove_dir_all` succeeds.
 pub(crate) fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
+    make_dir_writable_recursive_impl(dir, cfg!(not(unix)))
+}
+
+fn make_dir_writable_recursive_impl(dir: &Path, clear_file_readonly: bool) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
@@ -423,8 +428,15 @@ pub(crate) fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(dir)? {
         let p = entry?.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
-            let _ = make_dir_writable_recursive(&p);
+        let child_meta = fs::symlink_metadata(&p)?;
+        if child_meta.file_type().is_symlink() {
+            continue;
+        }
+        if child_meta.is_dir() {
+            let _ = make_dir_writable_recursive_impl(&p, clear_file_readonly);
+        } else if clear_file_readonly {
+            #[cfg(any(not(unix), test))]
+            let _ = clear_non_unix_readonly_path(&p);
         }
     }
     Ok(())
@@ -582,15 +594,17 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
         if let Some(mut reader) = src_file {
             io::copy(&mut reader, &mut tmp_file)?;
         }
-        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
         crate::staging::apply_file_times(&tmp_file, orig_atime, orig_mtime)?;
+        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
         drop(tmp_file);
+        #[cfg(not(unix))]
+        clear_non_unix_readonly_path(path).map_err(crate::staging::epoch_error_to_io)?;
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
 
     if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_if_exists(&tmp_path);
     }
     res.map(|()| true)
 }
@@ -776,5 +790,61 @@ mod tests {
                 .permissions()
                 .readonly()
         );
+    }
+
+    #[test]
+    fn w1_make_dir_writable_and_atomic_write_cleanup_clear_readonly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nested_dir = tmp.path().join("ro_dir/sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("readonly.txt");
+        fs::write(&nested_file, b"keep").unwrap();
+        apply_non_unix_readonly_path(&nested_file, 0o444).unwrap();
+        assert!(
+            fs::symlink_metadata(&nested_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("readonly.txt", nested_dir.join("link")).unwrap();
+            set_path_mode(&nested_dir, 0o555).unwrap();
+            set_path_mode(&tmp.path().join("ro_dir"), 0o555).unwrap();
+
+            // Unix path keeps existing file permission bits untouched (protects CoW hardlinks).
+            make_dir_writable_recursive(tmp.path()).unwrap();
+            assert!(
+                fs::symlink_metadata(&nested_file)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+        }
+
+        // Non-Unix mode clears readonly on files recursively (skipping symlinks) so cleanup succeeds.
+        make_dir_writable_recursive_impl(tmp.path(), true).unwrap();
+        assert!(
+            !fs::symlink_metadata(&nested_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        // Error cleanup in write_private_file_atomic removes temporary file cleanly when rename fails.
+        let target_dir = tmp.path().join("existing_dir");
+        fs::create_dir(&target_dir).unwrap();
+        assert!(write_private_file_atomic(&target_dir, b"payload", 0o444).is_err());
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".existing_dir.tmp.")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }

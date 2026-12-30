@@ -3758,3 +3758,213 @@ fn e09_export_and_verify_reject_missing_branch_and_allow_real_empty_branch() {
         "expected branch error for mian: {err_ver}"
     );
 }
+
+#[test]
+fn e06_single_tx_a_b_a_and_ancestor_dir_chmod_restore() {
+    use epochfs_core::readset::evaluate_claims_read_only;
+
+    let tmp = tempdir().unwrap();
+    let (mut db, _) = open_test_db(tmp.path());
+    let branch = BranchId::new("main");
+    let session = SessionId::new("agy-s1");
+
+    // Seed foo.txt = A and d/sub.txt = keep under dir d (0o700).
+    seed_file(&mut db, 1, 1, "main", "foo.txt", b"A\n");
+    let ev_dir = make_event(
+        2,
+        2,
+        "agent:antigravity",
+        "agy-seed",
+        "mkdir",
+        OpKind::Mkdir,
+        "main",
+        "d",
+        None,
+        FileState::default(),
+        FileState {
+            exists: true,
+            kind: Some(FileKind::Dir),
+            size: 0,
+            mode: 0o700,
+            content_hash: None,
+        },
+    );
+    let ev_sub = make_event(
+        3,
+        2,
+        "agent:antigravity",
+        "agy-seed",
+        "write_file",
+        OpKind::Create,
+        "main",
+        "d/sub.txt",
+        None,
+        FileState::default(),
+        file_state(b"keep\n"),
+    );
+    db.insert_tx(2, &[ev_dir, ev_sub]).unwrap();
+
+    record_read(&db, "agy-s1", "main", "foo.txt", b"A\n", 1, 100);
+    record_read(&db, "agy-s1", "main", "d/sub.txt", b"keep\n", 3, 100);
+
+    let clm_foo = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "bound foo.txt=A".to_string(),
+            paths: Some(vec![RelPath::new("foo.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+    let clm_sub = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "bound d/sub.txt=keep".to_string(),
+            paths: Some(vec![RelPath::new("d/sub.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+
+    let bundle_foo = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e06-batch".to_string(),
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            checkpoint: None,
+        },
+    )
+    .unwrap();
+
+    // Commit [Write(A->B), Write(B->A)] in ONE transaction AND an ancestor dir-chmod Restore on `d`.
+    let ev_b = make_event(
+        4,
+        3,
+        "agent:antigravity",
+        "agy-other",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "foo.txt",
+        None,
+        file_state(b"A\n"),
+        file_state(b"B\n"),
+    );
+    let ev_a = make_event(
+        5,
+        3,
+        "agent:antigravity",
+        "agy-other",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "foo.txt",
+        None,
+        file_state(b"B\n"),
+        file_state(b"A\n"),
+    );
+    let mut ev_restore_dir = make_event(
+        6,
+        4,
+        "agent:antigravity",
+        "agy-other",
+        "restore",
+        OpKind::Restore,
+        "main",
+        "d",
+        None,
+        dir_state(),
+        dir_state(),
+    );
+    ev_restore_dir.meta.restore = Some(RestoreEventMeta {
+        target_rev: "@head".to_string(),
+        target_seq: 2,
+        paths: vec![RelPath::new("d").unwrap()],
+        restored_files: 0,
+        deleted_files: 0,
+        deltas: vec![TreeDeltaEntry {
+            rel_path: RelPath::new("d").unwrap(),
+            before: Some(TreeItemSnapshot {
+                kind: FileKind::Dir,
+                mode: 0o700,
+                size: 0,
+                content_hash: None,
+            }),
+            after: Some(TreeItemSnapshot {
+                kind: FileKind::Dir,
+                mode: 0o755,
+                size: 0,
+                content_hash: None,
+            }),
+        }],
+    });
+    db.insert_tx(3, &[ev_b, ev_a]).unwrap();
+    db.insert_tx(4, &[ev_restore_dir]).unwrap();
+
+    // `verify_claims`, `evaluate_claims_read_only`, and `verify_handoff` MUST agree:
+    // - `clm_foo` -> Stale (intervening write B@seq=4 inside single tx)
+    // - `clm_sub` -> Fresh (ancestor dir `d` stayed `FileKind::Dir` across Restore)
+    let ro = evaluate_claims_read_only(
+        &db,
+        &ClaimFilter {
+            branch_id: Some(branch.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ro_foo = ro.iter().find(|c| c.claim_id == clm_foo.claim_id).unwrap();
+    let ro_sub = ro.iter().find(|c| c.claim_id == clm_sub.claim_id).unwrap();
+    assert_eq!(ro_foo.status, ClaimStatus::Stale, "{ro_foo:?}");
+    assert_eq!(ro_sub.status, ClaimStatus::Fresh, "{ro_sub:?}");
+
+    let rep_handoff = verify_handoff(&db, &bundle_foo, None, "ws-e06-batch", true).unwrap();
+    assert_eq!(rep_handoff.verdict, HandoffVerdict::Reject);
+    let h_foo = rep_handoff
+        .claims
+        .iter()
+        .find(|c| c.claim_id == clm_foo.claim_id)
+        .unwrap();
+    let h_sub = rep_handoff
+        .claims
+        .iter()
+        .find(|c| c.claim_id == clm_sub.claim_id)
+        .unwrap();
+    assert_eq!(h_foo.status, ClaimStatus::Stale, "{h_foo:?}");
+    assert_eq!(h_sub.status, ClaimStatus::Fresh, "{h_sub:?}");
+
+    let ver_reports = verify_claims(
+        &mut db,
+        &ClaimFilter {
+            branch_id: Some(branch),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let v_foo = ver_reports
+        .iter()
+        .find(|c| c.claim_id == clm_foo.claim_id)
+        .unwrap();
+    let v_sub = ver_reports
+        .iter()
+        .find(|c| c.claim_id == clm_sub.claim_id)
+        .unwrap();
+    assert_eq!(v_foo.status, ClaimStatus::Stale, "{v_foo:?}");
+    assert_eq!(v_sub.status, ClaimStatus::Fresh, "{v_sub:?}");
+
+    let stored_foo = list_claims(
+        &db,
+        &ClaimFilter {
+            ids: vec![clm_foo.claim_id],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_foo[0].status, ClaimStatus::Stale);
+}

@@ -2003,7 +2003,13 @@ fn restore_with_journal_inner(
 
     let target_list: Vec<TreeEntry> = target_map.values().cloned().collect();
     verify_cas_for_entries(cas, &target_list)?;
-    preflight_restore_targets(work_dir, router, &target_map, &all_current_by_path)?;
+    preflight_restore_targets(
+        work_dir,
+        router,
+        &target_map,
+        &all_current_by_path,
+        &opts.paths,
+    )?;
 
     let mut deltas = Vec::new();
     let mut restored_files = 0u64;
@@ -2047,7 +2053,7 @@ fn restore_with_journal_inner(
         paths: opts.paths.clone(),
     };
 
-    let mut rollback_guard = RestoreRollbackGuard::new()?;
+    let mut rollback_guard = RestoreRollbackGuard::new(work_dir, cas, &all_current_by_path)?;
     let mut skipped_git = false;
     let mut skipped_bypass = false;
     let receipt_res = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
@@ -2406,6 +2412,7 @@ fn preflight_restore_targets(
     router: &PathRouter,
     target_map: &BTreeMap<RelPath, TreeEntry>,
     current_by_path: &BTreeMap<RelPath, TreeEntry>,
+    paths_filter: &[RelPath],
 ) -> Result<()> {
     for (rel_path, entry) in target_map {
         match router.route(rel_path) {
@@ -2416,28 +2423,20 @@ fn preflight_restore_targets(
         let mut all_ancestors_exist_as_dirs = true;
         for anc in ancestor_rel_paths(rel_path) {
             let abs_anc = work_dir.join(anc.as_str());
-            if let Some(anc_target) = target_map.get(&anc) {
-                if anc_target.kind != FileKind::Dir {
-                    return Err(EpochError::Conflict(format!(
-                        "expected directory at '{}': target ancestor '{}' is {:?}",
-                        abs_anc.display(),
-                        anc,
-                        anc_target.kind
-                    )));
-                }
-                if all_ancestors_exist_as_dirs {
-                    match fs::symlink_metadata(&abs_anc) {
-                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-                        Ok(_) => all_ancestors_exist_as_dirs = false,
-                        Err(e) if e.kind() == ErrorKind::NotFound => {
-                            all_ancestors_exist_as_dirs = false;
-                        }
-                        Err(e) => return Err(EpochError::Io(e)),
-                    }
-                }
-                continue;
+            let anc_selected = paths_filter.is_empty() || matches_path_filter(&anc, paths_filter);
+            if let Some(anc_target) = target_map.get(&anc)
+                && anc_target.kind != FileKind::Dir
+            {
+                return Err(EpochError::Conflict(format!(
+                    "expected directory at '{}': target ancestor '{}' is {:?}",
+                    abs_anc.display(),
+                    anc,
+                    anc_target.kind
+                )));
             }
-            if let Some(cur_anc) = current_by_path.get(&anc)
+            let can_replace_anc = target_map.contains_key(&anc) && anc_selected;
+            if !can_replace_anc
+                && let Some(cur_anc) = current_by_path.get(&anc)
                 && cur_anc.kind != FileKind::Dir
             {
                 return Err(EpochError::Conflict(format!(
@@ -2450,8 +2449,9 @@ fn preflight_restore_targets(
             }
             if all_ancestors_exist_as_dirs {
                 match fs::symlink_metadata(&abs_anc) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                    Ok(_) => {
+                        if !can_replace_anc {
                             return Err(EpochError::Conflict(format!(
                                 "expected directory at '{}': ancestor '{}' exists on disk as a non-directory (include '{}' in --paths or restore the full tree)",
                                 abs_anc.display(),
@@ -2459,6 +2459,7 @@ fn preflight_restore_targets(
                                 anc
                             )));
                         }
+                        all_ancestors_exist_as_dirs = false;
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         all_ancestors_exist_as_dirs = false;
@@ -2513,29 +2514,6 @@ fn dir_contains_protected_entry(dir: &Path, rel_prefix: &str, router: &PathRoute
         }
     }
     Ok(false)
-}
-
-#[allow(dead_code)]
-fn materialize_tree(
-    work_dir: &Path,
-    cas: &CasStore,
-    router: &PathRouter,
-    target_entries: &[TreeEntry],
-    paths_filter: &[RelPath],
-    skip_paths: &HashSet<RelPath>,
-) -> Result<MaterializeOutcome> {
-    materialize_tree_inner::<fn(&Path, &Path) -> io::Result<()>>(
-        work_dir,
-        cas,
-        router,
-        target_entries,
-        paths_filter,
-        skip_paths,
-        true,
-        None,
-        None,
-        None,
-    )
 }
 
 pub(crate) fn materialize_tree_for_recovery(
@@ -2694,16 +2672,26 @@ impl Drop for BackupTempDir {
     }
 }
 
-struct RestoreRollbackGuard {
+struct RestoreRollbackGuard<'a> {
+    work_dir: &'a Path,
+    cas: &'a CasStore,
+    current_by_path: &'a BTreeMap<RelPath, TreeEntry>,
     backup_dir: Option<BackupTempDir>,
     next_id: u64,
     undo_ops: Vec<RestoreUndoOp>,
     armed: bool,
 }
 
-impl RestoreRollbackGuard {
-    fn new() -> Result<Self> {
+impl<'a> RestoreRollbackGuard<'a> {
+    fn new(
+        work_dir: &'a Path,
+        cas: &'a CasStore,
+        current_by_path: &'a BTreeMap<RelPath, TreeEntry>,
+    ) -> Result<Self> {
         Ok(Self {
+            work_dir,
+            cas,
+            current_by_path,
             backup_dir: None,
             next_id: 1,
             undo_ops: Vec::new(),
@@ -2784,13 +2772,25 @@ impl RestoreRollbackGuard {
                     let mut src = match opts.open(path) {
                         Ok(f) => f,
                         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                            fsutil::set_path_mode(path, mode | 0o400)?;
-                            match opts.open(path) {
-                                Ok(f) => f,
-                                Err(err) => {
-                                    let _ = fsutil::set_path_mode(path, mode);
-                                    return Err(EpochError::Io(err));
-                                }
+                            let cas_backup = path
+                                .strip_prefix(self.work_dir)
+                                .ok()
+                                .and_then(|rel| rel.to_str())
+                                .and_then(|s| RelPath::new(s).ok())
+                                .and_then(|rel| self.current_by_path.get(&rel))
+                                .filter(|cur| cur.kind == FileKind::File && cur.size == meta.len())
+                                .and_then(|cur| cur.content_hash)
+                                .and_then(|h| self.cas.open_object(&h).ok());
+                            if let Some(cas_file) = cas_backup {
+                                cas_file
+                            } else if fsutil::metadata_nlink(&meta) > 1 {
+                                // Never chmod a shared hardlink inode on permission error.
+                                return Err(EpochError::Io(e));
+                            } else {
+                                fsutil::set_path_mode(path, mode | 0o400)?;
+                                let opened = opts.open(path);
+                                let _ = fsutil::set_path_mode(path, mode);
+                                opened?
                             }
                         }
                         Err(e) => return Err(EpochError::Io(e)),
@@ -2801,8 +2801,7 @@ impl RestoreRollbackGuard {
                         .open(&bpath)?;
                     if let Err(err) = io::copy(&mut src, &mut dst) {
                         drop(dst);
-                        let _ = fs::remove_file(&bpath);
-                        let _ = fsutil::set_path_mode(path, mode);
+                        let _ = fsutil::remove_if_exists(&bpath);
                         return Err(EpochError::Io(err));
                     }
                     Some(bpath)
@@ -2929,8 +2928,8 @@ impl RestoreRollbackGuard {
                     };
                     if copy_ok {
                         let _ = tmp_file.sync_all();
-                        let _ = fsutil::set_file_mode(&tmp_file, mode);
                         let _ = apply_file_times(&tmp_file, atime, mtime);
+                        let _ = fsutil::set_file_mode(&tmp_file, mode);
                         drop(tmp_file);
                         clear_non_unix_readonly(&path);
                         if fs::rename(&tmp_path, &path).is_ok() {
@@ -2940,7 +2939,7 @@ impl RestoreRollbackGuard {
                     } else {
                         drop(tmp_file);
                     }
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fsutil::remove_if_exists(&tmp_path);
                 }
             }
             RestoreUndoOp::RestoreSymlink { path, target } => {
@@ -2960,20 +2959,20 @@ impl RestoreRollbackGuard {
                 if is_dir {
                     let _ = apply_dir_mode_and_times(&path, mode, atime, mtime);
                 } else {
-                    let _ = fsutil::set_path_mode(&path, mode);
                     let mut opts = OpenOptions::new();
                     opts.read(true);
                     fsutil::open_nofollow(&mut opts);
                     if let Ok(f) = opts.open(&path) {
                         let _ = apply_file_times(&f, atime, mtime);
                     }
+                    let _ = fsutil::set_path_mode(&path, mode);
                 }
             }
         }
     }
 }
 
-impl Drop for RestoreRollbackGuard {
+impl Drop for RestoreRollbackGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.rollback();
@@ -3020,7 +3019,7 @@ fn materialize_tree_inner<F>(
     skip_paths: &HashSet<RelPath>,
     allow_failpoint: bool,
     cow_source: Option<&CowHardlinkSource<'_, F>>,
-    mut rollback: Option<&mut RestoreRollbackGuard>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
     mut mid_op_hook: Option<RestoreMidOpHook<'_>>,
 ) -> Result<MaterializeOutcome>
 where
@@ -3194,14 +3193,27 @@ where
                         if let Some(rb) = rollback.as_deref_mut() {
                             rb.record_mode_change(&abs, &meta);
                         }
-                        if fsutil::metadata_nlink(&meta) > 1 {
+                        let detached = if fsutil::metadata_nlink(&meta) > 1 {
                             fsutil::break_hardlink_if_shared_with_fallback(
                                 &abs,
                                 Some(&|| {
                                     cas.open_object(&hash)
                                         .map_err(crate::staging::epoch_error_to_io)
                                 }),
-                            )?;
+                            )?
+                        } else {
+                            false
+                        };
+                        if detached {
+                            let mut ro_opts = OpenOptions::new();
+                            ro_opts.read(true);
+                            fsutil::open_nofollow(&mut ro_opts);
+                            match ro_opts.open(&abs) {
+                                Ok(f) => f.sync_all()?,
+                                Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+                                Err(e) => return Err(EpochError::Io(e)),
+                            }
+                            hardlinked_parent_dirs.insert(parent.to_path_buf());
                         }
                         fsutil::set_path_mode(&abs, entry.mode)?;
                         mutated = true;
@@ -3283,7 +3295,7 @@ fn clean_work_dir_recursive(
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
     outcome: &mut MaterializeOutcome,
     removed_count: &mut usize,
-    mut rollback: Option<&mut RestoreRollbackGuard>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<bool> {
     let mut kept_any_child = false;
     let mut entries = Vec::new();
@@ -3441,7 +3453,7 @@ fn ensure_target_dir(
     abs: &Path,
     target_mode: u32,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
-    mut rollback: Option<&mut RestoreRollbackGuard>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<()> {
     if let Some(parent) = abs.parent() {
         ensure_dir_writable_temporarily(parent, dirs_to_restore, rollback.as_deref_mut())?;
@@ -3485,7 +3497,7 @@ fn ensure_target_dir(
 fn ensure_writable_ancestor_dir(
     abs: &Path,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
-    mut rollback: Option<&mut RestoreRollbackGuard>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<()> {
     match fs::symlink_metadata(abs) {
         Ok(meta) => {
@@ -3515,7 +3527,7 @@ fn ensure_writable_ancestor_dir(
 fn ensure_dir_writable_temporarily(
     dir: &Path,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
-    rollback: Option<&mut RestoreRollbackGuard>,
+    rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -3647,13 +3659,13 @@ where
                 let tmp_path =
                     dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
                 if (cow.hard_link_fn)(&src_file, &tmp_path).is_err() {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fsutil::remove_if_exists(&tmp_path);
                     return false;
                 }
                 match fs::rename(&tmp_path, dst_abs) {
                     Ok(()) => true,
                     Err(_) => {
-                        let _ = fs::remove_file(&tmp_path);
+                        let _ = fsutil::remove_if_exists(&tmp_path);
                         false
                     }
                 }
@@ -3679,7 +3691,7 @@ where
         if verified {
             true
         } else {
-            let _ = fs::remove_file(dst_abs);
+            let _ = fsutil::remove_if_exists(dst_abs);
             false
         }
     }
@@ -3758,7 +3770,7 @@ fn promote_cas_file_copy(
         Ok(())
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fsutil::remove_if_exists(&tmp_path);
     }
     res
 }

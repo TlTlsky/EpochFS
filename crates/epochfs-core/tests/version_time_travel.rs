@@ -4616,3 +4616,338 @@ fn w1_restore_and_fork_roundtrip_0444_0644_same_and_different_content() {
     assert!(fsck.ok, "errors: {:?}", fsck.errors);
     assert_eq!(fsck.lower_sync.drifted_paths, 0);
 }
+
+#[test]
+fn e01_partial_restore_untracked_non_dir_ancestor_in_target_fails_with_zero_drift() {
+    use epochfs_core::wal_meta::{FsckMode, RecoveryOptions, recover_branch};
+
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("d")).unwrap();
+    let v1_f = b"dir-f-v1\n";
+    let v1_x = b"x-v1\n";
+    let v2_x = b"x-v2\n";
+    fs::write(lower.join("d/f"), v1_f).unwrap();
+    fs::write(lower.join("x.txt"), v1_x).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main,
+            &CheckpointOptions {
+                name: "cp1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Remove `d/f` and `d` completely from both disk and `tree_entries`, and update `x.txt`.
+        fs::remove_dir_all(lower.join("d")).unwrap();
+        fs::write(lower.join("x.txt"), v2_x).unwrap();
+        cas.put_bytes(v2_x).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "d/f",
+                    None,
+                    file_state(v1_f, 0o644),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Rmdir,
+                    "main",
+                    "d",
+                    None,
+                    dir_state(0o755),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "x.txt",
+                    None,
+                    file_state(v1_x, 0o644),
+                    file_state(v2_x, 0o644),
+                ),
+            ])
+            .unwrap();
+    }
+
+    // Place an untracked regular file at `lower/d` (absent from `tree_entries`).
+    let untracked = b"untracked-regular-d\n";
+    fs::write(lower.join("d"), untracked).unwrap();
+    let head_before = {
+        let (journal, _) = Journal::open(&state).unwrap();
+        journal.db().max_seq().unwrap().unwrap()
+    };
+
+    let err = restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "@cp:cp1".into(),
+            paths: vec![RelPath::new("d/f").unwrap(), RelPath::new("x.txt").unwrap()],
+            force: false,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, EpochError::Conflict(_)), "got {err:?}");
+    assert_eq!(fs::read(lower.join("d")).unwrap(), untracked);
+    assert_eq!(fs::read(lower.join("x.txt")).unwrap(), v2_x);
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(lower.join("d")).unwrap();
+        symlink("x.txt", lower.join("d")).unwrap();
+        let err_sym = restore_workspace(
+            &state,
+            &lower,
+            &main,
+            &RestoreOptions {
+                rev: "@cp:cp1".into(),
+                paths: vec![RelPath::new("d/f").unwrap(), RelPath::new("x.txt").unwrap()],
+                force: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_sym, EpochError::Conflict(_)),
+            "got {err_sym:?}"
+        );
+        assert!(
+            fs::symlink_metadata(lower.join("d"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(lower.join("x.txt")).unwrap(), v2_x);
+    }
+
+    // Clean up untracked external `lower/d` and verify zero DB/WAL mutation and zero fsck drift.
+    fs::remove_file(lower.join("d")).unwrap();
+    let (mut journal, open_rep) = Journal::open(&state).unwrap();
+    assert_eq!(journal.db().max_seq().unwrap().unwrap(), head_before);
+    let fsck = recover_branch(
+        &mut journal,
+        &open_rep,
+        &state,
+        &lower,
+        &main,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fsck.ok, "errors: {:?}", fsck.errors);
+    assert_eq!(fsck.lower_sync.drifted_paths, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn e03_restore_hardlinked_0000_and_0200_files_preserves_parent_mode() {
+    use epochfs_core::wal_meta::{FsckMode, RecoveryOptions, recover_branch};
+
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    let same_000 = b"same-content-000\n";
+    let diff_v0 = b"diff-content-v0\n";
+    let diff_v1 = b"diff-content-v1\n";
+    let same_200 = b"same-content-200\n";
+
+    fs::write(lower.join("f000_same.txt"), same_000).unwrap();
+    fs::write(lower.join("f000_diff.txt"), diff_v0).unwrap();
+    fs::write(lower.join("f200_same.txt"), same_200).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main,
+            &CheckpointOptions {
+                name: "cp-rw".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        fs::write(lower.join("f000_diff.txt"), diff_v1).unwrap();
+        cas.put_bytes(diff_v1).unwrap();
+        set_mode(&lower.join("f000_same.txt"), 0o000);
+        set_mode(&lower.join("f000_diff.txt"), 0o000);
+        set_mode(&lower.join("f200_same.txt"), 0o200);
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "f000_same.txt",
+                    None,
+                    file_state(same_000, 0o644),
+                    file_state(same_000, 0o000),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "f000_diff.txt",
+                    None,
+                    file_state(diff_v0, 0o644),
+                    file_state(diff_v1, 0o644),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "f000_diff.txt",
+                    None,
+                    file_state(diff_v1, 0o644),
+                    file_state(diff_v1, 0o000),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "f200_same.txt",
+                    None,
+                    file_state(same_200, 0o644),
+                    file_state(same_200, 0o200),
+                ),
+            ])
+            .unwrap();
+    }
+
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "child".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let child = BranchId::new("child");
+    let child_dir = branch_work_dir(&state, &lower, &child);
+
+    // Confirm all three files are genuinely hardlinked (`nlink == 2`) prior to restore.
+    for (name, expected_mode) in [
+        ("f000_same.txt", 0o000),
+        ("f000_diff.txt", 0o000),
+        ("f200_same.txt", 0o200),
+    ] {
+        let pm = fs::symlink_metadata(lower.join(name)).unwrap();
+        let cm = fs::symlink_metadata(child_dir.join(name)).unwrap();
+        assert_eq!(pm.nlink(), 2, "{name}");
+        assert_eq!((pm.dev(), pm.ino()), (cm.dev(), cm.ino()), "{name}");
+        assert_eq!(pm.mode() & 0o7777, expected_mode, "{name}");
+    }
+
+    restore_workspace(
+        &state,
+        &child_dir,
+        &child,
+        &RestoreOptions {
+            rev: "@cp:cp-rw".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Parent branch disk modes MUST remain untouched (`0o000`, `0o000`, `0o200`).
+    assert_eq!(
+        fs::symlink_metadata(lower.join("f000_same.txt"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o000
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower.join("f000_diff.txt"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o000
+    );
+    assert_eq!(
+        fs::symlink_metadata(lower.join("f200_same.txt"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o200
+    );
+
+    for name in ["f000_same.txt", "f000_diff.txt", "f200_same.txt"] {
+        let pm = fs::symlink_metadata(lower.join(name)).unwrap();
+        let cm = fs::symlink_metadata(child_dir.join(name)).unwrap();
+        assert_eq!(pm.nlink(), 1, "{name}");
+        assert_eq!(cm.nlink(), 1, "{name}");
+        assert_ne!(pm.ino(), cm.ino(), "{name}");
+        assert_eq!(cm.mode() & 0o7777, 0o644, "{name}");
+    }
+    assert_eq!(fs::read(child_dir.join("f000_same.txt")).unwrap(), same_000);
+    assert_eq!(fs::read(child_dir.join("f000_diff.txt")).unwrap(), diff_v0);
+    assert_eq!(fs::read(child_dir.join("f200_same.txt")).unwrap(), same_200);
+
+    let (mut journal, open_rep) = Journal::open(&state).unwrap();
+    let main_entries: std::collections::BTreeMap<_, _> = journal
+        .db()
+        .list_tree_entries(&main)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.rel_path.as_str().to_owned(), e))
+        .collect();
+    assert_eq!(main_entries["f000_same.txt"].mode & 0o7777, 0o000);
+    assert_eq!(main_entries["f000_diff.txt"].mode & 0o7777, 0o000);
+    assert_eq!(main_entries["f200_same.txt"].mode & 0o7777, 0o200);
+    assert_eq!(
+        main_entries["f000_diff.txt"].content_hash,
+        Some(ContentHash::of(diff_v1))
+    );
+
+    let fsck = recover_branch(
+        &mut journal,
+        &open_rep,
+        &state,
+        &child_dir,
+        &child,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fsck.ok, "branch {} errors: {:?}", child, fsck.errors);
+    assert_eq!(fsck.lower_sync.drifted_paths, 0);
+}

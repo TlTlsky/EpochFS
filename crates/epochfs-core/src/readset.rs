@@ -714,15 +714,12 @@ pub fn verify_handoff(
         }
 
         let matching_stored = if workspace_match && effective_branch == claim.branch_id {
-            list_claims(
-                db,
-                &ClaimFilter {
-                    branch_id: Some(effective_branch.clone()),
-                    session_id: Some(claim.session_id.clone()),
-                    ids: vec![claim.claim_id],
-                    status: None,
-                },
-            )?
+            db.list_claims_ro(&ClaimFilter {
+                branch_id: Some(effective_branch.clone()),
+                session_id: Some(claim.session_id.clone()),
+                ids: vec![claim.claim_id],
+                status: None,
+            })?
             .into_iter()
             .find(|stored| {
                 stored.kind == claim.kind

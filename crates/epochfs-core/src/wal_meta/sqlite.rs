@@ -21,7 +21,7 @@ use crate::model::{
     ActorId, BranchId, BranchRecord, CheckpointRecord, ConflictKeepStrategy, ConflictRecord,
     ConflictStatus, ConflictStatusFilter, ContentHash, EpochError, EventMeta, FileKind, FileState,
     InFlightHandleInfo, InodeId, OpKind, ReadSetEntry, RelPath, Result, Seq, SessionId,
-    ToolContext, TreeItemSnapshot, TrustLevel, TxId, WorkspaceEvent,
+    ToolContext, TreeDeltaEntry, TreeItemSnapshot, TrustLevel, TxId, WorkspaceEvent,
 };
 use crate::readset::{
     COVERAGE_NOTE, ClaimDependency, ClaimFilter, ClaimKind, ClaimRecord, ClaimStatus,
@@ -948,6 +948,7 @@ impl MetaDb {
                 &dep.rel_path,
                 dep.bound_hash,
                 dep.bound_seq,
+                None,
             )? {
                 stale_reasons.push(reason);
             }
@@ -1057,6 +1058,7 @@ impl MetaDb {
                         &dep.rel_path,
                         dep.bound_hash,
                         dep.bound_seq,
+                        Some(dep.bound_seq.max(claim.created_seq)),
                     )? {
                         reasons.push(reason);
                     }
@@ -2945,6 +2947,7 @@ fn check_dep_conn(
     rel_path: &RelPath,
     bound_hash: ContentHash,
     bound_seq: Seq,
+    intervening_since: Option<Seq>,
 ) -> Result<Option<StaleReason>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -2957,18 +2960,39 @@ fn check_dep_conn(
         Some((k, b)) => (Some(k), b),
         None => (None, None),
     };
-    let Some((cause, current_hash)) = classify_tree_entry_row(te_kind, te_blake3, &bound_hash)?
-    else {
-        return Ok(None);
-    };
-    let culprit = find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, bound_seq)?;
-    Ok(Some(build_stale_reason(
-        rel_path.clone(),
-        bound_hash,
-        current_hash,
-        cause,
-        culprit,
-    )))
+    match classify_tree_entry_row(te_kind, te_blake3, &bound_hash)? {
+        None => {
+            if let Some(since_seq) = intervening_since
+                && let Some((intervening_cause, culprit)) = find_intervening_mutation_conn(
+                    conn,
+                    branch_id,
+                    rel_path,
+                    &bound_hash,
+                    since_seq,
+                )?
+            {
+                return Ok(Some(build_stale_reason(
+                    rel_path.clone(),
+                    bound_hash,
+                    Some(bound_hash),
+                    intervening_cause,
+                    Some(culprit),
+                )));
+            }
+            Ok(None)
+        }
+        Some((cause, current_hash)) => {
+            let culprit =
+                find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, bound_seq)?;
+            Ok(Some(build_stale_reason(
+                rel_path.clone(),
+                bound_hash,
+                current_hash,
+                cause,
+                culprit,
+            )))
+        }
+    }
 }
 
 fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> Result<()> {
@@ -3251,7 +3275,7 @@ fn event_diverges_dep_from_bound(
             }
             rm.deltas
                 .iter()
-                .any(|d| is_dir_ancestor(&d.rel_path, path))
+                .any(|d| restore_delta_affects_ancestor(d, path))
                 .then_some(StaleCause::Modified)
         }
         OpKind::BypassWrite | OpKind::GitTransition | OpKind::RecoverySync => {
@@ -3377,7 +3401,10 @@ fn apply_event_to_culprit_state(
                             }
                         }
                     }
-                } else if rm.deltas.iter().any(|d| is_dir_ancestor(&d.rel_path, path))
+                } else if rm
+                    .deltas
+                    .iter()
+                    .any(|d| restore_delta_affects_ancestor(d, path))
                     && candidate.is_none()
                 {
                     *candidate = Some(ev.clone());
@@ -3392,6 +3419,14 @@ fn apply_event_to_culprit_state(
         }
         OpKind::Read | OpKind::Checkpoint | OpKind::Fork | OpKind::Purge => {}
     }
+}
+
+fn restore_delta_affects_ancestor(delta: &TreeDeltaEntry, path: &RelPath) -> bool {
+    is_dir_ancestor(&delta.rel_path, path)
+        && delta
+            .after
+            .as_ref()
+            .is_none_or(|snap| snap.kind != FileKind::Dir)
 }
 
 fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {
