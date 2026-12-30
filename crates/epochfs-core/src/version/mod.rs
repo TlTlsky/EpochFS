@@ -6,7 +6,10 @@ mod checkpoint;
 mod diff;
 mod fork;
 mod materialize;
+mod mutation;
 mod restore;
+#[cfg(all(test, unix))]
+mod s1_2_tests;
 mod stats;
 #[cfg(test)]
 mod tests;
@@ -23,7 +26,7 @@ pub use crate::model::{BranchRecord, CheckpointRecord, RestoreReport};
 use crate::runtime::validate_ws_id;
 use crate::wal_meta::MetaDb;
 
-pub use availability::read_cas_or_tombstone_ro;
+pub use availability::{ContentAvailability, content_availability, read_cas_or_tombstone_ro};
 pub use baseline::seed_workspace_baseline;
 pub use checkpoint::{
     CheckpointOptions, create_checkpoint, create_checkpoint_with_journal, validate_checkpoint_name,

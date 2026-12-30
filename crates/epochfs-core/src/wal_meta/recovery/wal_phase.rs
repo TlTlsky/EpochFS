@@ -520,7 +520,8 @@ pub(super) fn inspect_incomplete_tx(
     }
 }
 
-fn touch_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
+/// Makes the next mount of `branch_id` converge its work directory to `meta.db`.
+pub(crate) fn touch_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
     let dir = recovery_dir(state_dir);
     fsutil::ensure_private_dir(&dir, DIR_MODE)?;

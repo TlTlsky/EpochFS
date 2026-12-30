@@ -1,12 +1,13 @@
 //! Read-only access to, and presence checks for, CAS content referenced by tree entries.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use crate::cas::CasStore;
 use crate::fsutil;
-use crate::model::{ContentHash, EpochError, FileKind, Result};
+use crate::model::{ContentHash, EpochError, FileKind, RelPath, Result};
 use crate::wal_meta::MetaDb;
 
 use super::TreeEntry;
@@ -52,27 +53,164 @@ pub fn read_cas_or_tombstone_ro(
     }
 }
 
-pub(super) fn verify_cas_for_entries(cas: &CasStore, entries: &[TreeEntry]) -> Result<()> {
-    for entry in entries {
-        if matches!(entry.kind, FileKind::File | FileKind::Symlink) {
-            let hash = entry.content_hash.ok_or_else(|| {
-                EpochError::Storage(format!(
-                    "missing content_hash for {} '{}'",
-                    match entry.kind {
-                        FileKind::File => "file",
-                        FileKind::Symlink => "symlink",
-                        FileKind::Dir => "dir",
-                    },
-                    entry.rel_path
-                ))
-            })?;
-            if !cas.verify(&hash)? {
-                return Err(EpochError::Storage(format!(
-                    "CAS object integrity verification failed for '{}' ({hash})",
-                    entry.rel_path
-                )));
+/// Whether, and if not why not, the bytes behind a [`TreeEntry`] can be read back from CAS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentAvailability {
+    /// Directories carry no content.
+    NotNeeded,
+    /// The object is present in CAS. Its bytes are not re-hashed here; see [`CasStore::verify`].
+    Stored,
+    /// The object was removed on purpose by `gc` or `purge`.
+    Tombstoned,
+    /// The file is larger than `large_file_threshold`, so only its hash was ever recorded.
+    NeverStored,
+    /// The object should be in CAS but is not there.
+    Missing,
+    /// The object is in CAS but its bytes no longer match its hash.
+    Damaged,
+    /// The entry records no content hash.
+    NoHash,
+}
+
+impl ContentAvailability {
+    /// Returns `true` when nothing stands in the way of materializing the entry from CAS.
+    #[must_use]
+    pub const fn is_retrievable(self) -> bool {
+        matches!(self, Self::NotNeeded | Self::Stored)
+    }
+
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::NotNeeded | Self::Stored => "available",
+            Self::Tombstoned => "content was removed by gc or purge",
+            Self::NeverStored => {
+                "file is above the large-file limit, so this version was never stored"
             }
+            Self::Missing => "CAS object is missing",
+            Self::Damaged => "CAS object is damaged or unreadable",
+            Self::NoHash => "no content hash was recorded",
         }
     }
-    Ok(())
+}
+
+/// Decides whether the content of `entry` can be read back from `cas`.
+///
+/// `tombstones` is [`MetaDb::tombstoned_hash_set`]. Presence in CAS wins over a tombstone, because
+/// identical content may have been written again after it was collected.
+#[must_use]
+pub fn content_availability(
+    cas: &CasStore,
+    tombstones: &HashSet<ContentHash>,
+    entry: &TreeEntry,
+) -> ContentAvailability {
+    if entry.kind == FileKind::Dir {
+        return ContentAvailability::NotNeeded;
+    }
+    let Some(hash) = entry.content_hash else {
+        return ContentAvailability::NoHash;
+    };
+    if cas.contains(&hash) {
+        ContentAvailability::Stored
+    } else if tombstones.contains(&hash) {
+        ContentAvailability::Tombstoned
+    } else if entry.kind == FileKind::File && entry.size > cas.config().large_file_threshold {
+        ContentAvailability::NeverStored
+    } else {
+        ContentAvailability::Missing
+    }
+}
+
+/// Like [`content_availability`], and also re-hashes a stored object to detect damage.
+pub(super) fn verified_content_availability(
+    cas: &CasStore,
+    tombstones: &HashSet<ContentHash>,
+    entry: &TreeEntry,
+) -> ContentAvailability {
+    match (
+        content_availability(cas, tombstones, entry),
+        entry.content_hash,
+    ) {
+        (ContentAvailability::Stored, Some(hash)) => match cas.verify(&hash) {
+            Ok(true) => ContentAvailability::Stored,
+            Ok(false) | Err(_) => ContentAvailability::Damaged,
+        },
+        (state, _) => state,
+    }
+}
+
+const MAX_LISTED_PATHS: usize = 20;
+
+/// Builds the error for an operation refused because the content of some paths is gone.
+///
+/// It is `NotFound` on purpose: nothing has been changed yet, so a live engine must stay writable.
+pub(super) fn unavailable_content_error(
+    action: &str,
+    paths: &[(RelPath, ContentAvailability)],
+) -> EpochError {
+    let mut msg = format!(
+        "cannot {action}: the content of {} path(s) is not available, nothing was changed: ",
+        paths.len()
+    );
+    for (i, (path, state)) in paths.iter().take(MAX_LISTED_PATHS).enumerate() {
+        if i > 0 {
+            msg.push_str("; ");
+        }
+        msg.push_str(&format!("'{path}' ({})", state.reason()));
+    }
+    if paths.len() > MAX_LISTED_PATHS {
+        msg.push_str(&format!("; and {} more", paths.len() - MAX_LISTED_PATHS));
+    }
+    EpochError::NotFound(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cas::CasConfig;
+    use crate::model::BranchId;
+
+    #[test]
+    fn availability_tells_apart_every_reason_content_can_be_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path(), CasConfig::new(8)).unwrap();
+        let entry = |kind, data: &[u8]| TreeEntry {
+            branch_id: BranchId::new("main"),
+            rel_path: RelPath::new("p").unwrap(),
+            kind,
+            mode: 0o644,
+            size: data.len() as u64,
+            content_hash: Some(ContentHash::of(data)),
+            updated_seq: 1,
+        };
+        let check = |e: &TreeEntry, t: &HashSet<ContentHash>| content_availability(&cas, t, e);
+        let none = HashSet::new();
+        cas.put_bytes(b"here").unwrap();
+
+        let here = entry(FileKind::File, b"here");
+        assert_eq!(check(&here, &none), ContentAvailability::Stored);
+        // Written again after collection: the stale tombstone must not hide it.
+        let tombs = HashSet::from([ContentHash::of(b"here"), ContentHash::of(b"gone")]);
+        assert_eq!(check(&here, &tombs), ContentAvailability::Stored);
+
+        let gone = entry(FileKind::File, b"gone");
+        assert_eq!(check(&gone, &tombs), ContentAvailability::Tombstoned);
+        assert_eq!(check(&gone, &none), ContentAvailability::Missing);
+        let big = entry(FileKind::File, b"longer than eight");
+        assert_eq!(check(&big, &none), ContentAvailability::NeverStored);
+        // Symlink targets are always stored, whatever their length.
+        let link = entry(FileKind::Symlink, b"longer than eight");
+        assert_eq!(check(&link, &none), ContentAvailability::Missing);
+        let mut bare = entry(FileKind::File, b"here");
+        bare.content_hash = None;
+        assert_eq!(check(&bare, &none), ContentAvailability::NoHash);
+        assert!(check(&entry(FileKind::Dir, b""), &none).is_retrievable());
+
+        let obj = cas.object_path(&ContentHash::of(b"here"));
+        std::fs::remove_file(&obj).unwrap();
+        std::fs::write(&obj, b"hurt").unwrap();
+        assert_eq!(
+            verified_content_availability(&cas, &none, &here),
+            ContentAvailability::Damaged
+        );
+    }
 }

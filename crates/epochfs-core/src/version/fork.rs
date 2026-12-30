@@ -16,8 +16,10 @@ use crate::runtime::validate_ws_id;
 use crate::security_gc::redact::redact_str;
 use crate::wal_meta::Journal;
 
-use super::availability::verify_cas_for_entries;
-use super::materialize::{MATERIALIZE_TMP_COUNTER, materialize_tree_cow_hardlink};
+use super::availability::{
+    ContentAvailability, unavailable_content_error, verified_content_availability,
+};
+use super::materialize::{LocalFiles, MATERIALIZE_TMP_COUNTER, materialize_tree_cow_hardlink};
 use super::{RevisionSpec, RevisionTarget, branch_work_dir, default_tool, resolve_db_revision};
 
 const FORK_TMP_PREFIX: &str = ".fork-tmp-";
@@ -97,18 +99,9 @@ pub fn fork_branch(
         )));
     }
 
-    let (parent_branch, parent_seq, mut entries) =
+    let (parent_branch, parent_seq, entries) =
         resolve_db_revision(journal.db(), current_branch, &spec)?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
-    let tombstones = journal.db().tombstoned_hash_set()?;
-    entries.retain(|entry| {
-        !(matches!(entry.kind, FileKind::File | FileKind::Symlink)
-            && entry
-                .content_hash
-                .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h)))
-    });
-    verify_cas_for_entries(&cas, &entries)?;
-
     let (cow_source_branch, cow_source_dir) = if parent_branch.as_str() == "main"
         && current_branch.as_str() != "main"
         && lower_dir == state_dir.join("forks").join(current_branch.as_str())
@@ -121,6 +114,27 @@ pub fn fork_branch(
         )
     };
     let source_head_entries = journal.db().list_tree_entries(&cow_source_branch)?;
+
+    // Committing the fork copies the parent's complete tree into `meta.db`, so a branch that
+    // silently lacked some of these files would disagree with its own metadata. Files above the
+    // size limit are not in CAS and can only come from the source branch's work directory.
+    let tombstones = journal.db().tombstoned_hash_set()?;
+    let local = LocalFiles::new(&cow_source_dir, &source_head_entries);
+    let unavailable: Vec<_> = entries
+        .iter()
+        .map(|e| (e, verified_content_availability(&cas, &tombstones, e)))
+        .filter(|(e, state)| {
+            !state.is_retrievable()
+                && (*state != ContentAvailability::NeverStored || local.candidates(e).is_empty())
+        })
+        .map(|(e, state)| (e.rel_path.clone(), state))
+        .collect();
+    if !unavailable.is_empty() {
+        return Err(unavailable_content_error(
+            &format!("fork from '{}'", opts.source_rev),
+            &unavailable,
+        ));
+    }
 
     let snapshot_ignore_bytes = entries
         .iter()

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::cas::{CasConfig, CasStore};
@@ -28,7 +29,8 @@ pub struct GcOptions {
     pub dry_run: bool,
     /// Minimum object age in seconds before an unreferenced object or temp file is collected.
     pub grace_secs: u64,
-    /// Optional number of trailing events whose CAS references remain protected.
+    /// Optional number of trailing events whose CAS references remain protected. With `branch` set,
+    /// only that branch's own events are counted.
     pub keep_events: Option<u64>,
 }
 
@@ -94,8 +96,19 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
         )));
     }
 
-    let threshold = cas.config().large_file_threshold;
+    // Reachability must not depend on the size threshold: an object that is on disk and referenced
+    // is live, whatever limit applied when it was stored.
+    let threshold = u64::MAX;
     let collected = collect_cas_references(db, threshold, false)?;
+    // A checkpoint tree that cannot be rebuilt faithfully has unknown references. Everything it can
+    // refer to was once written by an event, so keeping all event references is a safe superset.
+    let refs_incomplete = !collected.errors.is_empty();
+    if refs_incomplete && opts.keep_events.is_some() {
+        eprintln!(
+            "warning: keeping the content of all events, some references cannot be resolved (run `epochfs fsck`): {}",
+            collected.errors.join("; ")
+        );
+    }
     let mut live_hashes: HashSet<ContentHash> = collected.ref_map.into_keys().collect();
 
     for rs in db.list_readset(None, None)? {
@@ -105,16 +118,11 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
         live_hashes.insert(hash);
     }
 
-    let cutoff_seq = match opts.keep_events {
-        Some(keep_n) => {
-            let max_seq = match &opts.branch {
-                Some(b) => db.max_seq_for_branch(b)?.unwrap_or(0),
-                None => db.max_seq()?.unwrap_or(0),
-            };
-            Some(max_seq.saturating_sub(keep_n))
-        }
-        None => None,
-    };
+    let cutoff_seq = opts
+        .keep_events
+        .filter(|_| !refs_incomplete)
+        .map(|keep_n| last_pruned_seq(db, opts.branch.as_ref(), keep_n))
+        .transpose()?;
 
     let mut pruned_event_refs: BTreeMap<ContentHash, Seq> = BTreeMap::new();
     let mut after_seq = 0;
@@ -259,6 +267,26 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
         deleted_bytes,
         skipped_recent,
         tombstoned,
+    })
+}
+
+/// Returns the highest event `seq` outside the newest `keep_n` events, or `0` when all are kept.
+///
+/// Sequence numbers are shared by all branches, so `max_seq - keep_n` would count other branches'
+/// events against this branch's retention. The retained events have to be counted instead.
+fn last_pruned_seq(db: &MetaDb, branch: Option<&BranchId>, keep_n: u64) -> Result<Seq> {
+    let offset = i64::try_from(keep_n).unwrap_or(i64::MAX);
+    let seq: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT seq FROM events WHERE ?1 IS NULL OR branch_id = ?1 \
+             ORDER BY seq DESC LIMIT 1 OFFSET ?2",
+            params![branch.map(BranchId::as_str), offset],
+            |r| r.get(0),
+        )
+        .optional()?;
+    seq.map_or(Ok(0), |s| {
+        Seq::try_from(s).map_err(|_| EpochError::Storage(format!("negative seq in events: {s}")))
     })
 }
 
