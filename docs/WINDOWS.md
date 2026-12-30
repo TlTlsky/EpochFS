@@ -23,7 +23,7 @@
 | `unlink` / `rmdir` (pre-check) | `can_delete(fh)` | Rejects read-only files (`FILE_ATTRIBUTE_READONLY` -> `STATUS_CANNOT_DELETE`), non-empty directories (`STATUS_DIRECTORY_NOT_EMPTY`), and `FILE_SHARE_DELETE` conflicts across active handles. |
 | `unlink` / `rmdir` (disposition) | `set_delete(fh, delete_file)` | Enforces read-only check (`STATUS_CANNOT_DELETE`) and marks/clears `delete_pending` in `WinLockTable` so subsequent opens fail with `STATUS_DELETE_PENDING` until the last handle closes. |
 | `flush` (close) | `cleanup(fh, flags)` | Handles `FSP_CLEANUP_DELETE` via `set_delete` and flushes dirty writes while keeping handles and share locks alive until `close`. |
-| `release` / `releasedir` | `close(fh)` | Calls `release_handle` / `releasedir_op`, releases `WinLockTable` slot and `nlookup` pin, and unlinks via `remove_entry_op` if last handle had delete-pending. |
+| `release` / `releasedir` | `close(fh)` | Calls `release_handle` / `releasedir_op`, releases `WinLockTable` slot and `nlookup` pin, and unlinks via `remove_entry_op_as` if last handle had delete-pending. The delete is attributed to the opener of the handle that requested it, not to whoever closes last. |
 
 `VfsErrno` codes from `epochfs-core` are mapped deterministically to `NTSTATUS` via `errno_to_ntstatus` (`ENOENT` -> `STATUS_OBJECT_NAME_NOT_FOUND`, `EEXIST` -> `STATUS_OBJECT_NAME_COLLISION`, `EACCES`/`EPERM` -> `STATUS_ACCESS_DENIED`, `ENOTEMPTY` -> `STATUS_DIRECTORY_NOT_EMPTY`, `EISDIR` -> `STATUS_FILE_IS_A_DIRECTORY`, `ENOTDIR` -> `STATUS_NOT_A_DIRECTORY`, `EINVAL` -> `STATUS_INVALID_PARAMETER`, `ENOSYS`/`EOPNOTSUPP` -> `STATUS_NOT_SUPPORTED`).
 

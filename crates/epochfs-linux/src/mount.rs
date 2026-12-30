@@ -46,6 +46,7 @@ const DAEMON_SOCK_NAME: &str = "daemon.sock";
 const DAEMON_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const RELEASE_FENCE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DAEMON_FRAME_BYTES: u64 = 64 * 1024;
 const UNIX_PATH_DIRECT_MAX: usize = 96;
 
@@ -766,6 +767,36 @@ impl DaemonControlState {
         Ok(DaemonResponse::CheckpointCreated { checkpoint })
     }
 
+    /// Waits until every live view has processed the file closes that already returned.
+    ///
+    /// The kernel sends `FUSE_RELEASE` asynchronously: `close()` returns once the request is
+    /// queued, not once the handle is dropped here. A request on `daemon.sock` could overtake it
+    /// and be refused for a file nobody has open. Each view serves its queue in order on a single
+    /// thread, so when a synchronous request (`FUSE_OPENDIR` on the root) sent now is answered, the
+    /// releases queued before it are done. Handles that are really open still block the restore.
+    ///
+    /// Must be called without core locks, because the views need them to answer. The wait is
+    /// bounded, so a view that no longer answers cannot hang the control thread; the handle check
+    /// under the restore barrier stays authoritative either way.
+    fn wait_for_queued_releases(&self) {
+        let mountpoints: Vec<PathBuf> = {
+            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|v| v.info.mountpoint.clone()).collect()
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("epochfs-release-fence".to_string())
+            .spawn(move || {
+                for mountpoint in mountpoints {
+                    let _ = fs::read_dir(mountpoint);
+                }
+                let _ = done_tx.send(());
+            });
+        if spawned.is_ok() {
+            let _ = done_rx.recv_timeout(RELEASE_FENCE_TIMEOUT);
+        }
+    }
+
     fn handle_restore(
         &self,
         rev: String,
@@ -776,6 +807,7 @@ impl DaemonControlState {
         session_id: Option<SessionId>,
     ) -> std::result::Result<DaemonResponse, String> {
         let (actor_id, session_id) = Self::validate_optional_actor_session(actor_id, session_id)?;
+        self.wait_for_queued_releases();
         let report = self
             .shared
             .restore_live(RestoreOptions {
@@ -803,6 +835,7 @@ impl DaemonControlState {
         session_id: Option<SessionId>,
     ) -> std::result::Result<DaemonResponse, String> {
         let actor = Self::resolve_optional_actor(actor_id, session_id, "conflict-resolve")?;
+        self.wait_for_queued_releases();
         let report = self
             .shared
             .resolve_conflict_live(&conflict, strategy, force, actor)

@@ -49,6 +49,8 @@ pub mod ntstatus {
     pub const STATUS_DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101_u32 as i32;
     pub const STATUS_CANNOT_DELETE: NtStatus = 0xC000_0121_u32 as i32;
     pub const STATUS_FILE_CLOSED: NtStatus = 0xC000_0128_u32 as i32;
+    pub const STATUS_DISK_FULL: NtStatus = 0xC000_007F_u32 as i32;
+    pub const STATUS_MEDIA_WRITE_PROTECTED: NtStatus = 0xC000_00A2_u32 as i32;
     pub const STATUS_IO_DEVICE_ERROR: NtStatus = 0xC000_0185_u32 as i32;
     pub const STATUS_RETRY: NtStatus = 0xC000_022D_u32 as i32;
 }
@@ -184,6 +186,10 @@ pub fn errno_to_ntstatus(err: VfsErrno) -> NtStatus {
         ntstatus::STATUS_FILE_CLOSED
     } else if err == errno::ENOSYS || err == errno::EOPNOTSUPP {
         ntstatus::STATUS_NOT_SUPPORTED
+    } else if err == errno::EROFS {
+        ntstatus::STATUS_MEDIA_WRITE_PROTECTED
+    } else if err == errno::ENOSPC || err == errno::EDQUOT {
+        ntstatus::STATUS_DISK_FULL
     } else {
         ntstatus::STATUS_IO_DEVICE_ERROR
     }
