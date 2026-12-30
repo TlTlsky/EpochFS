@@ -36,9 +36,9 @@ agent 之间不能直接通信,**GitHub issue 是唯一的任务板**。聊天�
 - 同一台机器上并行多个 agent 时,每个 agent 用独立的 `git worktree`。
 - **同一文件同一时间只有一个任务可写**,以未关闭的任务单为准。
 - 下列文件牵涉面大,只有任务单逐个点名才能改,且相关任务串行:
-  - `crates/epochfs-core/src/` 下的 `intercept/ops.rs`、`runtime.rs`、`version.rs`、`model.rs`、`wal_meta/*.rs`
+  - `crates/epochfs-core/src/` 下的 `intercept/ops/`、`runtime.rs`、`version/`、`model.rs`、`wal_meta/`(含 `recovery/`、`sqlite/`)
   - `Cargo.toml`、`crates/*/Cargo.toml`、`Cargo.lock`、本文件
-- 不顺手重构,不格式化任务以外的文件。基线 `6987b08` 本身通不过 `cargo fmt --all --check`,全仓格式化会与所有在途分支冲突。
+- 不顺手重构,不格式化任务以外的文件。提交后 `cargo fmt --all --check` 必须通过(CI 会查)。
 
 ## 4. 审查与分歧
 
@@ -96,9 +96,9 @@ agent 之间不能直接通信,**GitHub issue 是唯一的任务板**。聊天�
 以下均已对照基线 `6987b08` 的源码。需要突破任何一条时,先发 `BLOCKED`。
 
 1. **提交点**:`Journal::commit_batch` 先写完所有帧并对 `wal.log` 执行 fsync,再物化到 SQLite。fsync 之前失败,该批事件不得生效;之后失败,必须能重放。
-2. **`lower_dir` 不受 WAL 先行保护**:封口和删除会先改 `lower_dir`,后提交事件。改这类路径时,必须说明事件提交失败后如何补偿。
+2. **`lower_dir` 不受 WAL 先行保护**:封口和删除会先改 `lower_dir`,后提交事件。改这类路径时,必须说明事件提交失败后如何补偿。现有约定:引擎停写后,改动在碰 `lower_dir` 之前就返回 EROFS(`ensure_accepts_changes`);已改动却没提交时,保留 `recovery/<branch>.mounted` 或写 `.needs_sync`,由下次挂载对齐。两个标记都不存在时,挂载会把差异当作离线改动记入历史,所以漏标记等于把半成品写进历史。
 3. **`meta.db` 不可随意删除**:基线树、ReadSet、claim 和 CAS 墓碑只写进 SQLite,无法由 `wal.log` 重建。
-4. **WAL 尾部**:`TailState::Torn` 可以截断,`TailState::Corrupt` 必须拒绝并报告,两者不能合并处理。
+4. **WAL 尾部**:`TailState::Torn` 可以截断,`TailState::Corrupt` 必须拒绝并报告,两者不能合并处理。干净卸载封条覆盖范围内的坏帧一律算损坏,校验必须在 `Journal::open` 之前。
 5. **引擎 lock ordering**:`inner` → `pending_readsets` → `journal` → `wal/commit.lock`。持有 `journal` 时不得再取 `inner`。新增的锁要写明在其中的位置。
 6. **路径锁和 inode 锁**:一次操作所需的锁通过 `ConcurrencyManager::acquire` 或 `acquire_with_modes` 一次取齐,由它统一排序。已持有时不要在同一线程再次获取相同的键,否则会自死锁。
 7. **内核缓存失效**:向 `/dev/fuse` 写通知时,不得持有 core 锁或 registry 锁。
