@@ -434,6 +434,37 @@ fn current_euid() -> u32 {
 
 #[cfg(target_os = "linux")]
 fn ensure_owned_private_root(root: &Path, uid: u32) -> Result<()> {
+    if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    bail!(
+                        "runtime root parent '{}' is not a real directory",
+                        parent.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(parent)
+                    .with_context(|| {
+                        format!(
+                            "failed to create runtime root parent '{}'",
+                            parent.display()
+                        )
+                    })?;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect runtime root parent '{}'",
+                        parent.display()
+                    )
+                });
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(root) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             bail!("runtime root '{}' is not a real directory", root.display());
@@ -463,9 +494,7 @@ fn allocate_auto_view_dir(
     active_views: &[ActiveViewInfo],
 ) -> Result<AllocatedViewDir> {
     let uid = current_euid();
-    let ws_seg = sanitize_path_segment(ws_id);
-    let sess_seg = sanitize_path_segment(session_id);
-    let mut bases: Vec<(PathBuf, bool)> = Vec::new();
+    let mut bases: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
 
     if let Some(xdg_raw) = std::env::var_os("XDG_RUNTIME_DIR") {
         let xdg = PathBuf::from(xdg_raw);
@@ -475,26 +504,47 @@ fn allocate_auto_view_dir(
             && meta.uid() == uid
             && validate_lower_dir(&xdg).is_ok()
         {
-            bases.push((xdg.join("epochfs"), true));
+            bases.push((xdg.join("epochfs"), None));
         }
     }
 
     let tmp_root = PathBuf::from(format!("/tmp/epochfs-{uid}"));
     if validate_lower_dir(Path::new("/tmp")).is_ok() {
-        bases.push((tmp_root, true));
+        bases.push((tmp_root, None));
     }
 
     if let Some(state_parent) = state_dir.parent().filter(|p| !p.as_os_str().is_empty())
         && validate_lower_dir(state_parent).is_ok()
     {
-        bases.push((
-            state_parent.join(".epochfs-views").join(uid.to_string()),
-            true,
-        ));
+        let views_container = state_parent.join(".epochfs-views");
+        bases.push((views_container.join(uid.to_string()), Some(views_container)));
     }
 
+    try_allocate_auto_view_in_bases(
+        ws_id,
+        session_id,
+        lower_dir,
+        state_dir,
+        active_views,
+        bases,
+        uid,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn try_allocate_auto_view_in_bases(
+    ws_id: &str,
+    session_id: &str,
+    lower_dir: &Path,
+    state_dir: &Path,
+    active_views: &[ActiveViewInfo],
+    bases: Vec<(PathBuf, Option<PathBuf>)>,
+    uid: u32,
+) -> Result<AllocatedViewDir> {
+    let ws_seg = sanitize_path_segment(ws_id);
+    let sess_seg = sanitize_path_segment(session_id);
     let mut last_err: Option<anyhow::Error> = None;
-    for (base_root, needs_private_root) in bases {
+    for (base_root, extra_parent) in bases {
         let views_dir = base_root.join("views");
         let ws_dir = views_dir.join(&ws_seg);
         let mut candidate = ws_dir.join(&sess_seg);
@@ -513,7 +563,7 @@ fn allocate_auto_view_dir(
                     continue;
                 }
             };
-        if needs_private_root && let Err(err) = ensure_owned_private_root(&base_root, uid) {
+        if let Err(err) = ensure_owned_private_root(&base_root, uid) {
             last_err = Some(err);
             continue;
         }
@@ -530,9 +580,13 @@ fn allocate_auto_view_dir(
                     continue;
                 }
             };
+        let mut cleanup_ancestors = vec![ws_dir, views_dir, base_root];
+        if let Some(parent_dir) = extra_parent {
+            cleanup_ancestors.push(parent_dir);
+        }
         return Ok(AllocatedViewDir {
             dir: final_dir,
-            cleanup_ancestors: vec![ws_dir, views_dir, base_root],
+            cleanup_ancestors,
         });
     }
 
@@ -1251,5 +1305,78 @@ mod tests {
         let resolved = resolve_remove_dir_target(rel.clone()).unwrap();
         assert!(Path::new(&resolved).is_absolute(), "{resolved}");
         assert_eq!(PathBuf::from(resolved), cwd.join(rel));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fallback_state_parent_creates_missing_epochfs_views_and_uid_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "epochfs_view_fb3_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let lower = root.join("lower");
+        let state_parent = root.join("state_parent");
+        let state_dir = state_parent.join("ws_state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let uid = current_euid();
+        let views_container = state_parent.join(".epochfs-views");
+        let base_root = views_container.join(uid.to_string());
+        assert!(!views_container.exists());
+
+        // Exercise the exact fallback-3 base layout from scratch including empty ancestor cleanup.
+        let alloc = try_allocate_auto_view_in_bases(
+            "demo-ws",
+            "sess-fb3",
+            &lower,
+            &state_dir,
+            &[],
+            vec![(base_root.clone(), Some(views_container.clone()))],
+            uid,
+        )
+        .expect("fallback 3 allocation must succeed from scratch");
+        assert!(base_root.is_dir());
+        assert_eq!(
+            fs::symlink_metadata(&base_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(alloc.cleanup_ancestors.contains(&views_container));
+        fs::create_dir(&alloc.dir).unwrap();
+        remove_empty_dirs(&alloc.dir, &alloc.cleanup_ancestors);
+        assert!(
+            !views_container.exists(),
+            ".epochfs-views should be cleaned up when empty"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_owned_private_root_rejects_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "epochfs_view_sym_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let decoy = root.join("decoy");
+        let fake_parent = root.join(".epochfs-views");
+        fs::create_dir_all(&decoy).unwrap();
+        symlink(&decoy, &fake_parent).unwrap();
+
+        let base_root = fake_parent.join(current_euid().to_string());
+        assert!(ensure_owned_private_root(&base_root, current_euid()).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

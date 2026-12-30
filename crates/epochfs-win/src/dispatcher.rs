@@ -12,7 +12,7 @@ use epochfs_core::coalesce::{DraftEvent, PathRoute};
 use epochfs_core::concurrency::{LockKey, LockMode, TombstoneRecord};
 use epochfs_core::intercept::{
     SetattrSpec, SharedInterceptRuntime, VfsAttr, VfsEntryKind, VfsErrno, ViewSessionCore,
-    capture_tracked_state, errno, open_flags,
+    capture_tracked_state, errno, io_errno, open_flags,
 };
 use epochfs_core::model::{ConcurrencyEventMeta, EventMeta, FileState, InodeId, OpKind, RelPath};
 use epochfs_core::now_unix_ns;
@@ -2077,29 +2077,15 @@ impl WinFsDispatcher {
                 shared.engine(),
                 shared.branch_id(),
             )
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    errno::ENOENT
-                } else {
-                    errno::EIO
-                }
-            })?;
+            .map_err(|e| io_errno(&e))?;
             let branch_id = shared.branch_id().clone();
 
             if is_dir {
-                std::fs::remove_dir(&abs).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => errno::ENOENT,
-                    std::io::ErrorKind::PermissionDenied => errno::EACCES,
-                    _ => errno::EIO,
-                })?;
+                std::fs::remove_dir(&abs).map_err(|e| io_errno(&e))?;
             } else {
                 shared.backing().remove_file(&abs).map_err(|e| {
                     if let epochfs_core::model::EpochError::Io(io_err) = e {
-                        match io_err.kind() {
-                            std::io::ErrorKind::NotFound => errno::ENOENT,
-                            std::io::ErrorKind::PermissionDenied => errno::EACCES,
-                            _ => errno::EIO,
-                        }
+                        io_errno(&io_err)
                     } else {
                         errno::EIO
                     }
@@ -3749,6 +3735,41 @@ mod tests {
 
         drop(disp_a);
         drop(disp_b);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn e07_deferred_rmdir_non_empty_returns_status_directory_not_empty() {
+        let (_dir, lower_dir, _state_dir, shared, locks, _inspector) = setup_three_view_runtime();
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let caller_a = WinCallerContext::new(1001);
+
+        let hd = disp_a
+            .create(
+                caller_a,
+                r"\nonempty_dir",
+                CreateDisposition::Create,
+                create_options::FILE_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                create_options::FILE_ATTRIBUTE_DIRECTORY,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a.set_delete(hd.fh, true).unwrap();
+
+        // Simulate a child appearing on disk before final handle close triggers deferred Rmdir.
+        std::fs::write(lower_dir.join("nonempty_dir").join("child.txt"), b"x").unwrap();
+
+        let status = disp_a.close(caller_a, hd.fh).unwrap_err();
+        assert_eq!(status, ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
+        assert!(lower_dir.join("nonempty_dir").is_dir());
+
+        drop(disp_a);
         shared.shutdown();
     }
 }
