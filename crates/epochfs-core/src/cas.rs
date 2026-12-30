@@ -486,7 +486,7 @@ impl CasStore {
             let path = entry.path();
             let is_part = path.extension().and_then(|e| e.to_str()) == Some("part");
             if is_part && entry.file_type()?.is_file() {
-                match fs::remove_file(&path) {
+                match crate::staging::remove_file_clearing_readonly(&path) {
                     Ok(()) => removed += 1,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(EpochError::Io(err)),
@@ -524,6 +524,7 @@ impl CasStore {
         sync_shard_now: bool,
     ) -> Result<bool> {
         failpoint::hit(failpoint::CAS_TMP_PARTIAL);
+        #[cfg(unix)]
         fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
@@ -583,58 +584,105 @@ impl CasStore {
         }
         #[cfg(not(unix))]
         {
-            match fs::hard_link(tmp_path, &obj_path) {
-                Ok(()) => {
-                    if sync_shard_now {
+            let tmp_path = tmp_path.to_path_buf();
+            commit_cas_tmp_non_unix(
+                || fs::hard_link(&tmp_path, &obj_path),
+                || fs::rename(&tmp_path, &obj_path),
+                || fsutil::is_regular_file(&obj_path),
+                |action| match action {
+                    NonUnixTmpFinish::Remove => guard.remove_now(),
+                    NonUnixTmpFinish::Disarm => {
+                        guard.disarm();
+                        Ok(())
+                    }
+                },
+                || fsutil::set_path_mode(&obj_path, OBJECT_FILE_MODE),
+                |deduped| {
+                    if deduped {
+                        if sync_shard_now {
+                            self.sync_shard_if_dirty(hash)?;
+                        }
+                    } else if sync_shard_now {
                         fsutil::fsync_dir(shard_dir)?;
                     } else {
                         self.mark_shard_dirty(hash);
                     }
-                    guard.remove_now()?;
-                    Ok(false)
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if fsutil::is_regular_file(&obj_path)? {
-                        if sync_shard_now {
-                            self.sync_shard_if_dirty(hash)?;
-                        }
-                        guard.remove_now()?;
-                        Ok(true)
-                    } else {
-                        Err(EpochError::Storage(format!(
-                            "CAS object path is not a regular file: {}",
-                            obj_path.display()
-                        )))
-                    }
-                }
-                // Fallback to atomic rename only on filesystems without hardlink support (e.g. FAT/exFAT).
-                Err(err)
-                    if err.kind() == io::ErrorKind::Unsupported
-                        || matches!(err.raw_os_error(), Some(1 | 50)) =>
-                {
-                    match fs::rename(tmp_path, &obj_path) {
-                        Ok(()) => {
-                            guard.disarm();
-                            if sync_shard_now {
-                                fsutil::fsync_dir(shard_dir)?;
-                            } else {
-                                self.mark_shard_dirty(hash);
-                            }
-                            Ok(false)
-                        }
-                        Err(_) if fsutil::is_regular_file(&obj_path)? => {
-                            if sync_shard_now {
-                                self.sync_shard_if_dirty(hash)?;
-                            }
-                            guard.remove_now()?;
-                            Ok(true)
-                        }
-                        Err(rerr) => Err(EpochError::Io(rerr)),
-                    }
-                }
-                Err(err) => Err(EpochError::Io(err)),
+                    Ok(())
+                },
+                &obj_path,
+            )
+        }
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonUnixTmpFinish {
+    Remove,
+    Disarm,
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn commit_cas_tmp_non_unix<FLink, FRename, FIsReg, FFinishTmp, FSetReadonly, FSyncShard>(
+    mut hard_link: FLink,
+    mut rename: FRename,
+    mut is_obj_regular: FIsReg,
+    mut finish_tmp: FFinishTmp,
+    mut set_obj_readonly: FSetReadonly,
+    mut sync_or_mark_shard: FSyncShard,
+    obj_path: &Path,
+) -> Result<bool>
+where
+    FLink: FnMut() -> io::Result<()>,
+    FRename: FnMut() -> io::Result<()>,
+    FIsReg: FnMut() -> Result<bool>,
+    FFinishTmp: FnMut(NonUnixTmpFinish) -> Result<()>,
+    FSetReadonly: FnMut() -> Result<()>,
+    FSyncShard: FnMut(bool) -> Result<()>,
+{
+    // On Windows NTFS, hardlinks share FILE_ATTRIBUTE_READONLY across all links and DeleteFileW
+    // fails with ERROR_ACCESS_DENIED on readonly files. Unlink/rename the writable `.part` file
+    // FIRST, then mark `obj_path` immutable (`OBJECT_FILE_MODE`).
+    match hard_link() {
+        Ok(()) => {
+            finish_tmp(NonUnixTmpFinish::Remove)?;
+            set_obj_readonly()?;
+            sync_or_mark_shard(false)?;
+            Ok(false)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if is_obj_regular()? {
+                sync_or_mark_shard(true)?;
+                finish_tmp(NonUnixTmpFinish::Remove)?;
+                Ok(true)
+            } else {
+                Err(EpochError::Storage(format!(
+                    "CAS object path is not a regular file: {}",
+                    obj_path.display()
+                )))
             }
         }
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                || matches!(err.raw_os_error(), Some(1 | 50)) =>
+        {
+            match rename() {
+                Ok(()) => {
+                    finish_tmp(NonUnixTmpFinish::Disarm)?;
+                    set_obj_readonly()?;
+                    sync_or_mark_shard(false)?;
+                    Ok(false)
+                }
+                Err(_) if is_obj_regular()? => {
+                    sync_or_mark_shard(true)?;
+                    finish_tmp(NonUnixTmpFinish::Remove)?;
+                    Ok(true)
+                }
+                Err(rerr) => Err(EpochError::Io(rerr)),
+            }
+        }
+        Err(err) => Err(EpochError::Io(err)),
     }
 }
 
@@ -720,7 +768,7 @@ impl TempPartGuard {
 
     fn remove_now(&mut self) -> Result<()> {
         if let Some(path) = self.path.take() {
-            match fs::remove_file(path) {
+            match crate::staging::remove_file_clearing_readonly(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(EpochError::Io(err)),
@@ -733,7 +781,7 @@ impl TempPartGuard {
 impl Drop for TempPartGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            let _ = crate::staging::remove_file_clearing_readonly(&path);
         }
     }
 }
@@ -1130,5 +1178,152 @@ mod tests {
             store.put_bytes(payload),
             Err(EpochError::Storage(_))
         ));
+    }
+
+    #[test]
+    fn non_unix_cas_commit_removes_tmp_before_setting_readonly_and_handles_dedup_and_rename_fallback()
+     {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct NtfsSim {
+            tmp_present: bool,
+            tmp_readonly: bool,
+            obj_present: bool,
+            obj_readonly: bool,
+            shared_inode: bool,
+            disarmed: bool,
+            shard_synced: usize,
+        }
+
+        // 1. Hardlink fresh object: NTFS hardlinks share FILE_ATTRIBUTE_READONLY across both links,
+        //    and DeleteFileW fails with PermissionDenied if the target link is readonly.
+        let sim = RefCell::new(NtfsSim {
+            tmp_present: true,
+            ..Default::default()
+        });
+        let deduped = commit_cas_tmp_non_unix(
+            || {
+                let mut s = sim.borrow_mut();
+                s.obj_present = true;
+                s.shared_inode = true;
+                Ok(())
+            },
+            || unreachable!("hard_link succeeded"),
+            || Ok(sim.borrow().obj_present),
+            |action| {
+                let mut s = sim.borrow_mut();
+                match action {
+                    NonUnixTmpFinish::Remove => {
+                        if s.tmp_readonly {
+                            return Err(EpochError::Io(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "DeleteFileW denied on FILE_ATTRIBUTE_READONLY .part",
+                            )));
+                        }
+                        s.tmp_present = false;
+                        s.shared_inode = false;
+                        Ok(())
+                    }
+                    NonUnixTmpFinish::Disarm => {
+                        s.disarmed = true;
+                        Ok(())
+                    }
+                }
+            },
+            || {
+                let mut s = sim.borrow_mut();
+                s.obj_readonly = true;
+                if s.shared_inode {
+                    s.tmp_readonly = true;
+                }
+                Ok(())
+            },
+            |_| {
+                sim.borrow_mut().shard_synced += 1;
+                Ok(())
+            },
+            Path::new("cas/ab/obj"),
+        )
+        .expect("hardlink commit must unlink tmp before setting FILE_ATTRIBUTE_READONLY");
+        assert!(!deduped);
+        let s = sim.borrow();
+        assert!(!s.tmp_present);
+        assert!(s.obj_present);
+        assert!(s.obj_readonly, "committed CAS object must be readonly");
+        assert_eq!(s.shard_synced, 1);
+
+        // 2. Hardlink AlreadyExists dedup: tmp is deleted while obj stays readonly.
+        let sim = RefCell::new(NtfsSim {
+            tmp_present: true,
+            obj_present: true,
+            obj_readonly: true,
+            ..Default::default()
+        });
+        let deduped = commit_cas_tmp_non_unix(
+            || Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists")),
+            || unreachable!("AlreadyExists must not rename"),
+            || Ok(sim.borrow().obj_present),
+            |action| {
+                assert_eq!(action, NonUnixTmpFinish::Remove);
+                let mut s = sim.borrow_mut();
+                if s.tmp_readonly {
+                    return Err(EpochError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "DeleteFileW denied",
+                    )));
+                }
+                s.tmp_present = false;
+                Ok(())
+            },
+            || unreachable!("existing CAS object already readonly"),
+            |is_dedup| {
+                assert!(is_dedup);
+                sim.borrow_mut().shard_synced += 1;
+                Ok(())
+            },
+            Path::new("cas/ab/obj"),
+        )
+        .unwrap();
+        assert!(deduped);
+        assert!(!sim.borrow().tmp_present);
+        assert!(sim.borrow().obj_readonly);
+
+        // 3. FAT/exFAT rename fallback: disarms tmp and applies OBJECT_FILE_MODE to obj_path.
+        let sim = RefCell::new(NtfsSim {
+            tmp_present: true,
+            ..Default::default()
+        });
+        let deduped = commit_cas_tmp_non_unix(
+            || Err(io::Error::new(io::ErrorKind::Unsupported, "no hardlinks")),
+            || {
+                let mut s = sim.borrow_mut();
+                s.tmp_present = false;
+                s.obj_present = true;
+                Ok(())
+            },
+            || Ok(sim.borrow().obj_present),
+            |action| {
+                assert_eq!(action, NonUnixTmpFinish::Disarm);
+                sim.borrow_mut().disarmed = true;
+                Ok(())
+            },
+            || {
+                sim.borrow_mut().obj_readonly = true;
+                Ok(())
+            },
+            |_| {
+                sim.borrow_mut().shard_synced += 1;
+                Ok(())
+            },
+            Path::new("cas/ab/obj"),
+        )
+        .unwrap();
+        assert!(!deduped);
+        let s = sim.borrow();
+        assert!(s.disarmed);
+        assert!(!s.tmp_present);
+        assert!(s.obj_present);
+        assert!(s.obj_readonly, "rename fallback must set obj_path readonly");
     }
 }

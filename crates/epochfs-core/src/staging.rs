@@ -154,7 +154,7 @@ struct DeferredCasInner {
 impl Drop for DeferredCasInner {
     fn drop(&mut self) {
         if !self.solidified.load(Ordering::Acquire) && !self.pending_path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.pending_path);
+            let _ = remove_file_clearing_readonly(&self.pending_path);
         }
     }
 }
@@ -388,7 +388,7 @@ impl StagingManager {
                 let dst = open_new_nofollow(&pending_path, false, true, 0o600)?;
                 if let Err(err) = copy_file_range_or_fallback(&staged.file, 0, &dst, 0, None) {
                     drop(dst);
-                    let _ = fs::remove_file(&pending_path);
+                    let _ = remove_file_clearing_readonly(&pending_path);
                     return Err(err);
                 }
             }
@@ -442,7 +442,7 @@ impl StagingManager {
             Ok(n) => n,
             Err(err) => {
                 drop(stage_file);
-                let _ = fs::remove_file(&path);
+                let _ = remove_file_clearing_readonly(&path);
                 return Err(err);
             }
         };
@@ -477,7 +477,7 @@ impl StagingManager {
                 Ok(n) => n,
                 Err(err) => {
                     drop(stage_file);
-                    let _ = fs::remove_file(&path);
+                    let _ = remove_file_clearing_readonly(&path);
                     return Err(err);
                 }
             }
@@ -499,7 +499,7 @@ impl StagingManager {
                 Ok(n) => n,
                 Err(err) => {
                     drop(stage_file);
-                    let _ = fs::remove_file(&path);
+                    let _ = remove_file_clearing_readonly(&path);
                     return Err(err);
                 }
             }
@@ -606,6 +606,7 @@ impl StagingManager {
         };
 
         let tmp_file = open_new_nofollow(&tmp_path, false, true, initial_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != initial_mode {
             set_file_permissions_io(&tmp_file, initial_mode)?;
         }
@@ -626,6 +627,7 @@ impl StagingManager {
         } else {
             None
         };
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
             if cas.is_some() && fsync {
@@ -635,8 +637,10 @@ impl StagingManager {
         drop(tmp_file);
         drop(src);
 
-        fs::rename(&tmp_path, target_path)?;
+        replace_file_atomic(&tmp_path, target_path)?;
         tmp_guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(target_path, target_mode).map_err(epoch_error_to_io)?;
 
         if fsync {
             fsutil::fsync_dir(parent).map_err(epoch_error_to_io)?;
@@ -703,7 +707,7 @@ impl StagedFile {
                 Ok(n) => n,
                 Err(err) => {
                     drop(new_file);
-                    let _ = fs::remove_file(&tmp_cow);
+                    let _ = remove_file_clearing_readonly(&tmp_cow);
                     return Err(err);
                 }
             };
@@ -711,12 +715,12 @@ impl StagedFile {
             && let Err(err) = new_file.set_len(self.staged_len)
         {
             drop(new_file);
-            let _ = fs::remove_file(&tmp_cow);
+            let _ = remove_file_clearing_readonly(&tmp_cow);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_cow, &self.path) {
+        if let Err(err) = replace_file_atomic(&tmp_cow, &self.path) {
             drop(new_file);
-            let _ = fs::remove_file(&tmp_cow);
+            let _ = remove_file_clearing_readonly(&tmp_cow);
             return Err(err);
         }
         self.file = new_file;
@@ -924,6 +928,7 @@ impl StagedFile {
         };
 
         let tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
@@ -939,8 +944,10 @@ impl StagedFile {
         }
         drop(tmp_file);
 
-        fs::rename(&tmp_path, lower_path)?;
+        replace_file_atomic(&tmp_path, lower_path)?;
         tmp_guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(lower_path, target_mode).map_err(epoch_error_to_io)?;
 
         if fsync && let Err(err) = mgr.sync_parent_dir(lower_parent) {
             return Ok(PromoteOutcome::ParentDirSyncFailed(err));
@@ -954,6 +961,8 @@ impl StagedFile {
         if path.as_os_str().is_empty() {
             return Ok(());
         }
+        #[cfg(not(unix))]
+        let _ = set_regular_readonly_non_unix(&path, false);
         fsutil::remove_if_exists(&path).map_err(epoch_error_to_io)
     }
 }
@@ -961,7 +970,7 @@ impl StagedFile {
 impl Drop for StagedFile {
     fn drop(&mut self) {
         if !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
+            let _ = remove_file_clearing_readonly(&self.path);
         }
     }
 }
@@ -973,7 +982,7 @@ pub(crate) struct PromoteTmpGuard {
 impl Drop for PromoteTmpGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            let _ = remove_file_clearing_readonly(&path);
         }
     }
 }
@@ -998,6 +1007,113 @@ pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
 
 pub(crate) fn set_file_permissions_io(file: &File, mode: u32) -> io::Result<()> {
     fsutil::set_file_mode(file, mode & 0o7777).map_err(epoch_error_to_io)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn remove_file_clearing_readonly_with<FIsReadonly, FClearReadonly, FRemove>(
+    mut is_regular_readonly: FIsReadonly,
+    mut clear_readonly: FClearReadonly,
+    mut remove: FRemove,
+) -> io::Result<()>
+where
+    FIsReadonly: FnMut() -> io::Result<bool>,
+    FClearReadonly: FnMut() -> io::Result<()>,
+    FRemove: FnMut() -> io::Result<()>,
+{
+    match remove() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            if matches!(is_regular_readonly(), Ok(true)) {
+                let _ = clear_readonly();
+                remove()
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn replace_file_atomic_with<FIsReadonly, FSetReadonly, FRename>(
+    mut dst_is_regular_readonly: FIsReadonly,
+    mut set_dst_readonly: FSetReadonly,
+    mut rename: FRename,
+) -> io::Result<()>
+where
+    FIsReadonly: FnMut() -> io::Result<bool>,
+    FSetReadonly: FnMut(bool) -> io::Result<()>,
+    FRename: FnMut() -> io::Result<()>,
+{
+    match rename() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            if matches!(dst_is_regular_readonly(), Ok(true)) {
+                let _ = set_dst_readonly(false);
+                match rename() {
+                    Ok(()) => Ok(()),
+                    Err(retry_err) => {
+                        let _ = set_dst_readonly(true);
+                        Err(retry_err)
+                    }
+                }
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn is_regular_readonly_non_unix(path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(!meta.file_type().is_symlink() && meta.is_file() && meta.permissions().readonly())
+}
+
+#[cfg(not(unix))]
+fn set_regular_readonly_non_unix(path: &Path, readonly: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    perms.set_readonly(readonly);
+    fs::set_permissions(path, perms)
+}
+
+/// Removes `path`, transparently clearing Windows `FILE_ATTRIBUTE_READONLY` on regular files
+/// when `DeleteFileW` fails with `PermissionDenied`.
+pub(crate) fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(path)
+    }
+    #[cfg(not(unix))]
+    {
+        remove_file_clearing_readonly_with(
+            || is_regular_readonly_non_unix(path),
+            || set_regular_readonly_non_unix(path, false),
+            || fs::remove_file(path),
+        )
+    }
+}
+
+/// Atomically renames `from` over `to`, clearing Windows `FILE_ATTRIBUTE_READONLY` on an existing
+/// regular `to` if `MoveFileExW` fails with `PermissionDenied` (and restoring it on retry failure).
+pub(crate) fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::rename(from, to)
+    }
+    #[cfg(not(unix))]
+    {
+        replace_file_atomic_with(
+            || is_regular_readonly_non_unix(to),
+            |ro| set_regular_readonly_non_unix(to, ro),
+            || fs::rename(from, to),
+        )
+    }
 }
 
 pub(crate) fn open_new_nofollow(
@@ -1737,5 +1853,98 @@ mod tests {
                 assert_eq!(fs::read(&dst_path).unwrap(), &ext_expected[1024..101_024]);
             }
         }
+    }
+
+    #[test]
+    fn non_unix_readonly_remove_and_atomic_replace_clear_readonly_and_restore_on_error() {
+        use std::cell::Cell;
+
+        // 1. Removing a FILE_ATTRIBUTE_READONLY regular file clears readonly and retries DeleteFileW.
+        let readonly = Cell::new(true);
+        let removed = Cell::new(false);
+        remove_file_clearing_readonly_with(
+            || Ok(readonly.get()),
+            || {
+                readonly.set(false);
+                Ok(())
+            },
+            || {
+                if readonly.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "DeleteFileW denied on readonly",
+                    ));
+                }
+                removed.set(true);
+                Ok(())
+            },
+        )
+        .expect("readonly regular file must be removed after clearing readonly");
+        assert!(!readonly.get());
+        assert!(removed.get());
+
+        // 2. Non-readonly PermissionDenied (e.g. dir ACL or symlink) propagates without clearing.
+        let clear_called = Cell::new(false);
+        let err = remove_file_clearing_readonly_with(
+            || Ok(false),
+            || {
+                clear_called.set(true);
+                Ok(())
+            },
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "acl")),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!clear_called.get());
+
+        // 3. Atomic replace over an existing FILE_ATTRIBUTE_READONLY dst clears readonly and succeeds.
+        let dst_readonly = Cell::new(true);
+        let renamed = Cell::new(false);
+        replace_file_atomic_with(
+            || Ok(dst_readonly.get()),
+            |ro| {
+                dst_readonly.set(ro);
+                Ok(())
+            },
+            || {
+                if dst_readonly.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "MoveFileExW denied on readonly dst",
+                    ));
+                }
+                renamed.set(true);
+                Ok(())
+            },
+        )
+        .expect("atomic replace over readonly dst must clear readonly and retry");
+        assert!(!dst_readonly.get());
+        assert!(renamed.get());
+
+        // 4. If retry rename still fails (e.g. file locked), dst readonly is restored.
+        let dst_readonly = Cell::new(true);
+        let attempts = Cell::new(0usize);
+        let err = replace_file_atomic_with(
+            || Ok(dst_readonly.get()),
+            |ro| {
+                dst_readonly.set(ro);
+                Ok(())
+            },
+            || {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sharing violation",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts.get(), 2);
+        assert!(
+            dst_readonly.get(),
+            "failed rename retry must restore dst readonly bit"
+        );
     }
 }

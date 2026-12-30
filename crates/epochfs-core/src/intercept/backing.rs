@@ -20,7 +20,8 @@ use crate::staging::system_time_from_unix;
 use crate::staging::{
     PROMOTE_PREFIX, PendingFileTime, PromoteTmpGuard, STAGE_COPY_BUF, apply_file_times,
     epoch_error_to_io, file_read_at, file_write_at, metadata_mode, open_new_nofollow,
-    open_readonly_nofollow, set_file_permissions_io,
+    open_readonly_nofollow, remove_file_clearing_readonly, replace_file_atomic,
+    set_file_permissions_io,
 };
 
 static BACKING_PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -465,6 +466,7 @@ impl BackingIo for LocalBackingIo {
         };
 
         let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
@@ -472,14 +474,16 @@ impl BackingIo for LocalBackingIo {
         tmp_file.sync_all()?;
         drop(tmp_file);
 
-        fs::rename(&tmp_path, path)?;
+        replace_file_atomic(&tmp_path, path)?;
         guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(path, target_mode)?;
         fsutil::fsync_dir(parent)?;
         Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        fs::rename(from, to).map_err(EpochError::Io)
+        replace_file_atomic(from, to).map_err(EpochError::Io)
     }
 
     fn promote_staged(&self, staged: &Path, target: &Path) -> Result<()> {
@@ -495,6 +499,7 @@ impl BackingIo for LocalBackingIo {
         };
 
         let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
@@ -516,8 +521,10 @@ impl BackingIo for LocalBackingIo {
         drop(tmp_file);
         drop(src);
 
-        fs::rename(&tmp_path, target)?;
+        replace_file_atomic(&tmp_path, target)?;
         guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(target, target_mode)?;
         fsutil::fsync_dir(parent)?;
         Ok(())
     }
@@ -530,7 +537,7 @@ impl BackingIo for LocalBackingIo {
             #[cfg(not(unix))]
             return Err(EpochError::Io(io::Error::from(io::ErrorKind::IsADirectory)));
         }
-        fs::remove_file(path).map_err(EpochError::Io)
+        remove_file_clearing_readonly(path).map_err(EpochError::Io)
     }
 
     fn mkdir_all(&self, path: &Path, mode: u32) -> Result<()> {
@@ -667,21 +674,21 @@ pub(crate) fn create_exclusive_with_mode(
         Ok(m) => m,
         Err(e) => {
             drop(f);
-            let _ = fs::remove_file(abs);
+            let _ = remove_file_clearing_readonly(abs);
             return Err(e);
         }
     };
     if metadata_mode(&meta) != eff_mode {
         if let Err(e) = set_file_permissions_io(&f, eff_mode) {
             drop(f);
-            let _ = fs::remove_file(abs);
+            let _ = remove_file_clearing_readonly(abs);
             return Err(e);
         }
         meta = match f.metadata() {
             Ok(m) => m,
             Err(e) => {
                 drop(f);
-                let _ = fs::remove_file(abs);
+                let _ = remove_file_clearing_readonly(abs);
                 return Err(e);
             }
         };
@@ -762,7 +769,7 @@ pub(crate) fn remove_lower_entry(
     } else if let Some(b) = backing {
         b.remove_file(abs).map_err(|e| epoch_err_errno(&e))
     } else {
-        fs::remove_file(abs).map_err(|e| io_errno(&e))
+        remove_file_clearing_readonly(abs).map_err(|e| io_errno(&e))
     }
 }
 
@@ -990,7 +997,7 @@ pub(crate) fn execute_lower_rename(
             b.rename(old_abs, new_abs)
                 .map_err(|e| epoch_err_errno(&e))?;
         } else {
-            fs::rename(old_abs, new_abs).map_err(|e| io_errno(&e))?;
+            replace_file_atomic(old_abs, new_abs).map_err(|e| io_errno(&e))?;
         }
         return Ok(false);
     }

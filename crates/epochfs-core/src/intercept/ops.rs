@@ -24,7 +24,10 @@ use crate::model::{
 };
 use crate::platform::{AttributedIdentity, BackingIo, CacheInvalidationOp};
 use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
-use crate::staging::{PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode};
+use crate::staging::{
+    PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode,
+    remove_file_clearing_readonly,
+};
 
 use super::backing::{
     CacheTier, LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, advise_sequential_read,
@@ -1731,7 +1734,7 @@ impl ViewSessionCore {
             let meta = match fs::symlink_metadata(&abs) {
                 Ok(m) => m,
                 Err(e) => {
-                    let _ = fs::remove_file(&abs);
+                    let _ = remove_file_clearing_readonly(&abs);
                     return Err(io_errno(&e));
                 }
             };
@@ -1767,7 +1770,7 @@ impl ViewSessionCore {
                 let meta = match fs::symlink_metadata(&abs) {
                     Ok(m) => m,
                     Err(e) => {
-                        let _ = fs::remove_file(&abs);
+                        let _ = remove_file_clearing_readonly(&abs);
                         return Err(io_errno(&e));
                     }
                 };
@@ -2632,7 +2635,7 @@ impl ViewSessionCore {
                                     let o = match ctx.shared.cas.put_bytes(b"") {
                                         Ok(o) => o,
                                         Err(_) => {
-                                            let _ = fs::remove_file(&abs);
+                                            let _ = remove_file_clearing_readonly(&abs);
                                             self.rollback_created_lookup(ino);
                                             return Err(errno::EIO);
                                         }
@@ -2658,7 +2661,7 @@ impl ViewSessionCore {
                                 ) {
                                     Ok(v) => v,
                                     Err(err) => {
-                                        let _ = fs::remove_file(&abs);
+                                        let _ = remove_file_clearing_readonly(&abs);
                                         self.rollback_created_lookup(ino);
                                         return Err(err);
                                     }
@@ -2701,9 +2704,9 @@ impl ViewSessionCore {
                                             && let HandleKind::TrackedWritable(tw) = h.kind
                                             && let Some(st) = tw.staged
                                         {
-                                            let _ = fs::remove_file(st.path());
+                                            let _ = remove_file_clearing_readonly(st.path());
                                         }
-                                        let _ = fs::remove_file(&abs);
+                                        let _ = remove_file_clearing_readonly(&abs);
                                         self.rollback_created_lookup(ino);
                                         return Err(err);
                                     }
@@ -3682,6 +3685,12 @@ impl ViewSessionCore {
 
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let Some(shared) = barrier else {
+            if let Some(id) = fh
+                && size.is_some()
+                && self.handles.is_readonly(id)
+            {
+                return Err(errno::EBADF);
+            }
             let will_mutate = mode.is_some() || size.is_some() || has_any_time;
             let handle_abs = if fh.is_some() && will_mutate {
                 self.resolve_abs(ino).ok().map(|(_, p)| p)
@@ -4202,11 +4211,15 @@ impl ViewSessionCore {
         } else {
             let inodes = Arc::clone(&self.inodes);
             let lower_dir = self.lower_dir.clone();
+            let is_readonly = self.handles.is_readonly(id);
             let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(id) else {
                 return Err(errno::EBADF);
             };
             match &mut handle.kind {
                 HandleKind::Passthrough { file, .. } => {
+                    if size.is_some() && is_readonly {
+                        return Err(errno::EBADF);
+                    }
                     let will_mutate = mode.is_some() || size.is_some() || has_any_time;
                     if will_mutate
                         && file
@@ -4245,6 +4258,9 @@ impl ViewSessionCore {
                     open_identity,
                     ..
                 } => {
+                    if size.is_some() && is_readonly {
+                        return Err(errno::EBADF);
+                    }
                     let will_mutate = mode.is_some() || size.is_some() || has_any_time;
                     if will_mutate
                         && file
@@ -8349,5 +8365,265 @@ mod tests {
             Some(ContentHash::of(b""))
         );
         assert_eq!(trunc_ev.session_id.as_str(), "v-a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setattr_ftruncate_on_readonly_bypassed_and_passthrough_handles_returns_ebadf_preserving_hardlink()
+     {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lower_dir = tmp.path().join("lower");
+        let state_dir = tmp.path().join("state");
+        let peer_dir = tmp.path().join("peers");
+        fs::create_dir_all(lower_dir.join("target")).unwrap();
+        fs::create_dir_all(lower_dir.join(".git")).unwrap();
+        fs::create_dir_all(&peer_dir).unwrap();
+
+        fs::write(lower_dir.join(".epochfsignore"), "target/\n").unwrap();
+        let byp_shared = lower_dir.join("target/shared.bin");
+        let byp_peer = peer_dir.join("byp.peer");
+        let byp_single = lower_dir.join("target/single.bin");
+        fs::write(&byp_shared, b"keep-byp").unwrap();
+        fs::hard_link(&byp_shared, &byp_peer).unwrap();
+        fs::write(&byp_single, b"keep-byp-1").unwrap();
+
+        let git_shared = lower_dir.join(".git/shared.txt");
+        let git_peer = peer_dir.join("git.peer");
+        let git_single = lower_dir.join(".git/single.txt");
+        fs::write(&git_shared, b"keep-git").unwrap();
+        fs::hard_link(&git_shared, &git_peer).unwrap();
+        fs::write(&git_single, b"keep-git-1").unwrap();
+
+        let branch = BranchId::new("main");
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, crate::cas::CasConfig::default()).unwrap();
+        let router = crate::coalesce::PathRouter::load(&lower_dir).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch)
+            .unwrap();
+
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: branch,
+                coalesce_window: Duration::from_millis(200),
+            },
+            Arc::new(PerViewProbe),
+        )
+        .unwrap();
+
+        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v-ro");
+
+        // 1. Intercepted Bypassed (nlink == 2 and nlink == 1): ftruncate via O_RDONLY fh must
+        //    return EBADF without breaking the hardlink or truncating, while fchmod still works.
+        let target_dir = view.lookup_op(ROOT_INODE_ID, OsStr::new("target")).unwrap();
+        let byp_attr = view
+            .lookup_op(target_dir.ino, OsStr::new("shared.bin"))
+            .unwrap();
+        let (byp_fh, _) = view
+            .open_existing(10, 1000, byp_attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let orig_byp_ino = fs::metadata(&byp_shared).unwrap().ino();
+        assert_eq!(fs::metadata(&byp_shared).unwrap().nlink(), 2);
+        assert_eq!(
+            view.setattr_op(
+                10,
+                1000,
+                byp_attr.ino,
+                SetattrSpec {
+                    size: Some(0),
+                    fh: Some(byp_fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::EBADF),
+            "ftruncate on nlink==2 O_RDONLY Bypassed fd must fail with EBADF"
+        );
+        assert_eq!(fs::metadata(&byp_shared).unwrap().ino(), orig_byp_ino);
+        assert_eq!(fs::metadata(&byp_shared).unwrap().nlink(), 2);
+        assert_eq!(fs::read(&byp_shared).unwrap(), b"keep-byp");
+        // Control: fchmod on the same O_RDONLY Bypassed fd still succeeds.
+        view.setattr_op(
+            10,
+            1000,
+            byp_attr.ino,
+            SetattrSpec {
+                mode: Some(0o640),
+                fh: Some(byp_fh),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&byp_shared).unwrap().mode() & 0o777, 0o640);
+        view.release_handle(10, 1000, byp_fh).unwrap();
+
+        let byp_s_attr = view
+            .lookup_op(target_dir.ino, OsStr::new("single.bin"))
+            .unwrap();
+        let (byp_s_fh, _) = view
+            .open_existing(10, 1000, byp_s_attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        assert_eq!(
+            view.setattr_op(
+                10,
+                1000,
+                byp_s_attr.ino,
+                SetattrSpec {
+                    size: Some(0),
+                    fh: Some(byp_s_fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::EBADF),
+            "ftruncate on nlink==1 O_RDONLY Bypassed fd must fail with EBADF (not EINVAL)"
+        );
+        assert_eq!(fs::read(&byp_single).unwrap(), b"keep-byp-1");
+        view.release_handle(10, 1000, byp_s_fh).unwrap();
+
+        // 2. Intercepted GitProtected (HandleKind::Passthrough, nlink == 2 and nlink == 1).
+        let git_dir = view.lookup_op(ROOT_INODE_ID, OsStr::new(".git")).unwrap();
+        let git_attr = view
+            .lookup_op(git_dir.ino, OsStr::new("shared.txt"))
+            .unwrap();
+        let (git_fh, _) = view
+            .open_existing(10, 1000, git_attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let orig_git_ino = fs::metadata(&git_shared).unwrap().ino();
+        assert_eq!(fs::metadata(&git_shared).unwrap().nlink(), 2);
+        assert_eq!(
+            view.setattr_op(
+                10,
+                1000,
+                git_attr.ino,
+                SetattrSpec {
+                    size: Some(0),
+                    fh: Some(git_fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::EBADF),
+            "ftruncate on nlink==2 O_RDONLY GitProtected/Passthrough fd must fail with EBADF"
+        );
+        assert_eq!(fs::metadata(&git_shared).unwrap().ino(), orig_git_ino);
+        assert_eq!(fs::metadata(&git_shared).unwrap().nlink(), 2);
+        assert_eq!(fs::read(&git_shared).unwrap(), b"keep-git");
+        // Control: fchmod on the same O_RDONLY GitProtected/Passthrough fd still succeeds.
+        view.setattr_op(
+            10,
+            1000,
+            git_attr.ino,
+            SetattrSpec {
+                mode: Some(0o640),
+                fh: Some(git_fh),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&git_shared).unwrap().mode() & 0o777, 0o640);
+        view.release_handle(10, 1000, git_fh).unwrap();
+
+        let git_s_attr = view
+            .lookup_op(git_dir.ino, OsStr::new("single.txt"))
+            .unwrap();
+        let (git_s_fh, _) = view
+            .open_existing(10, 1000, git_s_attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        assert_eq!(
+            view.setattr_op(
+                10,
+                1000,
+                git_s_attr.ino,
+                SetattrSpec {
+                    size: Some(0),
+                    fh: Some(git_s_fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::EBADF),
+            "ftruncate on nlink==1 O_RDONLY GitProtected/Passthrough fd must fail with EBADF"
+        );
+        assert_eq!(fs::read(&git_single).unwrap(), b"keep-git-1");
+        view.release_handle(10, 1000, git_s_fh).unwrap();
+
+        drop(view);
+        shared.shutdown();
+
+        // 3. Pure Passthrough ViewSessionCore::new (nlink == 2 and nlink == 1).
+        let pt_dir = tempfile::TempDir::new().unwrap();
+        let pt_shared = pt_dir.path().join("shared.txt");
+        let pt_peer = peer_dir.join("pt.peer");
+        let pt_single = pt_dir.path().join("single.txt");
+        fs::write(&pt_shared, b"keep-pt").unwrap();
+        fs::hard_link(&pt_shared, &pt_peer).unwrap();
+        fs::write(&pt_single, b"keep-pt-1").unwrap();
+
+        let mut pt = ViewSessionCore::new(pt_dir.path().to_path_buf());
+        let pt_attr = pt
+            .lookup_op(ROOT_INODE_ID, OsStr::new("shared.txt"))
+            .unwrap();
+        let (pt_fh, _) = pt
+            .open_existing(10, 1000, pt_attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        let orig_pt_ino = fs::metadata(&pt_shared).unwrap().ino();
+        assert_eq!(fs::metadata(&pt_shared).unwrap().nlink(), 2);
+        assert_eq!(
+            pt.setattr_op(
+                10,
+                1000,
+                pt_attr.ino,
+                SetattrSpec {
+                    size: Some(0),
+                    fh: Some(pt_fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::EBADF),
+            "ftruncate on nlink==2 O_RDONLY pure Passthrough fd must fail with EBADF"
+        );
+        assert_eq!(fs::metadata(&pt_shared).unwrap().ino(), orig_pt_ino);
+        assert_eq!(fs::metadata(&pt_shared).unwrap().nlink(), 2);
+        assert_eq!(fs::read(&pt_shared).unwrap(), b"keep-pt");
+        // Control: fchmod still succeeds.
+        pt.setattr_op(
+            10,
+            1000,
+            pt_attr.ino,
+            SetattrSpec {
+                mode: Some(0o640),
+                fh: Some(pt_fh),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&pt_shared).unwrap().mode() & 0o777, 0o640);
+        pt.release_handle(10, 1000, pt_fh).unwrap();
+
+        let pt_s_attr = pt
+            .lookup_op(ROOT_INODE_ID, OsStr::new("single.txt"))
+            .unwrap();
+        let (pt_s_fh, _) = pt
+            .open_existing(10, 1000, pt_s_attr.ino, open_flags::O_RDONLY)
+            .unwrap();
+        assert_eq!(
+            pt.setattr_op(
+                10,
+                1000,
+                pt_s_attr.ino,
+                SetattrSpec {
+                    size: Some(0),
+                    fh: Some(pt_s_fh),
+                    ..Default::default()
+                },
+            ),
+            Err(errno::EBADF),
+            "ftruncate on nlink==1 O_RDONLY pure Passthrough fd must fail with EBADF"
+        );
+        assert_eq!(fs::read(&pt_single).unwrap(), b"keep-pt-1");
+        pt.release_handle(10, 1000, pt_s_fh).unwrap();
     }
 }
