@@ -1142,8 +1142,12 @@ def _run_e1_boundary_probes(
                 bin_path=bin_path,
                 env=env,
                 parse_json=True,
+                check=False,
             )
-            assert fsck_offline["ok"] is True and fsck_offline["dangling_refs"] == 0, fsck_offline
+            # Unmounted drift is an inconsistency (ok=false, exit 1) without any damaged reference.
+            assert fsck_offline["ok"] is False and not fsck_offline["errors"], fsck_offline
+            assert fsck_offline["lower_sync"]["drifted_paths"] >= 1, fsck_offline
+            assert fsck_offline["dangling_refs"] == 0, fsck_offline
         finally:
             eval_lib.assert_no_stale_mounts(box)
             shutil.rmtree(box, ignore_errors=True)
