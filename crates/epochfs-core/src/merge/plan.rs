@@ -57,6 +57,9 @@ pub enum Refusal {
         reason: String,
     },
     TestRequired,
+    /// The caller asked for one particular plan, see [`MergePlan::token`], and a branch has moved
+    /// on since.
+    PlanChanged,
 }
 
 /// A merge that has been worked out.
@@ -329,6 +332,29 @@ impl MergePlan {
             moves: self.outcome.moves.clone(),
             deltas: self.outcome.deltas.clone(),
         }
+    }
+
+    /// Identifies what this merge would do: the versions it starts from, every change, and the
+    /// warnings. A front end that lets the user confirm a plan passes this back as
+    /// [`RunOptions::expected_plan`](super::run::RunOptions::expected_plan).
+    ///
+    /// Read records are left out. They change whenever somebody reads a file, without any effect on
+    /// the merge.
+    pub fn token(&self) -> Result<String> {
+        let record = MergeEventMeta {
+            readset_coverage: ReadsetCoverage::Unknown,
+            ..self.event_meta("")
+        };
+        let identity = serde_json::to_vec(&(
+            "epochfs-merge-plan",
+            record,
+            &self.alerts,
+            &self.outcome.notices,
+            &self.reintroduced,
+            &self.not_brought_back,
+            &self.kept_dirs,
+        ))?;
+        Ok(ContentHash::of(&identity).to_hex())
     }
 
     /// `--resolve` decisions that did not apply to anything. They must not be ignored silently.

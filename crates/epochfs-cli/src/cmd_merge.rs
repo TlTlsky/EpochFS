@@ -28,7 +28,7 @@ use crate::cmd_workspace::{
     validate_ws_name,
 };
 
-const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30 * 60;
+pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_LISTED: usize = 20;
 
 #[derive(Debug, Clone, Args)]
@@ -68,6 +68,12 @@ pub struct MergeArgs {
     /// Merge even if this brings back changes that the target dropped by a restore
     #[arg(long)]
     pub allow_reintroduce: bool,
+    /// Merge only if the result is the one with this plan_token, as printed by --dry-run --json
+    #[arg(long, value_name = "TOKEN")]
+    pub expect_plan: Option<String>,
+    /// Include conflicting text files with conflict markers in the --json output
+    #[arg(long, requires = "json")]
+    pub conflict_text: bool,
     #[arg(long, requires = "session")]
     pub actor: Option<String>,
     #[arg(long, requires = "actor")]
@@ -93,7 +99,6 @@ pub fn run_merge(args: MergeArgs) -> Result<u8> {
     let (actor_id, session_id) = validate_identity_pair(args.actor, args.session)?
         .unwrap_or_else(|| (ActorId::new("system:epochfs"), SessionId::new("merge")));
     let ws = resolve_workspace(&args.locator)?;
-    let work_dir = ws.work_dir(&args.into)?;
     let write_conflicts = args
         .write_conflicts
         .map(|dir| outside_workspace(&ws, &args.source, &args.into, &dir))
@@ -122,6 +127,8 @@ pub fn run_merge(args: MergeArgs) -> Result<u8> {
         require_test: args.require_tests,
         dry_run: args.dry_run,
         write_conflicts,
+        conflict_texts: args.conflict_text,
+        expected_plan: args.expect_plan,
         actor_id,
         session_id,
         tool: ToolContext {
@@ -131,18 +138,30 @@ pub fn run_merge(args: MergeArgs) -> Result<u8> {
             exe_basename: "epochfs".into(),
         },
     };
-    let mut branches = CliBranches {
-        ws: &ws,
-        source: BranchId::new(&args.source),
-        target: BranchId::new(&args.into),
-    };
-    let report = run_core_merge(&ws.state_dir, &work_dir, &options, &mut branches)?;
+    let report = merge_branches(&ws, &options)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_report(&report);
     }
     Ok(exit_code(report.status))
+}
+
+/// The merge itself, for every front end. Branch names must have been validated.
+pub fn merge_branches(ws: &ResolvedWorkspace, options: &RunOptions) -> Result<MergeReport> {
+    let (source, target) = (&options.request.source, &options.request.target);
+    let work_dir = ws.work_dir(target.as_str())?;
+    let mut branches = CliBranches {
+        ws,
+        source: source.clone(),
+        target: target.clone(),
+    };
+    Ok(run_core_merge(
+        &ws.state_dir,
+        &work_dir,
+        options,
+        &mut branches,
+    )?)
 }
 
 struct CliBranches<'a> {
@@ -800,6 +819,11 @@ fn print_refusal(refusal: &Refusal, target: &BranchId) {
             println,
             "--require-tests is set, but there is no --test",
             "指定了 --require-tests，但没有 --test",
+        ),
+        Refusal::PlanChanged => localized!(
+            println,
+            "a branch has changed since the plan given with --expect-plan; preview the merge again",
+            "--expect-plan 对应的预览之后，分支又有变化；请重新预览",
         ),
     }
 }

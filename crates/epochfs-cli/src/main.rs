@@ -186,6 +186,13 @@ enum Command {
     Mcp {
         #[command(flatten)]
         locator: WorkspaceLocator,
+        /// Shell command that must succeed before `merge_apply` commits. MCP clients cannot
+        /// choose or skip it
+        #[arg(long, value_name = "COMMAND")]
+        merge_test: Option<String>,
+        /// Seconds after which the merge test counts as failed
+        #[arg(long, value_name = "SECS", default_value_t = cmd_merge::DEFAULT_TEST_TIMEOUT_SECS)]
+        merge_test_timeout: u64,
     },
     /// Launch embedded full-Chinese Web Workbench over local HTTP/1.1
     Ui(cmd_ui::UiArgs),
@@ -311,7 +318,15 @@ fn main() -> ExitCode {
             Ok(false) => return ExitCode::from(1),
             Err(err) => Err(err),
         },
-        Command::Mcp { locator } => {
+        Command::Mcp {
+            locator,
+            merge_test,
+            merge_test_timeout,
+        } => {
+            let merge_test = merge_test.map(|command| epochfs_mcp::MergeTest {
+                command,
+                timeout_secs: merge_test_timeout,
+            });
             let locator_args = epochfs_mcp::build_locator_args(
                 locator.lower.as_deref(),
                 locator.state_dir.as_deref(),
@@ -321,7 +336,8 @@ fn main() -> ExitCode {
             std::env::current_exe()
                 .map_err(anyhow::Error::from)
                 .and_then(|epochfs_bin| {
-                    epochfs_mcp::serve_stdio(epochfs_bin, locator_args).map_err(anyhow::Error::from)
+                    epochfs_mcp::serve_stdio(epochfs_bin, locator_args, merge_test)
+                        .map_err(anyhow::Error::from)
                 })
         }
         Command::Ui(args) => cmd_ui::run_ui(args),

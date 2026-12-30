@@ -27,6 +27,9 @@ use super::trial::{Ended, Scratch, TestSpec, run_test};
 
 /// How often a merge is worked out before giving up on a target that keeps changing.
 const MAX_ATTEMPTS: usize = 3;
+/// Limits for [`MergeReport::conflict_texts`], per file and altogether.
+const MAX_CONFLICT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_CONFLICT_TEXTS_BYTES: usize = 256 * 1024;
 
 /// What [`Branches::settle`] found out.
 #[derive(Debug, Clone)]
@@ -57,6 +60,11 @@ pub struct RunOptions {
     pub dry_run: bool,
     /// Directory for the versions of conflicting files. Must be new or empty.
     pub write_conflicts: Option<PathBuf>,
+    /// Fill in [`MergeReport::conflict_texts`].
+    pub conflict_texts: bool,
+    /// [`MergeReport::plan_token`] of the plan that the user has agreed to. Any other plan is
+    /// refused.
+    pub expected_plan: Option<String>,
     pub actor_id: ActorId,
     pub session_id: SessionId,
     pub tool: ToolContext,
@@ -95,11 +103,23 @@ pub struct TestReport {
     pub copy: Option<PathBuf>,
 }
 
+/// A file with conflicts, as text with conflict markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConflictText {
+    pub path: RelPath,
+    /// Secrets are masked, so this is for reading only and must not be written back.
+    pub text: String,
+    pub truncated: bool,
+}
+
 /// Everything there is to say about a merge. All front ends show this.
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeReport {
     /// The only field that tells whether anything was merged.
     pub status: MergeStatus,
+    /// Identifies what was checked. Only for `ready` and `merged`; see
+    /// [`RunOptions::expected_plan`].
+    pub plan_token: Option<String>,
     pub source: Version,
     pub target: Version,
     pub base: Option<Version>,
@@ -109,6 +129,9 @@ pub struct MergeReport {
     pub conflicts: Vec<Conflict>,
     /// Where `--write-conflicts` has put the versions of the conflicting files.
     pub conflict_files: Option<PathBuf>,
+    /// Text conflicts, if [`RunOptions::conflict_texts`] asked for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflict_texts: Vec<ConflictText>,
     pub changed_paths: Vec<RelPath>,
     pub text_merged: Vec<RelPath>,
     pub resolved: Vec<MergeResolution>,
@@ -136,6 +159,7 @@ impl MergeReport {
     const fn new(status: MergeStatus, source: Version, target: Version) -> Self {
         Self {
             status,
+            plan_token: None,
             source,
             target,
             base: None,
@@ -143,6 +167,7 @@ impl MergeReport {
             refusal: None,
             conflicts: Vec::new(),
             conflict_files: None,
+            conflict_texts: Vec::new(),
             changed_paths: Vec::new(),
             text_merged: Vec::new(),
             resolved: Vec::new(),
@@ -248,12 +273,31 @@ pub fn run_merge(
             }
             Planned::Ready(plan) => plan,
         };
+        let token = plan.token()?;
+        // Checked on every attempt: a later one works out a plan that nobody has agreed to.
+        if options
+            .expected_plan
+            .as_ref()
+            .is_some_and(|expected| *expected != token)
+        {
+            return Ok(MergeReport {
+                refusal: Some(Refusal::PlanChanged),
+                attempts: attempt,
+                ..MergeReport::new(MergeStatus::Refused, plan.source, plan.target)
+            });
+        }
         if !plan.outcome.conflicts.is_empty() {
+            let conflict_texts = if options.conflict_texts {
+                conflict_texts(&plan, &Stored { cas: &cas, db: &db })
+            } else {
+                Vec::new()
+            };
             if let Some(dir) = &options.write_conflicts {
                 write_conflicts(dir, &plan, &Stored { cas: &cas, db: &db })?;
             }
             return Ok(MergeReport {
                 conflict_files: options.write_conflicts.clone(),
+                conflict_texts,
                 attempts: attempt,
                 ..MergeReport::of_plan(MergeStatus::Conflict, &plan)
             });
@@ -281,6 +325,7 @@ pub fn run_merge(
             test = Some((result, report));
         }
         let report = MergeReport {
+            plan_token: Some(token),
             test: test.as_ref().map(|(_, report)| report.clone()),
             attempts: attempt,
             ..MergeReport::of_plan(MergeStatus::Ready, &plan)
@@ -322,6 +367,7 @@ pub fn run_merge(
             CommitOutcome::Refused { reason } => {
                 return Ok(MergeReport {
                     status: MergeStatus::Refused,
+                    plan_token: None,
                     refusal: Some(Refusal::TargetNotReady { reason }),
                     ..report
                 });
@@ -329,6 +375,7 @@ pub fn run_merge(
             CommitOutcome::Outdated { .. } => {
                 busy = Some(MergeReport {
                     status: MergeStatus::TargetBusy,
+                    plan_token: None,
                     ..report
                 });
             }
@@ -458,6 +505,51 @@ fn check_conflict_dir(dir: &Path) -> Result<()> {
     }
 }
 
+fn read_entry(content: &dyn Content, entry: &Option<Entry>) -> Option<Vec<u8>> {
+    content.read(&entry.as_ref()?.item.content_hash?).ok()
+}
+
+/// Both versions in one text, with conflict markers.
+fn marked_text(plan: &MergePlan, base: &[u8], source: &[u8], target: &[u8]) -> Vec<u8> {
+    let labels = Labels {
+        source: plan.source.branch.as_str(),
+        target: plan.target.branch.as_str(),
+    };
+    merge_text(base, source, target, OnOverlap::Conflict, labels).merged
+}
+
+fn conflict_texts(plan: &MergePlan, content: &dyn Content) -> Vec<ConflictText> {
+    let mut budget = MAX_CONFLICT_TEXTS_BYTES;
+    let mut out = Vec::new();
+    for conflict in &plan.outcome.conflicts {
+        if budget == 0 {
+            break;
+        }
+        if !matches!(conflict.kind, ConflictKind::Text { .. }) {
+            continue;
+        }
+        let read = |entry| read_entry(content, entry);
+        let (Some(source), Some(target)) = (read(&conflict.source), read(&conflict.target)) else {
+            continue;
+        };
+        let base = read(&conflict.base).unwrap_or_default();
+        let marked = marked_text(plan, &base, &source, &target);
+        // Masked before it is cut, so that the cut cannot leave half a secret that is not
+        // recognized any more.
+        let mut text = redact_str(&String::from_utf8_lossy(&marked));
+        let end = text.floor_char_boundary(MAX_CONFLICT_TEXT_BYTES.min(budget));
+        let truncated = end < text.len();
+        text.truncate(end);
+        budget -= end;
+        out.push(ConflictText {
+            path: conflict.path.clone(),
+            text,
+            truncated,
+        });
+    }
+    out
+}
+
 /// Writes `<dir>/<path>/{base,source,target}` and, for text, `merged` with conflict markers.
 fn write_conflicts(dir: &Path, plan: &MergePlan, content: &dyn Content) -> Result<()> {
     let mut done = BTreeSet::new();
@@ -467,10 +559,7 @@ fn write_conflicts(dir: &Path, plan: &MergePlan, content: &dyn Content) -> Resul
         }
         let at = dir.join(conflict.path.as_str());
         fs::create_dir_all(&at)?;
-        let read = |entry: &Option<Entry>| {
-            let hash = entry.as_ref()?.item.content_hash?;
-            content.read(&hash).ok()
-        };
+        let read = |entry| read_entry(content, entry);
         let versions = [
             ("base", read(&conflict.base)),
             ("source", read(&conflict.source)),
@@ -484,13 +573,8 @@ fn write_conflicts(dir: &Path, plan: &MergePlan, content: &dyn Content) -> Resul
         if let (ConflictKind::Text { .. }, [(_, base), (_, Some(source)), (_, Some(target))]) =
             (&conflict.kind, &versions)
         {
-            let labels = Labels {
-                source: plan.source.branch.as_str(),
-                target: plan.target.branch.as_str(),
-            };
             let base = base.as_deref().unwrap_or_default();
-            let text = merge_text(base, source, target, OnOverlap::Conflict, labels);
-            fs::write(at.join("merged"), text.merged)?;
+            fs::write(at.join("merged"), marked_text(plan, base, source, target))?;
         }
     }
     Ok(())

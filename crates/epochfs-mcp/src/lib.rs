@@ -27,6 +27,12 @@ const BATCHING_PROTOCOL_VERSION: &str = "2025-03-26";
 /// Default timeout for each `epochfs` subprocess invocation.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Merging has to look at every changed file, and the daemon may take minutes to apply it. The CLI
+/// gives up by itself before this, except when it hangs.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// End of the test output that is passed on to the client.
+const MAX_TEST_OUTPUT_BYTES: usize = 8 * 1024;
+
 const DEFAULT_HISTORY_LIMIT: u64 = 50;
 const OK_ONLY: &[i32] = &[0];
 const OK_OR_STALE: &[i32] = &[0, 3];
@@ -40,7 +46,20 @@ const SERVER_INSTRUCTIONS: &str = "EpochFS versioned & attributable workspace wo
 1) Inspect state via `workspace_status`, `workspace_stats`, `workspace_branches`, or `workspace_history`. \
 2) Save rollback points before risky edits with `workspace_checkpoint` and inspect deltas with `workspace_diff`. \
 3) Track read dependencies via `workspace_readset`, bind conclusions with `claim_register`, and verify freshness with `claim_check` or `claim_list`. \
-4) Exchange verified cross-agent state via `handoff_export` / `handoff_verify`, and inspect or resolve concurrent write conflicts with `conflicts_list` / `conflicts_resolve`.";
+4) Exchange verified cross-agent state via `handoff_export` / `handoff_verify`, and inspect or resolve concurrent write conflicts with `conflicts_list` / `conflicts_resolve`. \
+5) Merge a branch with `merge_preview`, show the user its conflicts and alerts, then pass its `plan_token` to `merge_apply`. Only status `merged` means that something was merged. \
+No check notices code that kept its name but behaves differently, and unless `readset_coverage` is `complete` it cannot be confirmed who has read what.";
+
+/// Test that decides whether a merge is committed.
+///
+/// Fixed when the server is started. A client is usually an agent whose shell commands need the
+/// approval of the user; if a merge tool took a command, approving merges would approve any command.
+#[derive(Debug, Clone)]
+pub struct MergeTest {
+    /// Passed to the shell by `epochfs merge --test`.
+    pub command: String,
+    pub timeout_secs: u64,
+}
 
 /// Builds CLI locator flags from optional workspace locator fields.
 pub fn build_locator_args(
@@ -103,28 +122,45 @@ pub fn resolve_epochfs_bin_with(
 }
 
 /// Runs the synchronous stdio JSON-RPC 2.0 MCP server on `stdin`/`stdout`.
-pub fn serve_stdio(epochfs_bin: PathBuf, locator_args: Vec<OsString>) -> io::Result<()> {
+pub fn serve_stdio(
+    epochfs_bin: PathBuf,
+    locator_args: Vec<OsString>,
+    merge_test: Option<MergeTest>,
+) -> io::Result<()> {
     let (stdin, stdout) = (io::stdin(), io::stdout());
-    serve_stdio_with_io(
+    serve(
         stdin.lock(),
         stdout.lock(),
         epochfs_bin,
         locator_args,
         DEFAULT_TOOL_TIMEOUT,
+        merge_test,
     )
 }
 
 /// Runs the synchronous JSON-RPC 2.0 MCP server against caller-supplied I/O streams and timeout.
 pub fn serve_stdio_with_io<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    epochfs_bin: PathBuf,
+    locator_args: Vec<OsString>,
+    timeout: Duration,
+) -> io::Result<()> {
+    serve(reader, writer, epochfs_bin, locator_args, timeout, None)
+}
+
+fn serve<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     epochfs_bin: PathBuf,
     locator_args: Vec<OsString>,
     timeout: Duration,
+    merge_test: Option<MergeTest>,
 ) -> io::Result<()> {
     let mut state = ConnState {
         protocol_version: DEFAULT_PROTOCOL_VERSION,
         client_name: None,
+        merge_test,
     };
     let mut line = String::new();
     loop {
@@ -148,6 +184,7 @@ pub fn serve_stdio_with_io<R: BufRead, W: Write>(
 struct ConnState {
     protocol_version: &'static str,
     client_name: Option<String>,
+    merge_test: Option<MergeTest>,
 }
 
 struct RpcError {
@@ -462,8 +499,56 @@ fn handle_tools_list(params: Option<&Value>) -> Result<Value, RpcError> {
                 ("branch", Str(BRANCH_DESC)),
                 ("force", Raw(json!({ "type": "boolean", "description": "Force resolution even if handles are open." }))),
             ], &["target", "keep"]),
+            tool_entry("merge_preview", "Work out merging one branch into another without changing the target: conflicts (with marked text), alerts about removed names with the recorded reads behind them, and a plan_token for merge_apply. May record edits made while a branch was not mounted.", ADDITIVE, &merge_props(vec![
+                ("run_test", Raw(json!({ "type": "boolean", "default": false, "description": "Also run the server's merge test on a private copy of the result. Fails if the server was started without --merge-test." }))),
+            ]), &["source", "target"]),
+            tool_entry("merge_apply", "Commit exactly the merge that merge_preview showed. Refused with code plan_changed if either branch has changed since. Runs the server's merge test first if there is one; the test cannot be chosen or skipped here. Only status `merged` means that the target was changed.", DESTRUCTIVE_WRITE, &merge_props(vec![
+                ("plan_token", Str("plan_token of the merge_preview that the user agreed to. The other arguments must be the same as there.")),
+            ]), &["source", "target", "plan_token"]),
         ]
     }))
+}
+
+fn merge_props(more: Vec<(&'static str, Prop<'static>)>) -> Vec<(&'static str, Prop<'static>)> {
+    use Prop::{Raw, Str};
+    let mut props = vec![
+        (
+            "source",
+            Str("Branch whose changes are merged. It is not changed."),
+        ),
+        ("target", Str("Branch that receives the changes.")),
+        (
+            "union",
+            Raw(
+                json!({ "type": "array", "items": { "type": "string" }, "description": "Files in which the lines of both sides are kept where they conflict, such as a changelog." }),
+            ),
+        ),
+        (
+            "resolve",
+            Raw(json!({
+                "type": "array",
+                "description": "Decisions for conflicts of an earlier merge_preview.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "choice": { "type": "string", "enum": ["source", "target", "base"] },
+                        "token": { "type": "string", "description": "The token reported with the conflict." }
+                    },
+                    "required": ["path", "choice", "token"],
+                    "additionalProperties": false
+                }
+            })),
+        ),
+        (
+            "allow_reintroduce",
+            Raw(
+                json!({ "type": "boolean", "default": false, "description": "Merge even if this brings back changes that the target dropped by a restore." }),
+            ),
+        ),
+    ];
+    props.extend(more);
+    props
 }
 
 fn check_raw_str(val: &str, reject_dash: bool, trim_empty: bool) -> Result<(), &'static str> {
@@ -582,11 +667,43 @@ enum ToolCall {
         branch: Option<ArgStr>,
         force: Option<bool>,
     },
+    MergePreview {
+        source: ArgStr,
+        target: ArgStr,
+        union: Option<Vec<PathStr>>,
+        resolve: Option<Vec<ResolveArg>>,
+        allow_reintroduce: Option<bool>,
+        run_test: Option<bool>,
+    },
+    MergeApply {
+        source: ArgStr,
+        target: ArgStr,
+        union: Option<Vec<PathStr>>,
+        resolve: Option<Vec<ResolveArg>>,
+        allow_reintroduce: Option<bool>,
+        plan_token: ArgStr,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveArg {
+    path: PathStr,
+    choice: ArgStr,
+    token: ArgStr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeCall {
+    Preview,
+    Apply,
 }
 
 struct ToolInvocation {
     args: Vec<OsString>,
     allowed_exit_codes: &'static [i32],
+    /// Set for merges, whose results are reported differently, with the time they may take.
+    merge: Option<(MergeCall, Duration)>,
 }
 
 struct CmdBuilder(Vec<OsString>);
@@ -635,10 +752,30 @@ impl CmdBuilder {
     fn opt_arg<S: Deref<Target = str>>(self, val: Option<&S>) -> Self {
         if let Some(v) = val { self.arg(v) } else { self }
     }
+    fn finish_merge(
+        mut self,
+        call: MergeCall,
+        test: Option<&MergeTest>,
+    ) -> Result<ToolInvocation, RpcError> {
+        let mut timeout = MERGE_TIMEOUT;
+        if let Some(test) = test {
+            // Glued, so that no command can be taken for an option.
+            self.0
+                .push(OsString::from(format!("--test={}", test.command)));
+            self = self.flag("--test-timeout", &test.timeout_secs.to_string());
+            timeout = timeout.saturating_add(Duration::from_secs(test.timeout_secs));
+        }
+        Ok(ToolInvocation {
+            args: self.0,
+            allowed_exit_codes: OK_ONLY,
+            merge: Some((call, timeout)),
+        })
+    }
     fn finish(self, allowed_exit_codes: &'static [i32]) -> Result<ToolInvocation, RpcError> {
         Ok(ToolInvocation {
             args: self.0,
             allowed_exit_codes,
+            merge: None,
         })
     }
 }
@@ -670,12 +807,17 @@ fn handle_tools_call(
         }
     };
 
-    let inv = build_tool_invocation(name, args_map, locator_args, state.client_name.as_deref())?;
+    let inv = build_tool_invocation(name, args_map, locator_args, state)?;
+    let include_structured = state.protocol_version >= "2025-06-18";
+    if let Some((call, merge_timeout)) = inv.merge {
+        let output = run_epochfs_command(epochfs_bin, &inv.args, merge_timeout);
+        return Ok(format_merge_result(output, call, include_structured));
+    }
     let output = run_epochfs_command(epochfs_bin, &inv.args, timeout);
     Ok(format_tool_result(
         output,
         inv.allowed_exit_codes,
-        state.protocol_version >= "2025-06-18",
+        include_structured,
     ))
 }
 
@@ -800,7 +942,7 @@ fn build_tool_invocation(
     name: &str,
     mut raw_args: Map<String, Value>,
     startup_locator: &[OsString],
-    client_name: Option<&str>,
+    state: &ConnState,
 ) -> Result<ToolInvocation, RpcError> {
     let loc = resolve_locator(&mut raw_args, startup_locator)?;
     let call: ToolCall = serde_json::from_value(json!({ "name": name, "arguments": raw_args }))
@@ -893,10 +1035,7 @@ fn build_tool_invocation(
             let session = resolve_required_session(session)?;
             let actor = match actor {
                 Some(act) => Some(act),
-                None => match non_empty_env("EPOCHFS_ACTOR")? {
-                    Some(env_act) => Some(env_act),
-                    None => client_name.and_then(sanitize_client_actor),
-                },
+                None => default_actor(state)?,
             };
             let mut cmd = CmdBuilder::new(&["claim", "add"], &loc)
                 .opt("--branch", branch.as_ref())
@@ -1005,7 +1144,103 @@ fn build_tool_invocation(
                 .arg("--json")
                 .finish(OK_ONLY)
         }
+        ToolCall::MergePreview {
+            source,
+            target,
+            union,
+            resolve,
+            allow_reintroduce,
+            run_test,
+        } => {
+            let test = match (run_test, &state.merge_test) {
+                (Some(true), None) => {
+                    return Err(RpcError::invalid_params(
+                        "this server has no merge test; the user can set one with `epochfs mcp --merge-test \"<command>\"`",
+                    ));
+                }
+                (Some(true), Some(test)) => Some(test),
+                _ => None,
+            };
+            merge_command(&loc, &source, &target, union, resolve, allow_reintroduce)?
+                .arg("--dry-run")
+                .arg("--conflict-text")
+                .finish_merge(MergeCall::Preview, test)
+        }
+        ToolCall::MergeApply {
+            source,
+            target,
+            union,
+            resolve,
+            allow_reintroduce,
+            plan_token,
+        } => {
+            let mut cmd = merge_command(&loc, &source, &target, union, resolve, allow_reintroduce)?
+                .flag("--expect-plan", &plan_token);
+            // The command line takes both or neither.
+            if let (Some(session), Some(actor)) =
+                (non_empty_env("EPOCHFS_SESSION")?, default_actor(state)?)
+            {
+                cmd = cmd.flag("--session", &session).flag("--actor", &actor);
+            }
+            cmd.finish_merge(MergeCall::Apply, state.merge_test.as_ref())
+        }
     }
+}
+
+fn default_actor(state: &ConnState) -> Result<Option<ArgStr>, RpcError> {
+    Ok(non_empty_env("EPOCHFS_ACTOR")?
+        .or_else(|| state.client_name.as_deref().and_then(sanitize_client_actor)))
+}
+
+/// The arguments that preview and apply have in common.
+fn merge_command(
+    loc: &[OsString],
+    source: &str,
+    target: &str,
+    union: Option<Vec<PathStr>>,
+    resolve: Option<Vec<ResolveArg>>,
+    allow_reintroduce: Option<bool>,
+) -> Result<CmdBuilder, RpcError> {
+    let mut cmd = CmdBuilder::new(&["merge"], loc)
+        .arg(source)
+        .flag("--into", target)
+        .switch("--allow-reintroduce", allow_reintroduce == Some(true))
+        .arg("--json");
+    for path in union.iter().flatten() {
+        cmd = cmd.flag("--union", path);
+    }
+    for ResolveArg {
+        path,
+        choice,
+        token,
+    } in resolve.iter().flatten()
+    {
+        if !matches!(&**choice, "source" | "target" | "base") {
+            return Err(RpcError::invalid_params(format!(
+                "invalid choice '{}' for '{}'",
+                &**choice, &**path
+            )));
+        }
+        if token.len() != 16 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RpcError::invalid_params(format!(
+                "'{}' is not a conflict token",
+                &**token
+            )));
+        }
+        // `--resolve a=file:b=source` would read the local file `b=source`. The command line may do
+        // that for its user, but not for an MCP client.
+        if path.contains("=file:") {
+            return Err(RpcError::invalid_params(format!(
+                "a conflict in '{}' has to be resolved on the command line",
+                &**path
+            )));
+        }
+        cmd = cmd.flag(
+            "--resolve",
+            &format!("{}={}@{}", &**path, &**choice, &**token),
+        );
+    }
+    Ok(cmd)
 }
 
 struct CommandOutput {
@@ -1045,22 +1280,21 @@ fn run_epochfs_command(
 
     let stdout_handle = spawn_pipe_reader(child.stdout.take());
     let stderr_handle = spawn_pipe_reader(child.stderr.take());
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     let mut poll_ms = 1u64;
 
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+                // Not a deadline, because `Instant` overflows with a very long timeout.
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(ExecError::Timeout(timeout));
                 }
-                thread::sleep(
-                    Duration::from_millis(poll_ms).min(deadline.saturating_duration_since(now)),
-                );
+                thread::sleep(Duration::from_millis(poll_ms).min(left));
                 poll_ms = (poll_ms * 2).min(25);
             }
             Err(err) => {
@@ -1099,6 +1333,42 @@ fn build_tool_response(
     } else {
         json!({ "content": [{ "type": "text", "text": text.into() }], "isError": is_error })
     }
+}
+
+/// Every merge that came to a conclusion prints a report, whatever its exit code. The report is
+/// passed on as it is. Applying a merge is an error unless the target now has the changes, so that
+/// a client cannot take a conflict for a merge.
+fn format_merge_result(
+    output: Result<CommandOutput, ExecError>,
+    call: MergeCall,
+    include_structured: bool,
+) -> Value {
+    if let Ok(out) = &output
+        && let Ok(Value::Object(mut report)) = serde_json::from_str::<Value>(out.stdout.trim())
+        && let Some(status) = report.get("status").and_then(Value::as_str)
+    {
+        let is_error = call == MergeCall::Apply && !matches!(status, "merged" | "up_to_date");
+        // The test writes to stderr, and why it failed is what the client needs to know.
+        if status == "test_failed" {
+            let text = out.stderr.trim();
+            let cut = text.len().saturating_sub(MAX_TEST_OUTPUT_BYTES);
+            let tail = &text[text.ceil_char_boundary(cut)..];
+            report.insert("test_output_tail".into(), json!(tail));
+        }
+        let report = merge_exit_code(Value::Object(report), out.exit_code);
+        return build_tool_response(report.to_string(), report, is_error, include_structured);
+    }
+    if call == MergeCall::Apply && matches!(output, Err(ExecError::Timeout(_) | ExecError::Wait(_)))
+    {
+        let msg = "epochfs merge did not finish in time; it is not known whether the target was changed. Run merge_preview: status `up_to_date` means that it was merged.";
+        return build_tool_response(
+            msg,
+            json!({ "error": "outcome_unknown", "message": msg }),
+            true,
+            include_structured,
+        );
+    }
+    format_tool_result(output, OK_ONLY, include_structured)
 }
 
 fn format_tool_result(
@@ -1197,7 +1467,7 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(lines[1]["result"], json!({}));
-        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 16);
         assert_eq!(lines[3]["error"]["code"], METHOD_NOT_FOUND);
     }
 }
