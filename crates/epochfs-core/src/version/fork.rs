@@ -16,7 +16,7 @@ use crate::runtime::validate_ws_id;
 use crate::security_gc::redact::redact_str;
 use crate::wal_meta::Journal;
 
-use super::availability::verify_cas_for_entries;
+use super::availability::{unavailable_content_error, verified_content_availability};
 use super::materialize::{MATERIALIZE_TMP_COUNTER, materialize_tree_cow_hardlink};
 use super::{RevisionSpec, RevisionTarget, branch_work_dir, default_tool, resolve_db_revision};
 
@@ -97,17 +97,24 @@ pub fn fork_branch(
         )));
     }
 
-    let (parent_branch, parent_seq, mut entries) =
+    let (parent_branch, parent_seq, entries) =
         resolve_db_revision(journal.db(), current_branch, &spec)?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
+    // Committing the fork copies the parent's complete tree into `meta.db`, so a branch that
+    // silently lacked some of these files would disagree with its own metadata.
     let tombstones = journal.db().tombstoned_hash_set()?;
-    entries.retain(|entry| {
-        !(matches!(entry.kind, FileKind::File | FileKind::Symlink)
-            && entry
-                .content_hash
-                .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h)))
-    });
-    verify_cas_for_entries(&cas, &entries)?;
+    let unavailable: Vec<_> = entries
+        .iter()
+        .map(|e| (e, verified_content_availability(&cas, &tombstones, e)))
+        .filter(|(_, state)| !state.is_retrievable())
+        .map(|(e, state)| (e.rel_path.clone(), state))
+        .collect();
+    if !unavailable.is_empty() {
+        return Err(unavailable_content_error(
+            &format!("fork from '{}'", opts.source_rev),
+            &unavailable,
+        ));
+    }
 
     let (cow_source_branch, cow_source_dir) = if parent_branch.as_str() == "main"
         && current_branch.as_str() != "main"
