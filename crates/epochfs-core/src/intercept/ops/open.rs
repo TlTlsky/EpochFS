@@ -15,8 +15,8 @@ use crate::intercept::backing::{
     open_or_create_untracked, open_with_raw_flags,
 };
 use crate::intercept::handles::{
-    HandleEntry, HandleKind, OpenHandle, SetattrSpec, TrackedOpenMode, TrackedWritableState,
-    ViewSessionCore, path_to_relpath,
+    HandleKind, OpenHandle, SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
+    WriterPids, path_to_relpath,
 };
 use crate::model::{
     ConcurrencyEventMeta, EventMeta, FileKind, FileState, InodeId, OpKind, RelPath,
@@ -42,7 +42,7 @@ impl ViewSessionCore {
     ///
     /// The caller holds the restore barrier and no path or inode lock.
     fn truncate_for_read_only_open(
-        &mut self,
+        &self,
         (caller_pid, caller_uid): (u32, u32),
         ino: u64,
         abs: &Path,
@@ -61,7 +61,7 @@ impl ViewSessionCore {
     }
 
     fn open_passthrough_handle(
-        &mut self,
+        &self,
         ino: u64,
         abs: &Path,
         flags: i32,
@@ -80,7 +80,7 @@ impl ViewSessionCore {
     }
 
     fn create_passthrough_handle(
-        &mut self,
+        &self,
         rel: PathBuf,
         abs: &Path,
         flags: i32,
@@ -103,7 +103,7 @@ impl ViewSessionCore {
     }
 
     fn open_existing_tracked_ino(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
@@ -200,24 +200,6 @@ impl ViewSessionCore {
                     has_active_writer,
                 )
             };
-            // Keep FOPEN_DIRECT_IO if an unsealed writer exists, if another open O_RDONLY handle
-            // on this view holds a different snapshot hash for `ino`, or for oversized streaming
-            // blobs (> large_file_threshold, default 64 MiB) so Linux FUSE issues full 1 MiB
-            // FUSE_MAX_PAGES reads instead of double-caching via 128 KiB readahead chunks.
-            let has_divergent_rdonly = self.handles.entries.values().any(|entry| {
-                matches!(
-                    entry,
-                    HandleEntry::Local(h)
-                        if h.ino == ino
-                            && matches!(
-                                &h.kind,
-                                HandleKind::TrackedReadOnly {
-                                    committed_state: other,
-                                    ..
-                                } if other.content_hash != committed_state.content_hash
-                            )
-                )
-            });
             let is_streaming_large = committed_state.size
                 > self
                     .intercept
@@ -227,13 +209,8 @@ impl ViewSessionCore {
                     .cas
                     .config()
                     .large_file_threshold;
-            let reply_flags = if has_active_writer || has_divergent_rdonly || is_streaming_large {
-                open_flags::VFS_FOPEN_DIRECT_IO
-            } else {
-                open_flags::VFS_FOPEN_KEEP_CACHE
-            };
             let fh = self.alloc_fh();
-            self.insert_handle(
+            let has_divergent_rdonly = self.insert_handle_checked(
                 fh,
                 OpenHandle {
                     ino,
@@ -248,6 +225,15 @@ impl ViewSessionCore {
                     },
                 },
             );
+            // Keep FOPEN_DIRECT_IO if an unsealed writer exists, if another open O_RDONLY handle
+            // on this view holds a different snapshot hash for `ino`, or for oversized streaming
+            // blobs (> large_file_threshold, default 64 MiB) so Linux FUSE issues full 1 MiB
+            // FUSE_MAX_PAGES reads instead of double-caching via 128 KiB readahead chunks.
+            let reply_flags = if has_active_writer || has_divergent_rdonly || is_streaming_large {
+                open_flags::VFS_FOPEN_DIRECT_IO
+            } else {
+                open_flags::VFS_FOPEN_KEEP_CACHE
+            };
             Ok(OpenTrackedOutcome::Opened(fh, reply_flags))
         } else {
             self.poll_linked_worktree_git(caller_pid, caller_uid)?;
@@ -294,7 +280,7 @@ impl ViewSessionCore {
     /// CAS fallback on `O_WRONLY` and returning `(fh, reply_flags)`).
     #[allow(clippy::too_many_arguments)]
     pub fn open_tracked_writable(
-        &mut self,
+        &self,
         ino: u64,
         abs: &Path,
         flags: i32,
@@ -322,7 +308,7 @@ impl ViewSessionCore {
 
     #[allow(clippy::too_many_arguments)]
     fn open_tracked_writable_inner(
-        &mut self,
+        &self,
         ino: u64,
         abs: &Path,
         flags: i32,
@@ -460,7 +446,7 @@ impl ViewSessionCore {
                     unlinked: false,
                     wrote_after_unlink: false,
                     owner_pid,
-                    writer_pids: Vec::new(),
+                    writer_pids: WriterPids::default(),
                     open_identity,
                 })),
             },
@@ -475,7 +461,7 @@ impl ViewSessionCore {
 
     /// Opens an existing file at `ino` with `flags`, returning `(fh, open_reply_flags)`.
     pub fn open_existing(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
@@ -494,7 +480,7 @@ impl ViewSessionCore {
     }
 
     fn open_existing_inner(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
@@ -526,9 +512,7 @@ impl ViewSessionCore {
                     let truncated = (flags & open_flags::O_TRUNC) != 0;
                     if let Some(ctx) = self.intercept.as_ref() {
                         if truncated {
-                            ctx.shared
-                                .cache_invalidator()
-                                .invalidate_inode(Some(&self.view_id), ino);
+                            inval.push_inode(Some(&self.view_id), ino);
                         }
                         if is_root_dot_git {
                             let is_file = fs::symlink_metadata(&abs)
@@ -582,10 +566,8 @@ impl ViewSessionCore {
                         open_with_raw_flags(&abs, flags, None, 0).map_err(|e| io_errno(&e))?;
                     let dirty = (flags & open_flags::O_TRUNC) != 0;
                     let is_ro = (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY && !dirty;
-                    if dirty && let Some(ctx) = self.intercept.as_ref() {
-                        ctx.shared
-                            .cache_invalidator()
-                            .invalidate_inode(Some(&self.view_id), ino);
+                    if dirty {
+                        inval.push_inode(Some(&self.view_id), ino);
                     }
                     let open_identity = if !is_ro {
                         Some(
@@ -659,7 +641,7 @@ impl ViewSessionCore {
     /// Creates or opens a file `(parent, name)` with `(mode & !umask) & 0o7777` and `flags`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_file(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         parent: u64,
@@ -853,8 +835,7 @@ impl ViewSessionCore {
                                         ..EventMeta::default()
                                     });
                                     if let Err(err) = shared.submit_write_errno(create_draft) {
-                                        if let Some(h) = self.remove_handle(fh)
-                                            && let HandleKind::TrackedWritable(tw) = h.kind
+                                        if let Some(tw) = self.remove_handle(fh)
                                             && let Some(st) = tw.staged
                                         {
                                             let _ = fs::remove_file(st.path());
@@ -864,12 +845,8 @@ impl ViewSessionCore {
                                         return Err(err);
                                     }
                                 }
-                                if let Some(HandleEntry::SharedWritable { slot, .. }) =
-                                    self.handles.get_entry(fh)
-                                    && let Some(tw) = slot
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .as_deref_mut()
+                                if let Some(handle) = self.handles.get_shared_writable(fh)
+                                    && let Some(tw) = handle.lock_slot().as_deref_mut()
                                 {
                                     tw.create_count_pending = true;
                                     tw.open_create_pin = open_create_pin;

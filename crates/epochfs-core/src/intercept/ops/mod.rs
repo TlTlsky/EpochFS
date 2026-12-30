@@ -253,7 +253,7 @@ impl ViewSessionCore {
     /// Returns `true` while `ino` still holds a non-zero kernel `nlookup` reference count.
     #[must_use]
     pub fn has_nlookup(&self, ino: u64) -> bool {
-        self.nlookup.get(&ino).copied().unwrap_or(0) > 0
+        self.nlookup_count(ino) > 0
     }
 
     /// Classifies `ino` into an adaptive metadata caching tier (`Volatile` / `Normal` / `Stable`).

@@ -45,7 +45,7 @@ pub use backing::{
 };
 pub use handles::{
     ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, HandleTable, OpenHandle,
-    SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
+    SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore, WriterPids,
 };
 
 /// Configuration for write-intercepted EpochFS VFS sessions.
@@ -78,6 +78,7 @@ pub struct SharedInterceptRuntime {
     pub(crate) backing: Arc<dyn BackingIo>,
     pub(crate) active_handles: ActiveHandleRegistry,
     pub(crate) session_inode_locks: handles::SessionInodeLocks,
+    pub(crate) sealing_paths: handles::SealingPaths,
     pub(crate) concurrency: Arc<ConcurrencyManager>,
     pub(crate) tracked_hash_cache: backing::TrackedHashCache,
     has_conflict_dirs: AtomicBool,
@@ -167,6 +168,7 @@ impl SharedInterceptRuntime {
             backing,
             active_handles: ActiveHandleRegistry::new(),
             session_inode_locks: handles::SessionInodeLocks::new(),
+            sealing_paths: handles::SealingPaths::default(),
             concurrency: Arc::new(ConcurrencyManager::default()),
             tracked_hash_cache: backing::TrackedHashCache::default(),
             has_conflict_dirs,

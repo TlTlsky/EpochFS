@@ -47,13 +47,12 @@ enum SealAction {
 impl ViewSessionCore {
     /// Seals buffered staged/bypassed writes on `fh` to CAS, `lower_dir`, and the write coalescer.
     pub fn seal_handle_caller(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         fh: u64,
         fsync_requested: bool,
     ) -> std::result::Result<(), VfsErrno> {
-        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let mut inval = CacheInvalidationBatch::default();
         let res = {
@@ -81,7 +80,7 @@ impl ViewSessionCore {
     }
 
     pub(super) fn seal_handle_caller_inner(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         fh: u64,
@@ -102,7 +101,7 @@ impl ViewSessionCore {
 
     #[allow(clippy::too_many_arguments)]
     fn seal_handle_caller_inner_with_lock(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         fh: u64,
@@ -111,7 +110,6 @@ impl ViewSessionCore {
         acquire_conc_lock: bool,
         inval: &mut CacheInvalidationBatch,
     ) -> std::result::Result<(), VfsErrno> {
-        self.handles.check_in();
         let Some(ctx) = self.intercept.as_ref().cloned() else {
             return if self.handles.contains_key(&fh) {
                 Ok(())
@@ -119,25 +117,24 @@ impl ViewSessionCore {
                 Err(errno::EBADF)
             };
         };
-        if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh) {
-            let ino = *ino;
-            let slot = Arc::clone(slot);
-            return seal_shared_tracked_slot(
-                &slot,
-                &ctx,
-                (caller_pid, caller_uid),
-                (fh, ino),
-                (fsync_requested, is_release, acquire_conc_lock),
-                inval,
-            );
-        }
+        let handle = match self.handles.get(fh).ok_or(errno::EBADF)? {
+            HandleEntry::Local(h) => h,
+            HandleEntry::SharedWritable(h) => {
+                return seal_shared_tracked_slot(
+                    &h.slot,
+                    &ctx,
+                    (caller_pid, caller_uid),
+                    (fh, h.ino),
+                    (fsync_requested, is_release, acquire_conc_lock),
+                    inval,
+                );
+            }
+        };
 
         let shared = &ctx.shared;
         let inodes = Arc::clone(&self.inodes);
-        let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
-            return Err(errno::EBADF);
-        };
         let ino = handle.ino;
+        let mut handle = handle.write();
 
         let live_abs = inodes
             .get_live_rel(ino)
@@ -210,6 +207,7 @@ impl ViewSessionCore {
             HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
         };
 
+        drop(handle);
         execute_seal_action(&ctx, (caller_pid, caller_uid), action)
     }
 
@@ -220,24 +218,19 @@ impl ViewSessionCore {
     /// committed state then becomes `fh`'s merge baseline via
     /// [`refresh_sibling_handles_after_seal_shared`]. Failures are left for the sibling's own
     /// `flush`/`fsync`/`release` to report.
-    pub(super) fn seal_dirty_sibling_writers(
-        &mut self,
-        fh: u64,
-        inval: &mut CacheInvalidationBatch,
-    ) {
-        self.handles.check_in();
+    pub(super) fn seal_dirty_sibling_writers(&self, fh: u64, inval: &mut CacheInvalidationBatch) {
         let Some(shared) = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared)) else {
             return;
         };
-        let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh) else {
+        let Some(handle) = self.handles.get_shared_writable(fh) else {
             return;
         };
-        let ino = *ino;
+        let ino = handle.ino;
         if !self.inodes.is_live(ino) {
             return;
         }
         let (actor_id, session_id) = {
-            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = handle.lock_slot();
             let Some(tw) = guard.as_deref() else {
                 return;
             };
@@ -598,6 +591,7 @@ pub(super) fn seal_shared_tracked_slot(
             continue;
         }
 
+        let sealing = shared.sealing_paths.enter(&rel_path, ino);
         let mut promoted = None;
         let res = {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -608,6 +602,7 @@ pub(super) fn seal_shared_tracked_slot(
                 || (!tw.dirty && !tw.is_new_file)
             {
                 drop(guard);
+                drop(sealing);
                 drop(_conc_lock);
                 continue;
             }
@@ -634,6 +629,7 @@ pub(super) fn seal_shared_tracked_slot(
                 !fsync_requested,
             );
         }
+        drop(sealing);
         drop(_conc_lock);
         let action = res?;
         return execute_seal_action(ctx, caller, action);
@@ -971,7 +967,7 @@ fn seal_live_tracked_route(
         && let Some(st) = tw.staged.take()
     {
         // Release large promoted staging files immediately so subsequent FUSE_RELEASE doesn't
-        // stall the next open() on the single-threaded FUSE loop unlinking a multi-MiB temp file.
+        // occupy a FUSE worker unlinking a multi-MiB temp file.
         let _ = st.discard();
     }
     if let Ok(promoted_meta) = fs::symlink_metadata(abs) {

@@ -3522,7 +3522,7 @@ mod tests {
             Arc::new(DefaultProcProbe),
         )
         .unwrap();
-        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
         let attr = view
             .lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt"))
             .unwrap();

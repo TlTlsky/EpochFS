@@ -299,7 +299,7 @@ fn test_end_to_end_sensitive_isolation_and_redacted_persistence() {
         Arc::new(StaticProbe),
     )
     .unwrap();
-    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-sec");
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-sec");
 
     // Read normal tracked file -> captured in ReadSet.
     let lib_entry = view.lookup_op(ROOT_INODE_ID, OsStr::new("lib.rs")).unwrap();

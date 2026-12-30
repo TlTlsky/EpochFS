@@ -15,7 +15,7 @@ use crate::intercept::backing::{
     epoch_err_errno, errno, execute_lower_rename, io_errno, metadata_to_vfs_attr,
     remove_lower_entry, validate_rename_flags,
 };
-use crate::intercept::handles::{HandleEntry, ViewSessionCore, path_to_relpath};
+use crate::intercept::handles::{ViewSessionCore, path_to_relpath};
 use crate::intercept::{SharedInterceptRuntime, now_unix_ns};
 use crate::model::{
     ConcurrencyEventMeta, EventMeta, FileKind, FileState, InodeId, OpKind, RelPath, WorkspaceEvent,
@@ -52,7 +52,7 @@ impl ViewSessionCore {
 
     #[allow(clippy::too_many_arguments)]
     fn finish_created_node(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         rel: PathBuf,
@@ -64,7 +64,7 @@ impl ViewSessionCore {
         let ino = self.inodes.get_or_alloc(rel.clone());
         self.bump_nlookup(ino);
 
-        if self.intercept.is_some() {
+        if let Some(ctx) = self.intercept.as_ref() {
             let (rel_path, route) = match self.route_for(&rel) {
                 Ok(v) => v,
                 Err(err) => {
@@ -79,15 +79,13 @@ impl ViewSessionCore {
                     matched_rule,
                     group_prefix,
                 } => {
-                    if let Some(ctx) = self.intercept.as_ref()
-                        && let Err(err) = ctx.record_bypass_write(
-                            group_prefix,
-                            caller_pid,
-                            caller_uid,
-                            None,
-                            &matched_rule,
-                        )
-                    {
+                    if let Err(err) = ctx.record_bypass_write(
+                        group_prefix,
+                        caller_pid,
+                        caller_uid,
+                        None,
+                        &matched_rule,
+                    ) {
                         self.undo_lower_create(abs, is_dir);
                         self.rollback_created_lookup(ino);
                         return Err(err);
@@ -103,8 +101,7 @@ impl ViewSessionCore {
                             content_hash: None,
                         }
                     } else {
-                        let cas = self.intercept.as_ref().map(|c| &c.shared.cas);
-                        match capture_state_from_path(abs, cas) {
+                        match capture_state_from_path(abs, Some(&ctx.shared.cas)) {
                             Ok(s) => s,
                             Err(e) => {
                                 self.undo_lower_create(abs, is_dir);
@@ -113,13 +110,7 @@ impl ViewSessionCore {
                             }
                         }
                     };
-                    let branch_id = self
-                        .intercept
-                        .as_ref()
-                        .expect("intercept checked")
-                        .shared
-                        .branch_id
-                        .clone();
+                    let branch_id = ctx.shared.branch_id.clone();
                     if let Err(err) = self.commit_metadata_event(
                         caller_pid,
                         caller_uid,
@@ -144,11 +135,7 @@ impl ViewSessionCore {
     }
 
     /// Resolves a child entry under `parent`, incrementing `nlookup` and returning its [`VfsAttr`].
-    pub fn lookup_op(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-    ) -> std::result::Result<VfsAttr, VfsErrno> {
+    pub fn lookup_op(&self, parent: u64, name: &OsStr) -> std::result::Result<VfsAttr, VfsErrno> {
         if is_internal_promote_name(&name.to_string_lossy()) {
             return Err(errno::ENOENT);
         }
@@ -164,6 +151,17 @@ impl ViewSessionCore {
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
             let rel_path = path_to_relpath(&rel)?;
+            if let Some(found) = shared.sealing_paths.with_sealing_ino(&rel_path, |ino| {
+                if self.inodes.get_live_rel(parent).as_ref() != Some(&parent_rel) {
+                    return None;
+                }
+                let meta = fs::symlink_metadata(&abs).ok()?;
+                self.bump_nlookup(ino);
+                Some(metadata_to_vfs_attr(ino, &meta))
+            }) && let Some(attr) = found
+            {
+                return Ok(attr);
+            }
             let mut lock_keys = Vec::with_capacity(4);
             if parent != ROOT_INODE_ID {
                 lock_keys.push((LockKey::Inode(parent), LockMode::Exclusive));
@@ -201,7 +199,7 @@ impl ViewSessionCore {
     }
 
     /// Decrements `nlookup` reference count for `ino`.
-    pub fn forget_op(&mut self, ino: u64, nlookup: u64) {
+    pub fn forget_op(&self, ino: u64, nlookup: u64) {
         self.release_nlookup(ino, nlookup);
     }
 
@@ -220,7 +218,7 @@ impl ViewSessionCore {
 
     /// Creates a child directory under `parent` with `(mode & !umask) & 0o7777`.
     pub fn mkdir_op(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         parent: u64,
@@ -285,7 +283,7 @@ impl ViewSessionCore {
 
     /// Creates a symbolic link `link_name` under `parent` pointing to `target`.
     pub fn symlink_op(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         parent: u64,
@@ -367,7 +365,7 @@ impl ViewSessionCore {
 
     /// Removes a child file/symlink (`is_dir == false`) or directory (`is_dir == true`) under `parent`.
     pub fn remove_entry_op(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         parent: u64,
@@ -383,7 +381,7 @@ impl ViewSessionCore {
     /// For platforms that defer a delete past the request (Windows delete-pending), where the
     /// thread performing the removal is not the requester and the requester may have exited.
     pub fn remove_entry_op_as(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         parent: u64,
@@ -582,15 +580,13 @@ impl ViewSessionCore {
                         shared.commit_events_errno(vec![draft.into_workspace_event()])?;
                     } else {
                         let has_open_handle = removed_ino != 0
-                            && (self.handles.entries.values().any(|e| match e {
-                                HandleEntry::Local(h) => h.ino == removed_ino,
-                                HandleEntry::SharedWritable { ino, .. } => *ino == removed_ino,
-                            }) || (!shared.active_handles.is_empty()
-                                && shared
-                                    .active_handles
-                                    .snapshot()
-                                    .into_iter()
-                                    .any(|h| h.ino == removed_ino)));
+                            && (self.handles.has_ino(removed_ino)
+                                || (!shared.active_handles.is_empty()
+                                    && shared
+                                        .active_handles
+                                        .snapshot()
+                                        .into_iter()
+                                        .any(|h| h.ino == removed_ino)));
                         shared.submit_unlink_errno(draft, !has_open_handle)?;
                     }
                     drop(_conc_lock);
@@ -608,7 +604,7 @@ impl ViewSessionCore {
     /// Atomically renames `(parent, name)` to `(newparent, newname)` with optional `renameat2` `flags`.
     #[allow(clippy::too_many_arguments)]
     pub fn rename_op(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         parent: u64,

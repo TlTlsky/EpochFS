@@ -3476,7 +3476,7 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
         Arc::new(FixedProbe),
     )
     .unwrap();
-    let mut core_main = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_main), "main-v");
+    let core_main = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_main), "main-v");
 
     let child_id = BranchId::new("child");
     let (j_child, _) = Journal::open_for_branch(&state, &child_id).unwrap();
@@ -3492,7 +3492,7 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
         Arc::new(FixedProbe),
     )
     .unwrap();
-    let mut core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "child-v");
+    let core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "child-v");
 
     let uid = fs::symlink_metadata(&lower_main).unwrap().uid();
 
@@ -4012,7 +4012,7 @@ fn fork_break_link_cow_succeeds_inside_readonly_parent_dir() {
         Arc::new(FixedProbe),
     )
     .unwrap();
-    let mut core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "ro-v");
+    let core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "ro-v");
     let uid = fs::symlink_metadata(&lower_main).unwrap().uid();
 
     let ro_dir_attr = core_child
