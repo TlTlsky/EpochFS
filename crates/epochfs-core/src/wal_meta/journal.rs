@@ -237,8 +237,28 @@ impl Journal {
     ///
     /// Once WAL `fsync` succeeds the commit is durable and `next_seq` advances immediately; any
     /// SQLite error queues the transaction in memory and returns `Ok` with `materialized: false`.
-    pub fn commit(&mut self, mut events: Vec<WorkspaceEvent>) -> Result<CommitReceipt> {
+    pub fn commit(&mut self, events: Vec<WorkspaceEvent>) -> Result<CommitReceipt> {
         if events.is_empty() {
+            return Err(EpochError::InvalidArgument(
+                "cannot commit empty event batch".into(),
+            ));
+        }
+        self.commit_batch(vec![events])?
+            .pop()
+            .ok_or_else(|| EpochError::Storage("commit_batch returned no receipt".into()))
+    }
+
+    /// Group-commits `batches` (one WAL tx each, in order) under a single `commit.lock`: consecutive
+    /// `tx_id`/`seq`s, all `Prepare/Payload*/Commit` frames, exactly one WAL `fsync`, then a single
+    /// SQLite transaction. Nothing becomes durable if any batch fails validation or WAL writes.
+    pub fn commit_batch(
+        &mut self,
+        batches: Vec<Vec<WorkspaceEvent>>,
+    ) -> Result<Vec<CommitReceipt>> {
+        if batches.is_empty() {
+            return Ok(Vec::new());
+        }
+        if batches.iter().any(Vec::is_empty) {
             return Err(EpochError::InvalidArgument(
                 "cannot commit empty event batch".into(),
             ));
@@ -253,25 +273,30 @@ impl Journal {
             acquire_commit_lock_with_metrics(&self.state_dir, Some(&self.lock_metrics))?;
         self.sync_with_external()?;
 
+        let total: u64 = batches.iter().map(|b| b.len() as u64).sum();
         let new_next_seq = self
             .next_seq
-            .checked_add(events.len() as u64)
+            .checked_add(total)
             .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))?;
 
-        let tx_id = self.wal.next_tx_id()?;
-        let mut seqs = Vec::with_capacity(events.len());
-        let mut payloads = Vec::with_capacity(events.len());
-        for (idx, ev) in events.iter_mut().enumerate() {
-            let seq = self.next_seq + idx as u64;
-            ev.seq = seq;
-            ev.tx_id = tx_id;
-            seqs.push(seq);
-            payloads.push(encode_event(ev)?);
+        let mut seq = self.next_seq;
+        let mut txs = Vec::with_capacity(batches.len());
+        let mut payloads = Vec::with_capacity(batches.len());
+        for mut events in batches {
+            let tx_id = self.wal.next_tx_id()?;
+            let mut encoded = Vec::with_capacity(events.len());
+            for ev in &mut events {
+                ev.seq = seq;
+                ev.tx_id = tx_id;
+                seq += 1;
+                encoded.push(encode_event(ev)?);
+            }
+            payloads.push(encoded);
+            txs.push((tx_id, events));
         }
 
-        let has_checkpoint = events.iter().any(|e| e.op == OpKind::Checkpoint);
         let pos = self.wal.position();
-        if let Err(err) = self.write_wal_frames(tx_id, &payloads, has_checkpoint) {
+        if let Err(err) = self.write_batch_frames(&txs, &payloads) {
             self.wal.rollback(pos)?;
             return Err(err);
         }
@@ -279,12 +304,51 @@ impl Journal {
         self.next_seq = new_next_seq;
         failpoint::hit(failpoint::AFTER_WAL_COMMIT_BEFORE_SQLITE);
 
-        let materialized = self.materialize_committed_tx(tx_id, events);
-        Ok(CommitReceipt {
-            tx_id,
-            seqs,
-            materialized,
-        })
+        let mut receipts: Vec<CommitReceipt> = txs
+            .iter()
+            .map(|(tx_id, events)| CommitReceipt {
+                tx_id: *tx_id,
+                seqs: events.iter().map(|e| e.seq).collect(),
+                materialized: false,
+            })
+            .collect();
+        let materialized = self.materialize_committed_txs(txs);
+        for r in &mut receipts {
+            r.materialized = materialized;
+        }
+        Ok(receipts)
+    }
+
+    /// Writes every tx's frames with one `write_all`, or frame-by-frame (with the per-tx
+    /// `CHECKPOINT_MID_WRITE` / `BEFORE_WAL_COMMIT` sync + hit) whenever either failpoint is armed.
+    fn write_batch_frames(
+        &mut self,
+        txs: &[(TxId, Vec<WorkspaceEvent>)],
+        payloads: &[Vec<Vec<u8>>],
+    ) -> Result<()> {
+        if failpoint::armed(failpoint::BEFORE_WAL_COMMIT)
+            || failpoint::armed(failpoint::CHECKPOINT_MID_WRITE)
+        {
+            for ((tx_id, events), p) in txs.iter().zip(payloads) {
+                let has_checkpoint = events.iter().any(|e| e.op == OpKind::Checkpoint);
+                self.write_wal_frames(*tx_id, p, has_checkpoint)?;
+            }
+            return Ok(());
+        }
+        let mut frames: Vec<(FrameKind, TxId, &[u8])> = Vec::new();
+        for ((tx_id, _), p) in txs.iter().zip(payloads) {
+            frames.push((FrameKind::Prepare, *tx_id, &[]));
+            frames.extend(p.iter().map(|b| (FrameKind::Payload, *tx_id, b.as_slice())));
+            frames.push((FrameKind::Commit, *tx_id, &[]));
+        }
+        self.wal.append_frames(&frames).map(drop)
+    }
+
+    /// Folds `meta.db-wal` into `meta.db` (`PRAGMA wal_checkpoint(TRUNCATE)`) so offline readers such
+    /// as `fsck --check-only` open `meta.db` directly. Call only when no other writer is active (it
+    /// does not take `commit.lock`); returns [`EpochError::Conflict`] if SQLite reports busy.
+    pub fn checkpoint_sqlite_wal(&self) -> Result<()> {
+        self.db.checkpoint_wal_truncate()
     }
 
     /// Executes a two-phase restore transaction:
@@ -475,17 +539,17 @@ impl Journal {
     }
 
     fn materialize_committed_tx(&mut self, tx_id: TxId, events: Vec<WorkspaceEvent>) -> bool {
-        if !self.pending.is_empty() && self.materialize_pending().is_err() {
-            self.pending.push_back((tx_id, events));
-            return false;
+        self.materialize_committed_txs(vec![(tx_id, events)])
+    }
+
+    /// Materializes durable WAL txs in one SQLite transaction, queueing them on failure.
+    fn materialize_committed_txs(&mut self, txs: Vec<(TxId, Vec<WorkspaceEvent>)>) -> bool {
+        let ok = (self.pending.is_empty() || self.materialize_pending().is_ok())
+            && self.db.insert_tx_batch(&txs).is_ok();
+        if !ok {
+            self.pending.extend(txs);
         }
-        match self.db.insert_tx(tx_id, &events) {
-            Ok(()) => true,
-            Err(_) => {
-                self.pending.push_back((tx_id, events));
-                false
-            }
-        }
+        ok
     }
 
     fn write_wal_frames(
@@ -644,7 +708,7 @@ impl Journal {
         router: &PathRouter,
         branch_id: &BranchId,
     ) -> Result<usize> {
-        if self.db.event_count()? == 0 && self.db.list_tree_entries(branch_id)?.is_empty() {
+        if self.db.event_count()? == 0 && !self.db.has_any_tree_entries(branch_id)? {
             let entries = seed_workspace_baseline(lower_dir, cas, router, branch_id)?;
             return self.db.replace_baseline_entries(branch_id, &entries);
         }

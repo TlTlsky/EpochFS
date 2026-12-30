@@ -228,6 +228,7 @@ pub fn decode_event(bytes: &[u8]) -> Result<WorkspaceEvent> {
 pub struct WalPosition {
     offset: u64,
     next_seq: FrameSeq,
+    last_frame_offset: Option<u64>,
 }
 
 /// Append-only binary WAL writer with torn-tail recovery and corruption refusal on open.
@@ -413,6 +414,7 @@ impl WalWriter {
         WalPosition {
             offset: self.write_offset,
             next_seq: self.next_seq,
+            last_frame_offset: self.last_frame_offset,
         }
     }
 
@@ -434,6 +436,7 @@ impl WalWriter {
         self.file.seek(SeekFrom::Start(pos.offset))?;
         self.write_offset = pos.offset;
         self.next_seq = pos.next_seq;
+        self.last_frame_offset = pos.last_frame_offset;
         self.open_txs
             .retain(|_, &mut prep_seq| prep_seq < pos.next_seq);
         Ok(())
@@ -451,9 +454,64 @@ impl WalWriter {
 
     /// Appends a single WAL frame without calling `fsync`, returning its assigned [`FrameSeq`].
     pub fn append(&mut self, kind: FrameKind, tx_id: TxId, payload: &[u8]) -> Result<FrameSeq> {
+        self.append_frames(&[(kind, tx_id, payload)])
+    }
+
+    /// Appends `frames` in order with a single `write_all` (no `fsync`) and returns the last
+    /// frame's [`FrameSeq`]; on any validation or write error the writer state is left unchanged.
+    pub(crate) fn append_frames(
+        &mut self,
+        frames: &[(FrameKind, TxId, &[u8])],
+    ) -> Result<FrameSeq> {
         if self.is_poisoned() {
             return Err(poisoned_err());
         }
+        let saved = (
+            self.write_offset,
+            self.next_seq,
+            self.next_tx_id,
+            self.last_frame_offset,
+            self.reserved_tx_ids.clone(),
+            self.open_txs.clone(),
+        );
+        let total_len: usize = frames.iter().map(|(_, _, p)| HEADER_LEN + p.len()).sum();
+        let mut buf = Vec::with_capacity(total_len);
+        let mut last_seq = 0;
+        let mut res = Ok(());
+        for &(kind, tx_id, payload) in frames {
+            match self.stage_frame(kind, tx_id, payload, &mut buf) {
+                Ok(seq) => last_seq = seq,
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
+            }
+        }
+        if res.is_ok() {
+            res = self.file.write_all(&buf).map_err(EpochError::from);
+        }
+        if let Err(err) = res {
+            (
+                self.write_offset,
+                self.next_seq,
+                self.next_tx_id,
+                self.last_frame_offset,
+                self.reserved_tx_ids,
+                self.open_txs,
+            ) = saved;
+            return Err(err);
+        }
+        Ok(last_seq)
+    }
+
+    /// Validates one frame, encodes it into `buf`, and advances in-memory writer state.
+    fn stage_frame(
+        &mut self,
+        kind: FrameKind,
+        tx_id: TxId,
+        payload: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<FrameSeq> {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(EpochError::InvalidArgument(format!(
                 "WAL payload length {} exceeds maximum {MAX_PAYLOAD_LEN}",
@@ -495,7 +553,7 @@ impl WalWriter {
         let seq = self.next_seq;
         let frame_off = self.write_offset;
         let encoded = encode_frame(kind, seq, tx_id, payload);
-        self.file.write_all(&encoded)?;
+        buf.extend_from_slice(&encoded);
         self.write_offset += encoded.len() as u64;
         self.last_frame_offset = Some(frame_off);
         self.next_seq = next_seq;

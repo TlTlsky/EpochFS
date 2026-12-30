@@ -7,8 +7,11 @@ use std::time::SystemTime;
 use epochfs_core::ensure_private_dir;
 use epochfs_core::model::{
     ActorId, BranchId, ConflictStatus, ContentHash, EpochError, EventMeta, EvidenceSource,
-    FileKind, FileState, InodeId, OpKind, RelPath, Seq, SessionId, ToolContext, TrustLevel, TxId,
-    WorkspaceEvent,
+    FileKind, FileState, ForkEventMeta, InodeId, OpKind, ReadSetEntry, RelPath, Seq, SessionId,
+    ToolContext, TrustLevel, TxId, WorkspaceEvent,
+};
+use epochfs_core::readset::{
+    ClaimFilter, ClaimKind, ClaimStatus, RegisterClaim, list_claims, register_claim,
 };
 use epochfs_core::wal_meta::{Journal, MetaDb, WalWriter, decode_event, encode_event, scan};
 use rusqlite::Connection;
@@ -115,8 +118,15 @@ fn meta_db_schema_pragmas_and_permissions() {
         .conn()
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
         .unwrap();
+    let temp_store: i64 = db
+        .conn()
+        .query_row("PRAGMA temp_store", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(journal_mode, "wal");
-    assert_eq!(synchronous, 2);
+    // Single-truth durability: `wal.log` is fsynced before every `CommitReceipt` and replayed
+    // idempotently on `Journal::open`, so `meta.db` runs `synchronous=NORMAL` (1) instead of FULL.
+    assert_eq!(synchronous, 1);
+    assert_eq!(temp_store, 2);
     assert_eq!(foreign_keys, 1);
 
     #[cfg(unix)]
@@ -810,4 +820,273 @@ fn open_read_only_offline_handles_uri_special_chars_and_creates_no_sidecars() {
         MetaDb::open_read_only_offline(dir.join("absent.db")),
         Err(EpochError::NotFound(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 single-truth WAL: batched SQLite materialization + group-commit journal.
+// ---------------------------------------------------------------------------
+
+fn ev_on(
+    seq: Seq,
+    tx_id: TxId,
+    op: OpKind,
+    branch: &str,
+    rel: &str,
+    content: &[u8],
+) -> WorkspaceEvent {
+    let mut ev = make_event(seq, tx_id, op, RelPath::new(rel).unwrap(), None);
+    ev.branch_id = BranchId::new(branch);
+    ev.after_state.content_hash = Some(ContentHash::of(content));
+    ev.after_state.size = content.len() as u64;
+    ev.meta.conflict_status = ConflictStatus::None;
+    ev
+}
+
+fn batch_fixture() -> Vec<(TxId, Vec<WorkspaceEvent>)> {
+    let mut fork = ev_on(3, 2, OpKind::Fork, "feat", "x", b"");
+    fork.rel_path = RelPath::root();
+    fork.meta.fork = Some(ForkEventMeta {
+        parent_branch: BranchId::new("main"),
+        parent_seq: 2,
+        source_rev: "main@2".into(),
+    });
+    vec![
+        (
+            1,
+            vec![
+                ev_on(1, 1, OpKind::Create, "main", "a.txt", b"a1"),
+                ev_on(2, 1, OpKind::Create, "main", "dir/b.txt", b"b1"),
+            ],
+        ),
+        (2, vec![fork]),
+        (
+            3,
+            vec![
+                ev_on(4, 3, OpKind::Write, "feat", "x.txt", b"x1"),
+                ev_on(5, 3, OpKind::Unlink, "main", "a.txt", b""),
+            ],
+        ),
+        (
+            4,
+            vec![ev_on(6, 4, OpKind::Write, "feat", "dir/b.txt", b"b2")],
+        ),
+    ]
+}
+
+fn bind_claim_on_a(db: &mut MetaDb) {
+    db.batch_upsert_readset_entries(&[ReadSetEntry {
+        session_id: SessionId::new("agy-s1"),
+        branch_id: BranchId::new("main"),
+        rel_path: RelPath::new("a.txt").unwrap(),
+        content_hash: ContentHash::of(b"a1"),
+        first_seq: 1,
+        last_read_ns: 10,
+        actor_id: ActorId::new("agent:antigravity"),
+        last_tool_name: "view_file".into(),
+        trust_level: TrustLevel::L3,
+    }])
+    .unwrap();
+    register_claim(
+        db,
+        RegisterClaim {
+            branch_id: BranchId::new("main"),
+            session_id: SessionId::new("agy-s1"),
+            actor_id: None,
+            kind: ClaimKind::Summary,
+            summary: "a.txt analyzed".into(),
+            paths: Some(vec![RelPath::new("a.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn insert_tx_batch_matches_sequential_insert_tx_including_claims_and_branch_roots() {
+    let dir = tempdir().unwrap();
+    let txs = batch_fixture();
+
+    let mut seq_db = MetaDb::open(dir.path().join("seq.db")).unwrap();
+    seq_db.insert_tx(txs[0].0, &txs[0].1).unwrap();
+    bind_claim_on_a(&mut seq_db);
+    for (tx_id, events) in &txs[1..] {
+        seq_db.insert_tx(*tx_id, events).unwrap();
+    }
+
+    let mut batch_db = MetaDb::open(dir.path().join("batch.db")).unwrap();
+    batch_db.insert_tx_batch(&txs[..1]).unwrap();
+    bind_claim_on_a(&mut batch_db);
+    batch_db.insert_tx_batch(&txs[1..]).unwrap();
+    batch_db.insert_tx_batch(&[]).unwrap();
+
+    let main = BranchId::new("main");
+    let feat = BranchId::new("feat");
+    assert_eq!(
+        batch_db.events_after(0, 100).unwrap(),
+        seq_db.events_after(0, 100).unwrap()
+    );
+    assert_eq!(batch_db.event_count().unwrap(), 6);
+    assert_eq!(batch_db.last_applied_tx().unwrap(), Some(4));
+    for b in [&main, &feat] {
+        assert_eq!(
+            batch_db.list_tree_entries(b).unwrap(),
+            seq_db.list_tree_entries(b).unwrap()
+        );
+    }
+    let feat_head = batch_db.get_branch(&feat).unwrap().unwrap().head_tree_root;
+    assert_eq!(
+        feat_head,
+        seq_db.get_branch(&feat).unwrap().unwrap().head_tree_root
+    );
+    assert_eq!(feat_head, batch_db.compute_tree_root(&feat).unwrap());
+
+    let filter = ClaimFilter::default();
+    let seq_claims = list_claims(&seq_db, &filter).unwrap();
+    let batch_claims = list_claims(&batch_db, &filter).unwrap();
+    assert_eq!(batch_claims.len(), 1);
+    assert_eq!(batch_claims[0].status, ClaimStatus::Stale);
+    assert_eq!(batch_claims[0].stale_seq, Some(5));
+    assert_eq!(batch_claims[0].stale_seq, seq_claims[0].stale_seq);
+    assert_eq!(batch_claims[0].stale_reasons, seq_claims[0].stale_reasons);
+}
+
+#[test]
+fn has_any_tree_entries_and_checkpoint_wal_truncate() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("meta.db");
+    let mut db = MetaDb::open(&db_path).unwrap();
+    let main = BranchId::new("main");
+    assert!(!db.has_any_tree_entries(&main).unwrap());
+    db.insert_tx_batch(&batch_fixture()[..1]).unwrap();
+    assert!(db.has_any_tree_entries(&main).unwrap());
+    assert!(!db.has_any_tree_entries(&BranchId::new("feat")).unwrap());
+
+    let wal_len = |p: &std::path::Path| {
+        let mut name = p.as_os_str().to_os_string();
+        name.push("-wal");
+        fs::metadata(std::path::PathBuf::from(name)).map_or(0, |m| m.len())
+    };
+    assert!(wal_len(&db_path) > 0);
+    db.checkpoint_wal_truncate().unwrap();
+    assert_eq!(wal_len(&db_path), 0);
+    assert_eq!(db.event_count().unwrap(), 2);
+}
+
+#[test]
+fn journal_commit_batch_assigns_contiguous_seqs_single_sync_and_replays_idempotently() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    assert!(journal.commit_batch(Vec::new()).unwrap().is_empty());
+    assert!(matches!(
+        journal.commit_batch(vec![Vec::new()]),
+        Err(EpochError::InvalidArgument(_))
+    ));
+
+    let receipts = journal
+        .commit_batch(vec![
+            vec![
+                ev_on(0, 0, OpKind::Create, "main", "a.txt", b"a1"),
+                ev_on(0, 0, OpKind::Create, "main", "b.txt", b"b1"),
+            ],
+            vec![ev_on(0, 0, OpKind::Write, "main", "a.txt", b"a2")],
+            vec![ev_on(0, 0, OpKind::Unlink, "main", "b.txt", b"")],
+        ])
+        .unwrap();
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| (r.tx_id, r.seqs.clone(), r.materialized))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, vec![1, 2], true),
+            (2, vec![3], true),
+            (3, vec![4], true)
+        ]
+    );
+    assert_eq!(journal.next_seq(), 5);
+    assert_eq!(journal.db().last_applied_tx().unwrap(), Some(3));
+    let tree = journal
+        .db()
+        .list_tree_entries(&BranchId::new("main"))
+        .unwrap();
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].content_hash, Some(ContentHash::of(b"a2")));
+
+    // Oversized payload in any batch rejects the whole group before anything becomes durable.
+    let mut huge = ev_on(0, 0, OpKind::Write, "main", "huge.txt", b"h");
+    huge.meta.audit_reason = Some("x".repeat(epochfs_core::wal_meta::MAX_PAYLOAD_LEN + 64));
+    assert!(
+        journal
+            .commit_batch(vec![
+                vec![ev_on(0, 0, OpKind::Write, "main", "ok.txt", b"ok")],
+                vec![huge],
+            ])
+            .is_err()
+    );
+    assert_eq!(journal.next_seq(), 5);
+    let r = journal
+        .commit(vec![ev_on(0, 0, OpKind::Write, "main", "c.txt", b"c")])
+        .unwrap();
+    assert_eq!(r.seqs, vec![5]);
+    drop(journal);
+
+    let report = scan(state_dir.join("wal/wal.log")).unwrap();
+    assert_eq!(report.committed_txs.len(), 4);
+    assert!(report.incomplete_txs.is_empty());
+
+    // meta.db lags wal.log (simulated power loss of un-fsynced SQLite WAL): replay restores every
+    // committed tx exactly once with contiguous seqs.
+    let lagging_db = state_dir.join("meta.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = lagging_db.as_os_str().to_os_string();
+        name.push(suffix);
+        let _ = fs::remove_file(std::path::PathBuf::from(name));
+    }
+    let (reopened, open_report) = Journal::open(&state_dir).unwrap();
+    assert_eq!(open_report.replayed_txs, 4);
+    assert_eq!(reopened.next_seq(), 6);
+    let seqs: Vec<Seq> = reopened
+        .db()
+        .events_after(0, 100)
+        .unwrap()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+    drop(reopened);
+    let (again, again_report) = Journal::open(&state_dir).unwrap();
+    assert_eq!(again_report.replayed_txs, 0);
+    assert_eq!(again.db().event_count().unwrap(), 5);
+    again.checkpoint_sqlite_wal().unwrap();
+}
+
+#[test]
+fn wal_writer_rollback_restores_watermark_cursor_last_frame_offset() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal/wal.log");
+    let (mut writer, _) = WalWriter::open(&wal_path).unwrap();
+    let ev1 = ev_on(1, 1, OpKind::Create, "main", "a.txt", b"a1");
+    writer.append_tx(&[encode_event(&ev1).unwrap()]).unwrap();
+    let cursor_before = writer.watermark_cursor();
+    let pos = writer.position();
+
+    let tx2 = writer.next_tx_id().unwrap();
+    writer
+        .append(epochfs_core::wal_meta::FrameKind::Prepare, tx2, &[])
+        .unwrap();
+    assert_ne!(
+        writer.watermark_cursor().last_frame_offset,
+        cursor_before.last_frame_offset
+    );
+
+    writer.rollback(pos).unwrap();
+    assert_eq!(
+        writer.watermark_cursor().last_frame_offset,
+        cursor_before.last_frame_offset
+    );
+    assert_eq!(writer.watermark_cursor().valid_len, cursor_before.valid_len);
+    assert_eq!(
+        writer.watermark_cursor().last_frame_seq,
+        cursor_before.last_frame_seq
+    );
 }

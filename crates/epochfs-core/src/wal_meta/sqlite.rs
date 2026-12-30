@@ -34,7 +34,10 @@ use crate::wal_meta::frame::{ScanReport, decode_event};
 const SCHEMA_VERSION: &str = "2";
 const DB_FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
-const PRAGMAS_SQL: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+// `synchronous=NORMAL`: `wal.log` (fsynced before every `CommitReceipt`, replayed idempotently on
+// `Journal::open`) is the single durability source of truth for events, so `meta.db` skips its own fsync.
+const PRAGMAS_SQL: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+const STMT_CACHE_CAPACITY: usize = 64;
 
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -222,6 +225,7 @@ impl MetaDb {
         let mut conn = Connection::open(path)?;
         fsutil::set_path_mode(path, DB_FILE_MODE)?;
         conn.execute_batch(PRAGMAS_SQL)?;
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_claims_schema(&conn)?;
         conn.execute(
@@ -354,81 +358,66 @@ impl MetaDb {
 
     /// Atomically inserts `events` and updates `last_applied_tx` inside a single `BEGIN IMMEDIATE` tx.
     pub fn insert_tx(&mut self, tx_id: TxId, events: &[WorkspaceEvent]) -> Result<()> {
+        self.insert_tx_slices(&[(tx_id, events)])
+    }
+
+    /// Materializes several WAL transactions (in order) inside a single `BEGIN IMMEDIATE` tx,
+    /// with per-tx event/tree/claim semantics identical to calling [`Self::insert_tx`] for each.
+    pub fn insert_tx_batch(&mut self, txs: &[(TxId, Vec<WorkspaceEvent>)]) -> Result<()> {
+        let slices: Vec<(TxId, &[WorkspaceEvent])> =
+            txs.iter().map(|(id, evs)| (*id, evs.as_slice())).collect();
+        self.insert_tx_slices(&slices)
+    }
+
+    fn insert_tx_slices(&mut self, txs: &[(TxId, &[WorkspaceEvent])]) -> Result<()> {
+        if txs.is_empty() {
+            return Ok(());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare_cached(INSERT_EVENT_SQL)?;
-            for ev in events {
-                stmt.execute(params![
-                    to_i64(ev.seq, "seq")?,
-                    to_i64(ev.tx_id, "tx_id")?,
-                    ev.timestamp_ns,
-                    ev.actor_id.as_str(),
-                    ev.session_id.as_str(),
-                    ev.tool.tool_name.as_str(),
-                    i64::from(ev.tool.pid),
-                    i64::from(ev.tool.ppid),
-                    ev.tool.exe_basename.as_str(),
-                    enum_to_str(&ev.trust_level)?,
-                    enum_to_str(&ev.evidence)?,
-                    enum_to_str(&ev.op)?,
-                    ev.branch_id.as_str(),
-                    ev.rel_path.as_str(),
-                    ev.dst_path.as_ref().map(RelPath::as_str),
-                    to_i64(ev.inode_id.0, "inode_id")?,
-                    serde_json::to_string(&ev.before_state)?,
-                    serde_json::to_string(&ev.after_state)?,
-                    serde_json::to_string(&ev.meta)?,
-                ])?;
-            }
-        }
-        for ev in events {
-            apply_tree_event(&tx, ev)?;
-        }
-        mark_stale_claims_for_tx(&tx, events)?;
-        let mut touched_branches: BTreeSet<String> = BTreeSet::new();
-        for ev in events {
-            if ev.branch_id.as_str() != "main" {
-                touched_branches.insert(ev.branch_id.as_str().to_owned());
-            }
+        let mut touched_branches: BTreeSet<&str> = BTreeSet::new();
+        for &(_, events) in txs {
+            insert_events_tx(&tx, events)?;
+            touched_branches.extend(
+                events
+                    .iter()
+                    .map(|ev| ev.branch_id.as_str())
+                    .filter(|b| *b != "main"),
+            );
         }
         for b in touched_branches {
-            let b_id = BranchId::new(&b);
+            let b_id = BranchId::new(b);
             if get_branch_row_conn(&tx, &b_id)?.is_some() {
                 let root = compute_tree_root_conn(&tx, &b_id)?;
-                tx.execute(
-                    "UPDATE branches SET head_tree_root = ?1 WHERE branch_id = ?2",
-                    params![root.to_hex(), b],
-                )?;
+                tx.prepare_cached("UPDATE branches SET head_tree_root = ?1 WHERE branch_id = ?2")?
+                    .execute(params![root.to_hex(), b])?;
             }
         }
+        let max_tx = txs.iter().map(|(id, _)| *id).max().unwrap_or_default();
         let prev: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta_kv WHERE key = 'last_applied_tx'",
-                [],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT value FROM meta_kv WHERE key = 'last_applied_tx'")?
+            .query_row([], |r| r.get(0))
             .optional()?;
         let new_last = match prev {
             Some(raw) => {
                 let old = raw.parse::<TxId>().map_err(|e| {
                     EpochError::Storage(format!("invalid last_applied_tx '{raw}': {e}"))
                 })?;
-                old.max(tx_id)
+                old.max(max_tx)
             }
-            None => tx_id,
+            None => max_tx,
         };
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO meta_kv(key, value) VALUES ('last_applied_tx', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![new_last.to_string()],
-        )?;
+        )?
+        .execute(params![new_last.to_string()])?;
         Ok(tx.commit()?)
     }
 
     /// Replays committed WAL transactions missing from `events` in commit order (idempotent).
     pub fn apply_committed(&mut self, report: &ScanReport) -> Result<usize> {
-        let mut applied = 0usize;
+        let mut missing = Vec::new();
         for (tx_id, payloads) in report.committed_tx_payloads() {
             if tx_exists_in_events(&self.conn, tx_id)? {
                 continue;
@@ -443,10 +432,35 @@ impl MetaDb {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.insert_tx(tx_id, &events)?;
-            applied += 1;
+            missing.push((tx_id, events));
         }
-        Ok(applied)
+        self.insert_tx_batch(&missing)?;
+        Ok(missing.len())
+    }
+
+    /// Returns `true` if `branch_id` has at least one materialized tree entry (`O(1)` index probe).
+    pub fn has_any_tree_entries(&self, branch_id: &BranchId) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM tree_entries WHERE branch_id = ?1 LIMIT 1)",
+            )?
+            .query_row(params![branch_id.as_str()], |r| r.get(0))?)
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` so `meta.db-wal` is folded into `meta.db` and emptied.
+    ///
+    /// Returns [`EpochError::Conflict`] when another connection keeps the checkpoint from completing.
+    pub fn checkpoint_wal_truncate(&self) -> Result<()> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(EpochError::Conflict(
+                "meta.db WAL checkpoint blocked by another connection".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Reads `schema_version`, `event_count`, `max_seq`, and unmaterialized tx count read-only.
@@ -469,7 +483,7 @@ impl MetaDb {
 
     /// Queries up to `limit` events with `seq > after_seq`, ordered by `seq ASC`.
     pub fn events_after(&self, after_seq: Seq, limit: usize) -> Result<Vec<WorkspaceEvent>> {
-        let mut stmt = self.conn.prepare(SELECT_EVENTS_SQL)?;
+        let mut stmt = self.conn.prepare_cached(SELECT_EVENTS_SQL)?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map(params![to_i64(after_seq, "after_seq")?, limit_i64], |r| {
             Ok(decode_row(r))
@@ -1463,13 +1477,44 @@ fn precreate_private_db_file(path: &Path, parent: Option<&Path>) -> Result<()> {
     }
 }
 
+/// Inserts one WAL tx's `events`, applies them to `tree_entries`, and marks stale claims.
+fn insert_events_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> Result<()> {
+    {
+        let mut stmt = tx.prepare_cached(INSERT_EVENT_SQL)?;
+        for ev in events {
+            stmt.execute(params![
+                to_i64(ev.seq, "seq")?,
+                to_i64(ev.tx_id, "tx_id")?,
+                ev.timestamp_ns,
+                ev.actor_id.as_str(),
+                ev.session_id.as_str(),
+                ev.tool.tool_name.as_str(),
+                i64::from(ev.tool.pid),
+                i64::from(ev.tool.ppid),
+                ev.tool.exe_basename.as_str(),
+                enum_to_str(&ev.trust_level)?,
+                enum_to_str(&ev.evidence)?,
+                enum_to_str(&ev.op)?,
+                ev.branch_id.as_str(),
+                ev.rel_path.as_str(),
+                ev.dst_path.as_ref().map(RelPath::as_str),
+                to_i64(ev.inode_id.0, "inode_id")?,
+                serde_json::to_string(&ev.before_state)?,
+                serde_json::to_string(&ev.after_state)?,
+                serde_json::to_string(&ev.meta)?,
+            ])?;
+        }
+    }
+    for ev in events {
+        apply_tree_event(tx, ev)?;
+    }
+    mark_stale_claims_for_tx(tx, events)
+}
+
 fn tx_exists_in_events(conn: &Connection, tx_id: TxId) -> Result<bool> {
     let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM events WHERE tx_id = ?1 LIMIT 1",
-            params![to_i64(tx_id, "tx_id")?],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT 1 FROM events WHERE tx_id = ?1 LIMIT 1")?
+        .query_row(params![to_i64(tx_id, "tx_id")?], |r| r.get(0))
         .optional()?;
     Ok(exists.is_some())
 }
@@ -1933,7 +1978,7 @@ fn upsert_tree_entry_snapshot(
 
 fn compute_tree_root_conn(conn: &Connection, branch_id: &BranchId) -> Result<ContentHash> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
         )?;
     let mut rows = stmt.query(params![branch_id.as_str()])?;
@@ -1993,11 +2038,10 @@ fn decode_checkpoint_row(row: &Row<'_>) -> Result<CheckpointRecord> {
 }
 
 fn get_branch_row_conn(conn: &Connection, branch_id: &BranchId) -> Result<Option<BranchRecord>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT branch_id, parent_branch, parent_seq, fork_event_seq, head_tree_root, created_ns FROM branches WHERE branch_id = ?1",
-        params![branch_id.as_str()],
-        |r| Ok(decode_branch_row(r)),
-    )
+    )?
+    .query_row(params![branch_id.as_str()], |r| Ok(decode_branch_row(r)))
     .optional()?
     .transpose()
 }
@@ -2634,21 +2678,20 @@ fn get_tree_entry_conn(
     branch_id: &BranchId,
     rel_path: &RelPath,
 ) -> Result<Option<TreeEntry>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
-        params![branch_id.as_str(), rel_path.as_str()],
-        |r| Ok(decode_tree_entry_row(r)),
-    )
+    )?
+    .query_row(params![branch_id.as_str(), rel_path.as_str()], |r| {
+        Ok(decode_tree_entry_row(r))
+    })
     .optional()?
     .transpose()
 }
 
 fn max_seq_for_branch_conn(conn: &Connection, branch_id: &BranchId) -> Result<Option<Seq>> {
-    let val: Option<i64> = conn.query_row(
-        "SELECT MAX(seq) FROM events WHERE branch_id = ?1",
-        params![branch_id.as_str()],
-        |r| r.get(0),
-    )?;
+    let val: Option<i64> = conn
+        .prepare_cached("SELECT MAX(seq) FROM events WHERE branch_id = ?1")?
+        .query_row(params![branch_id.as_str()], |r| r.get(0))?;
     val.map(|v| from_i64(v, "max_seq")).transpose()
 }
 
@@ -2902,11 +2945,10 @@ fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> 
         }
 
         let has_fresh: Option<i64> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT 1 FROM claims WHERE status = 'Fresh' AND branch_id = ?1 LIMIT 1",
-                params![branch_str],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![branch_str], |r| r.get(0))
             .optional()?;
         if has_fresh.is_none() {
             continue;

@@ -9,7 +9,7 @@
 //! callers can record metadata-only markers without copying their payload bytes.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +24,8 @@ use crate::model::{ContentHash, EpochError, Result};
 pub const DEFAULT_LARGE_FILE_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
+/// Files up to this size are read into memory once by [`CasStore::put_file`] (dedup without temp).
+const SMALL_FILE_MAX: usize = STREAM_BUF_SIZE;
 const DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
 const TMP_FILE_MODE: u32 = 0o600;
@@ -175,29 +177,24 @@ impl CasStore {
 
     /// Streams `path` in a single pass into `cas/tmp/<unique>.part` while computing its BLAKE3
     /// digest, then `sync_all`s and atomically promotes (or deduplicates) the object.
+    ///
+    /// Files up to [`SMALL_FILE_MAX`] are read once into memory so a dedup hit creates no temp file.
     pub fn put_file(&self, path: &Path) -> Result<PutOutcome> {
-        let lmeta = fs::symlink_metadata(path)?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-            return Err(EpochError::InvalidArgument(format!(
-                "cas put_file expects a regular non-symlink file: {}",
-                path.display()
-            )));
-        }
-
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        fsutil::open_nofollow(&mut opts);
-        let mut src = opts.open(path)?;
-        let meta = src.metadata()?;
-        if !meta.is_file() {
-            return Err(EpochError::InvalidArgument(format!(
-                "cas put_file expects a regular file: {}",
-                path.display()
-            )));
+        let mut src = open_regular_source(path)?;
+        let len = src.metadata()?.len();
+        if len <= SMALL_FILE_MAX as u64 {
+            let mut data = Vec::with_capacity(len as usize);
+            (&mut src)
+                .take(SMALL_FILE_MAX as u64 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() <= SMALL_FILE_MAX {
+                return self.put_bytes(&data);
+            }
+            src.seek(SeekFrom::Start(0))?;
         }
 
         let mut hasher = blake3::Hasher::new();
-        if meta.len() > self.cfg.large_file_threshold {
+        if len > self.cfg.large_file_threshold {
             let (hash, size) = hash_reader_from(&mut src, hasher, 0)?;
             return Ok(PutOutcome::skipped(hash, size));
         }
@@ -220,6 +217,89 @@ impl CasStore {
         let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
         let deduped = self.finalize_tmp_file(tmp_file, guard, &hash)?;
         Ok(PutOutcome::stored(hash, copied, deduped))
+    }
+
+    /// Like [`Self::put_file`], but with a caller-known `(hash, size)`: above-threshold sizes are
+    /// skipped and already-stored hashes deduplicated in `O(1)` without opening `path`; otherwise the
+    /// bytes are copied (Linux `copy_file_range` when possible) and the object is keyed by the BLAKE3
+    /// of the bytes actually copied, so a stale hint can never mislabel content.
+    pub fn put_file_with_hint(
+        &self,
+        path: &Path,
+        known_hash: Option<(ContentHash, u64)>,
+    ) -> Result<PutOutcome> {
+        let Some((hash, size)) = known_hash else {
+            return self.put_file(path);
+        };
+        if size > self.cfg.large_file_threshold {
+            return Ok(PutOutcome::skipped(hash, size));
+        }
+        if fsutil::is_regular_file(&self.object_path(&hash))? {
+            return Ok(PutOutcome::stored(hash, size, true));
+        }
+        #[cfg(target_os = "linux")]
+        if size > SMALL_FILE_MAX as u64
+            && let Some(out) = self.put_file_copy_range(path)?
+        {
+            return Ok(out);
+        }
+        self.put_file(path)
+    }
+
+    /// Copies `path` into `cas/tmp/*.part` with `copy_file_range`, then hashes the copy in one pass.
+    /// Returns `Ok(None)` (temp removed) when the kernel/filesystem cannot copy or the file outgrew
+    /// the threshold, so the caller falls back to the streaming path.
+    #[cfg(target_os = "linux")]
+    fn put_file_copy_range(&self, path: &Path) -> Result<Option<PutOutcome>> {
+        use std::os::fd::AsRawFd;
+
+        let src = open_regular_source(path)?;
+        let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
+        let mut guard = TempPartGuard::new(tmp_path);
+        let mut copied = 0u64;
+        loop {
+            let chunk = self
+                .cfg
+                .large_file_threshold
+                .saturating_sub(copied)
+                .saturating_add(1)
+                .min(16 * 1024 * 1024) as usize;
+            let n = unsafe {
+                libc::copy_file_range(
+                    src.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    tmp_file.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    chunk,
+                    0,
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
+                        drop(tmp_file);
+                        guard.remove_now()?;
+                        return Ok(None);
+                    }
+                    _ => return Err(EpochError::Io(err)),
+                }
+            }
+            copied += n as u64;
+            if copied > self.cfg.large_file_threshold {
+                drop(tmp_file);
+                guard.remove_now()?;
+                return Ok(None);
+            }
+        }
+        tmp_file.seek(SeekFrom::Start(0))?;
+        let (hash, size) = hash_reader_from(&mut tmp_file, blake3::Hasher::new(), 0)?;
+        let deduped = self.finalize_tmp_file(tmp_file, guard, &hash)?;
+        Ok(Some(PutOutcome::stored(hash, size, deduped)))
     }
 
     /// Reads the full raw bytes of the stored object identified by `hash`.
@@ -286,7 +366,7 @@ impl CasStore {
         let seq = TMP_PART_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = self.tmp_dir.join(format!("{pid}-{nanos}-{seq}.part"));
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -387,6 +467,28 @@ impl CasStore {
             }
         }
     }
+}
+
+/// Opens `path` read-only without following symlinks, requiring a regular file.
+fn open_regular_source(path: &Path) -> Result<File> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(EpochError::InvalidArgument(format!(
+            "cas put_file expects a regular non-symlink file: {}",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    fsutil::open_nofollow(&mut opts);
+    let src = opts.open(path)?;
+    if !src.metadata()?.is_file() {
+        return Err(EpochError::InvalidArgument(format!(
+            "cas put_file expects a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(src)
 }
 
 fn stream_copy_and_hash(
@@ -686,6 +788,61 @@ mod tests {
         assert_eq!(mode_of(store.tmp_dir()), 0o700);
         assert_eq!(mode_of(shard_dir), 0o700);
         assert_eq!(mode_of(&obj_path), 0o400);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_file_with_hint_dedups_in_o1_and_copies_into_private_0400_inode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempdir().unwrap();
+        let store = CasStore::open(tmp.path().join("state"), CasConfig::default()).unwrap();
+        let src = tmp.path().join("src.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let hash = ContentHash::of(&data);
+        let size = data.len() as u64;
+
+        // Not yet stored: copied (copy_file_range or streaming fallback) into a distinct inode.
+        let first = store.put_file_with_hint(&src, Some((hash, size))).unwrap();
+        assert_eq!(
+            (first.hash, first.size, first.stored, first.deduped),
+            (hash, size, true, false)
+        );
+        let obj = store.object_path(&hash);
+        let obj_meta = fs::metadata(&obj).unwrap();
+        assert_ne!(obj_meta.ino(), fs::metadata(&src).unwrap().ino());
+        assert_eq!(obj_meta.nlink(), 1);
+        assert_eq!(obj_meta.permissions().mode() & 0o777, 0o400);
+        assert!(store.verify(&hash).unwrap());
+        assert_eq!(count_tmp_entries(&store), 0);
+
+        // Known (hash, size) already present: O(1) dedup, source is never opened.
+        fs::remove_file(&src).unwrap();
+        let again = store.put_file_with_hint(&src, Some((hash, size))).unwrap();
+        assert_eq!(
+            (again.hash, again.stored, again.deduped),
+            (hash, true, true)
+        );
+
+        // A stale hint never mislabels bytes: the object is keyed by the content actually copied.
+        let other = tmp.path().join("other.bin");
+        fs::write(&other, b"actual-bytes").unwrap();
+        let wrong = ContentHash::of(b"claimed-bytes");
+        let out = store.put_file_with_hint(&other, Some((wrong, 12))).unwrap();
+        assert_eq!(out.hash, ContentHash::of(b"actual-bytes"));
+        assert!(!store.contains(&wrong));
+        assert!(store.verify(&out.hash).unwrap());
+
+        // Above-threshold hint skips storage without reading the file.
+        let small = CasStore::open(tmp.path().join("state2"), CasConfig::new(4)).unwrap();
+        let skipped = small.put_file_with_hint(&src, Some((hash, size))).unwrap();
+        assert_eq!((skipped.hash, skipped.stored), (hash, false));
+
+        // No hint behaves exactly like put_file (including small-file dedup fast path).
+        let plain = store.put_file_with_hint(&other, None).unwrap();
+        assert_eq!((plain.hash, plain.deduped), (out.hash, true));
+        assert_eq!(count_tmp_entries(&store), 0);
     }
 
     #[cfg(unix)]

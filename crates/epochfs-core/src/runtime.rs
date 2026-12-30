@@ -10,8 +10,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,9 @@ use crate::cas::CasStore;
 use crate::coalesce::{CoalescedCommit, DraftEvent, WriteCoalescer};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
-    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, ReadSetEntry,
-    RelPath, RestoreReport, Result, Seq, SessionId, ToolContext, TrustLevel, WorkspaceEvent,
+    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, OpKind,
+    ReadSetEntry, RelPath, RestoreReport, Result, Seq, SessionId, ToolContext, TrustLevel,
+    WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, KernelCacheInvalidator, NoopCacheInvalidator};
 use crate::staging::DeferredCasBlob;
@@ -569,103 +570,185 @@ fn flush_live_engines_for_db_path(target: &Path) -> Result<()> {
 }
 
 struct EngineInner {
-    journal: Journal,
     cas: Option<CasStore>,
     coalescer: WriteCoalescer,
     stop: bool,
     last_error: Option<String>,
+    gc: GroupCommitQueue,
 }
 
 impl EngineInner {
     fn check_healthy(&self) -> Result<()> {
         if let Some(ref msg) = self.last_error {
-            return Err(EpochError::Storage(format!(
-                "engine halted due to prior journal commit error: {msg}"
-            )));
+            return Err(halted_error(msg));
         }
         Ok(())
     }
+}
 
-    fn commit_coalesced(
-        &mut self,
-        commits: Vec<CoalescedCommit>,
-        branch_seqs: &RwLock<HashMap<BranchId, Seq>>,
-    ) -> Result<()> {
-        self.check_healthy()?;
-        if commits.is_empty() {
-            return Ok(());
+/// Solidified ticket payload: one inner `Vec` per WAL tx, or the failure message.
+type PreparedTicket = std::result::Result<Vec<Vec<WorkspaceEvent>>, String>;
+
+/// Leader/follower group-commit state. Tickets are issued under `EngineState::inner` in coalescer
+/// drain order, solidified with no lock held, and committed strictly in ticket order.
+#[derive(Default)]
+struct GroupCommitQueue {
+    next_ticket: u64,
+    /// Lowest ticket not yet taken by a leader.
+    next_commit: u64,
+    /// Every ticket below this has a published result.
+    completed: u64,
+    leader_active: bool,
+    ready: BTreeMap<u64, PreparedTicket>,
+    done: HashMap<u64, std::result::Result<(), String>>,
+    /// Active `(branch, rel_path)` write paths currently in flight across tickets/expired flushes.
+    in_flight_paths: HashMap<(BranchId, RelPath), usize>,
+    ticket_paths: HashMap<u64, Vec<(BranchId, RelPath)>>,
+}
+
+impl GroupCommitQueue {
+    fn track_paths(&mut self, paths: &[(BranchId, RelPath)]) {
+        for key in paths {
+            *self.in_flight_paths.entry(key.clone()).or_insert(0) += 1;
         }
-        let mut events = Vec::with_capacity(commits.len());
-        for item in commits {
+    }
+
+    fn untrack_paths(&mut self, paths: &[(BranchId, RelPath)]) {
+        for key in paths {
+            if let Some(count) = self.in_flight_paths.get_mut(key) {
+                if *count <= 1 {
+                    self.in_flight_paths.remove(key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn release_ticket(&mut self, ticket: u64) {
+        if let Some(paths) = self.ticket_paths.remove(&ticket) {
+            self.untrack_paths(&paths);
+        }
+    }
+
+    fn has_in_flight_path(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        self.in_flight_paths
+            .contains_key(&(branch_id.clone(), rel_path.clone()))
+    }
+
+    fn has_in_flight_prefix(&self, branch_id: &BranchId, prefix: &RelPath) -> bool {
+        self.in_flight_paths.keys().any(|(b, p)| {
+            b == branch_id
+                && (prefix.is_root()
+                    || p == prefix
+                    || p.as_str()
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+        })
+    }
+}
+
+fn collect_tracked_paths(batches: &[Vec<CoalescedCommit>]) -> Vec<(BranchId, RelPath)> {
+    let mut out = Vec::new();
+    for batch in batches {
+        for item in batch {
+            if item.event.op == OpKind::BypassWrite {
+                continue;
+            }
+            out.push((item.event.branch_id.clone(), item.event.rel_path.clone()));
+            if let Some(ref dst) = item.event.dst_path {
+                out.push((item.event.branch_id.clone(), dst.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn halted_msg(msg: &str) -> String {
+    format!("engine halted due to prior journal commit error: {msg}")
+}
+
+fn halted_error(msg: &str) -> EpochError {
+    EpochError::Storage(halted_msg(msg))
+}
+
+/// Solidifies deferred CAS blobs (called with no engine lock held) and redacts event text.
+fn prepare_ticket(cas: Option<&CasStore>, batches: Vec<Vec<CoalescedCommit>>) -> PreparedTicket {
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut events = Vec::with_capacity(batch.len());
+        for item in batch {
             if let Some(deferred) = item.deferred_cas {
-                let Some(ref cas) = self.cas else {
-                    let msg =
-                        "deferred CAS solidification requested on EngineState without CasStore"
-                            .to_string();
-                    self.last_error = Some(msg.clone());
-                    return Err(EpochError::Storage(msg));
-                };
-                if let Err(err) = deferred.solidify(cas) {
-                    let msg = err.to_string();
-                    eprintln!("epochfs: deferred CAS solidification error: {msg}");
-                    self.last_error = Some(msg);
-                    return Err(err);
-                }
+                let cas = cas.ok_or_else(|| {
+                    "deferred CAS solidification requested on EngineState without CasStore"
+                        .to_string()
+                })?;
+                solidify_deferred(cas, &deferred).map_err(|e| e.to_string())?;
             }
-            events.push(item.event);
+            events.push(redact_event(item.event));
         }
-        self.commit_checked(events, branch_seqs)
+        if !events.is_empty() {
+            out.push(events);
+        }
     }
+    Ok(out)
+}
 
-    fn commit_checked(
-        &mut self,
-        mut events: Vec<WorkspaceEvent>,
-        branch_seqs: &RwLock<HashMap<BranchId, Seq>>,
-    ) -> Result<()> {
-        self.check_healthy()?;
-        if events.is_empty() {
-            return Ok(());
-        }
-        for ev in &mut events {
-            if let Some(ref mut reason) = ev.meta.audit_reason {
-                *reason = crate::security_gc::redact::redact_str(reason);
-            }
-            if let Some(ref mut cp) = ev.meta.checkpoint
-                && let Some(ref mut note) = cp.note
-            {
-                *note = crate::security_gc::redact::redact_str(note);
-            }
-        }
-        let branches: Vec<BranchId> = events.iter().map(|e| e.branch_id.clone()).collect();
-        match self.journal.commit(events) {
-            Ok(receipt) => {
-                if !branches.is_empty() {
-                    let mut map = branch_seqs.write().unwrap_or_else(|e| e.into_inner());
-                    for (branch_id, &seq) in branches.into_iter().zip(&receipt.seqs) {
-                        map.entry(branch_id)
-                            .and_modify(|cur| *cur = (*cur).max(seq))
-                            .or_insert(seq);
-                    }
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
-                self.last_error = Some(msg);
-                Err(err)
-            }
-        }
+/// [`DeferredCasBlob::solidify`] using the close-time `(hash, size)` hint, so already-stored
+/// content dedups without reading `.pending` and new content copies in a single pass.
+fn solidify_deferred(cas: &CasStore, blob: &DeferredCasBlob) -> Result<()> {
+    if blob.is_solidified() || blob.expected_size() == 0 {
+        return blob.solidify(cas).map(drop);
     }
+    let (hash, size) = (blob.expected_hash(), blob.expected_size());
+    let out = cas.put_file_with_hint(blob.pending_path(), Some((hash, size)))?;
+    if out.hash != hash || out.size != size {
+        return Err(EpochError::Storage(format!(
+            "deferred CAS snapshot '{}' drifted: expected ({hash}, {size}B), got ({}, {}B)",
+            blob.pending_path().display(),
+            out.hash,
+            out.size,
+        )));
+    }
+    blob.discard_pending();
+    Ok(())
+}
+
+fn redact_event(mut ev: WorkspaceEvent) -> WorkspaceEvent {
+    if let Some(ref mut reason) = ev.meta.audit_reason {
+        *reason = crate::security_gc::redact::redact_str(reason);
+    }
+    if let Some(ref mut cp) = ev.meta.checkpoint
+        && let Some(ref mut note) = cp.note
+    {
+        *note = crate::security_gc::redact::redact_str(note);
+    }
+    ev
+}
+
+fn plain_commits(events: Vec<WorkspaceEvent>) -> Vec<CoalescedCommit> {
+    events
+        .into_iter()
+        .map(|event| CoalescedCommit {
+            event,
+            deferred_cas: None,
+        })
+        .collect()
 }
 
 /// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`],
 /// [`PendingReadSetBuffer`], [`KernelCacheInvalidator`], and [`Journal`] commits.
 pub struct EngineState {
     coalesce_window: Duration,
+    /// Lock order: `inner` -> `pending_readsets` -> `journal` -> `wal/commit.lock`. Group-commit
+    /// leaders take `journal` without `inner` and never acquire `inner` while holding `journal`.
     inner: Mutex<EngineInner>,
+    journal: Mutex<Journal>,
     lock_metrics: Arc<JournalLockMetrics>,
     cv: Condvar,
+    gc_cv: Condvar,
+    halted: AtomicBool,
+    wal_batches: AtomicU64,
     pending_readsets: Mutex<PendingReadSetBuffer>,
     enqueued_readset_gen: AtomicU64,
     flushed_readset_gen: AtomicU64,
@@ -707,14 +790,18 @@ impl EngineState {
         let engine = Arc::new(Self {
             coalesce_window,
             inner: Mutex::new(EngineInner {
-                journal,
                 cas,
                 coalescer: WriteCoalescer::new(coalesce_window),
                 stop: false,
                 last_error: None,
+                gc: GroupCommitQueue::default(),
             }),
+            journal: Mutex::new(journal),
             lock_metrics,
             cv: Condvar::new(),
+            gc_cv: Condvar::new(),
+            halted: AtomicBool::new(false),
+            wal_batches: AtomicU64::new(0),
             pending_readsets: Mutex::new(PendingReadSetBuffer::new(initial_last_ns)),
             enqueued_readset_gen: AtomicU64::new(0),
             flushed_readset_gen: AtomicU64::new(0),
@@ -727,11 +814,232 @@ impl EngineState {
         engine
     }
 
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, EngineInner> {
+    /// Locks `inner` after every group-commit ticket issued so far is durable, so readers observe
+    /// the same committed state as when commits ran entirely under `inner`.
+    fn lock_inner(&self) -> MutexGuard<'_, EngineInner> {
+        let start = Instant::now();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.wait_tickets(guard);
+        self.lock_metrics.record_wait(start.elapsed());
+        guard
+    }
+
+    /// Locks `inner` without waiting for in-flight tickets (ticket issuers and the pipeline).
+    fn lock_inner_raw(&self) -> MutexGuard<'_, EngineInner> {
         let start = Instant::now();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.lock_metrics.record_wait(start.elapsed());
         guard
+    }
+
+    fn lock_journal(&self) -> MutexGuard<'_, Journal> {
+        let start = Instant::now();
+        let guard = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        self.lock_metrics.record_wait(start.elapsed());
+        guard
+    }
+
+    /// Waits (releasing `inner`) until every ticket issued before this call has a published result.
+    fn wait_tickets<'a>(
+        &'a self,
+        mut guard: MutexGuard<'a, EngineInner>,
+    ) -> MutexGuard<'a, EngineInner> {
+        let target = guard.gc.next_ticket;
+        while guard.gc.completed < target {
+            guard = self.gc_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard
+    }
+
+    fn set_last_error(&self, guard: &mut EngineInner, msg: String) {
+        if guard.last_error.is_none() {
+            guard.last_error = Some(msg);
+        }
+        self.halted.store(true, Ordering::Release);
+    }
+
+    /// Commits `batches` (one WAL tx per non-empty inner `Vec`) through the group-commit pipeline:
+    /// issue a ticket under `inner`, solidify deferred CAS blobs with no lock held, then either lead
+    /// (one [`Journal::commit_batch`] for every consecutive ready ticket: one WAL fsync + one SQLite
+    /// tx) or wait as a follower. Returns once this ticket and all earlier ones are committed.
+    fn run_pipeline(
+        &self,
+        guard: MutexGuard<'_, EngineInner>,
+        batches: Vec<Vec<CoalescedCommit>>,
+    ) -> Result<()> {
+        if batches.iter().all(Vec::is_empty) {
+            return self.wait_tickets(guard).check_healthy();
+        }
+        let mut guard = guard;
+        let ticket = guard.gc.next_ticket;
+        guard.gc.next_ticket += 1;
+        let paths = collect_tracked_paths(&batches);
+        if !paths.is_empty() {
+            guard.gc.track_paths(&paths);
+            guard.gc.ticket_paths.insert(ticket, paths);
+        }
+        let cas = guard.cas.clone();
+        drop(guard);
+
+        let prepared = prepare_ticket(cas.as_ref(), batches);
+
+        let mut guard = self.lock_inner_raw();
+        guard.gc.ready.insert(ticket, prepared);
+        loop {
+            if let Some(res) = guard.gc.done.remove(&ticket) {
+                return res.map_err(EpochError::Storage);
+            }
+            let head = guard.gc.next_commit;
+            if !guard.gc.leader_active && guard.gc.ready.contains_key(&head) {
+                guard = self.lead_group_commit(guard);
+            } else {
+                guard = self.gc_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    /// Takes every consecutive ready ticket (plus any already-expired coalescer drafts), commits
+    /// them with `inner` released, then publishes per-ticket results (tripping `last_error` as
+    /// sequential commits would).
+    fn lead_group_commit<'a>(
+        &'a self,
+        mut guard: MutexGuard<'a, EngineInner>,
+    ) -> MutexGuard<'a, EngineInner> {
+        guard.gc.leader_active = true;
+        let mut taken = Vec::new();
+        loop {
+            let head = guard.gc.next_commit;
+            let Some(prepared) = guard.gc.ready.remove(&head) else {
+                break;
+            };
+            taken.push((head, prepared));
+            guard.gc.next_commit += 1;
+        }
+        let prior_error = guard.last_error.clone();
+        let cas = guard.cas.clone();
+        let (expired, expired_paths) = if prior_error.is_none() && !self.coalesce_window.is_zero() {
+            let now = Instant::now();
+            if guard.coalescer.next_deadline().is_some_and(|dl| dl <= now) {
+                let drained = guard.coalescer.drain_expired_commits(now);
+                let paths = collect_tracked_paths(std::slice::from_ref(&drained));
+                if !paths.is_empty() {
+                    guard.gc.track_paths(&paths);
+                }
+                (drained, paths)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        drop(guard);
+
+        let mut results = Vec::with_capacity(taken.len());
+        let mut new_error = None;
+        if let Some(msg) = prior_error {
+            results.extend(taken.into_iter().map(|(t, _)| (t, Err(halted_msg(&msg)))));
+        } else {
+            // Commit the ready prefix up to the first solidification failure, like sequential commits.
+            let mut prefix = Vec::new();
+            let mut tail = taken.into_iter();
+            let mut failed = None;
+            for (t, prepared) in tail.by_ref() {
+                match prepared {
+                    Ok(batches) => prefix.push((t, batches)),
+                    Err(msg) => {
+                        failed = Some((t, msg));
+                        break;
+                    }
+                }
+            }
+            let expired_prepared = if failed.is_none() && !expired.is_empty() {
+                Some(prepare_ticket(cas.as_ref(), vec![expired]))
+            } else {
+                None
+            };
+            let tickets: Vec<u64> = prefix.iter().map(|(t, _)| *t).collect();
+            let mut all_batches: Vec<Vec<WorkspaceEvent>> =
+                prefix.into_iter().flat_map(|(_, b)| b).collect();
+            let mut expired_err = None;
+            if let Some(res) = expired_prepared {
+                match res {
+                    Ok(mut batches) => all_batches.append(&mut batches),
+                    Err(msg) => expired_err = Some(msg),
+                }
+            }
+            let commit_res = self.commit_ticket_batches(all_batches);
+            if let Err(ref msg) = commit_res {
+                eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
+                new_error = Some(msg.clone());
+            }
+            results.extend(tickets.into_iter().map(|t| (t, commit_res.clone())));
+            if let Some((t, msg)) = failed {
+                let res = match new_error {
+                    Some(ref prev) => halted_msg(prev),
+                    None => {
+                        eprintln!("epochfs: deferred CAS solidification error: {msg}");
+                        new_error = Some(msg.clone());
+                        msg
+                    }
+                };
+                results.push((t, Err(res)));
+            }
+            if let Some(msg) = expired_err
+                && new_error.is_none()
+            {
+                eprintln!("epochfs: deferred CAS solidification error: {msg}");
+                new_error = Some(msg);
+            }
+            if let Some(ref msg) = new_error {
+                results.extend(tail.map(|(t, _)| (t, Err(halted_msg(msg)))));
+            }
+        }
+
+        let mut guard = self.lock_inner_raw();
+        if let Some(msg) = new_error {
+            self.set_last_error(&mut guard, msg);
+        }
+        if !expired_paths.is_empty() {
+            guard.gc.untrack_paths(&expired_paths);
+        }
+        for (t, res) in results {
+            guard.gc.release_ticket(t);
+            guard.gc.completed = guard.gc.completed.max(t + 1);
+            guard.gc.done.insert(t, res);
+        }
+        guard.gc.leader_active = false;
+        self.gc_cv.notify_all();
+        guard
+    }
+
+    /// Runs one [`Journal::commit_batch`] for `batches` and advances `branch_seqs`.
+    fn commit_ticket_batches(
+        &self,
+        batches: Vec<Vec<WorkspaceEvent>>,
+    ) -> std::result::Result<(), String> {
+        if batches.is_empty() {
+            return Ok(());
+        }
+        let branches: Vec<BranchId> = batches
+            .iter()
+            .flatten()
+            .map(|e| e.branch_id.clone())
+            .collect();
+        let mut journal = self.lock_journal();
+        let _held = HeldEngineGuard::enter(self);
+        self.wal_batches.fetch_add(1, Ordering::Relaxed);
+        let receipts = journal.commit_batch(batches).map_err(|e| e.to_string())?;
+        drop(journal);
+        let mut map = self.branch_seqs.write().unwrap_or_else(|e| e.into_inner());
+        for (branch_id, &seq) in branches
+            .into_iter()
+            .zip(receipts.iter().flat_map(|r| &r.seqs))
+        {
+            map.entry(branch_id)
+                .and_modify(|cur| *cur = (*cur).max(seq))
+                .or_insert(seq);
+        }
+        Ok(())
     }
 
     /// Returns the shared [`JournalLockMetrics`] accumulator for this engine and its [`Journal`].
@@ -800,7 +1108,7 @@ impl EngineState {
     /// Returns `true` when the internal `Journal` mutex is not currently held by any thread.
     #[must_use]
     pub fn is_journal_unlocked(&self) -> bool {
-        self.inner.try_lock().is_ok()
+        self.inner.try_lock().is_ok() && self.journal.try_lock().is_ok()
     }
 
     /// Returns `true` when the current thread holds this engine's internal `Journal` mutex.
@@ -904,12 +1212,15 @@ impl EngineState {
             buf.drain()
         };
         if !batch.is_empty()
-            && let Err(err) = guard.journal.db().batch_upsert_readset_entries(&batch)
+            && let Err(err) = self
+                .lock_journal()
+                .db()
+                .batch_upsert_readset_entries(&batch)
         {
             if should_trip_circuit_breaker(&err) {
                 let msg = err.to_string();
                 eprintln!("epochfs: readset batch upsert error: {msg}");
-                guard.last_error = Some(msg);
+                self.set_last_error(guard, msg);
             }
             return Err(err);
         }
@@ -929,22 +1240,22 @@ impl EngineState {
     /// Returns `true` if a prior WAL/SQLite commit failed and tripped the circuit breaker.
     #[must_use]
     pub fn has_error(&self) -> bool {
-        let guard = self.lock_inner();
-        guard.last_error.is_some()
+        self.halted.load(Ordering::Acquire)
     }
 
     /// Returns the error message that tripped the circuit breaker, if any.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
-        let guard = self.lock_inner();
+        let guard = self.lock_inner_raw();
         guard.last_error.clone()
     }
 
     /// Synchronously commits `events` through the underlying [`Journal`].
     pub fn commit_events(&self, events: Vec<WorkspaceEvent>) -> Result<()> {
-        let mut guard = self.lock_inner();
+        let guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
-        guard.commit_checked(events, &self.branch_seqs)
+        guard.check_healthy()?;
+        self.run_pipeline(guard, vec![plain_commits(events)])
     }
 
     /// Submits a tracked write event to the coalescer (folding same-session bursts within window).
@@ -968,7 +1279,7 @@ impl EngineState {
         deferred_cas: Option<DeferredCasBlob>,
         absorb_create_unit: bool,
     ) -> Result<()> {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let now = Instant::now();
@@ -976,9 +1287,11 @@ impl EngineState {
             guard
                 .coalescer
                 .submit_write_deferred(draft, deferred_cas, absorb_create_unit, now);
-        guard.commit_coalesced(immediate, &self.branch_seqs)?;
         self.cv.notify_one();
-        Ok(())
+        if immediate.is_empty() {
+            return Ok(());
+        }
+        self.run_pipeline(guard, vec![immediate])
     }
 
     /// Submits a bypassed write event under `(branch_id, group_prefix)` with resolved `ident`.
@@ -990,7 +1303,7 @@ impl EngineState {
         timestamp_ns: i64,
         matched_rule: &str,
     ) -> Result<()> {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let immediate = guard.coalescer.record_bypass_write(
@@ -1005,15 +1318,17 @@ impl EngineState {
             matched_rule,
             Instant::now(),
         );
-        guard.commit_checked(immediate, &self.branch_seqs)?;
         self.cv.notify_one();
-        Ok(())
+        if immediate.is_empty() {
+            return Ok(());
+        }
+        self.run_pipeline(guard, vec![plain_commits(immediate)])
     }
 
     /// Flushes any buffered coalescer drafts and commits an immediate [`OpKind::GitTransition`]
     /// milestone event.
     pub fn record_git_transition_event(&self, event: WorkspaceEvent) -> Result<()> {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let mut commits = guard.coalescer.drain_all_commits();
@@ -1021,22 +1336,23 @@ impl EngineState {
             event,
             deferred_cas: None,
         });
-        guard.commit_coalesced(commits, &self.branch_seqs)?;
         self.cv.notify_one();
-        Ok(())
+        self.run_pipeline(guard, vec![commits])
     }
 
-    /// Returns `true` if the write coalescer currently buffers a tracked write for `(branch_id, rel_path)`.
+    /// Returns `true` if the write coalescer currently buffers (or has in flight) a tracked write
+    /// for `(branch_id, rel_path)`.
     #[must_use]
     pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
-        let guard = self.lock_inner();
+        let guard = self.lock_inner_raw();
         guard.coalescer.has_pending_write(branch_id, rel_path)
+            || guard.gc.has_in_flight_path(branch_id, rel_path)
     }
 
     /// Returns `true` if an unsolidified deferred CAS snapshot is buffered for `(branch_id, rel_path)`.
     #[must_use]
     pub fn has_deferred_cas(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
-        let guard = self.lock_inner();
+        let guard = self.lock_inner_raw();
         guard.coalescer.has_deferred_cas(branch_id, rel_path)
     }
 
@@ -1047,7 +1363,7 @@ impl EngineState {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Option<FileState> {
-        let guard = self.lock_inner();
+        let guard = self.lock_inner_raw();
         guard
             .coalescer
             .peek_pending_write_state(branch_id, rel_path)
@@ -1061,14 +1377,17 @@ impl EngineState {
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Result<bool> {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
             .coalescer
             .flush_exact_path_commits(branch_id, rel_path);
         let did_flush = !flushed.is_empty();
-        guard.commit_coalesced(flushed, &self.branch_seqs)?;
+        if !did_flush && !guard.gc.has_in_flight_path(branch_id, rel_path) {
+            return Ok(false);
+        }
+        self.run_pipeline(guard, vec![flushed])?;
         Ok(did_flush)
     }
 
@@ -1080,34 +1399,57 @@ impl EngineState {
         actor_id: &ActorId,
         session_id: &SessionId,
     ) -> Result<()> {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
             .coalescer
             .on_external_access_commits(branch_id, rel_path, actor_id, session_id);
-        guard.commit_coalesced(flushed, &self.branch_seqs)
+        if flushed.is_empty() && !guard.gc.has_in_flight_path(branch_id, rel_path) {
+            return Ok(());
+        }
+        self.run_pipeline(guard, vec![flushed])
     }
 
     /// Flushes and commits all buffered events on `branch_id` matching `prefix` or `prefix/...`.
     pub fn flush_path_or_prefix(&self, branch_id: &BranchId, prefix: &RelPath) -> Result<()> {
-        let mut guard = self.lock_inner();
+        self.flush_prefix_and_commit(branch_id, prefix, Vec::new())
+    }
+
+    /// Flushes buffered writes on `branch_id` matching `prefix` or `prefix/...` and commits them
+    /// followed by `events` (e.g. the `Unlink` that removes the path) as separate WAL txs in one
+    /// group commit: one lock-free CAS solidification pass, one WAL fsync, one SQLite transaction.
+    pub fn flush_prefix_and_commit(
+        &self,
+        branch_id: &BranchId,
+        prefix: &RelPath,
+        events: Vec<WorkspaceEvent>,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let flushed = guard
             .coalescer
             .flush_path_or_prefix_commits(branch_id, prefix);
-        guard.commit_coalesced(flushed, &self.branch_seqs)
+        if flushed.is_empty()
+            && events.is_empty()
+            && !guard.gc.has_in_flight_prefix(branch_id, prefix)
+        {
+            return Ok(());
+        }
+        self.run_pipeline(guard, vec![flushed, plain_commits(events)])
     }
 
     /// Drains and commits all currently buffered coalescer events and pending ReadSet entries
     /// without stopping the flusher thread.
     pub fn flush_all(&self) -> Result<()> {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let remaining = guard.coalescer.drain_all_commits();
-        guard.commit_coalesced(remaining, &self.branch_seqs)?;
+        self.run_pipeline(guard, vec![remaining])?;
+        let mut guard = self.lock_inner();
+        guard.check_healthy()?;
         self.flush_pending_readsets_locked(&mut guard)
     }
 
@@ -1144,20 +1486,29 @@ impl EngineState {
         P: FnOnce(&MetaDb) -> Result<T>,
         C: FnOnce(&mut Journal, T) -> Result<R>,
     {
-        let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
-        guard.check_healthy()?;
-        if flush_coalescer {
-            let remaining = guard.coalescer.drain_all_commits();
-            guard.commit_coalesced(remaining, &self.branch_seqs)?;
-        }
+        // Drain coalescer and wait for all in-flight tickets until `inner` stays held with zero
+        // pending drafts or tickets.
+        let mut guard = loop {
+            let mut guard = self.lock_inner();
+            guard.check_healthy()?;
+            if flush_coalescer {
+                let remaining = guard.coalescer.drain_all_commits();
+                if !remaining.is_empty() {
+                    self.run_pipeline(guard, vec![remaining])?;
+                    continue;
+                }
+            }
+            break guard;
+        };
         self.flush_pending_readsets_locked(&mut guard)?;
-        let prepared = preflight(guard.journal.db())?;
-        let seq_before = guard.journal.next_seq();
-        match commit(&mut guard.journal, prepared) {
+        let mut journal = self.lock_journal();
+        let prepared = preflight(journal.db())?;
+        let seq_before = journal.next_seq();
+        match commit(&mut journal, prepared) {
             Ok(res) => {
-                if guard.journal.next_seq() != seq_before
-                    && let Ok(updated_seqs) = guard.journal.db().branch_max_seqs()
+                if journal.next_seq() != seq_before
+                    && let Ok(updated_seqs) = journal.db().branch_max_seqs()
                 {
                     *self.branch_seqs.write().unwrap_or_else(|e| e.into_inner()) = updated_seqs;
                 }
@@ -1167,7 +1518,7 @@ impl EngineState {
                 if should_trip_circuit_breaker(&err) {
                     let msg = err.to_string();
                     eprintln!("epochfs: journal operation error: {msg}");
-                    guard.last_error = Some(msg);
+                    self.set_last_error(&mut guard, msg);
                 }
                 Err(err)
             }
@@ -1185,20 +1536,27 @@ impl EngineState {
     ) -> Option<ContentHash> {
         let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
-        if let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
-            && entry.size == expected_size
-        {
-            return entry.content_hash;
+        let lookup = || {
+            self.lock_journal()
+                .db()
+                .get_tree_entry(branch_id, rel_path)
+                .ok()
+                .flatten()
+                .filter(|entry| entry.size == expected_size)
+                .map(|entry| entry.content_hash)
+        };
+        if let Some(hash) = lookup() {
+            return hash;
         }
         let flushed = guard
             .coalescer
             .flush_path_or_prefix_commits(branch_id, rel_path);
         if !flushed.is_empty()
-            && guard.commit_coalesced(flushed, &self.branch_seqs).is_ok()
-            && let Ok(Some(entry)) = guard.journal.db().get_tree_entry(branch_id, rel_path)
-            && entry.size == expected_size
+            && guard.check_healthy().is_ok()
+            && self.run_pipeline(guard, vec![flushed]).is_ok()
+            && let Some(hash) = lookup()
         {
-            return entry.content_hash;
+            return hash;
         }
         None
     }
@@ -1206,11 +1564,14 @@ impl EngineState {
     /// Signals the background flusher to exit, drains all remaining buffered events and ReadSet
     /// entries, and commits them.
     pub fn stop_and_drain(&self) {
-        let mut guard = self.lock_inner();
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.stop = true;
         let remaining = guard.coalescer.drain_all_commits();
-        let _ = guard.commit_coalesced(remaining, &self.branch_seqs);
+        let _ = guard
+            .check_healthy()
+            .and_then(|()| self.run_pipeline(guard, vec![remaining]));
+        let mut guard = self.lock_inner();
         let _ = self.flush_pending_readsets_locked(&mut guard);
         self.cv.notify_all();
     }
@@ -1259,8 +1620,9 @@ fn flusher_loop(engine: Arc<EngineState>) {
             Some(deadline) => {
                 if deadline <= now {
                     let expired = guard.coalescer.drain_expired_commits(now);
-                    if !expired.is_empty() {
-                        let _ = guard.commit_coalesced(expired, &engine.branch_seqs);
+                    if !expired.is_empty() && guard.check_healthy().is_ok() {
+                        let _ = engine.run_pipeline(guard, vec![expired]);
+                        guard = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
                     }
                     if readset_dl.is_some_and(|dl| dl <= now) {
                         let _ = engine.flush_pending_readsets_locked(&mut guard);
@@ -2674,6 +3036,279 @@ mod tests {
                 .with_journal_mut(false, |j| j.db().max_seq())
                 .is_err()
         );
+    }
+
+    fn write_event(rel: &str, session: &str, content: &[u8], ino: u64) -> WorkspaceEvent {
+        sample_draft(rel, "agent:agy", session, OpKind::Write, content, ino).into_workspace_event()
+    }
+
+    fn committed_events(engine: &EngineState) -> Vec<WorkspaceEvent> {
+        engine
+            .with_journal_mut(false, |j| j.db().events_after(0, 10_000))
+            .unwrap()
+    }
+
+    #[test]
+    fn engine_group_commit_folds_queued_tickets_into_one_journal_batch_without_holding_inner() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::ZERO);
+
+        // Stall the first leader inside the journal critical section.
+        let stalled = engine.journal.lock().unwrap();
+        let handles: Vec<_> = (0..8u64)
+            .map(|i| {
+                let e = Arc::clone(&engine);
+                thread::spawn(move || {
+                    e.commit_events(vec![write_event(
+                        &format!("f{i}.txt"),
+                        &format!("s{i}"),
+                        format!("v{i}").as_bytes(),
+                        10 + i,
+                    )])
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            {
+                let g = engine.inner.lock().unwrap();
+                if g.gc.leader_active && g.gc.ready.len() == 7 {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "followers never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The parked leader waits on the journal while `inner` stays free for followers.
+        assert!(engine.inner.try_lock().is_ok());
+        drop(stalled);
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+
+        assert_eq!(engine.wal_batches.load(Ordering::Relaxed), 2);
+        let events = committed_events(&engine);
+        assert_eq!(
+            events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (1..=8).collect::<Vec<_>>()
+        );
+        let txs: std::collections::BTreeSet<_> = events.iter().map(|e| e.tx_id).collect();
+        assert_eq!(txs.len(), 8);
+        assert_eq!(engine.current_branch_seq(&BranchId::new("main")), 8);
+        assert!(engine.is_journal_unlocked());
+    }
+
+    #[test]
+    fn flush_prefix_and_commit_solidifies_and_commits_write_plus_unlink_in_one_batch() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, crate::cas::CasConfig::default()).unwrap();
+        let engine = EngineState::new_with_cas(journal, cas.clone(), Duration::from_secs(60));
+        let main = BranchId::new("main");
+        let rel = RelPath::new("dir/a.txt").unwrap();
+
+        let content = vec![7u8; 100_000];
+        let pending = dir.path().join("a.pending");
+        std::fs::write(&pending, &content).unwrap();
+        let hash = ContentHash::of(&content);
+        let blob = DeferredCasBlob::from_existing(pending.clone(), hash, content.len() as u64);
+        let mut draft = sample_draft("dir/a.txt", "agent:agy", "s1", OpKind::Write, &content, 5);
+        draft.after_state.content_hash = Some(hash);
+        engine
+            .submit_write_deferred(draft, Some(blob), false)
+            .unwrap();
+        assert!(engine.has_pending_write(&main, &rel));
+
+        let mut unlink = sample_draft("dir/a.txt", "agent:agy", "s1", OpKind::Unlink, b"", 5)
+            .into_workspace_event();
+        unlink.after_state = FileState::default();
+        engine
+            .flush_prefix_and_commit(&main, &RelPath::new("dir").unwrap(), vec![unlink])
+            .unwrap();
+
+        assert_eq!(engine.wal_batches.load(Ordering::Relaxed), 1);
+        assert!(!engine.has_pending_write(&main, &rel));
+        assert!(cas.contains(&hash));
+        assert!(!pending.exists());
+        let events = committed_events(&engine);
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.seq, e.tx_id, e.op))
+                .collect::<Vec<_>>(),
+            vec![(1, 1, OpKind::Write), (2, 2, OpKind::Unlink)]
+        );
+        let tree = engine
+            .with_journal_mut(false, |j| j.db().list_tree_entries(&main))
+            .unwrap();
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn engine_solidify_failure_outside_lock_trips_breaker_and_later_tickets_fail_fast() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, crate::cas::CasConfig::default()).unwrap();
+        let engine = EngineState::new_with_cas(journal, cas, Duration::ZERO);
+
+        engine
+            .commit_events(vec![write_event("ok.txt", "s1", b"ok", 3)])
+            .unwrap();
+        let missing = DeferredCasBlob::from_existing(
+            dir.path().join("gone.pending"),
+            ContentHash::of(b"never-written-anywhere"),
+            22,
+        );
+        let draft = sample_draft("bad.txt", "agent:agy", "s1", OpKind::Write, b"x", 4);
+        assert!(
+            engine
+                .submit_write_deferred(draft, Some(missing), false)
+                .is_err()
+        );
+        assert!(engine.has_error());
+        assert!(
+            engine
+                .commit_events(vec![write_event("after.txt", "s1", b"a", 5)])
+                .is_err()
+        );
+        assert_eq!(committed_events_raw(&engine).len(), 1);
+    }
+
+    fn committed_events_raw(engine: &EngineState) -> Vec<WorkspaceEvent> {
+        engine
+            .journal
+            .lock()
+            .unwrap()
+            .db()
+            .events_after(0, 100)
+            .unwrap()
+    }
+
+    /// Micro-benchmark: `EPOCHFS_GC_BENCH_DIR=/some/ext4/dir cargo test -p epochfs-core --release
+    /// --lib group_commit_8_thread_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn group_commit_8_thread_bench() {
+        let base =
+            std::env::var_os("EPOCHFS_GC_BENCH_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::ZERO);
+        let (threads, per_thread) = (8u64, 200u64);
+        let start = Instant::now();
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let e = Arc::clone(&engine);
+                thread::spawn(move || {
+                    for i in 0..per_thread {
+                        let rel = format!("v{t}/f{i}.txt");
+                        e.commit_events(vec![write_event(
+                            &rel,
+                            &format!("s{t}"),
+                            rel.as_bytes(),
+                            100 + i,
+                        )])
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let elapsed = start.elapsed();
+        let total = threads * per_thread;
+        let batches = engine.wal_batches.load(Ordering::Relaxed);
+        println!(
+            "[group-commit-bench] {total} commits / {threads} threads in {elapsed:?}: {:.0} ops/s, {batches} WAL fsync batches ({:.2} tx/batch)",
+            total as f64 / elapsed.as_secs_f64(),
+            total as f64 / batches.max(1) as f64
+        );
+        assert_eq!(committed_events_raw(&engine).len() as u64, total.min(100));
+    }
+
+    #[test]
+    fn unrelated_path_queries_do_not_stall_on_in_flight_wal_sync_while_same_path_waits() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(60));
+        let main = BranchId::new("main");
+        let p1 = RelPath::new("v1/a.txt").unwrap();
+        let p2 = RelPath::new("v2/b.txt").unwrap();
+
+        // Buffer a write on v1/a.txt, then stall journal while v1/a.txt flushes through the pipeline.
+        engine
+            .submit_write(sample_draft(
+                "v1/a.txt",
+                "agent:agy",
+                "s1",
+                OpKind::Write,
+                b"v1",
+                11,
+            ))
+            .unwrap();
+        let stalled = engine.journal.lock().unwrap();
+        let e1 = Arc::clone(&engine);
+        let p1_clone = p1.clone();
+        let main_clone = main.clone();
+        let flusher = thread::spawn(move || e1.solidify_deferred_for_path(&main_clone, &p1_clone));
+
+        // Wait until the leader is active and parked on `engine.journal`.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !engine.inner.lock().unwrap().gc.leader_active {
+            assert!(Instant::now() < deadline, "leader never started");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Unrelated-path queries and circuit-breaker checks MUST return immediately without waiting
+        // for v1/a.txt's WAL fsync (critical for E6 views concurrency).
+        assert!(!engine.has_error());
+        assert_eq!(engine.last_error(), None);
+        assert!(!engine.has_pending_write(&main, &p2));
+        assert_eq!(engine.peek_pending_write_state(&main, &p2), None);
+        engine
+            .on_external_access(
+                &main,
+                &p2,
+                &ActorId::new("user:local"),
+                &SessionId::new("s2"),
+            )
+            .unwrap();
+        engine.flush_path_or_prefix(&main, &p2).unwrap();
+
+        // Same-path query MUST still see v1/a.txt as pending while it is in flight in the pipeline.
+        assert!(engine.has_pending_write(&main, &p1));
+
+        // Another thread calling on_external_access on v1/a.txt MUST wait for v1/a.txt to commit.
+        let e2 = Arc::clone(&engine);
+        let waiter_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_done_c = Arc::clone(&waiter_done);
+        let p1_c = p1.clone();
+        let main_c = main.clone();
+        let waiter = thread::spawn(move || {
+            e2.on_external_access(
+                &main_c,
+                &p1_c,
+                &ActorId::new("user:local"),
+                &SessionId::new("s2"),
+            )
+            .unwrap();
+            waiter_done_c.store(true, Ordering::Release);
+        });
+        thread::sleep(Duration::from_millis(20));
+        assert!(
+            !waiter_done.load(Ordering::Acquire),
+            "same-path external access must wait for in-flight commit"
+        );
+
+        drop(stalled);
+        assert!(flusher.join().unwrap().unwrap());
+        waiter.join().unwrap();
+        assert!(!engine.has_pending_write(&main, &p1));
+        assert_eq!(engine.current_branch_seq(&main), 1);
     }
 
     #[test]
