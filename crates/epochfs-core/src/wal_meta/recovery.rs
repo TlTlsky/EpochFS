@@ -15,12 +15,13 @@
 //! and `readsets` (which may hold hashes of unsealed `O_RDWR` staging buffers).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::io;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -30,9 +31,10 @@ use crate::coalesce::{PathRoute, PathRouter};
 use crate::concurrency::is_conflict_sidecar_name;
 use crate::fsutil;
 use crate::model::{
-    ActorId, BranchId, ConflictStatusFilter, ContentHash, EpochError, EventMeta, EvidenceSource,
-    FileKind, FileState, InodeId, OpKind, RecoveryEventMeta, RelPath, Result, Seq, SessionId,
-    ToolContext, TrustLevel, TxId, WorkspaceEvent,
+    ActorId, BranchId, BranchRecord, CheckpointRecord, ConflictStatusFilter, ContentHash,
+    EpochError, EventMeta, EvidenceSource, FileKind, FileState, InodeId, OpKind, RecoveryEventMeta,
+    RelPath, Result, Seq, SessionId, ToolContext, TreeItemSnapshot, TrustLevel, TxId,
+    WorkspaceEvent,
 };
 use crate::runtime::validate_ws_id;
 use crate::staging::{is_internal_promote_name, metadata_mode};
@@ -46,7 +48,7 @@ use crate::wal_meta::journal::{
     try_acquire_commit_read_lock,
 };
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
-use rusqlite::params;
+use rusqlite::{params, types::ValueRef};
 
 /// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
 pub const FSCK_WATERMARK_FILE: &str = "fsck_watermark.json";
@@ -58,7 +60,7 @@ const RECOVERY_PATHS_CAP: usize = 1000;
 const FORK_TMP_PREFIX: &str = ".fork-tmp-";
 const WORKSPACE_TMP_PREFIX: &str = ".workspace.json.tmp.";
 const SESSION_TMP_MARKER: &str = ".json.tmp.";
-const HISTORY_PAGE_SIZE: usize = 1000;
+const CLEAN_UNMOUNT_VERSION: u32 = 1;
 
 /// Execution mode for [`recover_branch`] and [`verify_online`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -178,6 +180,16 @@ fn persist_fsck_watermark(
     wal_cursor: WalWatermarkCursor,
 ) -> Result<FsckBranchWatermark> {
     let _commit_lock = acquire_commit_lock(state_dir)?;
+    persist_fsck_watermark_locked(state_dir, branch_id, db, verified_seq, wal_cursor)
+}
+
+fn persist_fsck_watermark_locked(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    db: &MetaDb,
+    verified_seq: Seq,
+    wal_cursor: WalWatermarkCursor,
+) -> Result<FsckBranchWatermark> {
     let path = state_dir.join(FSCK_WATERMARK_FILE);
     let mut doc = match fs::symlink_metadata(&path) {
         Ok(m) if !m.file_type().is_symlink() && m.is_file() => fs::read(&path)
@@ -921,11 +933,385 @@ pub fn verify_online(
     })
 }
 
-/// Writes `state_dir/recovery/<branch>.mounted` containing the current PID after mount recovery succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirFingerprint {
+    name: String,
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CleanUnmountSeal {
+    version: u32,
+    branch: String,
+    verified_seq: Seq,
+    wal_cursor: WalWatermarkCursor,
+    event_count: u64,
+    tree_root: ContentHash,
+    work_dir_root: DirFingerprint,
+    top_level_dirs: Vec<DirFingerprint>,
+    recorded_at_ns: i64,
+}
+
+/// Returns a verified WAL watermark cursor hint for O(1) `Journal::open_for_branch_with_watermark`
+/// during mount startup ONLY when a consistent clean-unmount seal exists and no crash markers are present.
+#[must_use]
+pub fn clean_unmount_wal_cursor_hint(
+    state_dir: &Path,
+    branch_id: &BranchId,
+) -> Option<WalWatermarkCursor> {
+    if validate_ws_id(branch_id.as_str()).is_err() {
+        return None;
+    }
+    if regular_marker_exists(&mounted_marker_path(state_dir, branch_id)).ok()?
+        || regular_marker_exists(&needs_sync_marker_path(state_dir, branch_id)).ok()?
+    {
+        return None;
+    }
+    let seal = read_clean_unmount_seal(state_dir, branch_id).ok()??;
+    let wm = read_fsck_watermark(state_dir, branch_id)?;
+    if wm.verified_seq != seal.verified_seq || wm.wal_cursor() != seal.wal_cursor {
+        return None;
+    }
+    Some(seal.wal_cursor)
+}
+
+/// Mount-time recovery entry point: uses the O(1) clean-unmount fast verification path ONLY when
+/// every seal, watermark, WAL, `meta.db`, temp-directory, and top-level `work_dir` fingerprint
+/// invariant holds; otherwise automatically falls back 100% to full `OfflineRepair`.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_branch_for_mount(
+    journal: &mut Journal,
+    open_report: &JournalOpenReport,
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+) -> Result<FsckReport> {
+    validate_ws_id(branch_id.as_str())?;
+    let start = Instant::now();
+    if let Some(fast_report) = try_clean_unmount_fast_mount(
+        journal,
+        open_report,
+        state_dir,
+        work_dir,
+        branch_id,
+        cas,
+        start,
+    )? {
+        return Ok(fast_report);
+    }
+
+    let seal_path = clean_unmount_marker_path(state_dir, branch_id);
+    if regular_marker_exists(&seal_path)? {
+        fsutil::remove_if_exists(&seal_path)?;
+    }
+    recover_branch(
+        journal,
+        open_report,
+        state_dir,
+        work_dir,
+        branch_id,
+        cas,
+        router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+            incremental: false,
+        },
+    )
+}
+
+fn try_clean_unmount_fast_mount(
+    journal: &mut Journal,
+    open_report: &JournalOpenReport,
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    start: Instant,
+) -> Result<Option<FsckReport>> {
+    let Some(seal) = read_clean_unmount_seal(state_dir, branch_id)? else {
+        return Ok(None);
+    };
+    if regular_marker_exists(&mounted_marker_path(state_dir, branch_id))?
+        || regular_marker_exists(&needs_sync_marker_path(state_dir, branch_id))?
+    {
+        return Ok(None);
+    }
+    if open_report.torn_tail_repaired
+        || open_report.replayed_txs != 0
+        || !open_report.incomplete_txs.is_empty()
+        || !open_report.invalid_txs.is_empty()
+    {
+        return Ok(None);
+    }
+    if has_state_temp_residue(state_dir, branch_id)? {
+        return Ok(None);
+    }
+    let (root_fp, top_dirs, has_top_promote) = capture_work_dir_fingerprint(work_dir)?;
+    if has_top_promote || root_fp != seal.work_dir_root || top_dirs != seal.top_level_dirs {
+        return Ok(None);
+    }
+
+    let cas_phase = {
+        let _commit_lock = acquire_commit_lock(state_dir)?;
+        journal.sync_with_external()?;
+        if journal.pending_txs() != 0 || journal.wal_watermark_cursor() != seal.wal_cursor {
+            return Ok(None);
+        }
+        let wal_path = state_dir.join("wal").join("wal.log");
+        match fs::symlink_metadata(&wal_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => return Ok(None),
+            Ok(m) => {
+                if seal.wal_cursor.valid_len == 0 {
+                    if m.len() != 0 {
+                        return Ok(None);
+                    }
+                } else {
+                    match scan_from_watermark(&wal_path, seal.wal_cursor)? {
+                        Some(rep)
+                            if rep.tail == TailState::Clean
+                                && rep.frames.is_empty()
+                                && rep.valid_len == seal.wal_cursor.valid_len
+                                && rep.file_len == seal.wal_cursor.valid_len => {}
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if seal.wal_cursor.valid_len != 0 {
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(EpochError::Io(e)),
+        }
+
+        let Some(wm) = read_fsck_watermark(state_dir, branch_id) else {
+            return Ok(None);
+        };
+        if wm.verified_seq != seal.verified_seq || wm.wal_cursor() != seal.wal_cursor {
+            return Ok(None);
+        }
+        if journal.db().max_seq()?.unwrap_or(0) != seal.verified_seq
+            || journal.db().event_count()? != seal.event_count
+            || compute_tree_root_fast(journal.db(), branch_id)? != seal.tree_root
+        {
+            return Ok(None);
+        }
+
+        let cas_phase =
+            verify_cas_references_incremental(journal.db(), cas, false, seal.verified_seq)?;
+        if !cas_phase.errors.is_empty()
+            || !cas_phase.dangling.is_empty()
+            || !cas_phase.damaged_checkpoints.is_empty()
+        {
+            return Ok(None);
+        }
+        cas_phase
+    };
+
+    Ok(Some(FsckReport {
+        ws_id: None,
+        state_dir: state_dir.display().to_string(),
+        branch: branch_id.as_str().to_string(),
+        mode: FsckMode::OfflineRepair,
+        incremental_requested: true,
+        incremental_used: true,
+        watermark_seq: Some(seal.verified_seq),
+        wal: WalCheckReport {
+            frames: 0,
+            valid_len: seal.wal_cursor.valid_len,
+            torn_tail_repaired: false,
+            committed_txs: 0,
+            replayed_txs: 0,
+            incomplete_txs: 0,
+            aborted_txs: 0,
+            invalid_txs: 0,
+        },
+        temp: TempCleanReport::default(),
+        cas: cas_phase.report,
+        dangling_refs: 0,
+        tombstoned_refs: cas_phase.tombstoned_refs,
+        dangling: Vec::new(),
+        damaged_checkpoints: Vec::new(),
+        lower_sync: LowerSyncReport::default(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        ok: true,
+        duration_ms: start.elapsed().as_millis() as u64,
+    }))
+}
+
+/// Verifies clean shutdown invariants under `wal/commit.lock`, checkpoints SQLite WAL when offline,
+/// updates `fsck_watermark.json`, and atomically seals `state_dir/recovery/<branch>.clean_unmount.json`.
+pub fn record_clean_unmount(state_dir: &Path, work_dir: &Path, branch_id: &BranchId) -> Result<()> {
+    validate_ws_id(branch_id.as_str())?;
+    let _commit_lock = acquire_commit_lock(state_dir)?;
+    let res = record_clean_unmount_locked(state_dir, work_dir, branch_id);
+    if res.is_err() {
+        let seal_path = clean_unmount_marker_path(state_dir, branch_id);
+        if matches!(regular_marker_exists(&seal_path), Ok(true)) {
+            let _ = fsutil::remove_if_exists(&seal_path);
+        }
+    }
+    res
+}
+
+fn record_clean_unmount_locked(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+) -> Result<()> {
+    if Journal::is_branch_locked(state_dir, branch_id)? {
+        return Err(EpochError::Conflict(format!(
+            "cannot record clean unmount while branch '{}' lock is held",
+            branch_id
+        )));
+    }
+    if regular_marker_exists(&mounted_marker_path(state_dir, branch_id))? {
+        return Err(EpochError::Storage(format!(
+            "cannot record clean unmount while {}.mounted still exists",
+            branch_id
+        )));
+    }
+    if regular_marker_exists(&needs_sync_marker_path(state_dir, branch_id))? {
+        return Err(EpochError::Storage(format!(
+            "cannot record clean unmount while {}.needs_sync exists",
+            branch_id
+        )));
+    }
+    if has_state_temp_residue(state_dir, branch_id)? {
+        return Err(EpochError::Storage(
+            "cannot record clean unmount while temporary state residue exists".into(),
+        ));
+    }
+    let (work_dir_root, top_level_dirs, has_top_promote) = capture_work_dir_fingerprint(work_dir)?;
+    if has_top_promote {
+        return Err(EpochError::Storage(
+            "cannot record clean unmount while top-level promote residue exists".into(),
+        ));
+    }
+
+    let db_path = state_dir.join("meta.db");
+    match fs::symlink_metadata(&db_path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+        Ok(_) => {
+            return Err(EpochError::Storage(format!(
+                "meta.db path must be a regular non-symlink file: {}",
+                db_path.display()
+            )));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(EpochError::NotFound(format!(
+                "meta.db not found at {}",
+                db_path.display()
+            )));
+        }
+        Err(e) => return Err(EpochError::Io(e)),
+    }
+    let db = if Journal::any_lock_held(state_dir)? {
+        MetaDb::open_read_only(&db_path)?
+    } else {
+        let db = MetaDb::open(&db_path)?;
+        let _ = db
+            .conn()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        db
+    };
+    if branch_id.as_str() != "main" && db.get_branch(branch_id)?.is_none() {
+        return Err(EpochError::NotFound(format!(
+            "branch '{}' not found in meta.db",
+            branch_id
+        )));
+    }
+
+    let wal_path = state_dir.join("wal").join("wal.log");
+    let prev_cursor = read_fsck_watermark(state_dir, branch_id).map(|w| w.wal_cursor());
+    let (scan_report, used_prior): (Option<ScanReport>, Option<WalWatermarkCursor>) =
+        match fs::symlink_metadata(&wal_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(EpochError::Storage(format!(
+                    "WAL path must be a regular non-symlink file: {}",
+                    wal_path.display()
+                )));
+            }
+            Ok(_) => match prev_cursor {
+                Some(cursor) => match scan_from_watermark(&wal_path, cursor)? {
+                    Some(rep) => (Some(rep), Some(cursor)),
+                    None => (Some(scan(&wal_path)?), None),
+                },
+                None => (Some(scan(&wal_path)?), None),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => (None, None),
+            Err(e) => return Err(EpochError::Io(e)),
+        };
+
+    let wal_cursor = match scan_report.as_ref() {
+        Some(rep) => {
+            if rep.tail != TailState::Clean
+                || !rep.incomplete_txs.is_empty()
+                || !rep.invalid_txs.is_empty()
+            {
+                return Err(EpochError::Storage(format!(
+                    "cannot record clean unmount: WAL is not clean (tail={:?}, incomplete={}, invalid={})",
+                    rep.tail,
+                    rep.incomplete_txs.len(),
+                    rep.invalid_txs.len()
+                )));
+            }
+            let unreplayed = count_unreplayed_committed(Some(rep), Some(&db))?;
+            if unreplayed > 0 {
+                return Err(EpochError::Storage(format!(
+                    "cannot record clean unmount: {unreplayed} committed WAL tx(s) not materialized"
+                )));
+            }
+            rep.watermark_cursor(used_prior)
+        }
+        None => WalWatermarkCursor::default(),
+    };
+
+    let verified_seq = db.max_seq()?.unwrap_or(0);
+    let event_count = db.event_count()?;
+    let tree_root = compute_tree_root_fast(&db, branch_id)?;
+
+    persist_fsck_watermark_locked(state_dir, branch_id, &db, verified_seq, wal_cursor)?;
+
+    let rec_dir = recovery_dir(state_dir);
+    fsutil::ensure_private_dir(&rec_dir, DIR_MODE)?;
+    let seal = CleanUnmountSeal {
+        version: CLEAN_UNMOUNT_VERSION,
+        branch: branch_id.as_str().to_string(),
+        verified_seq,
+        wal_cursor,
+        event_count,
+        tree_root,
+        work_dir_root,
+        top_level_dirs,
+        recorded_at_ns: fsutil::now_unix_ns(),
+    };
+    let bytes = serde_json::to_vec_pretty(&seal)?;
+    fsutil::write_private_file_atomic(
+        &clean_unmount_marker_path(state_dir, branch_id),
+        &bytes,
+        FILE_MODE,
+    )
+}
+
+/// Removes any clean-unmount seal first, then writes `state_dir/recovery/<branch>.mounted`
+/// containing the current PID after mount recovery succeeds.
 pub fn mark_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
     let rec_dir = recovery_dir(state_dir);
     fsutil::ensure_private_dir(&rec_dir, DIR_MODE)?;
+    let seal_path = clean_unmount_marker_path(state_dir, branch_id);
+    if regular_marker_exists(&seal_path)? {
+        fsutil::remove_if_exists(&seal_path)?;
+        fsutil::fsync_dir(&rec_dir)?;
+    }
     let path = mounted_marker_path(state_dir, branch_id);
     let body = format!("{}\n", std::process::id());
     fsutil::write_private_file_atomic(&path, body.as_bytes(), FILE_MODE)
@@ -1680,141 +2066,127 @@ pub fn collect_cas_references(
     let mut damaged_cps: BTreeSet<String> = BTreeSet::new();
     let mut errors = Vec::new();
 
-    // 1. tree_entries across ALL branches.
+    let all_checkpoints = db.list_checkpoints(None)?;
+    let (mut branch_states, mut branch_tree_errors) =
+        prepare_checkpoint_unwind_states(db, all_checkpoints, &mut damaged_cps, &mut errors)?;
+
+    // 1. tree_entries across ALL branches (also seeds per-branch HEAD maps for checkpoint unwind).
     {
-        let mut stmt = db
-            .conn()
-            .prepare("SELECT branch_id, rel_path, kind, size, blake3 FROM tree_entries")?;
+        let mut stmt = db.conn().prepare(
+            "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let branch: String = row.get(0)?;
-            let rel_path: String = row.get(1)?;
-            let kind_str: String = row.get(2)?;
-            let size_i64: i64 = row.get(3)?;
-            let blake3_hex: Option<String> = row.get(4)?;
+            let branch = row_str(row, 0)?;
+            let rel_path_raw = row_str(row, 1)?;
+            let kind_str = row_str(row, 2)?;
+            let mode_i64 = row_i64(row, 3)?;
+            let size_i64 = row_i64(row, 4)?;
+            let blake3_hex = row_opt_str(row, 5)?;
+            let updated_seq_i64 = row_i64(row, 6)?;
 
-            let kind: FileKind = serde_json::from_value(serde_json::Value::String(kind_str))?;
+            let kind = parse_file_kind(kind_str)?;
             let size = u64::try_from(size_i64).map_err(|_| {
                 EpochError::Storage(format!("negative size in tree_entries: {size_i64}"))
             })?;
 
-            if matches!(kind, FileKind::File | FileKind::Symlink)
+            let parsed_hash_for_refs = if matches!(kind, FileKind::File | FileKind::Symlink)
                 && (kind == FileKind::Symlink || size <= threshold)
             {
-                match blake3_hex.as_deref().map(str::parse::<ContentHash>) {
+                match blake3_hex.map(str::parse::<ContentHash>) {
                     Some(Ok(hash)) => {
                         ref_map
                             .entry(hash)
                             .or_default()
                             .references
-                            .insert(format!("tree:{branch}:{rel_path}"));
+                            .insert(format!("tree:{branch}:{rel_path_raw}"));
+                        Some(Ok(hash))
                     }
                     Some(Err(err)) => {
                         errors.push(format!(
-                            "invalid blake3 hash on tree_entries ({branch}:{rel_path}): {err}"
+                            "invalid blake3 hash on tree_entries ({branch}:{rel_path_raw}): {err}"
                         ));
+                        Some(Err(err))
                     }
                     None => {
                         errors.push(format!(
-                            "missing blake3 hash on tree_entries ({branch}:{rel_path})"
+                            "missing blake3 hash on tree_entries ({branch}:{rel_path_raw})"
                         ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(st) = branch_states.get_mut(branch)
+                && !st.failed
+            {
+                let entry_res = (|| -> Result<TreeEntry> {
+                    let mode = u32::try_from(mode_i64).map_err(|_| {
+                        EpochError::Storage(format!("pid/ppid out of range: {mode_i64}"))
+                    })?;
+                    let updated_seq = u64::try_from(updated_seq_i64).map_err(|_| {
+                        EpochError::Storage(format!("negative updated_seq: {updated_seq_i64}"))
+                    })?;
+                    let content_hash = match parsed_hash_for_refs {
+                        Some(Ok(h)) => Some(h),
+                        Some(Err(err)) => return Err(err),
+                        None => blake3_hex.map(ContentHash::from_str).transpose()?,
+                    };
+                    Ok(TreeEntry {
+                        branch_id: BranchId::new(branch),
+                        rel_path: RelPath::parse_or_root(rel_path_raw)?,
+                        kind,
+                        mode,
+                        size,
+                        content_hash,
+                        updated_seq,
+                    })
+                })();
+                match entry_res {
+                    Ok(entry) => {
+                        st.tree.insert(entry.rel_path.clone(), entry);
+                    }
+                    Err(err) => {
+                        st.failed = true;
+                        branch_tree_errors.insert(branch.to_string(), err.to_string());
                     }
                 }
             }
         }
     }
 
-    // 2. Checkpoint trees across ALL branches.
-    for cp in db.list_checkpoints(None)? {
-        match db.reconstruct_tree_at_seq(&cp.branch_id, cp.seq) {
-            Ok(entries) => {
-                let computed_root = compute_tree_root_from_entries(&entries);
-                if computed_root != cp.tree_root {
-                    damaged_cps.insert(cp.name.clone());
-                    errors.push(format!(
-                        "checkpoint '{}' on branch '{}' tree_root mismatch: expected {}, got {}",
-                        cp.name, cp.branch_id, cp.tree_root, computed_root
-                    ));
-                }
-                for entry in entries {
-                    if matches!(entry.kind, FileKind::File | FileKind::Symlink)
-                        && (entry.kind == FileKind::Symlink || entry.size <= threshold)
-                    {
-                        match entry.content_hash {
-                            Some(hash) => {
-                                let info = ref_map.entry(hash).or_default();
-                                info.references.insert(format!(
-                                    "checkpoint:{}:{}:{}",
-                                    cp.branch_id, cp.name, entry.rel_path
-                                ));
-                                info.checkpoints.insert(cp.name.clone());
-                            }
-                            None => {
-                                damaged_cps.insert(cp.name.clone());
-                                errors.push(format!(
-                                    "checkpoint '{}' on branch '{}' entry '{}' missing content_hash",
-                                    cp.name, cp.branch_id, entry.rel_path
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                damaged_cps.insert(cp.name.clone());
-                errors.push(format!(
-                    "checkpoint '{}' on branch '{}' failed tree reconstruction: {err}",
-                    cp.name, cp.branch_id
-                ));
-            }
-        }
-    }
+    fail_damaged_branch_states(
+        &mut branch_states,
+        &branch_tree_errors,
+        &mut damaged_cps,
+        &mut errors,
+    );
 
-    // 3. Committed events needed for `@seq` restore/diff.
+    // 2 & 3. Single-pass descending event scan unwinding all checkpoints (+ event CAS refs).
     if include_events {
-        let mut after_seq = 0;
-        loop {
-            let batch = db.events_after(after_seq, HISTORY_PAGE_SIZE)?;
-            if batch.is_empty() {
-                break;
-            }
-            for ev in &batch {
-                after_seq = ev.seq;
-                collect_event_cas_refs(ev, threshold, &mut ref_map);
-            }
-            if batch.len() < HISTORY_PAGE_SIZE {
-                break;
-            }
-        }
+        scan_events_single_pass_with_checkpoints(
+            db,
+            threshold,
+            &mut branch_states,
+            &mut ref_map,
+            &mut damaged_cps,
+            &mut errors,
+        )?;
+    } else {
+        unwind_checkpoints_only(
+            db,
+            threshold,
+            &mut branch_states,
+            &mut ref_map,
+            &mut damaged_cps,
+            &mut errors,
+        )?;
     }
 
     // 4. conflict records (base/prev/curr).
-    for c in db.list_conflicts(None, ConflictStatusFilter::All, None)? {
-        if let Some(h) = c.base_hash
-            && c.base_size.unwrap_or(0) <= threshold
-        {
-            ref_map.entry(h).or_default().references.insert(format!(
-                "conflict:{}:{}:{}:base",
-                c.conflict_id, c.branch_id, c.rel_path
-            ));
-        }
-        if let Some(h) = c.prev_hash
-            && c.prev_size.unwrap_or(0) <= threshold
-        {
-            ref_map.entry(h).or_default().references.insert(format!(
-                "conflict:{}:{}:{}:prev",
-                c.conflict_id, c.branch_id, c.rel_path
-            ));
-        }
-        if let Some(h) = c.curr_hash
-            && c.curr_size.unwrap_or(0) <= threshold
-        {
-            ref_map.entry(h).or_default().references.insert(format!(
-                "conflict:{}:{}:{}:curr",
-                c.conflict_id, c.branch_id, c.rel_path
-            ));
-        }
-    }
+    collect_conflict_cas_refs(db, threshold, None, &mut ref_map)?;
 
     Ok(CollectedCasRefs {
         ref_map,
@@ -1949,101 +2321,67 @@ fn collect_cas_references_incremental(
         }
     }
 
-    // 2. New checkpoints created after `after_seq`.
-    for cp in db.list_checkpoints(None)? {
-        if cp.seq <= after_seq {
-            continue;
-        }
-        match db.reconstruct_tree_at_seq(&cp.branch_id, cp.seq) {
-            Ok(entries) => {
-                let computed_root = compute_tree_root_from_entries(&entries);
-                if computed_root != cp.tree_root {
-                    damaged_cps.insert(cp.name.clone());
-                    errors.push(format!(
-                        "checkpoint '{}' on branch '{}' tree_root mismatch: expected {}, got {}",
-                        cp.name, cp.branch_id, cp.tree_root, computed_root
-                    ));
-                }
-                for entry in entries {
-                    if matches!(entry.kind, FileKind::File | FileKind::Symlink)
-                        && (entry.kind == FileKind::Symlink || entry.size <= threshold)
-                    {
-                        match entry.content_hash {
-                            Some(hash) => {
-                                let info = ref_map.entry(hash).or_default();
-                                info.references.insert(format!(
-                                    "checkpoint:{}:{}:{}",
-                                    cp.branch_id, cp.name, entry.rel_path
-                                ));
-                                info.checkpoints.insert(cp.name.clone());
-                            }
-                            None => {
-                                damaged_cps.insert(cp.name.clone());
-                                errors.push(format!(
-                                    "checkpoint '{}' on branch '{}' entry '{}' missing content_hash",
-                                    cp.name, cp.branch_id, entry.rel_path
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                damaged_cps.insert(cp.name.clone());
-                errors.push(format!(
-                    "checkpoint '{}' on branch '{}' failed tree reconstruction: {err}",
-                    cp.name, cp.branch_id
-                ));
-            }
-        }
+    // 2. New checkpoints created after `after_seq` (single-pass backward unwind per branch).
+    let new_checkpoints: Vec<CheckpointRecord> = db
+        .list_checkpoints(None)?
+        .into_iter()
+        .filter(|cp| cp.seq > after_seq)
+        .collect();
+    if !new_checkpoints.is_empty() {
+        let (mut branch_states, mut branch_tree_errors) =
+            prepare_checkpoint_unwind_states(db, new_checkpoints, &mut damaged_cps, &mut errors)?;
+        load_branch_trees_for_unwind(db, &mut branch_states, &mut branch_tree_errors)?;
+        fail_damaged_branch_states(
+            &mut branch_states,
+            &branch_tree_errors,
+            &mut damaged_cps,
+            &mut errors,
+        );
+        unwind_checkpoints_only(
+            db,
+            threshold,
+            &mut branch_states,
+            &mut ref_map,
+            &mut damaged_cps,
+            &mut errors,
+        )?;
     }
 
-    // 3. New events with `seq > after_seq`.
-    let mut cursor_seq = after_seq;
-    loop {
-        let batch = db.events_after(cursor_seq, HISTORY_PAGE_SIZE)?;
-        if batch.is_empty() {
-            break;
-        }
-        for ev in &batch {
-            cursor_seq = ev.seq;
-            collect_event_cas_refs(ev, threshold, &mut ref_map);
-        }
-        if batch.len() < HISTORY_PAGE_SIZE {
-            break;
+    // 3. New events with `seq > after_seq` (single streaming pass).
+    {
+        let mut stmt = db.conn().prepare(
+            "SELECT seq, op, rel_path, before_state, after_state, meta FROM events WHERE seq > ?1 ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![after_seq_i64])?;
+        while let Some(row) = rows.next()? {
+            let seq_i64 = row_i64(row, 0)?;
+            let seq = u64::try_from(seq_i64)
+                .map_err(|_| EpochError::Storage(format!("negative seq in events: {seq_i64}")))?;
+            let op = parse_op_kind(row_str(row, 1)?)?;
+            if !op_has_event_cas_refs(op) {
+                continue;
+            }
+            let rel_path = RelPath::parse_or_root(row_str(row, 2)?)?;
+            if op == OpKind::Restore {
+                let meta: EventMeta = serde_json::from_str(row_str(row, 5)?)?;
+                collect_restore_meta_cas_refs(seq, &meta, threshold, &mut ref_map);
+            } else {
+                let before_state: FileState = serde_json::from_str(row_str(row, 3)?)?;
+                let after_state: FileState = serde_json::from_str(row_str(row, 4)?)?;
+                collect_tracked_event_cas_refs(
+                    seq,
+                    &rel_path,
+                    &before_state,
+                    &after_state,
+                    threshold,
+                    &mut ref_map,
+                );
+            }
         }
     }
 
     // 4. All currently `Open` conflicts plus any conflicts created after `after_seq`.
-    for c in db.list_conflicts(None, ConflictStatusFilter::All, None)? {
-        if c.status != "Open" && c.event_seq <= after_seq {
-            continue;
-        }
-        if let Some(h) = c.base_hash
-            && c.base_size.unwrap_or(0) <= threshold
-        {
-            ref_map.entry(h).or_default().references.insert(format!(
-                "conflict:{}:{}:{}:base",
-                c.conflict_id, c.branch_id, c.rel_path
-            ));
-        }
-        if let Some(h) = c.prev_hash
-            && c.prev_size.unwrap_or(0) <= threshold
-        {
-            ref_map.entry(h).or_default().references.insert(format!(
-                "conflict:{}:{}:{}:prev",
-                c.conflict_id, c.branch_id, c.rel_path
-            ));
-        }
-        if let Some(h) = c.curr_hash
-            && c.curr_size.unwrap_or(0) <= threshold
-        {
-            ref_map.entry(h).or_default().references.insert(format!(
-                "conflict:{}:{}:{}:curr",
-                c.conflict_id, c.branch_id, c.rel_path
-            ));
-        }
-    }
+    collect_conflict_cas_refs(db, threshold, Some(after_seq), &mut ref_map)?;
 
     Ok(CollectedCasRefs {
         ref_map,
@@ -2113,6 +2451,775 @@ fn verify_cas_references_incremental(
     })
 }
 
+fn row_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<&'a str> {
+    row.get_ref(idx)?
+        .as_str()
+        .map_err(|e| EpochError::Storage(e.to_string()))
+}
+
+fn row_opt_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<Option<&'a str>> {
+    match row.get_ref(idx)? {
+        ValueRef::Null => Ok(None),
+        other => other
+            .as_str()
+            .map(Some)
+            .map_err(|e| EpochError::Storage(e.to_string())),
+    }
+}
+
+fn row_i64(row: &rusqlite::Row<'_>, idx: usize) -> Result<i64> {
+    row.get_ref(idx)?
+        .as_i64()
+        .map_err(|e| EpochError::Storage(e.to_string()))
+}
+
+struct BranchUnwindState {
+    branch_id: BranchId,
+    tree: BTreeMap<RelPath, TreeEntry>,
+    checkpoints: Vec<CheckpointRecord>,
+    next_cp: usize,
+    failed: bool,
+}
+
+fn parse_file_kind(raw: &str) -> Result<FileKind> {
+    match raw {
+        "File" => Ok(FileKind::File),
+        "Dir" => Ok(FileKind::Dir),
+        "Symlink" => Ok(FileKind::Symlink),
+        other => Err(EpochError::Storage(format!(
+            "invalid FileKind in meta.db: '{other}'"
+        ))),
+    }
+}
+
+fn parse_op_kind(raw: &str) -> Result<OpKind> {
+    match raw {
+        "Create" => Ok(OpKind::Create),
+        "Write" => Ok(OpKind::Write),
+        "Truncate" => Ok(OpKind::Truncate),
+        "Unlink" => Ok(OpKind::Unlink),
+        "Rename" => Ok(OpKind::Rename),
+        "Mkdir" => Ok(OpKind::Mkdir),
+        "Rmdir" => Ok(OpKind::Rmdir),
+        "Symlink" => Ok(OpKind::Symlink),
+        "Chmod" => Ok(OpKind::Chmod),
+        "Read" => Ok(OpKind::Read),
+        "Checkpoint" => Ok(OpKind::Checkpoint),
+        "Restore" => Ok(OpKind::Restore),
+        "Fork" => Ok(OpKind::Fork),
+        "GitTransition" => Ok(OpKind::GitTransition),
+        "BypassWrite" => Ok(OpKind::BypassWrite),
+        "RecoverySync" => Ok(OpKind::RecoverySync),
+        "Purge" => Ok(OpKind::Purge),
+        other => Err(EpochError::Storage(format!(
+            "invalid OpKind in meta.db: '{other}'"
+        ))),
+    }
+}
+
+const fn op_has_event_cas_refs(op: OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::Create
+            | OpKind::Write
+            | OpKind::Truncate
+            | OpKind::Unlink
+            | OpKind::Rename
+            | OpKind::Symlink
+            | OpKind::Chmod
+            | OpKind::Restore
+    )
+}
+
+const fn op_mutates_tree_on_unwind(op: OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::Create
+            | OpKind::Write
+            | OpKind::Truncate
+            | OpKind::Unlink
+            | OpKind::Rename
+            | OpKind::Mkdir
+            | OpKind::Rmdir
+            | OpKind::Symlink
+            | OpKind::Chmod
+            | OpKind::Restore
+    )
+}
+
+fn prepare_checkpoint_unwind_states(
+    db: &MetaDb,
+    checkpoints: Vec<CheckpointRecord>,
+    damaged_cps: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<(
+    BTreeMap<String, BranchUnwindState>,
+    BTreeMap<String, String>,
+)> {
+    let mut states: BTreeMap<String, BranchUnwindState> = BTreeMap::new();
+    let branch_tree_errors: BTreeMap<String, String> = BTreeMap::new();
+    if checkpoints.is_empty() {
+        return Ok((states, branch_tree_errors));
+    }
+
+    let max_seq = db.max_seq()?;
+    let mut branch_cache: BTreeMap<String, Option<BranchRecord>> = BTreeMap::new();
+
+    for cp in checkpoints {
+        match resolve_checkpoint_unwind_branch(
+            db,
+            &mut branch_cache,
+            &cp.branch_id,
+            cp.seq,
+            max_seq,
+        ) {
+            Ok(effective_branch) => {
+                let entry = states
+                    .entry(effective_branch.as_str().to_string())
+                    .or_insert_with(|| BranchUnwindState {
+                        branch_id: effective_branch,
+                        tree: BTreeMap::new(),
+                        checkpoints: Vec::new(),
+                        next_cp: 0,
+                        failed: false,
+                    });
+                entry.checkpoints.push(cp);
+            }
+            Err(err) => {
+                damaged_cps.insert(cp.name.clone());
+                errors.push(format!(
+                    "checkpoint '{}' on branch '{}' failed tree reconstruction: {err}",
+                    cp.name, cp.branch_id
+                ));
+            }
+        }
+    }
+
+    for st in states.values_mut() {
+        st.checkpoints
+            .sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| a.cp_id.cmp(&b.cp_id)));
+    }
+
+    Ok((states, branch_tree_errors))
+}
+
+fn resolve_checkpoint_unwind_branch(
+    db: &MetaDb,
+    cache: &mut BTreeMap<String, Option<BranchRecord>>,
+    branch_id: &BranchId,
+    target_seq: Seq,
+    max_seq: Option<Seq>,
+) -> Result<BranchId> {
+    if target_seq > 0 && max_seq.is_none_or(|m| target_seq > m) {
+        return Err(EpochError::NotFound(format!(
+            "target sequence {target_seq} is out of range (max_seq={max_seq:?})"
+        )));
+    }
+    let mut cur = branch_id.clone();
+    let mut visited = BTreeSet::new();
+    while cur.as_str() != "main" {
+        if !visited.insert(cur.as_str().to_string()) {
+            return Err(EpochError::Storage(format!(
+                "cyclic parent_branch metadata involving '{}'",
+                cur
+            )));
+        }
+        let rec_opt = if let Some(cached) = cache.get(cur.as_str()) {
+            cached.clone()
+        } else {
+            let fetched = db.get_branch(&cur)?;
+            cache.insert(cur.as_str().to_string(), fetched.clone());
+            fetched
+        };
+        let branch_rec =
+            rec_opt.ok_or_else(|| EpochError::NotFound(format!("branch '{}' not found", cur)))?;
+        if let (Some(parent_branch), Some(parent_seq)) =
+            (&branch_rec.parent_branch, branch_rec.parent_seq)
+        {
+            if target_seq <= parent_seq {
+                cur = parent_branch.clone();
+                continue;
+            }
+            if target_seq < branch_rec.fork_event_seq {
+                return Err(EpochError::InvalidArgument(format!(
+                    "target sequence {target_seq} lies between parent_seq {parent_seq} and fork_event_seq {} on branch '{}'",
+                    branch_rec.fork_event_seq, cur
+                )));
+            }
+        }
+        break;
+    }
+    Ok(cur)
+}
+
+fn load_branch_trees_for_unwind(
+    db: &MetaDb,
+    branch_states: &mut BTreeMap<String, BranchUnwindState>,
+    branch_tree_errors: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let mut stmt = db.conn().prepare(
+        "SELECT branch_id, rel_path, kind, mode, size, blake3, updated_seq FROM tree_entries WHERE branch_id = ?1",
+    )?;
+    for (branch_name, st) in branch_states.iter_mut() {
+        if st.failed {
+            continue;
+        }
+        let mut rows = stmt.query(params![branch_name.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let entry_res = (|| -> Result<TreeEntry> {
+                let rel_raw = row_str(row, 1)?;
+                let kind = parse_file_kind(row_str(row, 2)?)?;
+                let mode_i64 = row_i64(row, 3)?;
+                let mode = u32::try_from(mode_i64).map_err(|_| {
+                    EpochError::Storage(format!("pid/ppid out of range: {mode_i64}"))
+                })?;
+                let size_i64 = row_i64(row, 4)?;
+                let size = u64::try_from(size_i64).map_err(|_| {
+                    EpochError::Storage(format!("negative size in tree_entries: {size_i64}"))
+                })?;
+                let blake3_hex = row_opt_str(row, 5)?;
+                let updated_seq_i64 = row_i64(row, 6)?;
+                let updated_seq = u64::try_from(updated_seq_i64).map_err(|_| {
+                    EpochError::Storage(format!("negative updated_seq: {updated_seq_i64}"))
+                })?;
+                Ok(TreeEntry {
+                    branch_id: st.branch_id.clone(),
+                    rel_path: RelPath::parse_or_root(rel_raw)?,
+                    kind,
+                    mode,
+                    size,
+                    content_hash: blake3_hex.map(ContentHash::from_str).transpose()?,
+                    updated_seq,
+                })
+            })();
+            match entry_res {
+                Ok(entry) => {
+                    st.tree.insert(entry.rel_path.clone(), entry);
+                }
+                Err(err) => {
+                    st.failed = true;
+                    branch_tree_errors.insert(branch_name.clone(), err.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fail_damaged_branch_states(
+    branch_states: &mut BTreeMap<String, BranchUnwindState>,
+    branch_tree_errors: &BTreeMap<String, String>,
+    damaged_cps: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    for (branch_name, err_msg) in branch_tree_errors {
+        if let Some(st) = branch_states.get_mut(branch_name) {
+            st.failed = true;
+            for cp in &st.checkpoints[st.next_cp..] {
+                damaged_cps.insert(cp.name.clone());
+                errors.push(format!(
+                    "checkpoint '{}' on branch '{}' failed tree reconstruction: {err_msg}",
+                    cp.name, cp.branch_id
+                ));
+            }
+            st.next_cp = st.checkpoints.len();
+        }
+    }
+}
+
+fn emit_ready_checkpoints(
+    st: &mut BranchUnwindState,
+    ev_seq: Option<Seq>,
+    threshold: u64,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+    damaged_cps: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    while st.next_cp < st.checkpoints.len() {
+        let cp = &st.checkpoints[st.next_cp];
+        if let Some(seq) = ev_seq
+            && cp.seq < seq
+        {
+            break;
+        }
+        let computed_root = compute_tree_root_from_map(&st.tree);
+        if computed_root != cp.tree_root {
+            damaged_cps.insert(cp.name.clone());
+            errors.push(format!(
+                "checkpoint '{}' on branch '{}' tree_root mismatch: expected {}, got {}",
+                cp.name, cp.branch_id, cp.tree_root, computed_root
+            ));
+        }
+        for entry in st.tree.values() {
+            if matches!(entry.kind, FileKind::File | FileKind::Symlink)
+                && (entry.kind == FileKind::Symlink || entry.size <= threshold)
+            {
+                match entry.content_hash {
+                    Some(hash) => {
+                        let info = ref_map.entry(hash).or_default();
+                        info.references.insert(format!(
+                            "checkpoint:{}:{}:{}",
+                            cp.branch_id, cp.name, entry.rel_path
+                        ));
+                        info.checkpoints.insert(cp.name.clone());
+                    }
+                    None => {
+                        damaged_cps.insert(cp.name.clone());
+                        errors.push(format!(
+                            "checkpoint '{}' on branch '{}' entry '{}' missing content_hash",
+                            cp.name, cp.branch_id, entry.rel_path
+                        ));
+                    }
+                }
+            }
+        }
+        st.next_cp += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_event_row_for_refs_and_unwind(
+    row: &rusqlite::Row<'_>,
+    col_rel: usize,
+    seq: Seq,
+    op: OpKind,
+    collect_refs: bool,
+    unwind_state: Option<&mut BranchUnwindState>,
+    threshold: u64,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+    damaged_cps: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let needs_event_refs = collect_refs && op_has_event_cas_refs(op);
+    let do_unwind = unwind_state
+        .as_ref()
+        .is_some_and(|st| !st.failed && st.next_cp < st.checkpoints.len())
+        && op_mutates_tree_on_unwind(op);
+    if !needs_event_refs && !do_unwind {
+        return Ok(());
+    }
+
+    let rel_path = RelPath::parse_or_root(row_str(row, col_rel)?)?;
+    let dst_path = if do_unwind && op == OpKind::Rename {
+        row_opt_str(row, col_rel + 1)?
+            .map(RelPath::parse_or_root)
+            .transpose()?
+    } else {
+        None
+    };
+    let before_state = if op != OpKind::Restore {
+        Some(serde_json::from_str::<FileState>(row_str(
+            row,
+            col_rel + 2,
+        )?)?)
+    } else {
+        None
+    };
+    let after_state = if (needs_event_refs && op != OpKind::Restore)
+        || (do_unwind
+            && matches!(
+                op,
+                OpKind::Create | OpKind::Write | OpKind::Truncate | OpKind::Rename
+            )) {
+        Some(serde_json::from_str::<FileState>(row_str(
+            row,
+            col_rel + 3,
+        )?)?)
+    } else {
+        None
+    };
+    let meta = if op == OpKind::Restore || (do_unwind && op == OpKind::Rename) {
+        Some(serde_json::from_str::<EventMeta>(row_str(
+            row,
+            col_rel + 4,
+        )?)?)
+    } else {
+        None
+    };
+
+    if needs_event_refs {
+        if op == OpKind::Restore {
+            if let Some(ref m) = meta {
+                collect_restore_meta_cas_refs(seq, m, threshold, ref_map);
+            }
+        } else if let (Some(before), Some(after)) = (before_state.as_ref(), after_state.as_ref()) {
+            collect_tracked_event_cas_refs(seq, &rel_path, before, after, threshold, ref_map);
+        }
+    }
+
+    if do_unwind
+        && let Some(st) = unwind_state
+        && let Err(err) = unwind_tree_event_fields(
+            &mut st.tree,
+            &st.branch_id,
+            seq,
+            op,
+            &rel_path,
+            dst_path.as_ref(),
+            before_state.as_ref(),
+            after_state.as_ref(),
+            meta.as_ref(),
+        )
+    {
+        st.failed = true;
+        for cp in &st.checkpoints[st.next_cp..] {
+            damaged_cps.insert(cp.name.clone());
+            errors.push(format!(
+                "checkpoint '{}' on branch '{}' failed tree reconstruction: {err}",
+                cp.name, cp.branch_id
+            ));
+        }
+        st.next_cp = st.checkpoints.len();
+    }
+    Ok(())
+}
+
+fn scan_events_single_pass_with_checkpoints(
+    db: &MetaDb,
+    threshold: u64,
+    branch_states: &mut BTreeMap<String, BranchUnwindState>,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+    damaged_cps: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let mut stmt = db.conn().prepare(
+        "SELECT seq, op, branch_id, rel_path, dst_path, before_state, after_state, meta FROM events ORDER BY seq DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let seq_i64 = row_i64(row, 0)?;
+        let seq = u64::try_from(seq_i64)
+            .map_err(|_| EpochError::Storage(format!("negative seq in events: {seq_i64}")))?;
+        let op = parse_op_kind(row_str(row, 1)?)?;
+        let branch_name = row_str(row, 2)?;
+
+        let st_opt = branch_states.get_mut(branch_name);
+        if let Some(st) = st_opt {
+            if !st.failed && st.next_cp < st.checkpoints.len() {
+                emit_ready_checkpoints(st, Some(seq), threshold, ref_map, damaged_cps, errors);
+            }
+            process_event_row_for_refs_and_unwind(
+                row,
+                3,
+                seq,
+                op,
+                true,
+                Some(st),
+                threshold,
+                ref_map,
+                damaged_cps,
+                errors,
+            )?;
+        } else {
+            process_event_row_for_refs_and_unwind(
+                row,
+                3,
+                seq,
+                op,
+                true,
+                None,
+                threshold,
+                ref_map,
+                damaged_cps,
+                errors,
+            )?;
+        }
+    }
+
+    for st in branch_states.values_mut() {
+        if !st.failed {
+            emit_ready_checkpoints(st, None, threshold, ref_map, damaged_cps, errors);
+        }
+    }
+    Ok(())
+}
+
+fn unwind_checkpoints_only(
+    db: &MetaDb,
+    threshold: u64,
+    branch_states: &mut BTreeMap<String, BranchUnwindState>,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+    damaged_cps: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let mut stmt = db.conn().prepare(
+        "SELECT seq, op, rel_path, dst_path, before_state, after_state, meta FROM events WHERE branch_id = ?1 AND seq > ?2 ORDER BY seq DESC",
+    )?;
+    for (branch_name, st) in branch_states.iter_mut() {
+        if st.failed || st.next_cp >= st.checkpoints.len() {
+            continue;
+        }
+        let min_cp_seq = st.checkpoints.last().map_or(0, |cp| cp.seq);
+        let min_cp_seq_i64 = i64::try_from(min_cp_seq).unwrap_or(i64::MAX);
+        let mut rows = stmt.query(params![branch_name.as_str(), min_cp_seq_i64])?;
+        while let Some(row) = rows.next()? {
+            let seq_i64 = row_i64(row, 0)?;
+            let seq = u64::try_from(seq_i64)
+                .map_err(|_| EpochError::Storage(format!("negative seq in events: {seq_i64}")))?;
+            emit_ready_checkpoints(st, Some(seq), threshold, ref_map, damaged_cps, errors);
+            if st.failed || st.next_cp >= st.checkpoints.len() {
+                break;
+            }
+            let op = parse_op_kind(row_str(row, 1)?)?;
+            process_event_row_for_refs_and_unwind(
+                row,
+                2,
+                seq,
+                op,
+                false,
+                Some(st),
+                threshold,
+                ref_map,
+                damaged_cps,
+                errors,
+            )?;
+            if st.failed {
+                break;
+            }
+        }
+        if !st.failed {
+            emit_ready_checkpoints(st, None, threshold, ref_map, damaged_cps, errors);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unwind_tree_event_fields(
+    map: &mut BTreeMap<RelPath, TreeEntry>,
+    branch_id: &BranchId,
+    seq: Seq,
+    op: OpKind,
+    rel_path: &RelPath,
+    dst_path: Option<&RelPath>,
+    before_state: Option<&FileState>,
+    after_state: Option<&FileState>,
+    meta: Option<&EventMeta>,
+) -> Result<()> {
+    let prev_seq = seq.saturating_sub(1);
+    let make_entry = |rp: &RelPath, default_kind: FileKind, state: &FileState| TreeEntry {
+        branch_id: branch_id.clone(),
+        rel_path: rp.clone(),
+        kind: state.kind.unwrap_or(default_kind),
+        mode: state.mode,
+        size: state.size,
+        content_hash: state.content_hash,
+        updated_seq: prev_seq,
+    };
+    let make_snap_entry = |rp: &RelPath, snap: &TreeItemSnapshot| TreeEntry {
+        branch_id: branch_id.clone(),
+        rel_path: rp.clone(),
+        kind: snap.kind,
+        mode: snap.mode,
+        size: snap.size,
+        content_hash: snap.content_hash,
+        updated_seq: prev_seq,
+    };
+
+    match op {
+        OpKind::Create
+        | OpKind::Write
+        | OpKind::Truncate
+        | OpKind::Chmod
+        | OpKind::Mkdir
+        | OpKind::Symlink => {
+            if matches!(op, OpKind::Create | OpKind::Write | OpKind::Truncate)
+                && !after_state.is_some_and(|s| s.exists)
+            {
+                return Ok(());
+            }
+            if !rel_path.is_root() {
+                if let Some(before) = before_state.filter(|s| s.exists) {
+                    let default_kind = match op {
+                        OpKind::Mkdir => FileKind::Dir,
+                        OpKind::Symlink => FileKind::Symlink,
+                        _ => FileKind::File,
+                    };
+                    map.insert(rel_path.clone(), make_entry(rel_path, default_kind, before));
+                } else {
+                    map.remove(rel_path);
+                }
+            }
+        }
+        OpKind::Unlink | OpKind::Rmdir => {
+            if !rel_path.is_root()
+                && let Some(before) = before_state.filter(|s| s.exists)
+            {
+                let default_kind = if op == OpKind::Rmdir {
+                    FileKind::Dir
+                } else {
+                    FileKind::File
+                };
+                map.insert(rel_path.clone(), make_entry(rel_path, default_kind, before));
+            }
+        }
+        OpKind::Rename => {
+            let dst = dst_path.ok_or_else(|| {
+                EpochError::InvalidArgument("Rename event missing dst_path".into())
+            })?;
+            let is_exchange =
+                meta.and_then(|m| m.audit_reason.as_deref()) == Some("rename_exchange");
+            if is_exchange {
+                if rel_path == dst {
+                    if let Some(before) = before_state.filter(|s| s.exists)
+                        && !rel_path.is_root()
+                    {
+                        map.insert(
+                            rel_path.clone(),
+                            make_entry(rel_path, FileKind::File, before),
+                        );
+                    }
+                    return Ok(());
+                }
+                let src_desc = extract_descendants_from_map(map, rel_path);
+                let dst_desc = extract_descendants_from_map(map, dst);
+                let src_entry = map.remove(rel_path);
+                let dst_entry = map.remove(dst);
+                if let Some(mut e) = dst_entry {
+                    e.rel_path = rel_path.clone();
+                    map.insert(rel_path.clone(), e);
+                }
+                if let Some(mut e) = src_entry {
+                    e.rel_path = dst.clone();
+                    map.insert(dst.clone(), e);
+                }
+                insert_descendants_into_map(map, rel_path, dst_desc)?;
+                insert_descendants_into_map(map, dst, src_desc)?;
+            } else if rel_path == dst {
+                if let Some(before) = before_state.filter(|s| s.exists)
+                    && !rel_path.is_root()
+                {
+                    map.insert(
+                        rel_path.clone(),
+                        make_entry(rel_path, FileKind::File, before),
+                    );
+                }
+            } else {
+                let moved_desc = extract_descendants_from_map(map, dst);
+                map.remove(dst);
+                let _ = extract_descendants_from_map(map, rel_path);
+                map.remove(rel_path);
+                insert_descendants_into_map(map, rel_path, moved_desc)?;
+
+                if let Some(after) = after_state.filter(|s| s.exists)
+                    && !rel_path.is_root()
+                {
+                    map.insert(
+                        rel_path.clone(),
+                        make_entry(rel_path, FileKind::File, after),
+                    );
+                }
+                if let Some(before) = before_state.filter(|s| s.exists)
+                    && !dst.is_root()
+                {
+                    map.insert(dst.clone(), make_entry(dst, FileKind::File, before));
+                }
+            }
+        }
+        OpKind::Restore => {
+            if let Some(rm) = meta.and_then(|m| m.restore.as_ref()) {
+                for delta in &rm.deltas {
+                    if delta.rel_path.is_root() {
+                        continue;
+                    }
+                    if let Some(ref before) = delta.before {
+                        map.insert(
+                            delta.rel_path.clone(),
+                            make_snap_entry(&delta.rel_path, before),
+                        );
+                    } else {
+                        map.remove(&delta.rel_path);
+                    }
+                }
+            }
+        }
+        OpKind::Read
+        | OpKind::BypassWrite
+        | OpKind::Checkpoint
+        | OpKind::Fork
+        | OpKind::GitTransition
+        | OpKind::RecoverySync
+        | OpKind::Purge => {}
+    }
+    Ok(())
+}
+
+fn extract_descendants_from_map(
+    map: &mut BTreeMap<RelPath, TreeEntry>,
+    prefix: &RelPath,
+) -> Vec<(String, TreeEntry)> {
+    let slash = format!("{}/", prefix.as_str());
+    let keys: Vec<RelPath> = map
+        .keys()
+        .filter(|k| k.as_str().starts_with(&slash))
+        .cloned()
+        .collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(entry) = map.remove(&key)
+            && let Some(suffix) = key.as_str().strip_prefix(&slash)
+        {
+            out.push((suffix.to_owned(), entry));
+        }
+    }
+    out
+}
+
+fn insert_descendants_into_map(
+    map: &mut BTreeMap<RelPath, TreeEntry>,
+    new_prefix: &RelPath,
+    items: Vec<(String, TreeEntry)>,
+) -> Result<()> {
+    for (suffix, mut entry) in items {
+        let new_rel = RelPath::new(&format!("{}/{}", new_prefix.as_str(), suffix))?;
+        entry.rel_path = new_rel.clone();
+        map.insert(new_rel, entry);
+    }
+    Ok(())
+}
+
+fn collect_conflict_cas_refs(
+    db: &MetaDb,
+    threshold: u64,
+    after_seq_filter: Option<Seq>,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+) -> Result<()> {
+    for c in db.list_conflicts(None, ConflictStatusFilter::All, None)? {
+        if let Some(after_seq) = after_seq_filter
+            && c.status != "Open"
+            && c.event_seq <= after_seq
+        {
+            continue;
+        }
+        if let Some(h) = c.base_hash
+            && c.base_size.unwrap_or(0) <= threshold
+        {
+            ref_map.entry(h).or_default().references.insert(format!(
+                "conflict:{}:{}:{}:base",
+                c.conflict_id, c.branch_id, c.rel_path
+            ));
+        }
+        if let Some(h) = c.prev_hash
+            && c.prev_size.unwrap_or(0) <= threshold
+        {
+            ref_map.entry(h).or_default().references.insert(format!(
+                "conflict:{}:{}:{}:prev",
+                c.conflict_id, c.branch_id, c.rel_path
+            ));
+        }
+        if let Some(h) = c.curr_hash
+            && c.curr_size.unwrap_or(0) <= threshold
+        {
+            ref_map.entry(h).or_default().references.insert(format!(
+                "conflict:{}:{}:{}:curr",
+                c.conflict_id, c.branch_id, c.rel_path
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extracts all CAS [`ContentHash`]es referenced by `ev` within `threshold` (reusable by `fsck` and `gc`).
 pub fn collect_event_cas_hashes(ev: &WorkspaceEvent, threshold: u64) -> Vec<ContentHash> {
     let mut map = BTreeMap::new();
@@ -2133,49 +3240,17 @@ fn collect_event_cas_refs(
         | OpKind::Rename
         | OpKind::Symlink
         | OpKind::Chmod => {
-            if ev.before_state.exists {
-                record_file_state_ref(
-                    &ev.before_state,
-                    threshold,
-                    || format!("event:{}:before:{}", ev.seq, ev.rel_path),
-                    ref_map,
-                );
-            }
-            if ev.after_state.exists || ev.after_state.content_hash.is_some() {
-                record_file_state_ref(
-                    &ev.after_state,
-                    threshold,
-                    || format!("event:{}:after:{}", ev.seq, ev.rel_path),
-                    ref_map,
-                );
-            }
+            collect_tracked_event_cas_refs(
+                ev.seq,
+                &ev.rel_path,
+                &ev.before_state,
+                &ev.after_state,
+                threshold,
+                ref_map,
+            );
         }
         OpKind::Restore => {
-            if let Some(ref rm) = ev.meta.restore {
-                for delta in &rm.deltas {
-                    if let Some(ref snap) = delta.before
-                        && matches!(snap.kind, FileKind::File | FileKind::Symlink)
-                        && (snap.kind == FileKind::Symlink || snap.size <= threshold)
-                        && let Some(hash) = snap.content_hash
-                    {
-                        ref_map.entry(hash).or_default().references.insert(format!(
-                            "event:{}:restore_before:{}",
-                            ev.seq, delta.rel_path
-                        ));
-                    }
-                    if let Some(ref snap) = delta.after
-                        && matches!(snap.kind, FileKind::File | FileKind::Symlink)
-                        && (snap.kind == FileKind::Symlink || snap.size <= threshold)
-                        && let Some(hash) = snap.content_hash
-                    {
-                        ref_map
-                            .entry(hash)
-                            .or_default()
-                            .references
-                            .insert(format!("event:{}:restore_after:{}", ev.seq, delta.rel_path));
-                    }
-                }
-            }
+            collect_restore_meta_cas_refs(ev.seq, &ev.meta, threshold, ref_map);
         }
         OpKind::BypassWrite
         | OpKind::GitTransition
@@ -2186,6 +3261,66 @@ fn collect_event_cas_refs(
         | OpKind::Fork
         | OpKind::RecoverySync
         | OpKind::Purge => {}
+    }
+}
+
+fn collect_tracked_event_cas_refs(
+    seq: Seq,
+    rel_path: &RelPath,
+    before_state: &FileState,
+    after_state: &FileState,
+    threshold: u64,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+) {
+    if before_state.exists {
+        record_file_state_ref(
+            before_state,
+            threshold,
+            || format!("event:{seq}:before:{rel_path}"),
+            ref_map,
+        );
+    }
+    if after_state.exists || after_state.content_hash.is_some() {
+        record_file_state_ref(
+            after_state,
+            threshold,
+            || format!("event:{seq}:after:{rel_path}"),
+            ref_map,
+        );
+    }
+}
+
+fn collect_restore_meta_cas_refs(
+    seq: Seq,
+    meta: &EventMeta,
+    threshold: u64,
+    ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
+) {
+    if let Some(ref rm) = meta.restore {
+        for delta in &rm.deltas {
+            if let Some(ref snap) = delta.before
+                && matches!(snap.kind, FileKind::File | FileKind::Symlink)
+                && (snap.kind == FileKind::Symlink || snap.size <= threshold)
+                && let Some(hash) = snap.content_hash
+            {
+                ref_map
+                    .entry(hash)
+                    .or_default()
+                    .references
+                    .insert(format!("event:{seq}:restore_before:{}", delta.rel_path));
+            }
+            if let Some(ref snap) = delta.after
+                && matches!(snap.kind, FileKind::File | FileKind::Symlink)
+                && (snap.kind == FileKind::Symlink || snap.size <= threshold)
+                && let Some(hash) = snap.content_hash
+            {
+                ref_map
+                    .entry(hash)
+                    .or_default()
+                    .references
+                    .insert(format!("event:{seq}:restore_after:{}", delta.rel_path));
+            }
+        }
     }
 }
 
@@ -2207,32 +3342,66 @@ fn record_file_state_ref<F: FnOnce() -> String>(
     }
 }
 
-fn compute_tree_root_from_entries(entries: &[TreeEntry]) -> ContentHash {
-    let mut sorted: Vec<&TreeEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    if sorted.is_empty() {
+fn compute_tree_root_from_map(tree: &BTreeMap<RelPath, TreeEntry>) -> ContentHash {
+    if tree.is_empty() {
         return ContentHash::of(b"");
     }
     let mut hasher = blake3::Hasher::new();
-    for entry in sorted {
+    let mut mode_buf = String::with_capacity(16);
+    for entry in tree.values() {
         let kind_str = match entry.kind {
             FileKind::File => "File",
             FileKind::Dir => "Dir",
             FileKind::Symlink => "Symlink",
         };
-        let hash_hex = entry
-            .content_hash
-            .as_ref()
-            .map(ContentHash::to_hex)
-            .unwrap_or_default();
-        let record = format!(
-            "{}\0{kind_str}\0{:o}\0{hash_hex}\n",
-            entry.rel_path.as_str(),
-            entry.mode
-        );
-        hasher.update(record.as_bytes());
+        mode_buf.clear();
+        let _ = write!(&mut mode_buf, "{:o}", entry.mode);
+        hasher.update(entry.rel_path.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(kind_str.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(mode_buf.as_bytes());
+        hasher.update(b"\0");
+        if let Some(ref h) = entry.content_hash {
+            hasher.update(h.to_hex().as_bytes());
+        }
+        hasher.update(b"\n");
     }
     ContentHash::from_bytes(*hasher.finalize().as_bytes())
+}
+
+fn compute_tree_root_fast(db: &MetaDb, branch_id: &BranchId) -> Result<ContentHash> {
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
+    )?;
+    let mut rows = stmt.query(params![branch_id.as_str()])?;
+    let mut hasher = blake3::Hasher::new();
+    let mut count = 0usize;
+    let mut mode_buf = String::with_capacity(16);
+    while let Some(row) = rows.next()? {
+        let rel_path = row_str(row, 0)?;
+        let kind_str = row_str(row, 1)?;
+        let mode_i64 = row_i64(row, 2)?;
+        let mode = u32::try_from(mode_i64).map_err(|_| {
+            EpochError::Storage(format!("invalid mode in tree_entries: {mode_i64}"))
+        })?;
+        let blake3_or_empty = row_opt_str(row, 3)?.unwrap_or("");
+        mode_buf.clear();
+        let _ = write!(&mut mode_buf, "{mode:o}");
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(kind_str.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(mode_buf.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(blake3_or_empty.as_bytes());
+        hasher.update(b"\n");
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(ContentHash::of(b""));
+    }
+    Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
 }
 
 fn count_cas_objects_on_disk(cas_dir: &Path) -> Result<usize> {
@@ -2983,6 +4152,174 @@ fn mounted_marker_path(state_dir: &Path, branch_id: &BranchId) -> PathBuf {
 
 fn needs_sync_marker_path(state_dir: &Path, branch_id: &BranchId) -> PathBuf {
     recovery_dir(state_dir).join(format!("{}.needs_sync", branch_id.as_str()))
+}
+
+fn clean_unmount_marker_path(state_dir: &Path, branch_id: &BranchId) -> PathBuf {
+    recovery_dir(state_dir).join(format!("{}.clean_unmount.json", branch_id.as_str()))
+}
+
+fn read_clean_unmount_seal(
+    state_dir: &Path,
+    branch_id: &BranchId,
+) -> Result<Option<CleanUnmountSeal>> {
+    let path = clean_unmount_marker_path(state_dir, branch_id);
+    if !regular_marker_exists(&path)? {
+        return Ok(None);
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(None);
+    };
+    let Ok(seal) = serde_json::from_slice::<CleanUnmountSeal>(&bytes) else {
+        return Ok(None);
+    };
+    if seal.version != CLEAN_UNMOUNT_VERSION || seal.branch != branch_id.as_str() {
+        return Ok(None);
+    }
+    Ok(Some(seal))
+}
+
+fn metadata_dir_fingerprint(name: String, meta: &fs::Metadata) -> DirFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        DirFingerprint {
+            name,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| {
+                (
+                    i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                    i64::from(d.subsec_nanos()),
+                )
+            });
+        DirFingerprint {
+            name,
+            dev: 0,
+            ino: 0,
+            mtime_sec,
+            mtime_nsec,
+        }
+    }
+}
+
+fn capture_work_dir_fingerprint(
+    work_dir: &Path,
+) -> Result<(DirFingerprint, Vec<DirFingerprint>, bool)> {
+    let root_meta = fs::symlink_metadata(work_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(EpochError::Storage(format!(
+            "work_dir must be a regular non-symlink directory: {}",
+            work_dir.display()
+        )));
+    }
+    let root_fp = metadata_dir_fingerprint(String::new(), &root_meta);
+    let mut top_dirs = Vec::new();
+    let mut has_top_promote = false;
+    for entry in fs::read_dir(work_dir)? {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            has_top_promote = true;
+            continue;
+        };
+        if name == ".git" {
+            continue;
+        }
+        if is_internal_promote_name(name) {
+            has_top_promote = true;
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            let meta = fs::symlink_metadata(entry.path())?;
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                top_dirs.push(metadata_dir_fingerprint(name.to_string(), &meta));
+            }
+        }
+    }
+    top_dirs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((root_fp, top_dirs, has_top_promote))
+}
+
+fn dir_has_matching_file<F: Fn(&str) -> bool>(dir: &Path, match_name: F) -> Result<bool> {
+    if !fsutil::is_real_dir(dir)? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !match_name(name_str) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_state_temp_residue(state_dir: &Path, branch_id: &BranchId) -> Result<bool> {
+    if dir_has_matching_file(&state_dir.join("cas").join("tmp"), |n| n.ends_with(".part"))? {
+        return Ok(true);
+    }
+    if dir_has_matching_file(&state_dir.join("staging").join(branch_id.as_str()), |n| {
+        n.ends_with(".stage")
+    })? {
+        return Ok(true);
+    }
+    if branch_id.as_str() == "main"
+        && dir_has_matching_file(&state_dir.join("staging"), |n| n.ends_with(".stage"))?
+    {
+        return Ok(true);
+    }
+    if dir_has_matching_file(
+        &state_dir
+            .join("staging")
+            .join("deferred")
+            .join(branch_id.as_str()),
+        |n| n.ends_with(".pending"),
+    )? {
+        return Ok(true);
+    }
+    let forks_dir = state_dir.join("forks");
+    if fsutil::is_real_dir(&forks_dir)? {
+        for entry in fs::read_dir(&forks_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| n.starts_with(FORK_TMP_PREFIX))
+            {
+                let meta = fs::symlink_metadata(entry.path())?;
+                if !meta.file_type().is_symlink() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if dir_has_matching_file(state_dir, |n| n.starts_with(WORKSPACE_TMP_PREFIX))? {
+        return Ok(true);
+    }
+    if dir_has_matching_file(&state_dir.join("sessions"), |n| {
+        n.contains(SESSION_TMP_MARKER)
+    })? {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn touch_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result<()> {

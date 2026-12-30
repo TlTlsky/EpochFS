@@ -2549,3 +2549,773 @@ fn multi_branch_watermark_concurrent_persistence_and_sibling_writer_isolation() 
     assert!(post_rec_inc.incremental_used);
     assert_eq!(post_rec_inc.wal.frames, 0);
 }
+
+#[test]
+fn clean_unmount_seal_enables_fast_remount_on_large_tree_and_mark_mounted_clears_seal() {
+    use std::time::Instant;
+
+    use epochfs_core::wal_meta::recovery::{
+        clean_unmount_wal_cursor_hint, read_fsck_watermark, record_clean_unmount,
+        recover_branch_for_mount,
+    };
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // Populate 3,000 files across 30 subdirectories (mirrors E6 files layout).
+    for d in 0..30 {
+        let sub = work_dir.join(format!("d_{d:03}"));
+        fs::create_dir_all(&sub).unwrap();
+        for f in 0..100 {
+            let p = sub.join(format!("f_{:05}.txt", d * 100 + f));
+            fs::write(&p, format!("payload-{d}-{f}\n")).unwrap();
+            set_mode(&p, 0o644);
+        }
+    }
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        mark_mounted(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        for step in 0..20 {
+            let rel = format!("d_000/f_{:05}.txt", step % 10);
+            let body = format!("updated-step-{step}\n");
+            write_and_commit_file(&mut journal, &cas, &work_dir, "main", &rel, body.as_bytes());
+        }
+        // While branch lock + `.mounted` are held, `record_clean_unmount` must fail and write no seal.
+        assert!(record_clean_unmount(&state_dir, &work_dir, &main_branch).is_err());
+    }
+
+    let seal_path = state_dir.join("recovery").join("main.clean_unmount.json");
+    assert!(
+        !seal_path.exists(),
+        "clean unmount seal must not exist while .mounted is present"
+    );
+
+    // Still refuses while `.mounted` exists even after journal is dropped.
+    assert!(record_clean_unmount(&state_dir, &work_dir, &main_branch).is_err());
+    assert!(!seal_path.exists());
+
+    // Refuses while `cas/tmp/*.part` or `staging/main/*.stage` or `staging/deferred/main/*.pending` exist.
+    clear_mounted(&state_dir, &main_branch).unwrap();
+    let cas_part = state_dir.join("cas/tmp/999999-1.part");
+    fs::create_dir_all(cas_part.parent().unwrap()).unwrap();
+    fs::write(&cas_part, b"part").unwrap();
+    assert!(record_clean_unmount(&state_dir, &work_dir, &main_branch).is_err());
+    assert!(!seal_path.exists());
+    fs::remove_file(&cas_part).unwrap();
+
+    let stage_file = state_dir.join("staging/main/1.stage");
+    fs::create_dir_all(stage_file.parent().unwrap()).unwrap();
+    fs::write(&stage_file, b"stage").unwrap();
+    assert!(record_clean_unmount(&state_dir, &work_dir, &main_branch).is_err());
+    fs::remove_file(&stage_file).unwrap();
+
+    let deferred_file = state_dir.join("staging/deferred/main/1.pending");
+    fs::create_dir_all(deferred_file.parent().unwrap()).unwrap();
+    fs::write(&deferred_file, b"pending").unwrap();
+    assert!(record_clean_unmount(&state_dir, &work_dir, &main_branch).is_err());
+    fs::remove_file(&deferred_file).unwrap();
+
+    // Clean unmount succeeds and writes seal + watermark + checkpoints meta.db-wal.
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+    assert!(seal_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::symlink_metadata(&seal_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let wm = read_fsck_watermark(&state_dir, &main_branch).expect("watermark persisted");
+    assert_eq!(wm.verified_seq, 20);
+    let hint = clean_unmount_wal_cursor_hint(&state_dir, &main_branch).expect("cursor hint");
+    assert_eq!(hint, wm.wal_cursor());
+
+    // Remount uses O(1) watermark open + clean-unmount fast path.
+    let t0 = Instant::now();
+    let (mut journal, open_report, used_wm) =
+        Journal::open_for_branch_with_watermark(&state_dir, &main_branch, Some(hint)).unwrap();
+    assert!(used_wm);
+    let rep = recover_branch_for_mount(
+        &mut journal,
+        &open_report,
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &cas,
+        &router,
+    )
+    .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(rep.ok, "unexpected errors: {:?}", rep.errors);
+    assert!(rep.incremental_requested);
+    assert!(rep.incremental_used, "expected clean-unmount fast path");
+    assert_eq!(rep.watermark_seq, Some(20));
+    assert!(!rep.lower_sync.triggered);
+    assert_eq!(rep.lower_sync.drifted_paths, 0);
+    assert!(
+        elapsed_ms < 500,
+        "clean fast remount on 3,000 files took {elapsed_ms}ms"
+    );
+
+    // `mark_mounted` MUST delete `<branch>.clean_unmount.json` BEFORE writing `.mounted`.
+    mark_mounted(&state_dir, &main_branch).unwrap();
+    assert!(
+        !seal_path.exists(),
+        "mark_mounted must remove clean_unmount.json"
+    );
+    assert!(
+        state_dir.join("recovery/main.mounted").is_file(),
+        "mark_mounted must write main.mounted"
+    );
+    assert!(
+        clean_unmount_wal_cursor_hint(&state_dir, &main_branch).is_none(),
+        "cursor hint must be None while mounted"
+    );
+}
+
+#[test]
+fn mount_recovery_falls_back_to_full_repair_on_every_crash_and_tamper_combination() {
+    use epochfs_core::wal_meta::recovery::{
+        check_offline_read_only, clean_unmount_wal_cursor_hint, record_clean_unmount,
+        recover_branch_for_mount,
+    };
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(work_dir.join("sub")).unwrap();
+    fs::write(work_dir.join("a.txt"), b"committed-a\n").unwrap();
+    fs::write(work_dir.join("sub/b.txt"), b"committed-b\n").unwrap();
+    set_mode(&work_dir.join("a.txt"), 0o644);
+    set_mode(&work_dir.join("sub/b.txt"), 0o644);
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    // Seed baseline + commit 1 write + clean unmount seal.
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        write_and_commit_file(
+            &mut journal,
+            &cas,
+            &work_dir,
+            "main",
+            "a.txt",
+            b"committed-a-v2\n",
+        );
+    }
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+
+    // Case 1: SIGKILL during active mount (mark_mounted removed seal and wrote `.mounted`)
+    // + tamper `a.txt`, delete `sub/b.txt`, add unauthorized `evil.txt`.
+    mark_mounted(&state_dir, &main_branch).unwrap();
+    fs::write(work_dir.join("a.txt"), b"tampered-a!!\n").unwrap();
+    fs::remove_file(work_dir.join("sub/b.txt")).unwrap();
+    fs::write(work_dir.join("evil.txt"), b"unauthorized\n").unwrap();
+    {
+        let hint = clean_unmount_wal_cursor_hint(&state_dir, &main_branch);
+        assert!(hint.is_none());
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, hint).unwrap();
+        let rep = recover_branch_for_mount(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+        )
+        .unwrap();
+        assert!(rep.ok, "errors: {:?}", rep.errors);
+        assert!(!rep.incremental_used, "SIGKILL must bypass fast path");
+        assert!(rep.lower_sync.triggered);
+        assert_eq!(rep.lower_sync.drifted_paths, 3);
+        assert_eq!(rep.lower_sync.reverted_paths, 3);
+        assert_eq!(rep.lower_sync.quarantined_paths, 2);
+        let lf = Path::new(rep.lower_sync.lost_found_dir.as_ref().unwrap());
+        assert_eq!(fs::read(lf.join("lower/a.txt")).unwrap(), b"tampered-a!!\n");
+        assert_eq!(
+            fs::read(lf.join("lower/evil.txt")).unwrap(),
+            b"unauthorized\n"
+        );
+    }
+    assert_eq!(
+        fs::read(work_dir.join("a.txt")).unwrap(),
+        b"committed-a-v2\n"
+    );
+    assert_eq!(
+        fs::read(work_dir.join("sub/b.txt")).unwrap(),
+        b"committed-b\n"
+    );
+    assert!(!work_dir.join("evil.txt").exists());
+
+    // Re-seal cleanly.
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+
+    // Case 2: Seal STILL exists on disk, but `.mounted` ALSO exists (manual/corrupt state) + tamper.
+    fs::write(state_dir.join("recovery/main.mounted"), b"99999\n").unwrap();
+    fs::write(work_dir.join("a.txt"), b"tampered-case2\n").unwrap();
+    {
+        let hint = clean_unmount_wal_cursor_hint(&state_dir, &main_branch);
+        assert!(hint.is_none());
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, hint).unwrap();
+        let rep = recover_branch_for_mount(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert!(!rep.incremental_used);
+        assert!(rep.lower_sync.triggered);
+        assert_eq!(rep.lower_sync.reverted_paths, 1);
+    }
+    assert_eq!(
+        fs::read(work_dir.join("a.txt")).unwrap(),
+        b"committed-a-v2\n"
+    );
+
+    // Re-seal cleanly.
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+
+    // Case 3: Seal exists, but WAL has an incomplete transaction + tampered lower_dir.
+    {
+        let (mut wal, _) = WalWriter::open(state_dir.join("wal/wal.log")).unwrap();
+        let tx_id = wal.next_tx_id().unwrap();
+        let mut ev = make_event(
+            OpKind::Write,
+            "main",
+            "a.txt",
+            file_state(b"committed-a-v2\n", 0o644),
+            file_state(b"incomplete-wal\n", 0o644),
+        );
+        ev.seq = 999;
+        ev.tx_id = tx_id;
+        wal.append(FrameKind::Prepare, tx_id, &[]).unwrap();
+        wal.append(FrameKind::Payload, tx_id, &encode_event(&ev).unwrap())
+            .unwrap();
+        wal.sync().unwrap();
+    }
+    fs::write(work_dir.join("a.txt"), b"incomplete-wal\n").unwrap();
+    {
+        let hint = clean_unmount_wal_cursor_hint(&state_dir, &main_branch);
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, hint).unwrap();
+        let rep = recover_branch_for_mount(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+        )
+        .unwrap();
+        assert!(rep.ok, "errors: {:?}", rep.errors);
+        assert!(!rep.incremental_used);
+        assert_eq!(rep.wal.aborted_txs, 1);
+        assert!(rep.lower_sync.triggered);
+        assert_eq!(rep.lower_sync.reverted_paths, 1);
+    }
+    assert_eq!(
+        fs::read(work_dir.join("a.txt")).unwrap(),
+        b"committed-a-v2\n"
+    );
+
+    // Re-seal cleanly.
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+
+    // Case 4: Seal exists, but staging + cas/tmp + top-level `.epochfs-promote.*` residue exist.
+    fs::create_dir_all(state_dir.join("staging/main")).unwrap();
+    fs::write(state_dir.join("staging/main/7.stage"), b"leftover-stage").unwrap();
+    fs::create_dir_all(state_dir.join("cas/tmp")).unwrap();
+    fs::write(state_dir.join("cas/tmp/999999-2.part"), b"leftover-part").unwrap();
+    fs::write(
+        work_dir.join(".epochfs-promote.77.tmp"),
+        b"leftover-promote",
+    )
+    .unwrap();
+    {
+        let hint = clean_unmount_wal_cursor_hint(&state_dir, &main_branch);
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, hint).unwrap();
+        let rep = recover_branch_for_mount(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+        )
+        .unwrap();
+        assert!(rep.ok, "errors: {:?}", rep.errors);
+        assert!(!rep.incremental_used, "temp residue must bypass fast path");
+        assert_eq!(rep.temp.cas_tmp_removed, 1);
+        assert_eq!(rep.temp.staging_quarantined, 1);
+        assert_eq!(rep.temp.promote_quarantined, 1);
+    }
+
+    // Re-seal cleanly, then Case 5: add an extra file in `sub/` (changes top-level dir `sub` mtime).
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(work_dir.join("sub/extra.txt"), b"offline-added\n").unwrap();
+    {
+        let hint = clean_unmount_wal_cursor_hint(&state_dir, &main_branch);
+        let (mut journal, open_rep, _) =
+            Journal::open_for_branch_with_watermark(&state_dir, &main_branch, hint).unwrap();
+        let rep = recover_branch_for_mount(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert!(
+            !rep.incremental_used,
+            "top-level dir mtime change must bypass fast path"
+        );
+        assert_eq!(rep.lower_sync.drifted_paths, 1);
+    }
+    fs::remove_file(work_dir.join("sub/extra.txt")).unwrap();
+
+    // Case 6: Explicit offline `fsck` (`check_offline_read_only`) ALWAYS inspects `work_dir` even
+    // when `.clean_unmount.json` exists and an equal-length nested file was overwritten in place.
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+    fs::write(work_dir.join("sub/b.txt"), b"COMMITTED-B\n").unwrap();
+    set_mode(&work_dir.join("sub/b.txt"), 0o644);
+    let check_rep = check_offline_read_only(&state_dir, &work_dir, &main_branch, false).unwrap();
+    assert!(check_rep.ok);
+    assert_eq!(
+        check_rep.lower_sync.drifted_paths, 1,
+        "explicit offline fsck must still catch equal-length nested file tampering"
+    );
+}
+
+#[test]
+fn single_pass_collect_cas_references_matches_reference_oracle_across_checkpoints_forks_and_errors()
+{
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use epochfs_core::model::ConflictStatusFilter;
+    use epochfs_core::wal_meta::MetaDb;
+    use epochfs_core::wal_meta::recovery::{
+        check_offline_read_only, collect_cas_references, collect_event_cas_hashes,
+    };
+
+    type OracleRefMap = BTreeMap<ContentHash, (BTreeSet<String>, BTreeSet<String>)>;
+    type OracleResult = (OracleRefMap, BTreeSet<String>, usize);
+
+    /// Reference oracle matching the original per-checkpoint `reconstruct_tree_at_seq` algorithm.
+    fn oracle_collect(db: &MetaDb, threshold: u64, include_events: bool) -> OracleResult {
+        let mut ref_map: OracleRefMap = BTreeMap::new();
+        let mut damaged_cps: BTreeSet<String> = BTreeSet::new();
+        let mut err_count = 0usize;
+
+        {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT branch_id, rel_path, kind, size, blake3 FROM tree_entries")
+                .unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let branch: String = row.get(0).unwrap();
+                let rel_path: String = row.get(1).unwrap();
+                let kind_str: String = row.get(2).unwrap();
+                let size_i64: i64 = row.get(3).unwrap();
+                let blake3_hex: Option<String> = row.get(4).unwrap();
+                let kind: FileKind =
+                    serde_json::from_value(serde_json::Value::String(kind_str)).unwrap();
+                let size = u64::try_from(size_i64).unwrap();
+                if matches!(kind, FileKind::File | FileKind::Symlink)
+                    && (kind == FileKind::Symlink || size <= threshold)
+                {
+                    match blake3_hex.as_deref().map(str::parse::<ContentHash>) {
+                        Some(Ok(h)) => {
+                            ref_map
+                                .entry(h)
+                                .or_default()
+                                .0
+                                .insert(format!("tree:{branch}:{rel_path}"));
+                        }
+                        _ => err_count += 1,
+                    }
+                }
+            }
+        }
+
+        for cp in db.list_checkpoints(None).unwrap() {
+            match db.reconstruct_tree_at_seq(&cp.branch_id, cp.seq) {
+                Ok(entries) => {
+                    let mut sorted = entries.clone();
+                    sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                    let computed = if sorted.is_empty() {
+                        ContentHash::of(b"")
+                    } else {
+                        let mut hasher = blake3::Hasher::new();
+                        for e in &sorted {
+                            let ks = match e.kind {
+                                FileKind::File => "File",
+                                FileKind::Dir => "Dir",
+                                FileKind::Symlink => "Symlink",
+                            };
+                            let hx = e
+                                .content_hash
+                                .as_ref()
+                                .map(ContentHash::to_hex)
+                                .unwrap_or_default();
+                            hasher.update(
+                                format!("{}\0{ks}\0{:o}\0{hx}\n", e.rel_path.as_str(), e.mode)
+                                    .as_bytes(),
+                            );
+                        }
+                        ContentHash::from_bytes(*hasher.finalize().as_bytes())
+                    };
+                    if computed != cp.tree_root {
+                        damaged_cps.insert(cp.name.clone());
+                        err_count += 1;
+                    }
+                    for entry in entries {
+                        if matches!(entry.kind, FileKind::File | FileKind::Symlink)
+                            && (entry.kind == FileKind::Symlink || entry.size <= threshold)
+                        {
+                            match entry.content_hash {
+                                Some(h) => {
+                                    let slot = ref_map.entry(h).or_default();
+                                    slot.0.insert(format!(
+                                        "checkpoint:{}:{}:{}",
+                                        cp.branch_id, cp.name, entry.rel_path
+                                    ));
+                                    slot.1.insert(cp.name.clone());
+                                }
+                                None => {
+                                    damaged_cps.insert(cp.name.clone());
+                                    err_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    damaged_cps.insert(cp.name.clone());
+                    err_count += 1;
+                }
+            }
+        }
+
+        if include_events {
+            let mut after = 0;
+            loop {
+                let batch = db.events_after(after, 500).unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                for ev in &batch {
+                    after = ev.seq;
+                    for h in collect_event_cas_hashes(ev, threshold) {
+                        ref_map.entry(h).or_default();
+                    }
+                }
+                if batch.len() < 500 {
+                    break;
+                }
+            }
+        }
+
+        for c in db
+            .list_conflicts(None, ConflictStatusFilter::All, None)
+            .unwrap()
+        {
+            if let Some(h) = c.base_hash
+                && c.base_size.unwrap_or(0) <= threshold
+            {
+                ref_map.entry(h).or_default().0.insert(format!(
+                    "conflict:{}:{}:{}:base",
+                    c.conflict_id, c.branch_id, c.rel_path
+                ));
+            }
+            if let Some(h) = c.prev_hash
+                && c.prev_size.unwrap_or(0) <= threshold
+            {
+                ref_map.entry(h).or_default().0.insert(format!(
+                    "conflict:{}:{}:{}:prev",
+                    c.conflict_id, c.branch_id, c.rel_path
+                ));
+            }
+            if let Some(h) = c.curr_hash
+                && c.curr_size.unwrap_or(0) <= threshold
+            {
+                ref_map.entry(h).or_default().0.insert(format!(
+                    "conflict:{}:{}:{}:curr",
+                    c.conflict_id, c.branch_id, c.rel_path
+                ));
+            }
+        }
+
+        (ref_map, damaged_cps, err_count)
+    }
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(work_dir.join("dir_a")).unwrap();
+    for i in 0..8 {
+        let p = work_dir.join(format!("dir_a/f{i}.txt"));
+        fs::write(&p, format!("seed-{i}\n")).unwrap();
+        set_mode(&p, 0o644);
+    }
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    // Build 120 events + 12 checkpoints on `main` (including Rename, Unlink, Restore),
+    // plus a forked branch `feat` with its own writes & checkpoints.
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        journal
+            .ensure_baseline_seeded(&work_dir, &cas, &router, &main_branch)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp-00".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for step in 1..=100 {
+            let rel = format!("dir_a/f{}.txt", step % 8);
+            let body = format!("main-v{step}\n");
+            write_and_commit_file(&mut journal, &cas, &work_dir, "main", &rel, body.as_bytes());
+            if step % 10 == 0 {
+                create_checkpoint_with_journal(
+                    &mut journal,
+                    &main_branch,
+                    &CheckpointOptions {
+                        name: format!("cp-{:02}", step / 10),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        // Rename a file and record a checkpoint after rename.
+        let src_bytes = fs::read(work_dir.join("dir_a/f0.txt")).unwrap();
+        fs::rename(
+            work_dir.join("dir_a/f0.txt"),
+            work_dir.join("dir_a/f0_renamed.txt"),
+        )
+        .unwrap();
+        let mut rename_ev = make_event(
+            OpKind::Rename,
+            "main",
+            "dir_a/f0.txt",
+            FileState::default(),
+            file_state(&src_bytes, 0o644),
+        );
+        rename_ev.dst_path = Some(RelPath::new("dir_a/f0_renamed.txt").unwrap());
+        journal.commit(vec![rename_ev]).unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp-after-rename".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Restore back to `cp-03` and create another checkpoint.
+        restore_with_journal(
+            &mut journal,
+            &work_dir,
+            &main_branch,
+            &cas,
+            &router,
+            &RestoreOptions {
+                rev: "@cp:cp-03".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main_branch,
+            &CheckpointOptions {
+                name: "cp-after-restore".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // Fork `feat` from `cp-05` and add writes + checkpoints on `feat`.
+    fork_branch(
+        &state_dir,
+        &work_dir,
+        &main_branch,
+        &ForkOptions {
+            new_branch: "feat".into(),
+            source_rev: "@cp:cp-05".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let feat_branch = BranchId::new("feat");
+    let feat_dir = state_dir.join("forks/feat");
+    {
+        let (mut j_feat, _) = Journal::open_for_branch(&state_dir, &feat_branch).unwrap();
+        for step in 1..=20 {
+            let rel = format!("dir_a/f{}.txt", (step % 4) + 1);
+            let body = format!("feat-v{step}\n");
+            write_and_commit_file(&mut j_feat, &cas, &feat_dir, "feat", &rel, body.as_bytes());
+            if step % 5 == 0 {
+                create_checkpoint_with_journal(
+                    &mut j_feat,
+                    &feat_branch,
+                    &CheckpointOptions {
+                        name: format!("feat-cp-{step}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // Verify 100% parity on clean multi-branch DB (`include_events = true` and `false`).
+    let threshold = cas.config().large_file_threshold;
+    {
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        for include_events in [false, true] {
+            let got = collect_cas_references(&db, threshold, include_events).unwrap();
+            let (exp_map, exp_damaged, exp_errs) = oracle_collect(&db, threshold, include_events);
+            assert_eq!(got.damaged_checkpoints, exp_damaged);
+            assert_eq!(got.errors.len(), exp_errs);
+            let got_hashes: BTreeSet<_> = got.ref_map.keys().copied().collect();
+            let exp_hashes: BTreeSet<_> = exp_map.keys().copied().collect();
+            assert_eq!(
+                got_hashes, exp_hashes,
+                "hash set mismatch for include_events={include_events}"
+            );
+            for (h, info) in &got.ref_map {
+                let (exp_refs, exp_cps) = &exp_map[h];
+                assert_eq!(
+                    &info.checkpoints, exp_cps,
+                    "checkpoint attribution mismatch for hash {h}"
+                );
+                if !include_events {
+                    assert_eq!(
+                        &info.references, exp_refs,
+                        "reference labels mismatch for hash {h}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Inject corruptions into SQLite:
+    // 1) Tamper `cp-04` tree_root
+    // 2) Add a synthetic delegated checkpoint on `feat` at `seq <= parent_seq` (pointing to cp-02's seq)
+    // 3) Add an out-of-range checkpoint on `main` (`seq = max_seq + 50`)
+    // 4) Add a gap checkpoint on `feat` (`parent_seq < seq < fork_event_seq`)
+    {
+        let db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+        let bad_root = ContentHash::of(b"corrupted-root").to_hex();
+        db.conn()
+            .execute(
+                "UPDATE checkpoints SET tree_root = ?1 WHERE branch_id = 'main' AND name = 'cp-04'",
+                [&bad_root],
+            )
+            .unwrap();
+        let cp02 = db
+            .get_checkpoint(&main_branch, "cp-02")
+            .unwrap()
+            .expect("cp-02");
+        db.conn()
+            .execute(
+                "INSERT INTO checkpoints (name, branch_id, seq, tree_root, in_flight_handles, note, created_ns) VALUES (?1, 'feat', ?2, ?3, '[]', NULL, 1)",
+                rusqlite::params!["feat-delegated-cp02", cp02.seq as i64, cp02.tree_root.to_hex()],
+            )
+            .unwrap();
+        let max_seq = db.max_seq().unwrap().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO checkpoints (name, branch_id, seq, tree_root, in_flight_handles, note, created_ns) VALUES (?1, 'main', ?2, ?3, '[]', NULL, 1)",
+                rusqlite::params!["cp-oob", (max_seq + 50) as i64, bad_root],
+            )
+            .unwrap();
+        let feat_rec = db.get_branch(&feat_branch).unwrap().unwrap();
+        let gap_seq = feat_rec.parent_seq.unwrap() + 1;
+        assert!(gap_seq < feat_rec.fork_event_seq);
+        db.conn()
+            .execute(
+                "INSERT INTO checkpoints (name, branch_id, seq, tree_root, in_flight_handles, note, created_ns) VALUES (?1, 'feat', ?2, ?3, '[]', NULL, 1)",
+                rusqlite::params!["feat-gap", gap_seq as i64, bad_root],
+            )
+            .unwrap();
+
+        let got = collect_cas_references(&db, threshold, true).unwrap();
+        let (exp_map, exp_damaged, exp_errs) = oracle_collect(&db, threshold, true);
+        assert_eq!(got.damaged_checkpoints, exp_damaged);
+        assert!(got.damaged_checkpoints.contains("cp-04"));
+        assert!(got.damaged_checkpoints.contains("cp-oob"));
+        assert!(got.damaged_checkpoints.contains("feat-gap"));
+        assert!(
+            !got.damaged_checkpoints.contains("feat-delegated-cp02"),
+            "delegated fork checkpoint at seq <= parent_seq must verify cleanly against parent branch"
+        );
+        assert_eq!(got.errors.len(), exp_errs);
+        let got_hashes: BTreeSet<_> = got.ref_map.keys().copied().collect();
+        let exp_hashes: BTreeSet<_> = exp_map.keys().copied().collect();
+        assert_eq!(got_hashes, exp_hashes);
+        for (h, info) in &got.ref_map {
+            assert_eq!(info.checkpoints, exp_map[h].1);
+        }
+    }
+
+    // Also verify `check_offline_read_only` reports all damaged checkpoints.
+    let rep = check_offline_read_only(&state_dir, &work_dir, &main_branch, false).unwrap();
+    assert!(!rep.ok);
+    assert!(rep.damaged_checkpoints.contains(&"cp-04".to_string()));
+    assert!(rep.damaged_checkpoints.contains(&"cp-oob".to_string()));
+    assert!(rep.damaged_checkpoints.contains(&"feat-gap".to_string()));
+}
