@@ -470,22 +470,21 @@ fn n3_mount_stays_writable_after_refused_restore() {
 }
 
 /// Makes the running engine hit a real storage error, independent of any restore: another process
-/// damages the shared WAL and changes its length, so the next commit rescans it and stops
+/// appends a damaged frame to the shared WAL, so the next commit finds it when catching up and stops
 /// the engine. The WAL is put back afterwards; only the daemon's in-memory state stays failed.
 fn stop_engine(ws: &Workspace, mnt: &Path) {
     let wal = ws.wal();
     let len = fs::metadata(&wal).expect("SETUP: stat WAL").len();
-    let at = corrupt_wal(&wal, "wal-needle");
     let mut f = OpenOptions::new()
         .append(true)
         .open(&wal)
         .expect("SETUP: open WAL");
-    f.write_all(&[0]).expect("SETUP: grow WAL");
+    f.write_all(&[0xff; 64])
+        .expect("SETUP: append a damaged frame");
 
     let trip = try_put_synced(&mnt.join("trip"), "after");
 
     f.set_len(len).expect("SETUP: shrink WAL");
-    flip_byte(&wal, at);
     assert!(
         trip.is_err(),
         "SETUP: a commit onto a damaged WAL was expected to fail"

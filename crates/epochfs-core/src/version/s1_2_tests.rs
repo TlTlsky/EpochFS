@@ -193,6 +193,8 @@ impl Ws {
                     restored_files: 0,
                     deleted_files: 0,
                     deltas,
+                    target_branch: None,
+                    skipped_paths: Vec::new(),
                 }),
                 ..EventMeta::default()
             },

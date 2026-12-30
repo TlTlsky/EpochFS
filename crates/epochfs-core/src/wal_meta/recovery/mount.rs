@@ -1,7 +1,6 @@
 //! Mount-time recovery, the clean-unmount seal, and the mounted marker.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -37,7 +36,7 @@ use super::wal_phase::{
 };
 use super::{
     DIR_MODE, FILE_MODE, clean_unmount_marker_path, mounted_marker_path, needs_sync_marker_path,
-    recovery_dir, regular_marker_exists, row_i64, row_opt_str, row_str,
+    recovery_dir, regular_marker_exists, row_str,
 };
 
 const CLEAN_UNMOUNT_VERSION: u32 = 1;
@@ -491,7 +490,7 @@ fn try_clean_unmount_fast_mount(
         }
         if journal.db().max_seq()?.unwrap_or(0) != seal.verified_seq
             || journal.db().event_count()? != seal.event_count
-            || compute_tree_root_fast(journal.db(), branch_id)? != seal.tree_root
+            || journal.db().compute_tree_root(branch_id)? != seal.tree_root
             || seal.tracked_stat_root != Some(tracked_stat_root(journal.db(), work_dir, branch_id)?)
         {
             return Ok(None);
@@ -670,7 +669,7 @@ fn record_clean_unmount_locked(
 
     let verified_seq = db.max_seq()?.unwrap_or(0);
     let event_count = db.event_count()?;
-    let tree_root = compute_tree_root_fast(&db, branch_id)?;
+    let tree_root = db.compute_tree_root(branch_id)?;
     let tracked_stat_root = Some(tracked_stat_root(&db, work_dir, branch_id)?);
 
     persist_fsck_watermark_locked(state_dir, branch_id, &db, verified_seq, wal_cursor)?;
@@ -718,40 +717,6 @@ pub fn clear_mounted(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
     validate_ws_id(branch_id.as_str())?;
     let path = mounted_marker_path(state_dir, branch_id);
     fsutil::remove_if_exists(&path)
-}
-
-fn compute_tree_root_fast(db: &MetaDb, branch_id: &BranchId) -> Result<ContentHash> {
-    let mut stmt = db.conn().prepare_cached(
-        "SELECT rel_path, kind, mode, blake3 FROM tree_entries WHERE branch_id = ?1 ORDER BY rel_path ASC",
-    )?;
-    let mut rows = stmt.query(params![branch_id.as_str()])?;
-    let mut hasher = blake3::Hasher::new();
-    let mut count = 0usize;
-    let mut mode_buf = String::with_capacity(16);
-    while let Some(row) = rows.next()? {
-        let rel_path = row_str(row, 0)?;
-        let kind_str = row_str(row, 1)?;
-        let mode_i64 = row_i64(row, 2)?;
-        let mode = u32::try_from(mode_i64).map_err(|_| {
-            EpochError::Storage(format!("invalid mode in tree_entries: {mode_i64}"))
-        })?;
-        let blake3_or_empty = row_opt_str(row, 3)?.unwrap_or("");
-        mode_buf.clear();
-        let _ = write!(&mut mode_buf, "{mode:o}");
-        hasher.update(rel_path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(kind_str.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(mode_buf.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(blake3_or_empty.as_bytes());
-        hasher.update(b"\n");
-        count += 1;
-    }
-    if count == 0 {
-        return Ok(ContentHash::of(b""));
-    }
-    Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
 }
 
 /// Digests the `lstat` result of every tracked path, one syscall per path and no file reads.

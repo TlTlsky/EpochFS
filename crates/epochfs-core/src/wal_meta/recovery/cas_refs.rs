@@ -366,9 +366,9 @@ fn collect_cas_references_incremental(
                 continue;
             }
             let rel_path = RelPath::parse_or_root(row_str(row, 2)?)?;
-            if op == OpKind::Restore {
+            if matches!(op, OpKind::Restore | OpKind::Merge) {
                 let meta: EventMeta = serde_json::from_str(row_str(row, 5)?)?;
-                collect_restore_meta_cas_refs(seq, &meta, threshold, &mut ref_map);
+                collect_delta_cas_refs(seq, op, &meta, threshold, &mut ref_map);
             } else {
                 let before_state: FileState = serde_json::from_str(row_str(row, 3)?)?;
                 let after_state: FileState = serde_json::from_str(row_str(row, 4)?)?;
@@ -466,6 +466,7 @@ pub(super) const fn op_has_event_cas_refs(op: OpKind) -> bool {
             | OpKind::Symlink
             | OpKind::Chmod
             | OpKind::Restore
+            | OpKind::Merge
     )
 }
 
@@ -539,8 +540,8 @@ fn collect_event_cas_refs(
                 ref_map,
             );
         }
-        OpKind::Restore => {
-            collect_restore_meta_cas_refs(ev.seq, &ev.meta, threshold, ref_map);
+        OpKind::Restore | OpKind::Merge => {
+            collect_delta_cas_refs(ev.seq, ev.op, &ev.meta, threshold, ref_map);
         }
         OpKind::BypassWrite
         | OpKind::GitTransition
@@ -580,14 +581,20 @@ pub(super) fn collect_tracked_event_cas_refs(
     }
 }
 
-pub(super) fn collect_restore_meta_cas_refs(
+pub(super) fn collect_delta_cas_refs(
     seq: Seq,
+    op: OpKind,
     meta: &EventMeta,
     threshold: u64,
     ref_map: &mut BTreeMap<ContentHash, CasRefInfo>,
 ) {
-    if let Some(ref rm) = meta.restore {
-        for delta in &rm.deltas {
+    if let Some(deltas) = meta.tree_deltas(op) {
+        let label = if op == OpKind::Merge {
+            "merge"
+        } else {
+            "restore"
+        };
+        for delta in deltas {
             if let Some(ref snap) = delta.before
                 && matches!(snap.kind, FileKind::File | FileKind::Symlink)
                 && (snap.kind == FileKind::Symlink || snap.size <= threshold)
@@ -597,7 +604,7 @@ pub(super) fn collect_restore_meta_cas_refs(
                     .entry(hash)
                     .or_default()
                     .references
-                    .insert(format!("event:{seq}:restore_before:{}", delta.rel_path));
+                    .insert(format!("event:{seq}:{label}_before:{}", delta.rel_path));
             }
             if let Some(ref snap) = delta.after
                 && matches!(snap.kind, FileKind::File | FileKind::Symlink)
@@ -608,7 +615,7 @@ pub(super) fn collect_restore_meta_cas_refs(
                     .entry(hash)
                     .or_default()
                     .references
-                    .insert(format!("event:{seq}:restore_after:{}", delta.rel_path));
+                    .insert(format!("event:{seq}:{label}_after:{}", delta.rel_path));
             }
         }
     }

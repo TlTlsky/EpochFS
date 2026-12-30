@@ -155,6 +155,8 @@ fn event_meta_version_serde_backwards_compat_and_roundtrip() {
                     content_hash: Some(ContentHash::of(b"old")),
                 }),
             }],
+            target_branch: None,
+            skipped_paths: Vec::new(),
         }),
         fork: Some(ForkEventMeta {
             parent_branch: BranchId::new("main"),
@@ -1156,6 +1158,8 @@ fn wal_replay_reconstructs_checkpoint_restore_and_fork_into_fresh_meta_db() {
                 content_hash: Some(ContentHash::of(b"hello")),
             }),
         }],
+        target_branch: None,
+        skipped_paths: Vec::new(),
     });
     writer.append_tx(&[encode_event(&ev4).unwrap()]).unwrap();
 

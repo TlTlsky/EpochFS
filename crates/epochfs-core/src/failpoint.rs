@@ -26,7 +26,15 @@ pub const RESTORE_MID_APPLY: &str = "restore_mid_apply";
 /// Extra failpoint: after WAL `Commit` + `fsync`, before SQLite `meta.db` materialization.
 pub const AFTER_WAL_COMMIT_BEFORE_SQLITE: &str = "after_wal_commit_before_sqlite";
 
-const SLOT_COUNT: usize = 5;
+/// Every failpoint, with its aliases. New ones are named `<module>_<step>` and only need a line here.
+const FAILPOINTS: &[(&str, &[&str])] = &[
+    (CAS_TMP_PARTIAL, &["FI-1", "fi-1"]),
+    (BEFORE_WAL_COMMIT, &["FI-2", "fi-2"]),
+    (CHECKPOINT_MID_WRITE, &["FI-3", "fi-3"]),
+    (RESTORE_MID_APPLY, &["FI-4", "fi-4"]),
+    (AFTER_WAL_COMMIT_BEFORE_SQLITE, &[]),
+];
+const SLOT_COUNT: usize = FAILPOINTS.len();
 
 #[derive(Debug)]
 struct FailpointSlot {
@@ -51,13 +59,7 @@ struct FailpointConfig {
 impl FailpointConfig {
     fn empty() -> Self {
         Self {
-            slots: [
-                FailpointSlot::disabled(),
-                FailpointSlot::disabled(),
-                FailpointSlot::disabled(),
-                FailpointSlot::disabled(),
-                FailpointSlot::disabled(),
-            ],
+            slots: [const { FailpointSlot::disabled() }; SLOT_COUNT],
         }
     }
 }
@@ -65,14 +67,10 @@ impl FailpointConfig {
 static CONFIG: OnceLock<Option<FailpointConfig>> = OnceLock::new();
 
 fn slot_index(name: &str) -> Option<(usize, &'static str)> {
-    match name {
-        CAS_TMP_PARTIAL | "FI-1" | "fi-1" => Some((0, CAS_TMP_PARTIAL)),
-        BEFORE_WAL_COMMIT | "FI-2" | "fi-2" => Some((1, BEFORE_WAL_COMMIT)),
-        CHECKPOINT_MID_WRITE | "FI-3" | "fi-3" => Some((2, CHECKPOINT_MID_WRITE)),
-        RESTORE_MID_APPLY | "FI-4" | "fi-4" => Some((3, RESTORE_MID_APPLY)),
-        AFTER_WAL_COMMIT_BEFORE_SQLITE => Some((4, AFTER_WAL_COMMIT_BEFORE_SQLITE)),
-        _ => None,
-    }
+    FAILPOINTS
+        .iter()
+        .position(|(canonical, aliases)| *canonical == name || aliases.contains(&name))
+        .map(|i| (i, FAILPOINTS[i].0))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

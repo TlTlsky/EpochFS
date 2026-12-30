@@ -60,7 +60,8 @@ pub fn restore_with_journal(
 
     check_git_locks(work_dir)?;
 
-    let (_, target_seq, target_all) = resolve_db_revision(journal.db(), branch_id, &spec)?;
+    let (target_branch, target_seq, target_all) =
+        resolve_db_revision(journal.db(), branch_id, &spec)?;
     let current_all = journal.db().list_tree_entries(branch_id)?;
 
     let mut target_map: BTreeMap<RelPath, TreeEntry> = BTreeMap::new();
@@ -189,6 +190,8 @@ pub fn restore_with_journal(
         }
     }
 
+    let mut skipped_paths: Vec<RelPath> = tombstoned_paths.iter().cloned().collect();
+    skipped_paths.sort();
     let intent = RestoreIntent {
         branch_id: branch_id.clone(),
         target_rev: opts.rev.clone(),
@@ -273,6 +276,8 @@ pub fn restore_with_journal(
                     restored_files,
                     deleted_files,
                     deltas,
+                    target_branch: Some(target_branch.clone()),
+                    skipped_paths: skipped_paths.clone(),
                 }),
                 ..EventMeta::default()
             },

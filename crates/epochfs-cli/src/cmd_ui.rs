@@ -996,6 +996,7 @@ fn op_label_zh(op: OpKind) -> &'static str {
         OpKind::BypassWrite => "旁路直通写入",
         OpKind::RecoverySync => "崩溃自愈同步",
         OpKind::Purge => "敏感路径清洗",
+        OpKind::Merge => "合并分支",
     }
 }
 
@@ -1264,12 +1265,11 @@ fn api_history(
                 .dst_path
                 .as_ref()
                 .is_some_and(|d| d.as_str().contains(needle));
-            let matches_restore = ev.meta.restore.as_ref().is_some_and(|r| {
-                r.deltas
-                    .iter()
-                    .any(|d| d.rel_path.as_str().contains(needle))
-            });
-            if !matches_rel && !matches_dst && !matches_restore {
+            let matches_delta = ev
+                .meta
+                .tree_deltas(ev.op)
+                .is_some_and(|deltas| deltas.iter().any(|d| d.rel_path.as_str().contains(needle)));
+            if !matches_rel && !matches_dst && !matches_delta {
                 continue;
             }
         }
@@ -1362,23 +1362,17 @@ fn api_diff(
             .filter(|s| !s.is_empty());
 
         let mut restore_deltas = Vec::new();
-        let (selected_path, before_state, after_state) = if ev.op == OpKind::Restore
-            && let Some(ref restore_meta) = ev.meta.restore
-            && !restore_meta.deltas.is_empty()
+        let (selected_path, before_state, after_state) = if let Some(deltas) =
+            ev.meta.tree_deltas(ev.op)
+            && !deltas.is_empty()
         {
-            restore_deltas = restore_meta
-                .deltas
+            restore_deltas = deltas
                 .iter()
                 .map(|d| d.rel_path.as_str().to_string())
                 .collect();
             let chosen = requested_path
-                .and_then(|req_p| {
-                    restore_meta
-                        .deltas
-                        .iter()
-                        .find(|d| d.rel_path.as_str() == req_p)
-                })
-                .unwrap_or(&restore_meta.deltas[0]);
+                .and_then(|req_p| deltas.iter().find(|d| d.rel_path.as_str() == req_p))
+                .unwrap_or(&deltas[0]);
             (
                 chosen.rel_path.as_str().to_string(),
                 snapshot_to_file_state(chosen.before.as_ref()),

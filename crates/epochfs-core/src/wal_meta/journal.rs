@@ -19,8 +19,8 @@ use crate::coalesce::PathRouter;
 use crate::failpoint;
 use crate::fsutil;
 use crate::model::{
-    BranchId, EpochError, JournalLockStats, LOCK_CONTENTION_THRESHOLD_NS, OpKind, RelPath, Result,
-    Seq, TxId, WorkspaceEvent,
+    BranchId, ContentHash, EpochError, JournalLockStats, LOCK_CONTENTION_THRESHOLD_NS, OpKind,
+    RelPath, Result, Seq, TxId, WorkspaceEvent,
 };
 use crate::runtime::validate_ws_id;
 use crate::version::seed_workspace_baseline;
@@ -29,7 +29,7 @@ use crate::wal_meta::frame::{
     scan,
 };
 use crate::wal_meta::recovery::touch_needs_sync;
-use crate::wal_meta::sqlite::MetaDb;
+use crate::wal_meta::sqlite::{FormatVersion, MetaDb, newer_version_error};
 
 const DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
@@ -132,7 +132,7 @@ pub struct RestoreIntent {
     pub paths: Vec<RelPath>,
 }
 
-/// Why the work-directory step of [`Journal::commit_restore_with_prepare`] failed.
+/// Why the work-directory step of [`Journal::commit_with_prepare`] failed.
 #[derive(Debug)]
 pub enum RestoreApplyError {
     /// The work directory is exactly as it was before the step.
@@ -147,9 +147,82 @@ impl<E: Into<EpochError>> From<E> for RestoreApplyError {
     }
 }
 
+/// Intent recorded inside a `FrameKind::Prepare` frame before a merge changes the work directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeIntent {
+    pub merge_id: String,
+    /// Target branch, the one whose work directory changes.
+    pub branch_id: BranchId,
+    pub source_branch: BranchId,
+    pub source_seq: Seq,
+    pub target_seq: Seq,
+    pub result_root: ContentHash,
+}
+
+/// What an operation that changes the work directory before its `Commit` frame is about to do.
+///
+/// Stored as JSON with a `kind` tag in v3 logs. v2 logs hold a bare [`RestoreIntent`], for conflict
+/// resolution too, and cannot hold a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrepareIntent {
+    Restore(RestoreIntent),
+    Merge(MergeIntent),
+    ConflictResolve(RestoreIntent),
+}
+
+impl PrepareIntent {
+    /// The branch whose work directory changes.
+    #[must_use]
+    pub const fn branch_id(&self) -> &BranchId {
+        match self {
+            Self::Restore(i) | Self::ConflictResolve(i) => &i.branch_id,
+            Self::Merge(i) => &i.branch_id,
+        }
+    }
+
+    /// Serializes this intent for a `Prepare` frame of a log in `format`.
+    pub fn encode(&self, format: FormatVersion) -> Result<Vec<u8>> {
+        match (format, self) {
+            (FormatVersion::V3, _) => Ok(serde_json::to_vec(self)?),
+            (FormatVersion::V2, Self::Restore(i) | Self::ConflictResolve(i)) => {
+                Ok(serde_json::to_vec(i)?)
+            }
+            (FormatVersion::V2, Self::Merge(_)) => Err(requires_v3_error("merge")),
+        }
+    }
+
+    /// Reads the payload of a `Prepare` frame, `None` if it holds no intent.
+    ///
+    /// An unknown `kind` is an error: the transaction must not be aborted by a program that does not
+    /// know what it left in the work directory.
+    pub fn decode(bytes: &[u8]) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Kind {
+            kind: String,
+        }
+        if let Ok(Kind { kind }) = serde_json::from_slice(bytes) {
+            if !matches!(kind.as_str(), "restore" | "merge" | "conflict_resolve") {
+                return Err(newer_version_error(&format!(
+                    "unfinished operation of kind '{kind}'"
+                )));
+            }
+            return Ok(serde_json::from_slice(bytes).ok());
+        }
+        Ok(serde_json::from_slice(bytes).ok().map(Self::Restore))
+    }
+}
+
+fn requires_v3_error(what: &str) -> EpochError {
+    EpochError::InvalidArgument(format!(
+        "{what} needs workspace format 3; run `epochfs migrate` first"
+    ))
+}
+
 /// Coordinates durable `Prepare -> Payload* -> Commit -> fsync` WAL writes with SQLite indexing.
 pub struct Journal {
     state_dir: PathBuf,
+    format: FormatVersion,
     wal: WalWriter,
     db: MetaDb,
     next_seq: Seq,
@@ -237,6 +310,7 @@ impl Journal {
         Ok((
             Self {
                 state_dir: state_dir.to_path_buf(),
+                format: db.format()?,
                 wal,
                 db,
                 next_seq,
@@ -305,7 +379,7 @@ impl Journal {
                 ev.seq = seq;
                 ev.tx_id = tx_id;
                 seq += 1;
-                encoded.push(encode_event(ev)?);
+                encoded.push(self.encode_checked(ev)?);
             }
             payloads.push(encoded);
             txs.push((tx_id, events));
@@ -367,13 +441,7 @@ impl Journal {
         self.db.checkpoint_wal_truncate()
     }
 
-    /// Executes a two-phase restore transaction:
-    /// `Prepare(RestoreIntent)` + `fsync` -> `prepare_fn(&MetaDb, audit_seq)` ->
-    /// `Abort` + `fsync` on error, or `Payload(audit_event)` + `Commit` + `fsync` + `db.insert_tx` on ok.
-    ///
-    /// The unfinished transaction is what tells recovery that the work directory may be half
-    /// changed. Unless `prepare_fn` undid its changes, `.needs_sync` takes over that role before
-    /// `Abort` is written; if it cannot be written, the transaction is left unfinished.
+    /// [`Self::commit_with_prepare`] for a plain restore.
     pub fn commit_restore_with_prepare<F>(
         &mut self,
         intent: &RestoreIntent,
@@ -382,6 +450,25 @@ impl Journal {
     where
         F: FnOnce(&MetaDb, Seq) -> std::result::Result<WorkspaceEvent, RestoreApplyError>,
     {
+        self.commit_with_prepare(&PrepareIntent::Restore(intent.clone()), prepare_fn)
+    }
+
+    /// Commits one event for an operation that changes the work directory first:
+    /// `Prepare(intent)` + `fsync` -> `prepare_fn(&MetaDb, audit_seq)` ->
+    /// `Abort` + `fsync` on error, or `Payload(audit_event)` + `Commit` + `fsync` + `db.insert_tx` on ok.
+    ///
+    /// The unfinished transaction is what tells recovery that the work directory may be half
+    /// changed. Unless `prepare_fn` undid its changes, `.needs_sync` takes over that role before
+    /// `Abort` is written; if it cannot be written, the transaction is left unfinished.
+    pub fn commit_with_prepare<F>(
+        &mut self,
+        intent: &PrepareIntent,
+        prepare_fn: F,
+    ) -> Result<CommitReceipt>
+    where
+        F: FnOnce(&MetaDb, Seq) -> std::result::Result<WorkspaceEvent, RestoreApplyError>,
+    {
+        let intent_bytes = intent.encode(self.format)?;
         if self.wal.is_poisoned() {
             return Err(EpochError::Storage(
                 "WAL writer poisoned; reopen the journal".into(),
@@ -396,7 +483,6 @@ impl Journal {
         let new_next_seq = audit_seq
             .checked_add(1)
             .ok_or_else(|| EpochError::Storage("event sequence overflow".into()))?;
-        let intent_bytes = serde_json::to_vec(intent)?;
         let tx_id = self.wal.next_tx_id()?;
 
         let before_prepare = self.wal.position();
@@ -415,22 +501,22 @@ impl Journal {
                 return Err(err);
             }
             Err(RestoreApplyError::Diverged(err)) => {
-                return Err(self.abort_diverged_restore(tx_id, &intent.branch_id, err)?);
+                return Err(self.abort_diverged_restore(tx_id, intent.branch_id(), err)?);
             }
         };
 
         ev.seq = audit_seq;
         ev.tx_id = tx_id;
-        let payload = match encode_event(&ev) {
+        let payload = match self.encode_checked(&ev) {
             Ok(bytes) => bytes,
             Err(err) => {
-                return Err(self.abort_diverged_restore(tx_id, &intent.branch_id, err)?);
+                return Err(self.abort_diverged_restore(tx_id, intent.branch_id(), err)?);
             }
         };
 
         if let Err(err) = self.write_restore_commit_frames(tx_id, &payload) {
             self.wal.rollback(after_prepare)?;
-            return Err(self.abort_diverged_restore(tx_id, &intent.branch_id, err)?);
+            return Err(self.abort_diverged_restore(tx_id, intent.branch_id(), err)?);
         }
         self.wal.sync()?;
         self.next_seq = new_next_seq;
@@ -512,7 +598,7 @@ impl Journal {
         let seq = self.next_seq;
         fork_event.seq = seq;
         fork_event.tx_id = tx_id;
-        let payload = encode_event(&fork_event)?;
+        let payload = self.encode_checked(&fork_event)?;
 
         fs::rename(tmp_fork_dir, final_fork_dir)?;
         if let Some(parent) = final_fork_dir.parent() {
@@ -540,15 +626,37 @@ impl Journal {
         })
     }
 
-    pub(crate) fn sync_with_external(&mut self) -> Result<()> {
-        if let Some(scan_report) = self.wal.sync_external_growth()? {
-            let ext_next = compute_next_seq(&self.db, &scan_report)?;
-            self.next_seq = self.next_seq.max(ext_next);
-            if !self.pending.is_empty() {
-                let _ = self.materialize_pending();
-            }
-            self.db.apply_committed(&scan_report)?;
+    fn encode_checked(&self, ev: &WorkspaceEvent) -> Result<Vec<u8>> {
+        if self.format == FormatVersion::V2 && ev.op.requires_v3() {
+            return Err(requires_v3_error("merge"));
         }
+        encode_event(ev)
+    }
+
+    /// On-disk format of this workspace.
+    #[must_use]
+    pub const fn format(&self) -> FormatVersion {
+        self.format
+    }
+
+    pub(crate) fn sync_with_external(&mut self) -> Result<()> {
+        if let Some(scan_report) = self.wal.sync_external_growth()?
+            && let Err(err) = self.apply_external(&scan_report)
+        {
+            // The WAL writer is already past these frames; have the next sync report them again.
+            self.wal.request_full_scan();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn apply_external(&mut self, scan_report: &ScanReport) -> Result<()> {
+        let ext_next = compute_next_seq(&self.db, scan_report)?;
+        self.next_seq = self.next_seq.max(ext_next);
+        if !self.pending.is_empty() {
+            let _ = self.materialize_pending();
+        }
+        self.db.apply_committed(scan_report)?;
         Ok(())
     }
 

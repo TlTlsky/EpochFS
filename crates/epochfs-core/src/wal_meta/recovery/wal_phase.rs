@@ -14,7 +14,7 @@ use crate::wal_meta::frame::{
     FrameKind, FrameSeq, ScanReport, TailState, WalWatermarkCursor, decode_event, scan,
     scan_from_watermark,
 };
-use crate::wal_meta::journal::{Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock};
+use crate::wal_meta::journal::{Journal, JournalOpenReport, PrepareIntent, acquire_commit_lock};
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
 use super::lower_sync::crash_point;
@@ -286,7 +286,7 @@ pub(super) fn run_wal_recovery_phase(
             .as_ref()
             .map_or(&[][..], |r| r.frames.as_slice());
         for &tx_id in &incomplete_txs {
-            let info = inspect_incomplete_tx(frames_slice, tx_id);
+            let info = inspect_incomplete_tx(frames_slice, tx_id)?;
             if info.work_dir_untouched {
                 continue;
             }
@@ -495,6 +495,7 @@ pub(super) fn inspect_wal_read_only_with_watermark(
 
 pub(super) struct IncompleteTxInfo {
     pub(super) branches: BTreeSet<BranchId>,
+    /// The transaction may have changed the work directory (restore, merge, conflict resolution).
     pub(super) is_restore: bool,
     pub(super) unknown_branch: bool,
     /// Only holds events that are committed without changing a work directory, so it says nothing
@@ -505,7 +506,7 @@ pub(super) struct IncompleteTxInfo {
 pub(super) fn inspect_incomplete_tx(
     frames: &[crate::wal_meta::frame::WalFrame],
     tx_id: TxId,
-) -> IncompleteTxInfo {
+) -> Result<IncompleteTxInfo> {
     let mut branches = BTreeSet::new();
     let mut is_restore = false;
     let mut events = 0usize;
@@ -516,8 +517,8 @@ pub(super) fn inspect_incomplete_tx(
         }
         match frame.kind {
             FrameKind::Prepare if !frame.payload.is_empty() => {
-                if let Ok(intent) = serde_json::from_slice::<RestoreIntent>(&frame.payload) {
-                    branches.insert(intent.branch_id);
+                if let Some(intent) = PrepareIntent::decode(&frame.payload)? {
+                    branches.insert(intent.branch_id().clone());
                     is_restore = true;
                 }
                 recorded_only = false;
@@ -535,12 +536,12 @@ pub(super) fn inspect_incomplete_tx(
         }
     }
     let unknown_branch = branches.is_empty();
-    IncompleteTxInfo {
+    Ok(IncompleteTxInfo {
         branches,
         is_restore,
         unknown_branch,
         work_dir_untouched: recorded_only && events > 0,
-    }
+    })
 }
 
 /// Whether committing `ev` leaves the branch's work directory alone.

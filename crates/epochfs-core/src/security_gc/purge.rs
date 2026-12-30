@@ -414,9 +414,9 @@ fn collect_event_hashes_split(
                 collect_file_state_into_hash(&ev.after_state, threshold, other_hashes);
             }
         }
-        OpKind::Restore => {
-            if let Some(ref rm) = ev.meta.restore {
-                for delta in &rm.deltas {
+        OpKind::Restore | OpKind::Merge => {
+            if let Some(deltas) = ev.meta.tree_deltas(ev.op) {
+                for delta in deltas {
                     let is_target = delta.rel_path == *target_path;
                     for snap in [delta.before.as_ref(), delta.after.as_ref()]
                         .into_iter()

@@ -347,9 +347,8 @@ fn event_matches_dep_path(ev: &WorkspaceEvent, path: &RelPath) -> bool {
     {
         return true;
     }
-    if let Some(ref rm) = ev.meta.restore
-        && rm
-            .deltas
+    if let Some(deltas) = ev.meta.tree_deltas(ev.op)
+        && deltas
             .iter()
             .any(|d| d.rel_path == *path || is_dir_ancestor(&d.rel_path, path))
     {
@@ -451,7 +450,7 @@ impl ChangeWindow {
                     Ok(raw.is_some_and(|p| paths.contains(&p)))
                 };
                 let op: String = row.get(11)?;
-                if op == "Restore" || touches(13)? || touches(14)? {
+                if matches!(op.as_str(), "Restore" | "Merge") || touches(13)? || touches(14)? {
                     events.push(decode_row(row)?);
                 }
             }
@@ -537,8 +536,8 @@ fn divergence_cause(
                 (on_path || above_path).then_some(StaleCause::Deleted)
             }
         }
-        OpKind::Restore => {
-            let deltas = &ev.meta.restore.as_ref()?.deltas;
+        OpKind::Restore | OpKind::Merge => {
+            let deltas = ev.meta.tree_deltas(ev.op)?;
             if let Some(delta) = deltas.iter().find(|d| d.rel_path == *path) {
                 return match &delta.after {
                     Some(snap) => state_cause(true, snap.kind, snap.content_hash),
@@ -715,7 +714,7 @@ pub(super) fn mark_stale_claims_for_tx(
         let touched: HashSet<&str> = non_meta_events
             .iter()
             .flat_map(|ev| {
-                let deltas = ev.meta.restore.iter().flat_map(|rm| &rm.deltas);
+                let deltas = ev.meta.tree_deltas(ev.op).unwrap_or_default().iter();
                 std::iter::once(&ev.rel_path)
                     .chain(&ev.dst_path)
                     .chain(deltas.map(|d| &d.rel_path))
@@ -828,7 +827,7 @@ fn find_culprit_for_dep_conn(
         "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta \
          FROM events \
          WHERE branch_id = ?1 AND seq > ?2 AND op NOT IN ('Read', 'Checkpoint', 'Fork') \
-         AND (rel_path IN ({in_list}) OR dst_path IN ({in_list}) OR op = 'Restore') \
+         AND (rel_path IN ({in_list}) OR dst_path IN ({in_list}) OR op IN ('Restore', 'Merge')) \
          ORDER BY seq ASC"
     );
 
@@ -963,9 +962,9 @@ fn apply_event_to_culprit_state(
                 *candidate = Some(ev.clone());
             }
         }
-        OpKind::Restore => {
-            if let Some(ref rm) = ev.meta.restore {
-                if let Some(delta) = rm.deltas.iter().find(|d| d.rel_path == *path) {
+        OpKind::Restore | OpKind::Merge => {
+            if let Some(deltas) = ev.meta.tree_deltas(ev.op) {
+                if let Some(delta) = deltas.iter().find(|d| d.rel_path == *path) {
                     match &delta.after {
                         Some(snap)
                             if snap.kind == FileKind::File
@@ -979,7 +978,7 @@ fn apply_event_to_culprit_state(
                             }
                         }
                     }
-                } else if rm.deltas.iter().any(|d| is_dir_ancestor(&d.rel_path, path))
+                } else if deltas.iter().any(|d| is_dir_ancestor(&d.rel_path, path))
                     && candidate.is_none()
                 {
                     *candidate = Some(ev.clone());
