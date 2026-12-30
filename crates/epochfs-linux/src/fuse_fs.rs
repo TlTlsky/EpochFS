@@ -1,18 +1,21 @@
 //! Thin Linux `fuser::Filesystem` protocol adapter delegating VFS handle/staging state and write
 //! interception to [`epochfs_core::intercept::ViewSessionCore`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
+use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use epochfs_core::cas::CasStore;
-pub use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime, ViewInterceptContext};
 use epochfs_core::intercept::{
     CacheTier, SetattrSpec, VfsAttr, VfsEntryKind, ViewSessionCore, open_flags,
 };
+pub use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime, ViewInterceptContext};
 use epochfs_core::model::{ContentHash, Result as CoreResult};
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
 pub use epochfs_core::runtime::EngineState;
@@ -74,6 +77,313 @@ impl AttributionProbe for DefaultProcProbe {
 /// Linux `include/uapi/linux/fuse.h` `FOPEN_NOFLUSH` (`1 << 5`, Linux >= 6.0; ignored on older kernels).
 const FUSE_FOPEN_NOFLUSH: u32 = 1 << 5;
 
+/// Minimum sequential read size (`256 KiB`) to engage double-buffered large-file readahead.
+const READAHEAD_MIN_SIZE: usize = 256 * 1024;
+/// Preallocated readahead buffer capacity (`1 MiB`, matching `FUSE_MAX_PAGES`).
+const READAHEAD_BUF_SIZE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefetchKey {
+    fh: u64,
+    ino: u64,
+    epoch: u64,
+    offset: u64,
+    size: usize,
+}
+
+#[derive(Debug)]
+enum PrefetchSlotState {
+    Idle {
+        buf: Vec<u8>,
+    },
+    Pending {
+        job_gen: u64,
+        key: PrefetchKey,
+        file: Arc<File>,
+        buf: Vec<u8>,
+    },
+    InProgress {
+        job_gen: u64,
+        key: PrefetchKey,
+    },
+    Ready {
+        key: PrefetchKey,
+        buf: Vec<u8>,
+        len: usize,
+        err: Option<libc::c_int>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct PrefetchSlotInner {
+    generation: u64,
+    state: PrefetchSlotState,
+}
+
+#[derive(Debug)]
+struct SeqReadaheadPipeline {
+    shared: Arc<(Mutex<PrefetchSlotInner>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SeqReadaheadPipeline {
+    fn start() -> std::io::Result<Self> {
+        let shared = Arc::new((
+            Mutex::new(PrefetchSlotInner {
+                generation: 0,
+                state: PrefetchSlotState::Idle {
+                    buf: vec![0u8; READAHEAD_BUF_SIZE],
+                },
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("epochfs-readahead".into())
+            .spawn(move || Self::worker_loop(worker_shared))?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    fn worker_loop(shared: Arc<(Mutex<PrefetchSlotInner>, Condvar)>) {
+        let (lock, cvar) = &*shared;
+        loop {
+            let (job_gen, key, file, mut buf) = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match &guard.state {
+                        PrefetchSlotState::Pending { .. } => {
+                            let prev = std::mem::replace(
+                                &mut guard.state,
+                                PrefetchSlotState::Idle { buf: Vec::new() },
+                            );
+                            let PrefetchSlotState::Pending {
+                                job_gen,
+                                key,
+                                file,
+                                buf,
+                            } = prev
+                            else {
+                                unreachable!();
+                            };
+                            guard.state = PrefetchSlotState::InProgress { job_gen, key };
+                            break (job_gen, key, file, buf);
+                        }
+                        PrefetchSlotState::Shutdown => return,
+                        _ => {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                }
+            };
+
+            if buf.len() < key.size {
+                buf.resize(key.size, 0);
+            }
+            let mut total = 0usize;
+            let mut err_out = None;
+            while total < key.size {
+                match file.read_at(&mut buf[total..key.size], key.offset + total as u64) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        err_out = Some(epochfs_core::intercept::io_errno(&e));
+                        break;
+                    }
+                }
+            }
+            drop(file);
+
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.state, PrefetchSlotState::Shutdown) {
+                return;
+            }
+            if guard.generation == job_gen {
+                guard.state = PrefetchSlotState::Ready {
+                    key,
+                    buf,
+                    len: total,
+                    err: err_out,
+                };
+            } else {
+                guard.state = PrefetchSlotState::Idle { buf };
+            }
+            cvar.notify_all();
+        }
+    }
+
+    fn take_ready_or_wait(
+        &self,
+        want: PrefetchKey,
+        reply_buf: &mut Vec<u8>,
+    ) -> Option<std::result::Result<usize, libc::c_int>> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &guard.state {
+                PrefetchSlotState::InProgress { job_gen, key }
+                    if *job_gen == guard.generation && *key == want =>
+                {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                PrefetchSlotState::Pending { key, .. } if *key == want => {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                PrefetchSlotState::Ready { key, .. } if *key == want => {
+                    let prev = std::mem::replace(
+                        &mut guard.state,
+                        PrefetchSlotState::Idle { buf: Vec::new() },
+                    );
+                    let PrefetchSlotState::Ready {
+                        mut buf, len, err, ..
+                    } = prev
+                    else {
+                        unreachable!();
+                    };
+                    std::mem::swap(reply_buf, &mut buf);
+                    if buf.len() < READAHEAD_BUF_SIZE {
+                        buf.resize(READAHEAD_BUF_SIZE, 0);
+                    }
+                    guard.state = PrefetchSlotState::Idle { buf };
+                    return Some(match err {
+                        Some(e) => Err(e),
+                        None => Ok(len),
+                    });
+                }
+                PrefetchSlotState::Pending { .. } => {
+                    let prev = std::mem::replace(
+                        &mut guard.state,
+                        PrefetchSlotState::Idle { buf: Vec::new() },
+                    );
+                    if let PrefetchSlotState::Pending { buf, .. } = prev {
+                        guard.state = PrefetchSlotState::Idle { buf };
+                    }
+                    guard.generation = guard.generation.wrapping_add(1);
+                    return None;
+                }
+                PrefetchSlotState::Ready { .. } => {
+                    let prev = std::mem::replace(
+                        &mut guard.state,
+                        PrefetchSlotState::Idle { buf: Vec::new() },
+                    );
+                    if let PrefetchSlotState::Ready { buf, .. } = prev {
+                        guard.state = PrefetchSlotState::Idle { buf };
+                    }
+                    guard.generation = guard.generation.wrapping_add(1);
+                    return None;
+                }
+                PrefetchSlotState::InProgress { .. } => {
+                    guard.generation = guard.generation.wrapping_add(1);
+                    return None;
+                }
+                PrefetchSlotState::Idle { .. } | PrefetchSlotState::Shutdown => return None,
+            }
+        }
+    }
+
+    fn submit_next(&self, key: PrefetchKey, file: Arc<File>) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = match &guard.state {
+            PrefetchSlotState::Idle { .. }
+            | PrefetchSlotState::Pending { .. }
+            | PrefetchSlotState::Ready { .. } => {
+                let prev = std::mem::replace(
+                    &mut guard.state,
+                    PrefetchSlotState::Idle { buf: Vec::new() },
+                );
+                match prev {
+                    PrefetchSlotState::Idle { buf }
+                    | PrefetchSlotState::Pending { buf, .. }
+                    | PrefetchSlotState::Ready { buf, .. } => buf,
+                    _ => unreachable!(),
+                }
+            }
+            PrefetchSlotState::InProgress { .. } => {
+                guard.generation = guard.generation.wrapping_add(1);
+                return;
+            }
+            PrefetchSlotState::Shutdown => return,
+        };
+        guard.generation = guard.generation.wrapping_add(1);
+        let job_gen = guard.generation;
+        guard.state = PrefetchSlotState::Pending {
+            job_gen,
+            key,
+            file,
+            buf,
+        };
+        cvar.notify_one();
+    }
+
+    fn invalidate_matching(&self, pred: impl Fn(&PrefetchKey) -> bool) {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_now = match &guard.state {
+            PrefetchSlotState::Pending { key, .. }
+            | PrefetchSlotState::InProgress { key, .. }
+            | PrefetchSlotState::Ready { key, .. } => pred(key),
+            PrefetchSlotState::Idle { .. } | PrefetchSlotState::Shutdown => false,
+        };
+        if !matches_now {
+            return;
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+        if matches!(
+            guard.state,
+            PrefetchSlotState::Pending { .. } | PrefetchSlotState::Ready { .. }
+        ) {
+            let prev = std::mem::replace(
+                &mut guard.state,
+                PrefetchSlotState::Idle { buf: Vec::new() },
+            );
+            if let PrefetchSlotState::Pending { buf, .. } | PrefetchSlotState::Ready { buf, .. } =
+                prev
+            {
+                guard.state = PrefetchSlotState::Idle { buf };
+            }
+        }
+    }
+
+    fn invalidate_fh(&self, fh: u64) {
+        self.invalidate_matching(|k| k.fh == fh);
+    }
+
+    fn invalidate_ino(&self, ino: u64) {
+        self.invalidate_matching(|k| k.ino == ino);
+    }
+
+    fn invalidate_all(&self) {
+        self.invalidate_matching(|_| true);
+    }
+}
+
+impl Drop for SeqReadaheadPipeline {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.state = PrefetchSlotState::Shutdown;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReadaheadHandleState {
+    ino: u64,
+    prev_end: Option<u64>,
+    file: Option<Arc<File>>,
+}
+
 /// FUSE filesystem adapter backed by `lower_dir` (pass-through via `new`, write-intercepted via
 /// `with_interception` or `with_shared_runtime`).
 #[derive(Debug)]
@@ -85,6 +395,12 @@ pub struct EpochFuseFs {
     writing_inodes: HashMap<u64, usize>,
     /// Open handles opened with `FOPEN_DIRECT_IO` (never populate this view's page cache).
     direct_io_fhs: HashSet<u64>,
+    /// Eligible large `TrackedReadOnly` `DIRECT_IO` handles without active writers.
+    readahead_handles: HashMap<u64, ReadaheadHandleState>,
+    /// Lazily started single-slot double-buffered readahead pipeline (`1 MiB x 2`).
+    readahead: Option<SeqReadaheadPipeline>,
+    #[cfg(test)]
+    readahead_hit_count: u64,
     /// Inodes that have had at least one non-`DIRECT_IO` open/read since last eviction.
     page_cached_inodes: HashSet<u64>,
     /// Last `TrackedReadOnly` content hash observed in this view's page cache per inode.
@@ -102,6 +418,10 @@ impl EpochFuseFs {
             writer_fhs: HashMap::new(),
             writing_inodes: HashMap::new(),
             direct_io_fhs: HashSet::new(),
+            readahead_handles: HashMap::new(),
+            readahead: None,
+            #[cfg(test)]
+            readahead_hit_count: 0,
             page_cached_inodes: HashSet::new(),
             cached_content_hash: HashMap::new(),
             read_buf: Vec::new(),
@@ -120,6 +440,10 @@ impl EpochFuseFs {
             writer_fhs: HashMap::new(),
             writing_inodes: HashMap::new(),
             direct_io_fhs: HashSet::new(),
+            readahead_handles: HashMap::new(),
+            readahead: None,
+            #[cfg(test)]
+            readahead_hit_count: 0,
             page_cached_inodes: HashSet::new(),
             cached_content_hash: HashMap::new(),
             read_buf: Vec::new(),
@@ -225,6 +549,7 @@ impl EpochFuseFs {
     }
 
     fn evict_self_page_cache(&mut self, ino: u64) {
+        self.invalidate_readahead_ino(ino);
         if !self.page_cached_inodes.remove(&ino) {
             return;
         }
@@ -236,10 +561,240 @@ impl EpochFuseFs {
         }
     }
 
+    fn invalidate_readahead_fh(&mut self, fh: u64) {
+        self.readahead_handles.remove(&fh);
+        if let Some(ref ra) = self.readahead {
+            ra.invalidate_fh(fh);
+        }
+    }
+
+    fn invalidate_readahead_ino(&mut self, ino: u64) {
+        for handle in self.readahead_handles.values_mut() {
+            if handle.ino == ino {
+                handle.prev_end = None;
+            }
+        }
+        if let Some(ref ra) = self.readahead {
+            ra.invalidate_ino(ino);
+        }
+    }
+
+    fn invalidate_readahead_all(&mut self) {
+        if let Some(ref ra) = self.readahead {
+            ra.invalidate_all();
+        }
+    }
+
+    fn open_with_state(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        ino: u64,
+        flags: i32,
+    ) -> std::result::Result<(u64, u32), libc::c_int> {
+        let (fh, mut reply_flags) = self.core.open_existing(pid, uid, ino, flags)?;
+        let acc = flags & libc::O_ACCMODE;
+        let is_rdonly_trunc = acc == libc::O_RDONLY && (flags & libc::O_TRUNC) != 0;
+        if acc != libc::O_RDONLY {
+            self.invalidate_readahead_ino(ino);
+            self.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
+        } else if is_rdonly_trunc {
+            self.invalidate_readahead_ino(ino);
+            self.cached_content_hash.remove(&ino);
+            self.page_cached_inodes.remove(&ino);
+            reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
+            if let Some(ref c) = self.cache {
+                c.bump_view_epoch(self.core.view_id());
+            }
+        } else if !self.core.is_linked_worktree_mode() {
+            reply_flags |= FUSE_FOPEN_NOFLUSH;
+        }
+        if self.cache.is_none() {
+            reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
+        } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
+            && let Some(live_hash) = self.core.handle_content_hash(fh)
+        {
+            if self
+                .cached_content_hash
+                .get(&ino)
+                .is_some_and(|&cached| cached != live_hash)
+            {
+                reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
+            }
+            self.cached_content_hash.insert(ino, live_hash);
+        }
+        if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
+            self.direct_io_fhs.insert(fh);
+            if acc == libc::O_RDONLY
+                && !is_rdonly_trunc
+                && !self.is_writing(ino)
+                && self.core.is_streaming_readahead_eligible(fh)
+            {
+                self.readahead_handles.insert(
+                    fh,
+                    ReadaheadHandleState {
+                        ino,
+                        prev_end: None,
+                        file: None,
+                    },
+                );
+            }
+        } else {
+            self.page_cached_inodes.insert(ino);
+        }
+        Ok((fh, reply_flags))
+    }
+
+    fn read_into_buf(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+    ) -> std::result::Result<usize, libc::c_int> {
+        let sz = size as usize;
+        if offset >= 0 && !self.is_writing(ino) && self.readahead_handles.contains_key(&fh) {
+            let off = offset as u64;
+            let epoch = self.epoch();
+            let prev_end = self.readahead_handles.get(&fh).and_then(|h| h.prev_end);
+            let is_seq =
+                prev_end == Some(off) && (READAHEAD_MIN_SIZE..=READAHEAD_BUF_SIZE).contains(&sz);
+
+            if is_seq {
+                let key = PrefetchKey {
+                    fh,
+                    ino,
+                    epoch,
+                    offset: off,
+                    size: sz,
+                };
+                if let Some(ref ra) = self.readahead
+                    && let Some(res) = ra.take_ready_or_wait(key, &mut self.read_buf)
+                {
+                    let n = res?;
+                    self.core.sync_tracked_readonly_readset(fh)?;
+                    #[cfg(test)]
+                    {
+                        self.readahead_hit_count += 1;
+                    }
+                    let next_off = off.saturating_add(n as u64);
+                    let next_file = self.readahead_handles.get_mut(&fh).and_then(|h| {
+                        h.prev_end = Some(next_off);
+                        h.file.clone()
+                    });
+                    if n == sz
+                        && let Some(file) = next_file
+                        && let Some(ref ra) = self.readahead
+                    {
+                        ra.submit_next(
+                            PrefetchKey {
+                                fh,
+                                ino,
+                                epoch,
+                                offset: next_off,
+                                size: sz,
+                            },
+                            file,
+                        );
+                    }
+                    return Ok(n);
+                }
+
+                // Sequential miss (first arming chunk or after epoch invalidation): read now,
+                // then immediately arm prefetch for the next chunk before replying to `/dev/fuse`.
+                if self.read_buf.len() < READAHEAD_BUF_SIZE {
+                    self.read_buf.resize(READAHEAD_BUF_SIZE, 0);
+                }
+                let n = self
+                    .core
+                    .read_handle_into(fh, offset, size, &mut self.read_buf)?;
+                let next_off = off.saturating_add(n as u64);
+                let mut cloned_file = self.readahead_handles.get_mut(&fh).and_then(|h| {
+                    h.prev_end = Some(next_off);
+                    h.file.clone()
+                });
+                if n == sz {
+                    if cloned_file.is_none()
+                        && let Some(f) = self.core.clone_streaming_readahead_file(fh)
+                    {
+                        let arc_f = Arc::new(f);
+                        if let Some(h) = self.readahead_handles.get_mut(&fh) {
+                            h.file = Some(Arc::clone(&arc_f));
+                        }
+                        cloned_file = Some(arc_f);
+                    }
+                    if let Some(file) = cloned_file {
+                        if self.readahead.is_none()
+                            && let Ok(pipeline) = SeqReadaheadPipeline::start()
+                        {
+                            self.readahead = Some(pipeline);
+                        }
+                        if let Some(ref ra) = self.readahead {
+                            ra.submit_next(
+                                PrefetchKey {
+                                    fh,
+                                    ino,
+                                    epoch,
+                                    offset: next_off,
+                                    size: sz,
+                                },
+                                file,
+                            );
+                        }
+                    }
+                }
+                return Ok(n);
+            }
+
+            // First chunk (offset 0) or non-sequential seek / small read: invalidate any stale
+            // prefetch for this handle and record `prev_end` for the next sequential chunk.
+            if let Some(ref ra) = self.readahead {
+                ra.invalidate_fh(fh);
+            }
+            let n = self
+                .core
+                .read_handle_into(fh, offset, size, &mut self.read_buf)?;
+            if let Some(h) = self.readahead_handles.get_mut(&fh) {
+                h.prev_end = Some(off.saturating_add(n as u64));
+            }
+            return Ok(n);
+        }
+
+        let n = self
+            .core
+            .read_handle_into(fh, offset, size, &mut self.read_buf)?;
+        if !self.direct_io_fhs.contains(&fh) {
+            self.page_cached_inodes.insert(ino);
+            if let Some(h) = self.core.handle_content_hash(fh) {
+                self.cached_content_hash.insert(ino, h);
+            }
+        }
+        Ok(n)
+    }
+
+    fn release_with_state(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        fh: u64,
+    ) -> std::result::Result<(), libc::c_int> {
+        self.invalidate_readahead_fh(fh);
+        self.direct_io_fhs.remove(&fh);
+        let dirty_ino = self
+            .untrack_writer(fh)
+            .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
+        let res = self.core.release_handle(pid, uid, fh);
+        if let Some(ino) = dirty_ino {
+            self.evict_self_page_cache(ino);
+        }
+        res
+    }
+
     fn publish_with_parent(
         &self,
         ino: u64,
         parent_ino: Option<u64>,
+        is_dir: Option<bool>,
         before: u64,
         reply: impl FnOnce(Duration),
     ) {
@@ -249,7 +804,7 @@ impl EpochFuseFs {
             && !self.is_writing(ino)
         {
             let tier = if cache.policy() == TtlPolicy::Adaptive {
-                self.core.cache_tier(ino)
+                self.core.cache_tier_with_kind(ino, is_dir)
             } else {
                 CacheTier::Normal
             };
@@ -261,7 +816,7 @@ impl EpochFuseFs {
 
     #[cfg(test)]
     fn publish(&self, ino: u64, before: u64, reply: impl FnOnce(Duration)) {
-        self.publish_with_parent(ino, None, before, reply);
+        self.publish_with_parent(ino, None, None, before, reply);
     }
 
     fn lookup_with_ttl(
@@ -272,7 +827,13 @@ impl EpochFuseFs {
         let epoch = self.epoch();
         let attr = self.core.lookup_op(parent, name)?;
         let mut ttl = Duration::ZERO;
-        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
+        self.publish_with_parent(
+            attr.ino,
+            Some(parent),
+            Some(attr.kind == VfsEntryKind::Directory),
+            epoch,
+            |d| ttl = d,
+        );
         Ok((ttl, attr))
     }
 
@@ -287,7 +848,13 @@ impl EpochFuseFs {
         // Per-handle staged metadata must not leak into shared kernel attributes.
         let mut ttl = Duration::ZERO;
         if fh.is_none() {
-            self.publish_with_parent(ino, None, epoch, |d| ttl = d);
+            self.publish_with_parent(
+                ino,
+                None,
+                Some(attr.kind == VfsEntryKind::Directory),
+                epoch,
+                |d| ttl = d,
+            );
         }
         Ok((ttl, attr))
     }
@@ -303,12 +870,21 @@ impl EpochFuseFs {
         let fh = spec.fh;
         let mutated_size = spec.size.is_some();
         let attr = self.core.setattr_op(pid, uid, ino, spec)?;
-        if mutated_size && let Some(id) = fh {
-            self.mark_writer_dirty(id);
+        if mutated_size {
+            self.invalidate_readahead_ino(ino);
+            if let Some(id) = fh {
+                self.mark_writer_dirty(id);
+            }
         }
         let mut ttl = Duration::ZERO;
         if fh.is_none() && !self.is_writing(ino) && self.core.inodes.is_live(ino) {
-            self.publish_with_parent(ino, None, epoch, |d| ttl = d);
+            self.publish_with_parent(
+                ino,
+                None,
+                Some(attr.kind == VfsEntryKind::Directory),
+                epoch,
+                |d| ttl = d,
+            );
         }
         Ok((ttl, attr))
     }
@@ -325,7 +901,7 @@ impl EpochFuseFs {
         let epoch = self.epoch();
         let attr = self.core.mkdir_op(pid, uid, parent, name, mode, umask)?;
         let mut ttl = Duration::ZERO;
-        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), Some(true), epoch, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -340,7 +916,7 @@ impl EpochFuseFs {
         let epoch = self.epoch();
         let attr = self.core.symlink_op(pid, uid, parent, link_name, target)?;
         let mut ttl = Duration::ZERO;
-        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), Some(false), epoch, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -359,6 +935,45 @@ impl EpochFuseFs {
     /// Mutably borrows the underlying OS-neutral [`ViewSessionCore`].
     pub fn core_mut(&mut self) -> &mut ViewSessionCore {
         &mut self.core
+    }
+
+    #[cfg(test)]
+    fn open_for_test(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        ino: u64,
+        flags: i32,
+    ) -> std::result::Result<(u64, u32), libc::c_int> {
+        self.open_with_state(pid, uid, ino, flags)
+    }
+
+    #[cfg(test)]
+    fn read_for_test(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+    ) -> std::result::Result<(usize, usize), libc::c_int> {
+        let n = self.read_into_buf(ino, fh, offset, size)?;
+        Ok((n, self.read_buf.as_ptr() as usize))
+    }
+
+    #[cfg(test)]
+    fn release_for_test(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        _ino: u64,
+        fh: u64,
+    ) -> std::result::Result<(), libc::c_int> {
+        self.release_with_state(pid, uid, fh)
+    }
+
+    #[cfg(test)]
+    fn readahead_hits(&self) -> u64 {
+        self.readahead_hit_count
     }
 }
 
@@ -430,6 +1045,8 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn destroy(&mut self) {
+        self.readahead_handles.clear();
+        drop(self.readahead.take());
         self.core.destroy();
     }
 
@@ -443,6 +1060,7 @@ impl Filesystem for EpochFuseFs {
     fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
         self.core.forget_op(ino, nlookup);
         if !self.core.has_nlookup(ino) {
+            self.invalidate_readahead_ino(ino);
             self.page_cached_inodes.remove(&ino);
             self.cached_content_hash.remove(&ino);
         }
@@ -519,6 +1137,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.invalidate_readahead_all();
         match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, false)
@@ -529,6 +1148,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.invalidate_readahead_all();
         match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, true)
@@ -562,6 +1182,7 @@ impl Filesystem for EpochFuseFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        self.invalidate_readahead_all();
         match self.core.rename_op(
             req.pid(),
             req.uid(),
@@ -581,38 +1202,8 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
-            Ok((fh, mut reply_flags)) => {
-                if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 {
-                    self.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
-                } else if !self.core.is_linked_worktree_mode() {
-                    // Read-only handles carry zero flush state outside linked-worktree mode;
-                    // skip synchronous FUSE_FLUSH on close.
-                    reply_flags |= FUSE_FOPEN_NOFLUSH;
-                }
-                if self.cache.is_none() {
-                    // Mounts without a cache Notifier cannot push page invalidations; drop
-                    // FOPEN_KEEP_CACHE so open() revalidates the inode's page cache.
-                    reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
-                } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
-                    && let Some(live_hash) = self.core.handle_content_hash(fh)
-                {
-                    if self
-                        .cached_content_hash
-                        .get(&ino)
-                        .is_some_and(|&cached| cached != live_hash)
-                    {
-                        reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
-                    }
-                    self.cached_content_hash.insert(ino, live_hash);
-                }
-                if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
-                    self.direct_io_fhs.insert(fh);
-                } else {
-                    self.page_cached_inodes.insert(ino);
-                }
-                reply.opened(fh, reply_flags);
-            }
+        match self.open_with_state(req.pid(), req.uid(), ino, flags) {
+            Ok((fh, reply_flags)) => reply.opened(fh, reply_flags),
             Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
         }
     }
@@ -632,6 +1223,7 @@ impl Filesystem for EpochFuseFs {
             .create_file(req.pid(), req.uid(), parent, name, mode, umask, flags)
         {
             Ok((attr, fh, reply_flags)) => {
+                self.invalidate_readahead_ino(attr.ino);
                 self.track_writer(fh, attr.ino, true);
                 if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
                     self.direct_io_fhs.insert(fh);
@@ -655,19 +1247,8 @@ impl Filesystem for EpochFuseFs {
         _: Option<u64>,
         reply: ReplyData,
     ) {
-        match self
-            .core
-            .read_handle_into(fh, offset, size, &mut self.read_buf)
-        {
-            Ok(n) => {
-                if !self.direct_io_fhs.contains(&fh) {
-                    self.page_cached_inodes.insert(ino);
-                    if let Some(h) = self.core.handle_content_hash(fh) {
-                        self.cached_content_hash.insert(ino, h);
-                    }
-                }
-                reply.data(&self.read_buf[..n]);
-            }
+        match self.read_into_buf(ino, fh, offset, size) {
+            Ok(n) => reply.data(&self.read_buf[..n]),
             Err(err) => reply.error(err),
         }
     }
@@ -675,7 +1256,7 @@ impl Filesystem for EpochFuseFs {
     fn write(
         &mut self,
         req: &Request<'_>,
-        _: u64,
+        ino: u64,
         fh: u64,
         offset: i64,
         data: &[u8],
@@ -684,6 +1265,7 @@ impl Filesystem for EpochFuseFs {
         _: Option<u64>,
         reply: ReplyWrite,
     ) {
+        self.invalidate_readahead_ino(ino);
         match self.core.write_handle(req.pid(), fh, offset, data) {
             Ok(written) => {
                 self.mark_writer_dirty(fh);
@@ -715,15 +1297,7 @@ impl Filesystem for EpochFuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.direct_io_fhs.remove(&fh);
-        let dirty_ino = self
-            .untrack_writer(fh)
-            .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
-        let res = self.core.release_handle(req.pid(), req.uid(), fh);
-        if let Some(ino) = dirty_ino {
-            self.evict_self_page_cache(ino);
-        }
-        match res {
+        match self.release_with_state(req.pid(), req.uid(), fh) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(err),
         }
@@ -837,6 +1411,960 @@ impl Filesystem for EpochFuseFs {
             ),
             Err(e) => reply.error(e as libc::c_int),
         }
+    }
+
+    fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
+        reply.ok();
+    }
+}
+
+type FuseWorkerJob = Box<dyn FnOnce(&mut Vec<u8>) + Send + 'static>;
+
+struct WorkerQueueInner {
+    jobs: VecDeque<FuseWorkerJob>,
+    closed: bool,
+}
+
+/// Bounded FIFO worker pool offloading FUSE callbacks off `/dev/fuse`'s reader loop when
+/// `MountConfig::fuse_workers > 1` is opted in. Each worker owns a persistent reusable `read_buf`.
+struct FuseWorkerPool {
+    worker_count: usize,
+    max_queued: usize,
+    shared: Arc<(Mutex<WorkerQueueInner>, Condvar, Condvar)>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for FuseWorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuseWorkerPool")
+            .field("worker_count", &self.worker_count)
+            .field("max_queued", &self.max_queued)
+            .finish()
+    }
+}
+
+impl FuseWorkerPool {
+    fn new(worker_count: usize, view_id: &str) -> std::io::Result<Self> {
+        let count = worker_count.clamp(1, 32);
+        let max_queued = count.saturating_mul(8).max(16);
+        let shared = Arc::new((
+            Mutex::new(WorkerQueueInner {
+                jobs: VecDeque::with_capacity(max_queued),
+                closed: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let q = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("epochfs-fuse-{view_id}-{idx}"))
+                .spawn(move || {
+                    let mut read_buf = Vec::new();
+                    let (lock, not_empty, not_full) = &*q;
+                    loop {
+                        let job = {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(job) = guard.jobs.pop_front() {
+                                    not_full.notify_one();
+                                    break Some(job);
+                                }
+                                if guard.closed {
+                                    break None;
+                                }
+                                guard = not_empty.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        match job {
+                            Some(f) => f(&mut read_buf),
+                            None => return,
+                        }
+                    }
+                })?;
+            workers.push(handle);
+        }
+        Ok(Self {
+            worker_count: count,
+            max_queued,
+            shared,
+            workers,
+        })
+    }
+
+    fn spawn(&self, job: impl FnOnce(&mut Vec<u8>) + Send + 'static) {
+        let (lock, not_empty, not_full) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.jobs.len() >= self.max_queued && !guard.closed {
+            guard = not_full.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if guard.closed {
+            drop(guard);
+            let mut scratch = Vec::new();
+            job(&mut scratch);
+            return;
+        }
+        guard.jobs.push_back(Box::new(job));
+        not_empty.notify_one();
+    }
+
+    fn shutdown_and_join(&mut self) {
+        {
+            let (lock, not_empty, not_full) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            not_empty.notify_all();
+            not_full.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FuseWorkerPool {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
+type PooledRoFileMap = Mutex<HashMap<u64, (Arc<File>, bool)>>;
+
+/// Opt-in multi-threaded FUSE wrapper around [`EpochFuseFs`] activated when
+/// `MountConfig::fuse_workers > 1` (or `EPOCHFS_FUSE_WORKERS > 1`).
+///
+/// Blocking `write`, `flush`, `fsync`, `release`, and `read` operations on detached/cloned
+/// handles run completely outside the per-view mutex so slow I/O never head-of-line blocks
+/// `lookup`, `getattr`, `statfs`, or concurrent reads/writes on other inodes.
+#[derive(Debug)]
+pub struct PooledEpochFuseFs {
+    state: Arc<Mutex<EpochFuseFs>>,
+    ro_files: Arc<PooledRoFileMap>,
+    pool: FuseWorkerPool,
+    lower_dir: PathBuf,
+    cache: Option<Arc<LinuxFuseCacheInvalidator>>,
+    view_id: String,
+    metadata_cache_enabled: bool,
+}
+
+impl PooledEpochFuseFs {
+    /// Wraps `fs` in a bounded `workers`-thread FUSE dispatch pool.
+    pub fn new(fs: EpochFuseFs, workers: usize) -> std::io::Result<Self> {
+        let lower_dir = fs.core.lower_dir().to_path_buf();
+        let cache = fs.cache.clone();
+        let view_id = fs.core.view_id().to_owned();
+        let metadata_cache_enabled = fs.metadata_cache_enabled();
+        let pool = FuseWorkerPool::new(workers, &view_id)?;
+        Ok(Self {
+            state: Arc::new(Mutex::new(fs)),
+            ro_files: Arc::new(Mutex::new(HashMap::new())),
+            pool,
+            lower_dir,
+            cache,
+            view_id,
+            metadata_cache_enabled,
+        })
+    }
+
+    fn evict_self_page_cache_unlocked(
+        state: &Mutex<EpochFuseFs>,
+        cache: Option<&Arc<LinuxFuseCacheInvalidator>>,
+        view_id: &str,
+        ino: u64,
+    ) {
+        let needs_evict = {
+            let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+            fs.invalidate_readahead_ino(ino);
+            fs.page_cached_inodes.remove(&ino)
+        };
+        if !needs_evict {
+            return;
+        }
+        let Some(c) = cache else {
+            return;
+        };
+        if c.invalidate_self_inode(view_id, ino) {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cached_content_hash
+                .remove(&ino);
+        }
+    }
+}
+
+impl Filesystem for PooledEpochFuseFs {
+    fn init(
+        &mut self,
+        _req: &Request<'_>,
+        config: &mut KernelConfig,
+    ) -> std::result::Result<(), libc::c_int> {
+        let _ = config.add_capabilities(fuser::consts::FUSE_ATOMIC_O_TRUNC);
+        let _ = config.add_capabilities(fuser::consts::FUSE_FILE_OPS);
+        let _ = config.add_capabilities(fuser::consts::FUSE_ASYNC_READ);
+        let _ = config.add_capabilities(fuser::consts::FUSE_MAX_PAGES);
+        let _ = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS);
+        let _ = config.add_capabilities(fuser::consts::FUSE_DO_READDIRPLUS);
+        let _ = config.add_capabilities(fuser::consts::FUSE_READDIRPLUS_AUTO);
+        let _ = config.add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS);
+        let _ = self.metadata_cache_enabled;
+        if let Err(max_ra) = config.set_max_readahead(u32::MAX) {
+            let _ = config.set_max_readahead(max_ra);
+        }
+        if let Err(max_wr) = config.set_max_write(u32::MAX) {
+            let _ = config.set_max_write(max_wr);
+        }
+        let _ = config.set_max_background(64);
+        let _ = config.set_congestion_threshold(48);
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        self.pool.shutdown_and_join();
+        self.ro_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut fs = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        fs.readahead_handles.clear();
+        drop(fs.readahead.take());
+        fs.core.destroy();
+    }
+
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let state = Arc::clone(&self.state);
+        let name = name.to_os_string();
+        self.pool.spawn(move |_| {
+            let res = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup_with_ttl(parent, &name);
+            match res {
+                Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        let mut fs = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        fs.core.forget_op(ino, nlookup);
+        if !fs.core.has_nlookup(ino) {
+            fs.invalidate_readahead_ino(ino);
+            fs.page_cached_inodes.remove(&ino);
+            fs.cached_content_hash.remove(&ino);
+        }
+    }
+
+    fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let state = Arc::clone(&self.state);
+        let pid = req.pid();
+        self.pool.spawn(move |_| {
+            let res = {
+                let fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.getattr_with_ttl(pid, ino, fh).map_err(|err| {
+                    if fh.is_none() {
+                        fs.map_stale_cached_enoent(ino, err)
+                    } else {
+                        err
+                    }
+                })
+            };
+            match res {
+                Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn setattr(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        let state = Arc::clone(&self.state);
+        let ro_files = Arc::clone(&self.ro_files);
+        let pid = req.pid();
+        let req_uid = req.uid();
+        let spec = SetattrSpec {
+            mode,
+            uid,
+            gid,
+            size,
+            atime: to_pending_time(atime),
+            mtime: to_pending_time(mtime),
+            fh,
+        };
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                let res = fs.setattr_with_ttl(pid, req_uid, ino, spec).map_err(|err| {
+                    if fh.is_none() {
+                        fs.map_stale_cached_enoent(ino, err)
+                    } else {
+                        err
+                    }
+                });
+                if let Some(id) = fh {
+                    ro_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                } else {
+                    ro_files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+                res
+            };
+            match res {
+                Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        let state = Arc::clone(&self.state);
+        self.pool.spawn(move |_| {
+            let res = {
+                let fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.core
+                    .readlink_op(ino)
+                    .map_err(|err| fs.map_stale_cached_enoent(ino, err))
+            };
+            match res {
+                Ok(target) => reply.data(target.as_os_str().as_bytes()),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn mkdir(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid, name) = (req.pid(), req.uid(), name.to_os_string());
+        self.pool.spawn(move |_| {
+            let res = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mkdir_with_ttl(pid, uid, parent, &name, mode, umask);
+            match res {
+                Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid, name) = (req.pid(), req.uid(), name.to_os_string());
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.invalidate_readahead_all();
+                fs.core.remove_entry_op(pid, uid, parent, &name, false)
+            };
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid, name) = (req.pid(), req.uid(), name.to_os_string());
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.invalidate_readahead_all();
+                fs.core.remove_entry_op(pid, uid, parent, &name, true)
+            };
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn symlink(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid, link_name, target) = (
+            req.pid(),
+            req.uid(),
+            link_name.to_os_string(),
+            target.to_path_buf(),
+        );
+        self.pool.spawn(move |_| {
+            let res = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .symlink_with_ttl(pid, uid, parent, &link_name, &target);
+            match res {
+                Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn rename(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid, name, newname) = (
+            req.pid(),
+            req.uid(),
+            name.to_os_string(),
+            newname.to_os_string(),
+        );
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.invalidate_readahead_all();
+                fs.core
+                    .rename_op(pid, uid, parent, &name, newparent, &newname, flags)
+            };
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn link(&mut self, _: &Request<'_>, _: u64, _: u64, _: &OsStr, reply: ReplyEntry) {
+        reply.error(libc::ENOSYS);
+    }
+
+    fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid) = (req.pid(), req.uid());
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.open_with_state(pid, uid, ino, flags)
+                    .map_err(|err| fs.map_stale_cached_enoent(ino, err))
+            };
+            match res {
+                Ok((fh, reply_flags)) => reply.opened(fh, reply_flags),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn create(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let state = Arc::clone(&self.state);
+        let (pid, uid, name) = (req.pid(), req.uid(), name.to_os_string());
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                match fs
+                    .core
+                    .create_file(pid, uid, parent, &name, mode, umask, flags)
+                {
+                    Ok((attr, fh, reply_flags)) => {
+                        fs.invalidate_readahead_ino(attr.ino);
+                        fs.track_writer(fh, attr.ino, true);
+                        if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
+                            fs.direct_io_fhs.insert(fh);
+                        } else {
+                            fs.page_cached_inodes.insert(attr.ino);
+                        }
+                        Ok((attr, fh, reply_flags))
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            match res {
+                Ok((attr, fh, reply_flags)) => {
+                    reply.created(&Duration::ZERO, &to_fuse_attr(attr), 0, fh, reply_flags)
+                }
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn read(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        _: i32,
+        _: Option<u64>,
+        reply: ReplyData,
+    ) {
+        let state = Arc::clone(&self.state);
+        let ro_files = Arc::clone(&self.ro_files);
+        self.pool.spawn(move |worker_buf| {
+            if offset < 0 {
+                reply.error(libc::EINVAL);
+                return;
+            }
+            // Fast path 1: detached writable handle read outside per-view lock.
+            let (detached_wr, cached_ro, is_direct) = {
+                let cached = ro_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&fh)
+                    .cloned();
+                let fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                let is_direct = fs.direct_io_fhs.contains(&fh);
+                let dwr = fs.core.clone_detached_writable(fh);
+                let ro = if dwr.is_none() {
+                    if let Some(c) = cached {
+                        Some(c)
+                    } else if let Some((f, is_ro)) = fs.core.clone_local_read_file(fh) {
+                        let pair = (Arc::new(f), is_ro);
+                        ro_files
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(fh, pair.clone());
+                        Some(pair)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (dwr, ro, is_direct)
+            };
+
+            if let Some(dwr) = detached_wr {
+                match dwr.read_into(offset, size, worker_buf) {
+                    Ok(n) => {
+                        if !is_direct {
+                            state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .page_cached_inodes
+                                .insert(ino);
+                        }
+                        reply.data(&worker_buf[..n]);
+                    }
+                    Err(err) => reply.error(err),
+                }
+                return;
+            }
+
+            if let Some((file, is_tracked_ro)) = cached_ro {
+                let target = size as usize;
+                if worker_buf.len() < target {
+                    worker_buf.resize(target, 0);
+                }
+                let mut total = 0usize;
+                while total < target {
+                    match file.read_at(&mut worker_buf[total..target], offset as u64 + total as u64)
+                    {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            reply.error(epochfs_core::intercept::io_errno(&e));
+                            return;
+                        }
+                    }
+                }
+                if is_tracked_ro || !is_direct {
+                    let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_tracked_ro && let Err(err) = fs.core.sync_tracked_readonly_readset(fh) {
+                        reply.error(err);
+                        return;
+                    }
+                    if !is_direct {
+                        fs.page_cached_inodes.insert(ino);
+                        if let Some(h) = fs.core.handle_content_hash(fh) {
+                            fs.cached_content_hash.insert(ino, h);
+                        }
+                    }
+                }
+                reply.data(&worker_buf[..total]);
+                return;
+            }
+
+            // Fallback (inline small files / virtualized gitfile / sibling-locked handles).
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                let res = fs.core.read_handle_into(fh, offset, size, worker_buf);
+                if res.is_ok() && !fs.direct_io_fhs.contains(&fh) {
+                    fs.page_cached_inodes.insert(ino);
+                    if let Some(h) = fs.core.handle_content_hash(fh) {
+                        fs.cached_content_hash.insert(ino, h);
+                    }
+                }
+                res
+            };
+            match res {
+                Ok(n) => reply.data(&worker_buf[..n]),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn write(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        _: u32,
+        _: i32,
+        _: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        let state = Arc::clone(&self.state);
+        let pid = req.pid();
+        let owned = data.to_vec();
+        self.pool.spawn(move |_| {
+            let detached = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.invalidate_readahead_ino(ino);
+                fs.core.clone_detached_writable(fh)
+            };
+            let res = if let Some(dwr) = detached {
+                let r = dwr.write(pid, offset, &owned);
+                if r.is_ok() {
+                    state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_writer_dirty(fh);
+                }
+                r
+            } else {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                let r = fs.core.write_handle(pid, fh, offset, &owned);
+                if r.is_ok() {
+                    fs.mark_writer_dirty(fh);
+                }
+                r
+            };
+            match res {
+                Ok(written) => reply.written(written),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
+        let state = Arc::clone(&self.state);
+        let cache = self.cache.clone();
+        let view_id = self.view_id.clone();
+        let (pid, uid) = (req.pid(), req.uid());
+        self.pool.spawn(move |_| {
+            let detached = {
+                let fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.core.clone_detached_writable(fh)
+            };
+            let (res, dirty_ino) = if let Some(dwr) = detached {
+                if !dwr.should_flush(pid) {
+                    (Ok(()), None)
+                } else {
+                    let r = dwr.seal(pid, uid, false, false);
+                    let ino = if r.is_ok() {
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_writer_dirty(fh)
+                    } else {
+                        None
+                    };
+                    (r, ino)
+                }
+            } else {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                let r = fs.core.flush_handle(pid, uid, fh);
+                let ino = if r.is_ok() {
+                    fs.clear_writer_dirty(fh)
+                } else {
+                    None
+                };
+                (r, ino)
+            };
+            if let Some(ino) = dirty_ino {
+                Self::evict_self_page_cache_unlocked(&state, cache.as_ref(), &view_id, ino);
+            }
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn release(
+        &mut self,
+        req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let state = Arc::clone(&self.state);
+        let ro_files = Arc::clone(&self.ro_files);
+        let cache = self.cache.clone();
+        let view_id = self.view_id.clone();
+        let (pid, uid) = (req.pid(), req.uid());
+        self.pool.spawn(move |_| {
+            ro_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&fh);
+            let detached = {
+                let fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.core.clone_detached_writable(fh)
+            };
+            let (res, dirty_ino) = if let Some(dwr) = detached {
+                let seal_res = dwr.seal(pid, uid, false, true);
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.invalidate_readahead_fh(fh);
+                fs.direct_io_fhs.remove(&fh);
+                let dirty_ino = fs
+                    .untrack_writer(fh)
+                    .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
+                fs.core.remove_handle(fh);
+                (seal_res, dirty_ino)
+            } else {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.invalidate_readahead_fh(fh);
+                fs.direct_io_fhs.remove(&fh);
+                let dirty_ino = fs
+                    .untrack_writer(fh)
+                    .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
+                let r = fs.core.release_handle(pid, uid, fh);
+                (r, dirty_ino)
+            };
+            if let Some(ino) = dirty_ino {
+                Self::evict_self_page_cache_unlocked(&state, cache.as_ref(), &view_id, ino);
+            }
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn fsync(&mut self, req: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        let state = Arc::clone(&self.state);
+        let cache = self.cache.clone();
+        let view_id = self.view_id.clone();
+        let (pid, uid) = (req.pid(), req.uid());
+        self.pool.spawn(move |_| {
+            let detached = {
+                let fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.core.clone_detached_writable(fh)
+            };
+            let (res, dirty_ino) = if let Some(dwr) = detached {
+                let r = dwr.seal(pid, uid, true, false);
+                let ino = if r.is_ok() {
+                    state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_writer_dirty(fh)
+                } else {
+                    None
+                };
+                (r, ino)
+            } else {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                let r = fs.core.fsync_handle(pid, uid, fh, datasync);
+                let ino = if r.is_ok() {
+                    fs.clear_writer_dirty(fh)
+                } else {
+                    None
+                };
+                (r, ino)
+            };
+            if let Some(ino) = dirty_ino {
+                Self::evict_self_page_cache_unlocked(&state, cache.as_ref(), &view_id, ino);
+            }
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let state = Arc::clone(&self.state);
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                fs.core
+                    .opendir_op(ino)
+                    .map_err(|err| fs.map_stale_cached_enoent(ino, err))
+            };
+            match res {
+                Ok(fh) => reply.opened(fh, 0),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: fuser::ReplyDirectory,
+    ) {
+        let state = Arc::clone(&self.state);
+        self.pool.spawn(move |_| {
+            let res = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .core
+                .readdir_op(ino, fh, offset, |child_ino, next_off, kind, name| {
+                    reply.add(child_ino, next_off, to_fuse_kind(kind), name)
+                });
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn readdirplus(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let state = Arc::clone(&self.state);
+        let pid = req.pid();
+        self.pool.spawn(move |_| {
+            let res = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let fs = &mut *guard;
+                let epoch = fs.epoch();
+                let compute_tier = fs.is_adaptive();
+                let cache = fs.cache.clone();
+                let view_id = fs.core.view_id().to_owned();
+                let writing_inodes = &fs.writing_inodes;
+                fs.core.readdirplus_with_tier(
+                    ino,
+                    fh,
+                    offset,
+                    pid,
+                    compute_tier,
+                    |next_off, name, attr, tier| {
+                        let mut ttl = Duration::ZERO;
+                        if name != OsStr::new(".")
+                            && name != OsStr::new("..")
+                            && !writing_inodes.contains_key(&attr.ino)
+                            && let Some(ref c) = cache
+                        {
+                            c.publish_with_tier(&view_id, attr.ino, Some(ino), tier, epoch, |d| {
+                                ttl = d
+                            });
+                        }
+                        reply.add(attr.ino, next_off, name, &ttl, &to_fuse_attr(*attr), 0)
+                    },
+                )
+            };
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn releasedir(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, reply: ReplyEmpty) {
+        let state = Arc::clone(&self.state);
+        self.pool.spawn(move |_| {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .core
+                .releasedir_op(fh);
+            reply.ok();
+        });
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let state = Arc::clone(&self.state);
+        self.pool.spawn(move |_| {
+            let res = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .core
+                .fsyncdir_op(ino, fh, datasync);
+            match res {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err),
+            }
+        });
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        let lower_dir = self.lower_dir.clone();
+        self.pool.spawn(move |_| match statvfs(&lower_dir) {
+            Ok(st) => reply.statfs(
+                st.blocks(),
+                st.blocks_free(),
+                st.blocks_available(),
+                st.files(),
+                st.files_free(),
+                st.block_size() as u32,
+                st.name_max() as u32,
+                st.fragment_size() as u32,
+            ),
+            Err(e) => reply.error(e as libc::c_int),
+        });
     }
 
     fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
@@ -1654,6 +3182,50 @@ mod tests {
         drop(fs_a);
         drop(fs_b);
         shared.shutdown();
+
+        // Linked worktree regular `.git` file MUST stay Duration::ZERO under Adaptive!
+        let wt_dir = tempfile::TempDir::new().unwrap();
+        let wt_state = wt_dir.path().join("state");
+        let wt_lower = wt_dir.path().join("lower");
+        fs::create_dir_all(&wt_lower).unwrap();
+        fs::write(
+            wt_lower.join(".git"),
+            b"gitdir: /tmp/main/.git/worktrees/wt-check\n",
+        )
+        .unwrap();
+        let (mut wt_journal, _) = Journal::open(&wt_state).unwrap();
+        let wt_cas = CasStore::open(&wt_state, CasConfig::default()).unwrap();
+        let wt_router = PathRouter::load(&wt_lower).unwrap();
+        wt_journal
+            .ensure_baseline_seeded(&wt_lower, &wt_cas, &wt_router, &BranchId::new("main"))
+            .unwrap();
+        let wt_cache =
+            LinuxFuseCacheInvalidator::start(Duration::ZERO, TtlPolicy::Adaptive).unwrap();
+        let wt_shared = SharedInterceptRuntime::new(
+            wt_lower,
+            wt_journal,
+            wt_cas,
+            InterceptConfig {
+                state_dir: wt_state,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        let mut wt_fs = EpochFuseFs::with_shared_runtime(Arc::clone(&wt_shared), "wt-v1")
+            .with_cache(Some(Arc::clone(&wt_cache)));
+        let (wt_git_ttl, wt_git_attr) = wt_fs
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new(".git"))
+            .unwrap();
+        assert_eq!(wt_git_attr.kind, VfsEntryKind::RegularFile);
+        assert_eq!(
+            wt_git_ttl,
+            Duration::ZERO,
+            "linked-worktree .git regular gitfile must publish Duration::ZERO"
+        );
+        drop(wt_fs);
+        wt_shared.shutdown();
     }
 
     #[test]
@@ -1668,7 +3240,14 @@ mod tests {
             "target/app.o",
             ".git/HEAD",
             ".git/index",
+            ".git/COMMIT_EDITMSG",
+            ".git/info/exclude",
+            ".git/refs/heads/main",
+            ".git/refs/tags/v1",
+            ".git/refs/remotes/origin/main",
             ".git/objects/ab/cdef",
+            ".git/objects/pack/p.pack",
+            ".git/objects/pack/tmp_pack_01",
             ".git/objects/info/packs.lock",
             "shared/conf.txt",
         ] {
@@ -1723,23 +3302,75 @@ mod tests {
             .unwrap();
         assert_eq!(obj_ttl, Duration::from_millis(3000));
 
+        // Directory `.git` and fixed skeleton dirs promote to Normal (1000ms); volatile leaves stay 0ms.
         let (git_ttl, git) = fs_a
             .lookup_with_ttl(ROOT_INODE_ID, OsStr::new(".git"))
             .unwrap();
-        assert_eq!(git_ttl, Duration::ZERO);
+        assert_eq!(git_ttl, Duration::from_millis(1000));
         assert_eq!(
             fs_a.lookup_with_ttl(git.ino, OsStr::new("HEAD")).unwrap().0,
             Duration::ZERO
         );
         assert_eq!(
-            fs_a.lookup_with_ttl(git.ino, OsStr::new("index")).unwrap().0,
+            fs_a.lookup_with_ttl(git.ino, OsStr::new("index"))
+                .unwrap()
+                .0,
             Duration::ZERO
         );
-        let (_, objs) = fs_a.lookup_with_ttl(git.ino, OsStr::new("objects")).unwrap();
-        let (_, ab) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("ab")).unwrap();
+        assert_eq!(
+            fs_a.lookup_with_ttl(git.ino, OsStr::new("COMMIT_EDITMSG"))
+                .unwrap()
+                .0,
+            Duration::ZERO
+        );
+        assert_eq!(
+            fs_a.lookup_with_ttl(git.ino, OsStr::new("info")).unwrap().0,
+            Duration::from_millis(1000)
+        );
+        let (refs_ttl, refs) = fs_a.lookup_with_ttl(git.ino, OsStr::new("refs")).unwrap();
+        assert_eq!(refs_ttl, Duration::from_millis(1000));
+        let (heads_ttl, heads) = fs_a.lookup_with_ttl(refs.ino, OsStr::new("heads")).unwrap();
+        assert_eq!(heads_ttl, Duration::from_millis(1000));
+        assert_eq!(
+            fs_a.lookup_with_ttl(heads.ino, OsStr::new("main"))
+                .unwrap()
+                .0,
+            Duration::ZERO
+        );
+        let (tags_ttl, tags) = fs_a.lookup_with_ttl(refs.ino, OsStr::new("tags")).unwrap();
+        assert_eq!(tags_ttl, Duration::from_millis(1000));
+        assert_eq!(
+            fs_a.lookup_with_ttl(tags.ino, OsStr::new("v1")).unwrap().0,
+            Duration::ZERO
+        );
+        let (remotes_ttl, _) = fs_a
+            .lookup_with_ttl(refs.ino, OsStr::new("remotes"))
+            .unwrap();
+        assert_eq!(remotes_ttl, Duration::from_millis(1000));
+
+        let (objs_ttl, objs) = fs_a
+            .lookup_with_ttl(git.ino, OsStr::new("objects"))
+            .unwrap();
+        assert_eq!(objs_ttl, Duration::from_millis(3000));
+        let (ab_ttl, ab) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("ab")).unwrap();
+        assert_eq!(ab_ttl, Duration::from_millis(3000));
         assert_eq!(
             fs_a.lookup_with_ttl(ab.ino, OsStr::new("cdef")).unwrap().0,
             Duration::from_millis(3000)
+        );
+        let (pack_ttl, pack) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("pack")).unwrap();
+        assert_eq!(pack_ttl, Duration::from_millis(3000));
+        assert_eq!(
+            fs_a.lookup_with_ttl(pack.ino, OsStr::new("p.pack"))
+                .unwrap()
+                .0,
+            Duration::from_millis(3000)
+        );
+        assert_eq!(
+            fs_a.lookup_with_ttl(pack.ino, OsStr::new("tmp_pack_01"))
+                .unwrap()
+                .0,
+            Duration::ZERO
         );
         let (_, info) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("info")).unwrap();
         assert_eq!(
@@ -1778,8 +3409,12 @@ mod tests {
             .core_mut()
             .open_existing(201, 1000, conf_b.ino, libc::O_WRONLY | libc::O_TRUNC)
             .unwrap();
-        fs_a.core_mut().write_handle(101, fh_a, 0, b"from-a\n").unwrap();
-        fs_b.core_mut().write_handle(201, fh_b, 0, b"from-b\n").unwrap();
+        fs_a.core_mut()
+            .write_handle(101, fh_a, 0, b"from-a\n")
+            .unwrap();
+        fs_b.core_mut()
+            .write_handle(201, fh_b, 0, b"from-b\n")
+            .unwrap();
         fs_a.core_mut().release_handle(101, 1000, fh_a).unwrap();
         fs_b.core_mut().release_handle(201, 1000, fh_b).unwrap();
 
@@ -1827,6 +3462,50 @@ mod tests {
         drop(fs_a);
         drop(fs_b);
         shared.shutdown();
+
+        // Linked worktree regular `.git` file MUST stay Duration::ZERO under Adaptive!
+        let wt_dir = tempfile::TempDir::new().unwrap();
+        let wt_state = wt_dir.path().join("state");
+        let wt_lower = wt_dir.path().join("lower");
+        fs::create_dir_all(&wt_lower).unwrap();
+        fs::write(
+            wt_lower.join(".git"),
+            b"gitdir: /tmp/main/.git/worktrees/wt-check\n",
+        )
+        .unwrap();
+        let (mut wt_journal, _) = Journal::open(&wt_state).unwrap();
+        let wt_cas = CasStore::open(&wt_state, CasConfig::default()).unwrap();
+        let wt_router = PathRouter::load(&wt_lower).unwrap();
+        wt_journal
+            .ensure_baseline_seeded(&wt_lower, &wt_cas, &wt_router, &BranchId::new("main"))
+            .unwrap();
+        let wt_cache =
+            LinuxFuseCacheInvalidator::start(Duration::ZERO, TtlPolicy::Adaptive).unwrap();
+        let wt_shared = SharedInterceptRuntime::new(
+            wt_lower,
+            wt_journal,
+            wt_cas,
+            InterceptConfig {
+                state_dir: wt_state,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        let mut wt_fs = EpochFuseFs::with_shared_runtime(Arc::clone(&wt_shared), "wt-v1")
+            .with_cache(Some(Arc::clone(&wt_cache)));
+        let (wt_git_ttl, wt_git_attr) = wt_fs
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new(".git"))
+            .unwrap();
+        assert_eq!(wt_git_attr.kind, VfsEntryKind::RegularFile);
+        assert_eq!(
+            wt_git_ttl,
+            Duration::ZERO,
+            "linked-worktree .git regular gitfile must publish Duration::ZERO"
+        );
+        drop(wt_fs);
+        wt_shared.shutdown();
     }
 
     #[test]
@@ -1929,7 +3608,11 @@ mod tests {
         // 2. `open(O_RDONLY)` and `chmod` (`setattr`) on `mnt_b` must revalidate via `LOOKUP_REVAL`
         //    -> `FUSE_LOOKUP` -> surface `NotFound` (`ENOENT`, never `ESTALE`) and evict the stale dentry.
         let open_err = File::open(mnt_b.join("deleted_open.txt")).unwrap_err();
-        assert_eq!(open_err.kind(), std::io::ErrorKind::NotFound, "{open_err:?}");
+        assert_eq!(
+            open_err.kind(),
+            std::io::ErrorKind::NotFound,
+            "{open_err:?}"
+        );
         assert_eq!(
             fs::metadata(mnt_b.join("deleted_open.txt"))
                 .unwrap_err()
@@ -1953,5 +3636,347 @@ mod tests {
         drop(sess_b);
         drop(sess_a);
         shared.shutdown();
+    }
+
+    #[test]
+    fn streaming_readahead_multi_chunk_eof_zero_alloc_and_ineligible_handles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(lower_dir.join("target")).unwrap();
+
+        let len = 3 * 1024 * 1024 + 12_345;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        fs::write(lower_dir.join("large.bin"), &payload).unwrap();
+        fs::write(lower_dir.join("target/bypass_large.bin"), &payload).unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::new(512 * 1024)).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        shared.set_cache_invalidator(
+            Arc::clone(&cache) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+
+        let mut fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        // 1. Eligible TrackedReadOnly + !has_active_writer + DIRECT_IO (> threshold) sequential read.
+        let (_, attr) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("large.bin"))
+            .unwrap();
+        let (fh, rflags) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_RDONLY)
+            .unwrap();
+        assert_ne!(rflags & open_flags::VFS_FOPEN_DIRECT_IO, 0);
+
+        let chunk = 1024 * 1024u32;
+        let mut collected = Vec::with_capacity(len);
+        let mut steady_ptrs = HashSet::new();
+        let mut off = 0usize;
+        let mut chunk_idx = 0usize;
+        loop {
+            let (n, ptr) = fs_a.read_for_test(attr.ino, fh, off as i64, chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            if chunk_idx >= 1 {
+                steady_ptrs.insert(ptr);
+            }
+            collected.extend_from_slice(&fs_a.read_buf[..n]);
+            off += n;
+            chunk_idx += 1;
+        }
+        assert_eq!(collected.len(), payload.len());
+        assert_eq!(collected, payload);
+        assert!(
+            fs_a.readahead_hits() >= 2,
+            "expected >= 2 double-buffered readahead hits, got {}",
+            fs_a.readahead_hits()
+        );
+        assert!(
+            steady_ptrs.len() <= 2,
+            "expected zero per-request reallocation (<= 2 buffer pointers), got {}",
+            steady_ptrs.len()
+        );
+        fs_a.release_for_test(101, 1000, attr.ino, fh).unwrap();
+
+        // 2. Ineligible handles: Bypassed, O_RDWR, active writer, and pure Passthrough must NEVER use readahead!
+        let hits_before = fs_a.readahead_hits();
+
+        // (a) Bypassed large file
+        let (_, tdir) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("target"))
+            .unwrap();
+        let (_, battr) = fs_a
+            .lookup_with_ttl(tdir.ino, OsStr::new("bypass_large.bin"))
+            .unwrap();
+        let (bfh, _) = fs_a
+            .open_for_test(101, 1000, battr.ino, libc::O_RDONLY)
+            .unwrap();
+        for c in 0..3 {
+            let (n, _) = fs_a
+                .read_for_test(battr.ino, bfh, (c * chunk) as i64, chunk)
+                .unwrap();
+            assert_eq!(n, chunk as usize);
+        }
+        fs_a.release_for_test(101, 1000, battr.ino, bfh).unwrap();
+        assert_eq!(
+            fs_a.readahead_hits(),
+            hits_before,
+            "Bypassed must not use readahead"
+        );
+
+        // (b) O_RDWR on large tracked file
+        let (rw_fh, _) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_RDWR)
+            .unwrap();
+        for c in 0..3 {
+            let (n, _) = fs_a
+                .read_for_test(attr.ino, rw_fh, (c * chunk) as i64, chunk)
+                .unwrap();
+            assert_eq!(n, chunk as usize);
+        }
+        // (c) TrackedReadOnly opened while an active writer (`rw_fh`) exists
+        let (ro_while_wr_fh, _) = fs_a
+            .open_for_test(102, 1000, attr.ino, libc::O_RDONLY)
+            .unwrap();
+        for c in 0..3 {
+            let (n, _) = fs_a
+                .read_for_test(attr.ino, ro_while_wr_fh, (c * chunk) as i64, chunk)
+                .unwrap();
+            assert_eq!(n, chunk as usize);
+        }
+        fs_a.release_for_test(102, 1000, attr.ino, ro_while_wr_fh)
+            .unwrap();
+        fs_a.release_for_test(101, 1000, attr.ino, rw_fh).unwrap();
+        assert_eq!(
+            fs_a.readahead_hits(),
+            hits_before,
+            "O_RDWR and active-writer reads must not use readahead"
+        );
+
+        // (d) Pure Passthrough EpochFuseFs::new
+        let mut pt = EpochFuseFs::new(lower_dir);
+        let pt_attr = pt
+            .core_mut()
+            .lookup_op(ROOT_INODE_ID, OsStr::new("large.bin"))
+            .unwrap();
+        let (pt_fh, _) = pt
+            .open_for_test(101, 1000, pt_attr.ino, libc::O_RDONLY)
+            .unwrap();
+        for c in 0..3 {
+            let (n, _) = pt
+                .read_for_test(pt_attr.ino, pt_fh, (c * chunk) as i64, chunk)
+                .unwrap();
+            assert_eq!(n, chunk as usize);
+        }
+        pt.release_for_test(101, 1000, pt_attr.ino, pt_fh).unwrap();
+        assert_eq!(pt.readahead_hits(), 0, "Passthrough must not use readahead");
+
+        drop(fs_a);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn streaming_readahead_a_b_a_retained_fd_snapshot_and_cross_view_invalidation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+
+        let chunk = 1024 * 1024usize;
+        let len = 3 * chunk;
+        let data_a: Vec<u8> = (0..len)
+            .map(|i| (0x41u8).wrapping_add((i % 19) as u8))
+            .collect();
+        let data_b: Vec<u8> = (0..len)
+            .map(|i| (0x61u8).wrapping_add((i % 23) as u8))
+            .collect();
+        fs::write(lower_dir.join("snap.bin"), &data_a).unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::new(512 * 1024)).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: branch_id.clone(),
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        shared.set_cache_invalidator(
+            Arc::clone(&cache) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+
+        let mut fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+        let mut fs_b = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        let (_, attr_a) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("snap.bin"))
+            .unwrap();
+        let (_, attr_b) = fs_b
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("snap.bin"))
+            .unwrap();
+
+        // Open fd_a on A, read chunks 0 and 1 (arming prefetch for chunk 2).
+        let (fd_a, _) = fs_a
+            .open_for_test(101, 1000, attr_a.ino, libc::O_RDONLY)
+            .unwrap();
+        let (n0, _) = fs_a
+            .read_for_test(attr_a.ino, fd_a, 0, chunk as u32)
+            .unwrap();
+        assert_eq!(&fs_a.read_buf[..n0], &data_a[0..chunk]);
+        let (n1, _) = fs_a
+            .read_for_test(attr_a.ino, fd_a, chunk as i64, chunk as u32)
+            .unwrap();
+        assert_eq!(&fs_a.read_buf[..n1], &data_a[chunk..2 * chunk]);
+
+        // Cross-view overwrite A -> B on fs_b!
+        let (w_fh, _) = fs_b
+            .open_for_test(201, 1000, attr_b.ino, libc::O_WRONLY | libc::O_TRUNC)
+            .unwrap();
+        for c in 0..3 {
+            fs_b.core_mut()
+                .write_handle(
+                    201,
+                    w_fh,
+                    (c * chunk) as i64,
+                    &data_b[c * chunk..(c + 1) * chunk],
+                )
+                .unwrap();
+        }
+        fs_b.release_for_test(201, 1000, attr_b.ino, w_fh).unwrap();
+
+        // Fresh fd_b on fs_a must see 100% B (cross-view invalidation cleared stale prefetch).
+        let (fd_b, _) = fs_a
+            .open_for_test(101, 1000, attr_a.ino, libc::O_RDONLY)
+            .unwrap();
+        for c in 0..3 {
+            let (n, _) = fs_a
+                .read_for_test(attr_a.ino, fd_b, (c * chunk) as i64, chunk as u32)
+                .unwrap();
+            assert_eq!(
+                &fs_a.read_buf[..n],
+                &data_b[c * chunk..(c + 1) * chunk],
+                "fresh fd_b chunk {c} leaked stale A bytes"
+            );
+        }
+        fs_a.release_for_test(101, 1000, attr_a.ino, fd_b).unwrap();
+        assert!(
+            fs_a.readahead_hits() >= 1,
+            "fresh fd_b sequential read of B must exercise readahead"
+        );
+
+        // Retained fd_a MUST STILL read snapshot A for chunk 2 (never polluted by B)!
+        let (n2, _) = fs_a
+            .read_for_test(attr_a.ino, fd_a, (2 * chunk) as i64, chunk as u32)
+            .unwrap();
+        assert_eq!(
+            &fs_a.read_buf[..n2],
+            &data_a[2 * chunk..3 * chunk],
+            "retained fd_a snapshot A polluted after A->B"
+        );
+
+        // Cross-view B -> A, then re-read retained fd_a -> must rebind ReadSet to Fresh A!
+        let (w_fh2, _) = fs_b
+            .open_for_test(201, 1000, attr_b.ino, libc::O_WRONLY | libc::O_TRUNC)
+            .unwrap();
+        for c in 0..3 {
+            fs_b.core_mut()
+                .write_handle(
+                    201,
+                    w_fh2,
+                    (c * chunk) as i64,
+                    &data_a[c * chunk..(c + 1) * chunk],
+                )
+                .unwrap();
+        }
+        fs_b.release_for_test(201, 1000, attr_b.ino, w_fh2).unwrap();
+
+        let (n_again, _) = fs_a
+            .read_for_test(attr_a.ino, fd_a, 0, chunk as u32)
+            .unwrap();
+        assert_eq!(&fs_a.read_buf[..n_again], &data_a[0..chunk]);
+        fs_a.release_for_test(101, 1000, attr_a.ino, fd_a).unwrap();
+
+        shared.flush_pending_readsets_sync().unwrap();
+        drop(fs_a);
+        drop(fs_b);
+        shared.shutdown();
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let rs = epochfs_core::readset::readset_status(
+            &db,
+            Some(&SessionId::new("agy-s1")),
+            &branch_id,
+            false,
+        )
+        .unwrap();
+        let entry = rs
+            .iter()
+            .find(|e| e.rel_path.as_str() == "snap.bin")
+            .expect("ReadSet entry for snap.bin");
+        assert_eq!(entry.content_hash, ContentHash::of(&data_a));
+        assert_eq!(entry.status, epochfs_core::readset::ClaimStatus::Fresh);
+    }
+
+    #[test]
+    fn fuse_worker_pool_executes_jobs_concurrently_and_drains_on_shutdown() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut pool = FuseWorkerPool::new(2, "test-pool").unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            let d = Arc::clone(&done);
+            pool.spawn(move |buf| {
+                buf.resize(4096, 0xAA);
+                b.wait();
+                d.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        for _ in 0..8 {
+            let d = Arc::clone(&done);
+            pool.spawn(move |_| {
+                d.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        pool.shutdown_and_join();
+        assert_eq!(done.load(Ordering::Relaxed), 10);
     }
 }

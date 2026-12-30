@@ -229,6 +229,14 @@ impl LinuxFuseCacheInvalidator {
         state.per_view.entry(view_id.to_owned()).or_insert(seed);
     }
 
+    pub(crate) fn bump_view_epoch(&self, view_id: &str) {
+        let mut state = self.epochs.write().unwrap_or_else(|e| e.into_inner());
+        state.next_gen = state.next_gen.wrapping_add(1);
+        if let Some(ep) = state.per_view.get_mut(view_id) {
+            *ep = ep.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn epoch(&self, view_id: &str) -> u64 {
         {
             let state = self.epochs.read().unwrap_or_else(|e| e.into_inner());
@@ -392,9 +400,7 @@ impl LinuxFuseCacheInvalidator {
                     let sole = sole_reg
                         .as_deref()
                         .or_else(|| epochs.per_view.keys().next().map(String::as_str));
-                    raw_groups
-                        .iter()
-                        .all(|(ex, _)| ex.is_some() && *ex == sole)
+                    raw_groups.iter().all(|(ex, _)| ex.is_some() && *ex == sole)
                 }
             };
             if skip_all {
@@ -632,9 +638,8 @@ mod tests {
             .count();
         assert_eq!(entry_count, 1001);
 
-        let cache =
-            LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
-                .unwrap();
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
         cache.ensure_view("primary");
         cache.invalidate_batch(&ops);
         cache.sync_barrier();

@@ -98,6 +98,8 @@ pub struct CasStore {
     /// 256-bit mask of `00..ff` shard directories linked via `put_file_deferred_shard_sync`
     /// awaiting batched `fsync_dir` prior to the next group-commit WAL `fsync`.
     dirty_shards: std::sync::Arc<[AtomicU64; 4]>,
+    #[cfg(test)]
+    post_copy_rereads: std::sync::Arc<AtomicU64>,
 }
 
 impl CasStore {
@@ -115,6 +117,8 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            #[cfg(test)]
+            post_copy_rereads: std::sync::Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -128,6 +132,8 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            #[cfg(test)]
+            post_copy_rereads: std::sync::Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -184,7 +190,33 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
     ) -> Result<PutOutcome> {
-        self.put_file_with_hint_inner(path, known_hash, true)
+        self.put_file_with_hint_inner(path, known_hash, true, false)
+    }
+
+    /// Like [`Self::put_file_with_hint`], for a caller-verified `(hash, expected_size)` (e.g.
+    /// from [`crate::staging::StagedFile::sequential_blake3_hint`]) so Linux `copy_file_range`
+    /// can skip the post-copy `seek(0)` full-file re-read when exact copied length matches.
+    pub fn put_file_with_verified_hash(
+        &self,
+        path: &Path,
+        hash: ContentHash,
+        expected_size: u64,
+    ) -> Result<PutOutcome> {
+        self.put_file_with_hint_inner(path, Some((hash, expected_size)), true, true)
+    }
+
+    pub(crate) fn put_file_with_verified_hash_deferred_shard_sync(
+        &self,
+        path: &Path,
+        hash: ContentHash,
+        expected_size: u64,
+    ) -> Result<PutOutcome> {
+        self.put_file_with_hint_inner(path, Some((hash, expected_size)), false, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn post_copy_reread_count(&self) -> u64 {
+        self.post_copy_rereads.load(Ordering::Relaxed)
     }
 
     /// Stores `path` into `cas/` with immediate `0400` file-data `sync_all()`, deferring the
@@ -195,7 +227,7 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
     ) -> Result<PutOutcome> {
-        self.put_file_with_hint_inner(path, known_hash, false)
+        self.put_file_with_hint_inner(path, known_hash, false, false)
     }
 
     /// `fsync`s all shard directories dirtied via [`Self::put_file_deferred_shard_sync`].
@@ -244,6 +276,7 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
         sync_shard_now: bool,
+        verified_hint: bool,
     ) -> Result<PutOutcome> {
         let Some((hash, size)) = known_hash else {
             return self.put_file_inner(path, sync_shard_now);
@@ -259,10 +292,15 @@ impl CasStore {
         }
         #[cfg(target_os = "linux")]
         if size > SMALL_FILE_MAX as u64
-            && let Some(out) = self.put_file_copy_range(path, sync_shard_now)?
+            && let Some(out) = self.put_file_copy_range(
+                path,
+                sync_shard_now,
+                verified_hint.then_some((hash, size)),
+            )?
         {
             return Ok(out);
         }
+        let _ = verified_hint;
         self.put_file_inner(path, sync_shard_now)
     }
 
@@ -334,6 +372,7 @@ impl CasStore {
         &self,
         path: &Path,
         sync_shard_now: bool,
+        verified_hint: Option<(ContentHash, u64)>,
     ) -> Result<Option<PutOutcome>> {
         use std::os::fd::AsRawFd;
 
@@ -366,7 +405,12 @@ impl CasStore {
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(
-                        libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM,
+                        libc::EXDEV
+                        | libc::ENOSYS
+                        | libc::EINVAL
+                        | libc::EOPNOTSUPP
+                        | libc::EPERM
+                        | libc::EBADF,
                     ) => {
                         drop(tmp_file);
                         guard.remove_now()?;
@@ -382,8 +426,17 @@ impl CasStore {
                 return Ok(None);
             }
         }
-        tmp_file.seek(SeekFrom::Start(0))?;
-        let (hash, size) = hash_reader_from(&mut tmp_file, blake3::Hasher::new(), 0)?;
+        let (hash, size) = match verified_hint {
+            Some((expected_hash, expected_size)) if copied == expected_size => {
+                (expected_hash, copied)
+            }
+            _ => {
+                #[cfg(test)]
+                self.post_copy_rereads.fetch_add(1, Ordering::Relaxed);
+                tmp_file.seek(SeekFrom::Start(0))?;
+                hash_reader_from(&mut tmp_file, blake3::Hasher::new(), 0)?
+            }
+        };
         let deduped = self.finalize_tmp_file_opts(tmp_file, guard, &hash, sync_shard_now)?;
         Ok(Some(PutOutcome::stored(hash, size, deduped)))
     }
@@ -959,6 +1012,56 @@ mod tests {
         let plain = store.put_file_with_hint(&other, None).unwrap();
         assert_eq!((plain.hash, plain.deduped), (out.hash, true));
         assert_eq!(count_tmp_entries(&store), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_file_with_verified_hash_skips_post_copy_reread_and_checks_size_mismatch() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempdir().unwrap();
+        let store = CasStore::open(tmp.path().join("state"), CasConfig::default()).unwrap();
+        let src = tmp.path().join("seq_300k.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| ((i * 31) % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let hash = ContentHash::of(&data);
+        let size = data.len() as u64;
+
+        let out = store.put_file_with_verified_hash(&src, hash, size).unwrap();
+        assert_eq!(
+            (out.hash, out.size, out.stored, out.deduped),
+            (hash, size, true, false)
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            store.post_copy_reread_count(),
+            0,
+            "verified hash must skip post-copy_file_range full-file seek(0) re-read"
+        );
+        let obj = store.object_path(&hash);
+        let obj_meta = fs::metadata(&obj).unwrap();
+        assert_ne!(obj_meta.ino(), fs::metadata(&src).unwrap().ino());
+        assert_eq!(obj_meta.permissions().mode() & 0o777, 0o400);
+        assert!(store.verify(&hash).unwrap());
+        assert_eq!(count_tmp_entries(&store), 0);
+
+        // Second put with verified hash deduplicates in O(1).
+        let dedup = store.put_file_with_verified_hash(&src, hash, size).unwrap();
+        assert!(dedup.deduped);
+        assert!(dedup.stored);
+
+        // Size mismatch safety net: if copied length != expected_size, re-hashes safely and never mislabels.
+        let src2 = tmp.path().join("mismatch.bin");
+        let data2: Vec<u8> = (0..200_000u32).map(|i| ((i * 17) % 241) as u8).collect();
+        fs::write(&src2, &data2).unwrap();
+        let bogus_hash = ContentHash::of(b"wrong");
+        let safe_out = store
+            .put_file_with_verified_hash(&src2, bogus_hash, data2.len() as u64 + 7)
+            .unwrap();
+        assert_eq!(safe_out.hash, ContentHash::of(&data2));
+        assert_eq!(safe_out.size, data2.len() as u64);
+        assert!(!store.contains(&bogus_hash));
+        assert!(store.verify(&safe_out.hash).unwrap());
     }
 
     #[cfg(unix)]
