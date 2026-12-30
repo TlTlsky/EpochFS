@@ -664,7 +664,7 @@ pub enum OfflineUse {
 /// killed daemon had not committed them yet. As on the next mount, offline edits are committed to
 /// history (a restore would otherwise overwrite the only copy, and a checkpoint would miss them),
 /// and uncommitted leftovers of a crash are rolled back.
-fn open_settled_branch_journal(
+pub fn open_settled_branch_journal(
     state_dir: &Path,
     branch_id: &BranchId,
     work_dir: &Path,

@@ -7,6 +7,8 @@ mod diff;
 mod fork;
 mod materialize;
 mod mutation;
+#[cfg(all(test, unix))]
+mod n6_tests;
 mod restore;
 #[cfg(all(test, unix))]
 mod s1_2_tests;

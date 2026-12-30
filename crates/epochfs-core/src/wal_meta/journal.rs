@@ -28,6 +28,7 @@ use crate::wal_meta::frame::{
     FrameKind, ScanReport, TailState, WalWatermarkCursor, WalWriter, decode_event, encode_event,
     scan,
 };
+use crate::wal_meta::recovery::touch_needs_sync;
 use crate::wal_meta::sqlite::MetaDb;
 
 const DIR_MODE: u32 = 0o700;
@@ -131,6 +132,21 @@ pub struct RestoreIntent {
     pub paths: Vec<RelPath>,
 }
 
+/// Why the work-directory step of [`Journal::commit_restore_with_prepare`] failed.
+#[derive(Debug)]
+pub enum RestoreApplyError {
+    /// The work directory is exactly as it was before the step.
+    RolledBack(EpochError),
+    /// The work directory may be partly changed.
+    Diverged(EpochError),
+}
+
+impl<E: Into<EpochError>> From<E> for RestoreApplyError {
+    fn from(err: E) -> Self {
+        Self::Diverged(err.into())
+    }
+}
+
 /// Coordinates durable `Prepare -> Payload* -> Commit -> fsync` WAL writes with SQLite indexing.
 pub struct Journal {
     state_dir: PathBuf,
@@ -143,11 +159,6 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// The state directory this journal belongs to.
-    pub(crate) fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
-
     /// Acquires the exclusive state-dir lock (`<state_dir>/lock`), opens WAL and `meta.db`, and replays committed WAL txs.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
         Self::open_for_branch(state_dir, &BranchId::new("main"))
@@ -359,13 +370,17 @@ impl Journal {
     /// Executes a two-phase restore transaction:
     /// `Prepare(RestoreIntent)` + `fsync` -> `prepare_fn(&MetaDb, audit_seq)` ->
     /// `Abort` + `fsync` on error, or `Payload(audit_event)` + `Commit` + `fsync` + `db.insert_tx` on ok.
+    ///
+    /// The unfinished transaction is what tells recovery that the work directory may be half
+    /// changed. Unless `prepare_fn` undid its changes, `.needs_sync` takes over that role before
+    /// `Abort` is written; if it cannot be written, the transaction is left unfinished.
     pub fn commit_restore_with_prepare<F>(
         &mut self,
         intent: &RestoreIntent,
         prepare_fn: F,
     ) -> Result<CommitReceipt>
     where
-        F: FnOnce(&MetaDb, Seq) -> Result<WorkspaceEvent>,
+        F: FnOnce(&MetaDb, Seq) -> std::result::Result<WorkspaceEvent, RestoreApplyError>,
     {
         if self.wal.is_poisoned() {
             return Err(EpochError::Storage(
@@ -394,10 +409,13 @@ impl Journal {
         let after_prepare = self.wal.position();
         let mut ev = match prepare_fn(&self.db, audit_seq) {
             Ok(ev) => ev,
-            Err(err) => {
+            Err(RestoreApplyError::RolledBack(err)) => {
                 self.wal.append(FrameKind::Abort, tx_id, &[])?;
                 self.wal.sync()?;
                 return Err(err);
+            }
+            Err(RestoreApplyError::Diverged(err)) => {
+                return Err(self.abort_diverged_restore(tx_id, &intent.branch_id, err)?);
             }
         };
 
@@ -406,17 +424,13 @@ impl Journal {
         let payload = match encode_event(&ev) {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.wal.append(FrameKind::Abort, tx_id, &[])?;
-                self.wal.sync()?;
-                return Err(err);
+                return Err(self.abort_diverged_restore(tx_id, &intent.branch_id, err)?);
             }
         };
 
         if let Err(err) = self.write_restore_commit_frames(tx_id, &payload) {
             self.wal.rollback(after_prepare)?;
-            self.wal.append(FrameKind::Abort, tx_id, &[])?;
-            self.wal.sync()?;
-            return Err(err);
+            return Err(self.abort_diverged_restore(tx_id, &intent.branch_id, err)?);
         }
         self.wal.sync()?;
         self.next_seq = new_next_seq;
@@ -428,6 +442,23 @@ impl Journal {
             seqs: vec![audit_seq],
             materialized,
         })
+    }
+
+    /// Aborts a restore whose changes to the work directory are still there; returns `cause`.
+    fn abort_diverged_restore(
+        &mut self,
+        tx_id: TxId,
+        branch_id: &BranchId,
+        cause: EpochError,
+    ) -> Result<EpochError> {
+        if let Err(mark_err) = touch_needs_sync(&self.state_dir, branch_id) {
+            return Ok(EpochError::Storage(format!(
+                "{cause}; the transaction stays open so that the next mount realigns the work directory ({mark_err})"
+            )));
+        }
+        self.wal.append(FrameKind::Abort, tx_id, &[])?;
+        self.wal.sync()?;
+        Ok(cause)
     }
 
     fn write_restore_commit_frames(&mut self, tx_id: TxId, payload: &[u8]) -> Result<()> {

@@ -39,6 +39,8 @@ pub use fsck::{
     check_offline_read_only_with_options, recover_branch, verify_online,
 };
 pub use lower_sync::LowerSyncReport;
+#[cfg(all(test, unix))]
+pub(crate) use lower_sync::crash_recovery_at;
 pub(super) use mount::{SealEvidence, clean_unmount_seal_evidence};
 pub use mount::{
     clean_unmount_wal_cursor_hint, clear_mounted, mark_mounted, open_and_recover_branch_for_mount,

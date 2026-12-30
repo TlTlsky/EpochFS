@@ -14,7 +14,7 @@ use crate::model::{
     TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::security_gc::redact::redact_str;
-use crate::wal_meta::{Journal, RestoreIntent, touch_needs_sync};
+use crate::wal_meta::{Journal, RestoreApplyError, RestoreIntent, touch_needs_sync};
 
 use super::availability::unavailable_content_error;
 use super::materialize::{ancestor_rel_paths, materialize_tree, plan_content_sources};
@@ -215,9 +215,11 @@ pub fn restore_with_journal(
             Err(err) => {
                 roll_back(log, cas, branch_id, &err)?;
                 // Disk and metadata agree again, so this must not halt a live engine.
-                return Err(EpochError::Conflict(format!(
-                    "restore '{}' failed and was rolled back, nothing was changed: {err}",
-                    opts.rev
+                return Err(RestoreApplyError::RolledBack(EpochError::Conflict(
+                    format!(
+                        "restore '{}' failed and was rolled back, nothing was changed: {err}",
+                        opts.rev
+                    ),
                 )));
             }
         };
@@ -286,7 +288,13 @@ pub fn restore_with_journal(
         (Err(err), Some(log)) => {
             // The WAL refused the commit. Its own error is kept: the journal needs reopening. After
             // a failed fsync the commit may still turn out durable, so let the next mount check.
-            let _ = mark_for_sync(cas, branch_id);
+            let marked = mark_for_sync(cas, branch_id);
+            if !marked && journal.wal_mut().is_poisoned() {
+                // Without the marker, a durable commit would make the rollback look like an
+                // offline edit. The restored tree is right in that case, and otherwise the
+                // unfinished transaction makes recovery undo it.
+                return Err(err);
+            }
             roll_back(log, cas, branch_id, &err)?;
             return Err(err);
         }

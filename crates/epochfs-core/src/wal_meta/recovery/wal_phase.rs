@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
-use crate::model::{BranchId, EpochError, Result, Seq, TxId};
+use crate::model::{BranchId, EpochError, OpKind, Result, Seq, TxId, WorkspaceEvent};
 use crate::runtime::validate_ws_id;
 use crate::wal_meta::frame::{
     FrameKind, FrameSeq, ScanReport, TailState, WalWatermarkCursor, decode_event, scan,
@@ -17,6 +17,8 @@ use crate::wal_meta::frame::{
 use crate::wal_meta::journal::{Journal, JournalOpenReport, RestoreIntent, acquire_commit_lock};
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
+use super::lower_sync::crash_point;
+use super::mount::{OFFLINE_ACTOR, OFFLINE_CHANGE_REASON};
 use super::{DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir};
 
 /// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
@@ -285,6 +287,9 @@ pub(super) fn run_wal_recovery_phase(
             .map_or(&[][..], |r| r.frames.as_slice());
         for &tx_id in &incomplete_txs {
             let info = inspect_incomplete_tx(frames_slice, tx_id);
+            if info.work_dir_untouched {
+                continue;
+            }
             if info.unknown_branch {
                 current_implicated = true;
                 if current_tx_id.is_none() {
@@ -310,20 +315,27 @@ pub(super) fn run_wal_recovery_phase(
                     }
                 }
             }
-
-            if repair {
-                journal.wal_mut().abort_incomplete_tx(tx_id)?;
-                aborted_tx_ids.push(tx_id);
-            }
         }
 
         if repair {
-            if !aborted_tx_ids.is_empty() {
-                journal.wal_mut().sync()?;
-            }
+            // Once aborted, a transaction no longer tells the next recovery that a work directory
+            // was changed. The markers must be durable first, for the current branch too: this
+            // recovery may be killed before it has converged `work_dir`.
             for other in &other_branches {
                 touch_needs_sync(state_dir, other)?;
+                crash_point()?;
             }
+            if current_implicated {
+                touch_needs_sync(state_dir, branch_id)?;
+                crash_point()?;
+            }
+            for &tx_id in &incomplete_txs {
+                journal.wal_mut().abort_incomplete_tx(tx_id)?;
+                aborted_tx_ids.push(tx_id);
+                crash_point()?;
+            }
+            journal.wal_mut().sync()?;
+            crash_point()?;
         } else {
             warnings.push(format!(
                 "WAL has {} incomplete transaction(s) (check-only; not aborted)",
@@ -485,6 +497,9 @@ pub(super) struct IncompleteTxInfo {
     pub(super) branches: BTreeSet<BranchId>,
     pub(super) is_restore: bool,
     pub(super) unknown_branch: bool,
+    /// Only holds events that are committed without changing a work directory, so it says nothing
+    /// about one. Differences found there may be offline edits and must not be reverted for it.
+    pub(super) work_dir_untouched: bool,
 }
 
 pub(super) fn inspect_incomplete_tx(
@@ -493,6 +508,8 @@ pub(super) fn inspect_incomplete_tx(
 ) -> IncompleteTxInfo {
     let mut branches = BTreeSet::new();
     let mut is_restore = false;
+    let mut events = 0usize;
+    let mut recorded_only = true;
     for frame in frames {
         if frame.tx_id != tx_id {
             continue;
@@ -503,10 +520,15 @@ pub(super) fn inspect_incomplete_tx(
                     branches.insert(intent.branch_id);
                     is_restore = true;
                 }
+                recorded_only = false;
             }
             FrameKind::Payload if !frame.payload.is_empty() => {
+                events += 1;
                 if let Ok(ev) = decode_event(&frame.payload) {
+                    recorded_only &= is_recorded_only(&ev);
                     branches.insert(ev.branch_id);
+                } else {
+                    recorded_only = false;
                 }
             }
             _ => {}
@@ -517,7 +539,17 @@ pub(super) fn inspect_incomplete_tx(
         branches,
         is_restore,
         unknown_branch,
+        work_dir_untouched: recorded_only && events > 0,
     }
+}
+
+/// Whether committing `ev` leaves the branch's work directory alone.
+fn is_recorded_only(ev: &WorkspaceEvent) -> bool {
+    matches!(
+        ev.op,
+        OpKind::Checkpoint | OpKind::Fork | OpKind::Purge | OpKind::RecoverySync
+    ) || (ev.actor_id.as_str() == OFFLINE_ACTOR
+        && ev.meta.audit_reason.as_deref() == Some(OFFLINE_CHANGE_REASON))
 }
 
 /// Makes the next mount of `branch_id` converge its work directory to `meta.db`.
