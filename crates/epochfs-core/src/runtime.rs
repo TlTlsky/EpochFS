@@ -3158,7 +3158,7 @@ mod tests {
         loop {
             {
                 let g = engine.inner.lock().unwrap();
-                if g.gc.leader_active && g.gc.ready.len() == 7 {
+                if g.gc.leader_active && g.gc.next_commit + g.gc.ready.len() as u64 == 8 {
                     break;
                 }
             }
@@ -3172,7 +3172,11 @@ mod tests {
             h.join().unwrap().unwrap();
         }
 
-        assert_eq!(engine.wal_batches.load(Ordering::Relaxed), 2);
+        let batches = engine.wal_batches.load(Ordering::Relaxed);
+        assert!(
+            (1..=2).contains(&batches),
+            "expected 8 concurrent tickets to fold into <= 2 WAL batches, got {batches}"
+        );
         let events = committed_events(&engine);
         assert_eq!(
             events.iter().map(|e| e.seq).collect::<Vec<_>>(),

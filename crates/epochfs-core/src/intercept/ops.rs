@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::coalesce::{DraftEvent, PathRoute};
 use crate::concurrency::{
-    LockKey, MultiLockGuard, TombstoneRecord, format_conflict_sidecar_rel,
+    LockKey, LockMode, MultiLockGuard, TombstoneRecord, format_conflict_sidecar_rel,
     materialize_conflict_sidecar,
 };
 use crate::fsutil::hash_file_blake3;
@@ -248,25 +248,25 @@ enum CreateLock<'a> {
     Retry,
 }
 
-fn push_path_and_ancestors(keys: &mut Vec<LockKey>, rel_path: &RelPath) {
-    keys.push(LockKey::Path(rel_path.clone()));
+fn push_path_and_ancestors(keys: &mut Vec<(LockKey, LockMode)>, rel_path: &RelPath) {
+    keys.push((LockKey::Path(rel_path.clone()), LockMode::Exclusive));
     let s = rel_path.as_str();
     for (idx, ch) in s.char_indices() {
         if ch == '/'
             && let Ok(ancestor) = RelPath::new(&s[..idx])
         {
-            keys.push(LockKey::Path(ancestor));
+            keys.push((LockKey::Path(ancestor), LockMode::Shared));
         }
     }
 }
 
-fn path_and_inode_lock_keys(rel_path: &RelPath, ino: u64) -> Vec<LockKey> {
-    let mut keys = vec![LockKey::Inode(ino)];
+fn path_and_inode_lock_keys(rel_path: &RelPath, ino: u64) -> Vec<(LockKey, LockMode)> {
+    let mut keys = vec![(LockKey::Inode(ino), LockMode::Exclusive)];
     push_path_and_ancestors(&mut keys, rel_path);
     keys
 }
 
-fn collect_create_lock_keys(parent: u64, rel_path: &RelPath) -> Vec<LockKey> {
+fn collect_create_lock_keys(parent: u64, rel_path: &RelPath) -> Vec<(LockKey, LockMode)> {
     path_and_inode_lock_keys(rel_path, parent)
 }
 
@@ -312,7 +312,7 @@ impl ViewSessionCore {
     ) -> std::result::Result<CreateLock<'a>, VfsErrno> {
         let lock = shared
             .concurrency
-            .acquire(collect_create_lock_keys(parent, rel_path));
+            .acquire_with_modes(collect_create_lock_keys(parent, rel_path));
         let Some(live_parent_rel) = self.inodes.get_live_rel(parent) else {
             return Err(errno::ENOENT);
         };
@@ -528,7 +528,7 @@ impl ViewSessionCore {
                 let _conc_lock = ctx
                     .shared
                     .concurrency
-                    .acquire(path_and_inode_lock_keys(rel_path, ino));
+                    .acquire_with_modes(path_and_inode_lock_keys(rel_path, ino));
                 let Some(live_rel) = self.inodes.get_live_rel(ino) else {
                     return Err(errno::ENOENT);
                 };
@@ -666,7 +666,7 @@ impl ViewSessionCore {
             );
             let _conc_lock = shared
                 .concurrency
-                .acquire(path_and_inode_lock_keys(rel_path, ino));
+                .acquire_with_modes(path_and_inode_lock_keys(rel_path, ino));
             let Some(live_rel) = self.inodes.get_live_rel(ino) else {
                 return Err(errno::ENOENT);
             };
@@ -1077,10 +1077,10 @@ impl ViewSessionCore {
             let rel_path = path_to_relpath(&rel)?;
             let mut lock_keys = Vec::with_capacity(4);
             if parent != ROOT_INODE_ID {
-                lock_keys.push(LockKey::Inode(parent));
+                lock_keys.push((LockKey::Inode(parent), LockMode::Exclusive));
             }
             push_path_and_ancestors(&mut lock_keys, &rel_path);
-            let _conc_lock = shared.concurrency.acquire(lock_keys);
+            let _conc_lock = shared.concurrency.acquire_with_modes(lock_keys);
             match self.inodes.get_live_rel(parent) {
                 Some(live_parent_rel) if live_parent_rel == parent_rel => {}
                 Some(_) => {
@@ -1341,19 +1341,19 @@ impl ViewSessionCore {
                     let mut lock_keys = Vec::new();
                     push_path_and_ancestors(&mut lock_keys, &rel_path);
                     if parent != ROOT_INODE_ID {
-                        lock_keys.push(LockKey::Inode(parent));
+                        lock_keys.push((LockKey::Inode(parent), LockMode::Exclusive));
                     }
                     if let Some(ino) = pre_existing_ino {
-                        lock_keys.push(LockKey::Inode(ino));
+                        lock_keys.push((LockKey::Inode(ino), LockMode::Exclusive));
                     }
                     for (entry_ino, entry_path) in &prefix_entries {
-                        lock_keys.push(LockKey::Inode(*entry_ino));
+                        lock_keys.push((LockKey::Inode(*entry_ino), LockMode::Exclusive));
                         if let Ok(rp) = path_to_relpath(entry_path) {
-                            lock_keys.push(LockKey::Path(rp));
+                            lock_keys.push((LockKey::Path(rp), LockMode::Exclusive));
                         }
                     }
 
-                    let conc_lock = shared.concurrency.acquire(lock_keys);
+                    let conc_lock = shared.concurrency.acquire_with_modes(lock_keys);
                     let Some(live_parent_rel) = self.inodes.get_live_rel(parent) else {
                         return Err(errno::ENOENT);
                     };
@@ -1563,19 +1563,19 @@ impl ViewSessionCore {
                     push_path_and_ancestors(&mut lock_keys, &old_rel_path);
                     push_path_and_ancestors(&mut lock_keys, &new_rel_path);
                     if parent != ROOT_INODE_ID {
-                        lock_keys.push(LockKey::Inode(parent));
+                        lock_keys.push((LockKey::Inode(parent), LockMode::Exclusive));
                     }
                     if newparent != ROOT_INODE_ID {
-                        lock_keys.push(LockKey::Inode(newparent));
+                        lock_keys.push((LockKey::Inode(newparent), LockMode::Exclusive));
                     }
                     for (entry_ino, entry_path) in old_prefix.iter().chain(new_prefix.iter()) {
-                        lock_keys.push(LockKey::Inode(*entry_ino));
+                        lock_keys.push((LockKey::Inode(*entry_ino), LockMode::Exclusive));
                         if let Ok(rp) = path_to_relpath(entry_path) {
-                            lock_keys.push(LockKey::Path(rp));
+                            lock_keys.push((LockKey::Path(rp), LockMode::Exclusive));
                         }
                     }
 
-                    let conc_lock = shared.concurrency.acquire(lock_keys);
+                    let conc_lock = shared.concurrency.acquire_with_modes(lock_keys);
                     let Some(live_old_parent) = self.inodes.get_live_rel(parent) else {
                         return Err(errno::ENOENT);
                     };
@@ -3064,7 +3064,7 @@ impl ViewSessionCore {
                         });
                         let _conc_lock = shared
                             .concurrency
-                            .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                            .acquire_with_modes(path_and_inode_lock_keys(&rel_path, ino));
                         let Some(live_rel) = self.inodes.get_live_rel(ino) else {
                             drop(_conc_lock);
                             drop(_session_lock);
@@ -3398,7 +3398,7 @@ impl ViewSessionCore {
                         };
                         let _conc_lock = shared
                             .concurrency
-                            .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                            .acquire_with_modes(path_and_inode_lock_keys(&rel_path, ino));
                         let Some(live_rel) = self.inodes.get_live_rel(ino) else {
                             break;
                         };
@@ -3591,7 +3591,7 @@ impl ViewSessionCore {
                             let rel_path = path_to_relpath(&rel)?;
                             let _conc_lock = shared
                                 .concurrency
-                                .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                                .acquire_with_modes(path_and_inode_lock_keys(&rel_path, ino));
                             let Some(live_rel) = inodes.get_live_rel(ino) else {
                                 drop(_conc_lock);
                                 apply_handle_setattr(file, Some(m), None, atime, mtime)?;
@@ -3752,7 +3752,7 @@ impl ViewSessionCore {
                             };
                             let _conc_lock = shared
                                 .concurrency
-                                .acquire(path_and_inode_lock_keys(&rel_path, ino));
+                                .acquire_with_modes(path_and_inode_lock_keys(&rel_path, ino));
                             let Some(live_rel) = inodes.get_live_rel(ino) else {
                                 break;
                             };
@@ -4510,9 +4510,9 @@ fn seal_shared_tracked_slot(
 
         let mut lock_keys = path_and_inode_lock_keys(&rel_path, ino);
         if !opened_rel_path.is_root() && opened_rel_path != rel_path {
-            lock_keys.push(LockKey::Path(opened_rel_path));
+            push_path_and_ancestors(&mut lock_keys, &opened_rel_path);
         }
-        let _conc_lock = shared.concurrency.acquire(lock_keys);
+        let _conc_lock = shared.concurrency.acquire_with_modes(lock_keys);
         let live_matches = inodes
             .get_live_rel(ino)
             .is_some_and(|live_rel| live_rel == rel);

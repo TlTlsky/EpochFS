@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::cas::CasStore;
 use crate::fsutil;
@@ -32,9 +32,18 @@ pub enum LockKey {
     Inode(u64),
 }
 
+/// Hierarchical lock mode (`Shared` on strict ancestor directories, `Exclusive` on target paths/inodes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+type AcquiredLockSlot = (LockKey, LockMode, Arc<RwLock<()>>);
+
 #[derive(Debug)]
 struct LockEntry {
-    mutex: Arc<Mutex<()>>,
+    lock: Arc<RwLock<()>>,
     refs: usize,
 }
 
@@ -93,23 +102,35 @@ impl ConcurrencyManager {
             .store(encode_conflict_mode(mode), Ordering::Release);
     }
 
-    /// Acquires sorted, deduplicated [`LockKey`] mutexes in canonical order without holding the
-    /// lock-table mutex while waiting, and releases guards before pruning zero-ref keys on drop.
+    /// Acquires sorted, deduplicated [`LockKey`] locks exclusively in canonical order without
+    /// holding the lock-table mutex while waiting, and prunes zero-ref keys on drop.
     pub fn acquire<'a>(&'a self, keys: impl IntoIterator<Item = LockKey>) -> MultiLockGuard<'a> {
-        let mut sorted: Vec<LockKey> = keys.into_iter().collect();
-        sorted.sort();
-        sorted.dedup();
+        self.acquire_with_modes(keys.into_iter().map(|k| (k, LockMode::Exclusive)))
+    }
 
-        let entries: Box<[(LockKey, Arc<Mutex<()>>)]> = {
+    /// Acquires sorted, deduplicated `(LockKey, LockMode)` locks in canonical [`LockKey`] order
+    /// (upgrading duplicate keys to [`LockMode::Exclusive`] when both modes are requested) without
+    /// holding the lock-table mutex while waiting.
+    pub fn acquire_with_modes<'a>(
+        &'a self,
+        reqs: impl IntoIterator<Item = (LockKey, LockMode)>,
+    ) -> MultiLockGuard<'a> {
+        let mut sorted: Vec<(LockKey, LockMode)> = reqs.into_iter().collect();
+        // Sort by `LockKey` ascending, and for identical `LockKey` put `Exclusive` before `Shared`
+        // so `dedup_by` retains the stronger `Exclusive` mode.
+        sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        sorted.dedup_by(|a, b| a.0 == b.0);
+
+        let entries: Box<[AcquiredLockSlot]> = {
             let mut table = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::with_capacity(sorted.len());
-            for key in sorted {
+            for (key, mode) in sorted {
                 let entry = table.entry(key.clone()).or_insert_with(|| LockEntry {
-                    mutex: Arc::new(Mutex::new(())),
+                    lock: Arc::new(RwLock::new(())),
                     refs: 0,
                 });
                 entry.refs += 1;
-                out.push((key, Arc::clone(&entry.mutex)));
+                out.push((key, mode, Arc::clone(&entry.lock)));
             }
             out.into_boxed_slice()
         };
@@ -120,13 +141,22 @@ impl ConcurrencyManager {
             entries,
         };
 
-        for (_, mtx) in &guard.entries {
-            let locked = mtx.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: `guard.entries` is a heap-allocated boxed slice that does not move or drop
-            // while `guard.guards` exists, and `MultiLockGuard::drop` clears `guard.guards`
-            // before dropping `guard.entries` or decrementing refcounts.
-            let extended: MutexGuard<'a, ()> = unsafe { std::mem::transmute(locked) };
-            guard.guards.push(extended);
+        for (_, mode, rw) in &guard.entries {
+            let held = match mode {
+                LockMode::Shared => {
+                    let g = rw.read().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: `guard.entries` is a heap-allocated boxed slice that does not move or
+                    // drop while `guard.guards` exists, and `MultiLockGuard::drop` clears
+                    // `guard.guards` before dropping `guard.entries` or decrementing refcounts.
+                    HeldLockGuard::Read(unsafe { std::mem::transmute::<RwLockReadGuard<'_, ()>, RwLockReadGuard<'a, ()>>(g) })
+                }
+                LockMode::Exclusive => {
+                    let g = rw.write().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: Same lifetime invariant as `Read` above.
+                    HeldLockGuard::Write(unsafe { std::mem::transmute::<RwLockWriteGuard<'_, ()>, RwLockWriteGuard<'a, ()>>(g) })
+                }
+            };
+            guard.guards.push(held);
         }
 
         guard
@@ -341,9 +371,9 @@ impl ConcurrencyManager {
         ))
     }
 
-    fn release_refs(&self, entries: &[(LockKey, Arc<Mutex<()>>)]) {
+    fn release_refs(&self, entries: &[AcquiredLockSlot]) {
         let mut table = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, _) in entries {
+        for (key, _, _) in entries {
             if let Some(entry) = table.get_mut(key) {
                 entry.refs = entry.refs.saturating_sub(1);
                 if entry.refs == 0 {
@@ -354,12 +384,20 @@ impl ConcurrencyManager {
     }
 }
 
-/// RAII guard holding sorted per-key mutexes and pruning zero-ref lock entries after unlocking.
+#[derive(Debug)]
+enum HeldLockGuard<'a> {
+    #[allow(dead_code)]
+    Read(RwLockReadGuard<'a, ()>),
+    #[allow(dead_code)]
+    Write(RwLockWriteGuard<'a, ()>),
+}
+
+/// RAII guard holding sorted per-key shared/exclusive locks and pruning zero-ref lock entries after unlocking.
 #[derive(Debug)]
 pub struct MultiLockGuard<'a> {
     manager: &'a ConcurrencyManager,
-    guards: Vec<MutexGuard<'a, ()>>,
-    entries: Box<[(LockKey, Arc<Mutex<()>>)]>,
+    guards: Vec<HeldLockGuard<'a>>,
+    entries: Box<[AcquiredLockSlot]>,
 }
 
 impl Drop for MultiLockGuard<'_> {
@@ -1247,6 +1285,68 @@ mod tests {
         // Subsequent acquisition still succeeds cleanly without poison cascade.
         let _g2 = mgr.acquire([LockKey::Path(p), LockKey::Inode(9)]);
         assert_eq!(mgr.active_lock_keys_count(), 2);
+    }
+
+    #[test]
+    fn shared_ancestors_run_concurrently_while_exclusive_ancestor_blocks_and_dedup_upgrades() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let mgr = Arc::new(ConcurrencyManager::default());
+        let anc = RelPath::new("views_work").unwrap();
+        let c1 = RelPath::new("views_work/v0/a.txt").unwrap();
+        let c2 = RelPath::new("views_work/v1/b.txt").unwrap();
+
+        // Duplicate key with Shared + Exclusive must deduplicate to Exclusive without self-deadlock.
+        {
+            let _g = mgr.acquire_with_modes([
+                (LockKey::Path(anc.clone()), LockMode::Shared),
+                (LockKey::Path(anc.clone()), LockMode::Exclusive),
+            ]);
+            assert_eq!(mgr.active_lock_keys_count(), 1);
+        }
+
+        // Two threads holding Shared on `views_work` and Exclusive on disjoint children overlap at Barrier.
+        let bar = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mgr);
+        let b1 = Arc::clone(&bar);
+        let anc1 = anc.clone();
+        let t1 = std::thread::spawn(move || {
+            let _g = m1.acquire_with_modes([
+                (LockKey::Path(anc1), LockMode::Shared),
+                (LockKey::Path(c1), LockMode::Exclusive),
+            ]);
+            b1.wait();
+        });
+        let m2 = Arc::clone(&mgr);
+        let b2 = Arc::clone(&bar);
+        let anc2 = anc.clone();
+        let t2 = std::thread::spawn(move || {
+            let _g = m2.acquire_with_modes([
+                (LockKey::Path(anc2), LockMode::Shared),
+                (LockKey::Path(c2), LockMode::Exclusive),
+            ]);
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // While a child holds Shared on `views_work`, Exclusive on `views_work` (e.g. dir rename) blocks.
+        let g_shared = mgr.acquire_with_modes([(LockKey::Path(anc.clone()), LockMode::Shared)]);
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acq2 = Arc::clone(&acquired);
+        let m3 = Arc::clone(&mgr);
+        let t3 = std::thread::spawn(move || {
+            let _g_excl = m3.acquire_with_modes([(LockKey::Path(anc), LockMode::Exclusive)]);
+            acq2.store(true, Ordering::Release);
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!acquired.load(Ordering::Acquire));
+        drop(g_shared);
+        t3.join().unwrap();
+        assert!(acquired.load(Ordering::Acquire));
+        assert_eq!(mgr.active_lock_keys_count(), 0);
     }
 
     #[test]
