@@ -8,6 +8,7 @@ pub mod failpoint;
 mod fsutil;
 pub mod git_bridge;
 pub mod intercept;
+pub mod merge;
 pub mod model;
 pub mod platform;
 pub mod read_source;
