@@ -339,6 +339,8 @@ fn scan_promote_temps_recursive(
 
         if is_internal_promote_name(name) {
             if repair {
+                // The directory may have its final read-only mode already.
+                let _guard = fsutil::TempWritableDirGuard::acquire(dir)?;
                 if ft.is_symlink() {
                     let target = fs::read_link(&path)?;
                     let bytes = os_str_bytes(target.as_os_str());
@@ -350,7 +352,8 @@ fn scan_promote_temps_recursive(
                         &rel_str,
                         quarantine_reason,
                     )?;
-                    fsutil::remove_if_exists(&path)?;
+                    // `remove_if_exists` refuses symlinks, which would make every mount fail here.
+                    fs::remove_file(&path)?;
                 } else if ft.is_file() {
                     lost_found.quarantine_move_file(
                         &path,
