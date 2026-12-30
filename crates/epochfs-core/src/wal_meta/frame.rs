@@ -223,12 +223,28 @@ pub fn decode_event(bytes: &[u8]) -> Result<WorkspaceEvent> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// Offset and raw header of a frame; the header holds its `seq`, `tx_id`, length and content CRC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameMark {
+    offset: u64,
+    header: [u8; HEADER_LEN],
+}
+
+/// Frames at the end of the WAL prefix a writer knows. Finding both unchanged on disk shows the
+/// prefix was not truncated and regrown. `payload` is needed because a transaction usually ends in
+/// an empty `Commit` frame, whose header can recur with different content before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KnownTail {
+    last: Option<FrameMark>,
+    payload: Option<FrameMark>,
+}
+
 /// Opaque WAL writer position snapshot used to roll back uncommitted frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalPosition {
     offset: u64,
     next_seq: FrameSeq,
-    last_frame_offset: Option<u64>,
+    known_tail: KnownTail,
 }
 
 /// Append-only binary WAL writer with torn-tail recovery and corruption refusal on open.
@@ -238,9 +254,10 @@ pub struct WalWriter {
     write_offset: u64,
     next_seq: FrameSeq,
     next_tx_id: TxId,
-    last_frame_offset: Option<u64>,
+    known_tail: KnownTail,
     reserved_tx_ids: BTreeSet<TxId>,
     open_txs: BTreeMap<TxId, FrameSeq>,
+    force_full_scan: bool,
     poisoned: AtomicBool,
 }
 
@@ -312,22 +329,12 @@ impl WalWriter {
             _ => (scan_open_file(&mut file)?, false, None),
         };
 
-        match report.tail {
-            TailState::Clean => {}
-            TailState::Torn { .. } => {
-                file.set_len(report.valid_len)?;
-                file.sync_all()?;
-            }
-            TailState::Corrupt { offset, reason } => {
-                return Err(EpochError::Storage(format!(
-                    "WAL corrupt at offset {offset}: {reason:?}; refusing to truncate committed history, run `epochfs fsck`"
-                )));
-            }
-        }
+        repair_torn_tail(&file, &report)?;
         fsutil::set_file_mode(&file, FILE_MODE)?;
-        file.seek(SeekFrom::Start(report.valid_len))?;
 
         let cursor = report.watermark_cursor(prior_wm);
+        let known_tail = KnownTail::after_scan(&mut file, &report, &cursor, None)?;
+        file.seek(SeekFrom::Start(report.valid_len))?;
         let next_seq = checked_next(cursor.last_frame_seq, "frame sequence")?;
         let next_tx_id = checked_next(cursor.max_tx_id, "transaction id")?;
 
@@ -338,9 +345,10 @@ impl WalWriter {
                 write_offset: report.valid_len,
                 next_seq,
                 next_tx_id,
-                last_frame_offset: cursor.last_frame_offset,
+                known_tail,
                 reserved_tx_ids: BTreeSet::new(),
                 open_txs: BTreeMap::new(),
+                force_full_scan: false,
                 poisoned: AtomicBool::new(false),
             },
             report,
@@ -353,7 +361,7 @@ impl WalWriter {
     pub fn watermark_cursor(&self) -> WalWatermarkCursor {
         WalWatermarkCursor {
             valid_len: self.write_offset,
-            last_frame_offset: self.last_frame_offset,
+            last_frame_offset: self.known_tail.last.map(|f| f.offset),
             last_frame_seq: (self.next_seq > 1).then(|| self.next_seq - 1),
             max_tx_id: (self.next_tx_id > 1).then(|| self.next_tx_id - 1),
         }
@@ -371,41 +379,127 @@ impl WalWriter {
         self.poisoned.load(Ordering::Acquire)
     }
 
-    /// Re-scans the WAL file if another writer modified it externally, repairs any torn tail,
-    /// updates internal writer offsets/counters, and returns `Some(ScanReport)` if re-scanned.
+    /// Catches up with frames other writers appended since this writer's last known offset, repairs
+    /// a torn tail, updates internal offsets/counters, and returns `None` when nothing changed.
+    ///
+    /// Must be called with `commit.lock` held. The returned report normally covers only the new
+    /// frames, so the cost follows the delta rather than the WAL length. It covers the whole file
+    /// when the known prefix can no longer be trusted: the file was truncated or replaced, the last
+    /// known frames differ on disk, or a new frame refers to a transaction id from before the delta.
     pub fn sync_external_growth(&mut self) -> Result<Option<ScanReport>> {
         if self.is_poisoned() {
             return Err(poisoned_err());
         }
-        let file_len = self.file.metadata()?.len();
-        if file_len == self.write_offset {
-            return Ok(None);
+        let replacement = self.open_replacement()?;
+        if replacement.is_none() && !self.force_full_scan {
+            let file_len = self.file.metadata()?.len();
+            if file_len >= self.write_offset && self.known_tail_intact()? {
+                if file_len == self.write_offset {
+                    self.file.seek(SeekFrom::Start(self.write_offset))?;
+                    return Ok(None);
+                }
+                if let Some(report) = self.scan_delta(file_len)? {
+                    self.adopt_scan(&report, Some(self.known_tail))?;
+                    return Ok(Some(report));
+                }
+            }
         }
 
+        // Stays set until a full scan is adopted, so a failure below is retried from offset 0.
+        self.force_full_scan = true;
+        if let Some(file) = replacement {
+            self.file = file;
+        }
         let report = scan_open_file(&mut self.file)?;
-        match report.tail {
-            TailState::Clean => {}
-            TailState::Torn { .. } => {
-                self.file.set_len(report.valid_len)?;
-                self.file.sync_all()?;
-            }
-            TailState::Corrupt { offset, reason } => {
-                return Err(EpochError::Storage(format!(
-                    "WAL corrupt at offset {offset}: {reason:?}; refusing to truncate committed history, run `epochfs fsck`"
-                )));
+        self.adopt_scan(&report, None)?;
+        self.force_full_scan = false;
+        Ok(Some(report))
+    }
+
+    /// Makes the next [`Self::sync_external_growth`] rescan from offset 0, for callers that failed
+    /// to process a report it returned: those frames would otherwise never be reported again.
+    pub(crate) fn request_full_scan(&mut self) {
+        self.force_full_scan = true;
+    }
+
+    /// Opens the file now at `self.path` if it is no longer the one this writer holds open.
+    #[cfg(unix)]
+    fn open_replacement(&self) -> Result<Option<File>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let id = |m: &fs::Metadata| (m.dev(), m.ino());
+        let on_path = fs::symlink_metadata(&self.path)?;
+        if id(&on_path) == id(&self.file.metadata()?) {
+            return Ok(None);
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        fsutil::open_nofollow(&mut opts);
+        let file = opts.open(&self.path)?;
+        if !file.metadata()?.is_file() {
+            return Err(EpochError::Storage(format!(
+                "WAL path is not a regular file: {}",
+                self.path.display()
+            )));
+        }
+        Ok(Some(file))
+    }
+
+    /// Stable `std` exposes no file identity here; the last-frame check still covers rewrites.
+    #[cfg(not(unix))]
+    fn open_replacement(&self) -> Result<Option<File>> {
+        Ok(None)
+    }
+
+    fn known_tail_intact(&mut self) -> Result<bool> {
+        let KnownTail { last, payload } = self.known_tail;
+        if last.is_none() {
+            return Ok(self.write_offset == 0);
+        }
+        for mark in [last, payload].into_iter().flatten() {
+            if FrameMark::read(&mut self.file, mark.offset)? != Some(mark) {
+                return Ok(false);
             }
         }
-        self.file.seek(SeekFrom::Start(report.valid_len))?;
-        self.write_offset = report.valid_len;
-        self.last_frame_offset = report.watermark_cursor(None).last_frame_offset;
-        self.next_seq = checked_next(report.frames.last().map(|f| f.seq), "frame sequence")?;
-        self.next_tx_id = checked_next(
-            report.frames.iter().map(|f| f.tx_id).max(),
-            "transaction id",
+        Ok(true)
+    }
+
+    /// Scans frames in `write_offset..file_len`, or returns `None` if classifying them needs the
+    /// earlier history: a frame continues, aborts or reuses a transaction id from before the delta.
+    fn scan_delta(&mut self, file_len: u64) -> Result<Option<ScanReport>> {
+        let known = self.watermark_cursor();
+        let report = scan_open_file_from(
+            &mut self.file,
+            file_len,
+            known.valid_len,
+            known.last_frame_seq,
         )?;
+        let self_contained = report
+            .frames
+            .iter()
+            .all(|f| known.max_tx_id.is_none_or(|max| f.tx_id > max));
+        Ok(self_contained.then_some(report))
+    }
+
+    /// Repairs a torn tail and moves the writer to the end of `report`, a delta scan that continues
+    /// from `prior_tail` or a full scan if that is `None`. Transaction ids never go back, so
+    /// ids already recorded in `meta.db` are not reused after an external truncation.
+    fn adopt_scan(&mut self, report: &ScanReport, prior_tail: Option<KnownTail>) -> Result<()> {
+        repair_torn_tail(&self.file, report)?;
+        let prior = self.watermark_cursor();
+        let cursor = report.watermark_cursor(Some(prior));
+        let known_tail = KnownTail::after_scan(&mut self.file, report, &cursor, prior_tail)?;
+        let next_seq = checked_next(cursor.last_frame_seq, "frame sequence")?;
+        let next_tx_id = checked_next(cursor.max_tx_id.max(prior.max_tx_id), "transaction id")?;
+        self.file.seek(SeekFrom::Start(report.valid_len))?;
+
+        self.write_offset = report.valid_len;
+        self.known_tail = known_tail;
+        self.next_seq = next_seq;
+        self.next_tx_id = next_tx_id;
         self.open_txs.clear();
         self.reserved_tx_ids.clear();
-        Ok(Some(report))
+        Ok(())
     }
 
     /// Snapshots the current write offset and next frame sequence for potential rollback.
@@ -414,7 +508,7 @@ impl WalWriter {
         WalPosition {
             offset: self.write_offset,
             next_seq: self.next_seq,
-            last_frame_offset: self.last_frame_offset,
+            known_tail: self.known_tail,
         }
     }
 
@@ -436,7 +530,7 @@ impl WalWriter {
         self.file.seek(SeekFrom::Start(pos.offset))?;
         self.write_offset = pos.offset;
         self.next_seq = pos.next_seq;
-        self.last_frame_offset = pos.last_frame_offset;
+        self.known_tail = pos.known_tail;
         self.open_txs
             .retain(|_, &mut prep_seq| prep_seq < pos.next_seq);
         Ok(())
@@ -470,7 +564,7 @@ impl WalWriter {
             self.write_offset,
             self.next_seq,
             self.next_tx_id,
-            self.last_frame_offset,
+            self.known_tail,
             self.reserved_tx_ids.clone(),
             self.open_txs.clone(),
         );
@@ -495,7 +589,7 @@ impl WalWriter {
                 self.write_offset,
                 self.next_seq,
                 self.next_tx_id,
-                self.last_frame_offset,
+                self.known_tail,
                 self.reserved_tx_ids,
                 self.open_txs,
             ) = saved;
@@ -555,7 +649,7 @@ impl WalWriter {
         let encoded = encode_frame(kind, seq, tx_id, payload);
         buf.extend_from_slice(&encoded);
         self.write_offset += encoded.len() as u64;
-        self.last_frame_offset = Some(frame_off);
+        self.known_tail.push(kind, frame_off, &encoded);
         self.next_seq = next_seq;
         self.next_tx_id = next_tx_id;
         match kind {
@@ -601,7 +695,7 @@ impl WalWriter {
         let encoded = encode_frame(FrameKind::Abort, seq, tx_id, &[]);
         self.file.write_all(&encoded)?;
         self.write_offset += encoded.len() as u64;
-        self.last_frame_offset = Some(frame_off);
+        self.known_tail.push(FrameKind::Abort, frame_off, &encoded);
         self.next_seq = next_seq;
         self.next_tx_id = self.next_tx_id.max(next_after_tx);
         self.open_txs.remove(&tx_id);
@@ -639,6 +733,66 @@ impl WalWriter {
         }
         self.append(FrameKind::Commit, tx_id, &[])?;
         Ok(())
+    }
+}
+
+impl FrameMark {
+    /// Reads the header at `offset`, or returns `None` if the file ends before it is complete.
+    fn read(file: &mut File, offset: u64) -> Result<Option<Self>> {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0u8; HEADER_LEN];
+        Ok(read_exact_or_eof(file, &mut header)?.then_some(Self { offset, header }))
+    }
+}
+
+impl KnownTail {
+    /// Records a frame this writer has just encoded at `offset`.
+    fn push(&mut self, kind: FrameKind, offset: u64, encoded: &[u8]) {
+        let mut header = [0u8; HEADER_LEN];
+        header.copy_from_slice(&encoded[..HEADER_LEN]);
+        let mark = FrameMark { offset, header };
+        self.last = Some(mark);
+        if kind == FrameKind::Payload {
+            self.payload = Some(mark);
+        }
+    }
+
+    /// Tail at `cursor` after `report`; a delta without `Payload` frames keeps the one in `prior`.
+    fn after_scan(
+        file: &mut File,
+        report: &ScanReport,
+        cursor: &WalWatermarkCursor,
+        prior: Option<Self>,
+    ) -> Result<Self> {
+        let last = match cursor.last_frame_offset {
+            Some(offset) => FrameMark::read(file, offset)?,
+            None => None,
+        };
+        let mut offset = report.valid_len;
+        for frame in report.frames.iter().rev() {
+            offset -= HEADER_LEN as u64 + frame.payload.len() as u64;
+            if frame.kind == FrameKind::Payload {
+                let payload = FrameMark::read(file, offset)?;
+                return Ok(Self { last, payload });
+            }
+        }
+        let payload = prior.and_then(|p| p.payload);
+        Ok(Self { last, payload })
+    }
+}
+
+/// Truncates a torn tail and `fsync`s; refuses mid-log corruption without modifying bytes.
+fn repair_torn_tail(file: &File, report: &ScanReport) -> Result<()> {
+    match report.tail {
+        TailState::Clean => Ok(()),
+        TailState::Torn { .. } => {
+            file.set_len(report.valid_len)?;
+            file.sync_all()?;
+            Ok(())
+        }
+        TailState::Corrupt { offset, reason } => Err(EpochError::Storage(format!(
+            "WAL corrupt at offset {offset}: {reason:?}; refusing to truncate committed history, run `epochfs fsck`"
+        ))),
     }
 }
 

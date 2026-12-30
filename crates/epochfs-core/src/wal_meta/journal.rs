@@ -510,14 +510,23 @@ impl Journal {
     }
 
     pub(crate) fn sync_with_external(&mut self) -> Result<()> {
-        if let Some(scan_report) = self.wal.sync_external_growth()? {
-            let ext_next = compute_next_seq(&self.db, &scan_report)?;
-            self.next_seq = self.next_seq.max(ext_next);
-            if !self.pending.is_empty() {
-                let _ = self.materialize_pending();
-            }
-            self.db.apply_committed(&scan_report)?;
+        if let Some(scan_report) = self.wal.sync_external_growth()?
+            && let Err(err) = self.apply_external(&scan_report)
+        {
+            // The WAL writer is already past these frames; have the next sync report them again.
+            self.wal.request_full_scan();
+            return Err(err);
         }
+        Ok(())
+    }
+
+    fn apply_external(&mut self, scan_report: &ScanReport) -> Result<()> {
+        let ext_next = compute_next_seq(&self.db, scan_report)?;
+        self.next_seq = self.next_seq.max(ext_next);
+        if !self.pending.is_empty() {
+            let _ = self.materialize_pending();
+        }
+        self.db.apply_committed(scan_report)?;
         Ok(())
     }
 
