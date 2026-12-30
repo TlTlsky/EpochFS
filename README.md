@@ -225,7 +225,7 @@ bash scripts/build_win.sh --check --test --demo
 
 > 本节的归因、性能与 Windows 数字，以及下面的 E3 表格，均来自比赛定稿时的归档评测（`eval/raw_results/`），**测的是旧提交，不代表当前代码，待重测**。
 
-- **当前代码的测试**：Rust 测试 763 项、Python 单元测试 66 项全部通过，另有 3 项长时或手动运行的测试标为 `#[ignore]`（2026-12-30，Linux 容器、ext4、普通用户、真实 FUSE 挂载；其中 cgroup 归因 1 项因容器没有 `systemd --user` 未实际执行）。随机操作对照测试 `model_ops` 与崩溃矩阵 `scripts/crash_matrix.sh`（SIGKILL、模拟断电）的用法见各文件开头。
+- **当前代码的测试**：Rust 测试 765 项、Python 单元测试 66 项全部通过，另有 3 项长时或手动运行的测试标为 `#[ignore]`（2026-12-30，Linux 容器、ext4、普通用户、真实 FUSE 挂载；其中 cgroup 归因 1 项因容器没有 `systemd --user` 未实际执行）。随机操作对照测试 `model_ops` 与崩溃矩阵 `scripts/crash_matrix.sh`（SIGKILL、模拟断电）的用法见各文件开头。
 - **当前代码与 `6987b08` 的对比（云端 4 核容器、ext4，只能看同机倍率；正式数字待在 WSL2 重测）**：派生 2 万文件的分支 p50 548 → 约 280 ms（首次约 430 ms）；写 200 MB 文件时同视图 `stat` 的 p99 174 → 1.4 ms；两个分支同时挂载且日志较长时，`write`+`fsync` p50 6.8 → 2.2 ms；v3 在 1 万次和 10 万次编辑后被强杀，重新挂载 p50 都约 27 ms。变慢的部分见下文“请求线程数”。
 - **基础测试与兼容性（归档，提交 `8b7c4e6`）**：当时全量回归实测 **Rust 测试 391 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 [compat_report.json](eval/raw_results/regression_full/compat_report.json)）。
 - **多主体归因与 ReadSet（E2，`full_eval_run`）**：独立视图多主体混测 900 次读写零漏报（FNR 0.00%）、会话级（Session）归因准确率 100.00%（900/900），其中 720 次文件变更事件的主体、会话与工具级（Tool）归因准确率均达 100.00%（720/720；180 次纯读取按会话去重记入 `ReadSet`，两表无权合并全操作口径为 80.00%）；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
