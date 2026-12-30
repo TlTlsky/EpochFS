@@ -344,6 +344,87 @@ fn killed_daemon_leaves_a_gap_from_the_last_stored_read() {
     assert_eq!(gaps(&ws), found, "clean mounts add nothing");
 }
 
+/// Both sessions read the same files, list the same directories and miss different paths, all at the
+/// same time as a large write keeps request threads busy.
+#[test]
+fn concurrent_readers_keep_their_own_sources() {
+    const FILES: usize = 12;
+    let Some(mut ws) = Ws::new(true) else { return };
+    for i in 0..FILES {
+        fs::write(ws.path(&format!("lower/f{i}")), format!("{i}\n")).unwrap();
+        fs::create_dir(ws.path(&format!("lower/d{i}"))).unwrap();
+    }
+    ws.mount("main");
+    let everything_in_parallel = |session: &str, tool: &str| {
+        format!(
+            "for i in $(seq 0 {}); do {tool} mnt/f$i & cat mnt/{session}-$i 2>/dev/null & \
+             ls mnt/d$i & done; wait",
+            FILES - 1
+        )
+    };
+    let [direct, build] = [
+        everything_in_parallel("direct", "sed -n 1p"),
+        everything_in_parallel("build", "python3 pytest"),
+    ];
+    std::thread::scope(|s| {
+        s.spawn(|| fs::write(ws.path("mnt/big"), vec![7u8; 64 << 20]).unwrap());
+        s.spawn(|| ws.agent("direct", &["sh", "-c", &direct]));
+        s.spawn(|| ws.agent("build", &["sh", "-c", &build]));
+    });
+    ws.unmount();
+
+    for (session, other, sources) in [
+        ("direct", "build", ReadSources::DIRECT),
+        ("build", "direct", ReadSources::BUILD),
+    ] {
+        let evidence = ws.evidence(session, "main");
+        for i in 0..FILES {
+            let e = entry(&evidence, &format!("f{i}"));
+            assert_eq!(e.sources, sources, "{session} f{i}");
+            assert!(has_lookup(
+                &evidence,
+                &format!("{session}-{i}"),
+                LookupKind::Missing
+            ));
+            assert!(!has_lookup(
+                &evidence,
+                &format!("{other}-{i}"),
+                LookupKind::Missing
+            ));
+            assert!(has_lookup(&evidence, &format!("d{i}"), LookupKind::List));
+        }
+        assert_eq!(evidence.entries.len(), FILES, "{session}: {evidence:?}");
+        assert!(
+            evidence
+                .gaps
+                .iter()
+                .all(|g| g.reason == ReadsetGapReason::BeforeMigration)
+        );
+    }
+}
+
+/// Before an online restore the daemon opens the view's root itself, to wait for queued closes.
+#[test]
+fn internal_probes_of_the_daemon_are_not_reads() {
+    let Some(mut ws) = Ws::new(true) else { return };
+    ws.mount("main");
+    ws.ok(&["checkpoint", "create", "cp", "--mount", "mnt"]);
+    fs::write(ws.path("mnt/a.py"), "changed\n").unwrap();
+    ws.ok(&["restore", "cp", "--mount", "mnt"]);
+    ws.unmount();
+    let root_listings = |ws: &Ws| {
+        let evidence = read_evidence(&ws.db(), None, &BranchId::new("main")).unwrap();
+        let mut found = evidence.lookups;
+        found.retain(|l| l.rel_path.is_root() && l.kind == LookupKind::List);
+        found
+    };
+    assert_eq!(root_listings(&ws), []);
+    ws.mount("main");
+    ws.agent("s", &["ls", "mnt"]);
+    ws.unmount();
+    assert_eq!(root_listings(&ws).len(), 1, "a real listing is recorded");
+}
+
 #[test]
 fn v2_workspace_is_unchanged() {
     let Some(mut ws) = Ws::new(false) else { return };
