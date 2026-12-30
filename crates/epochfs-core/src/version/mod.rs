@@ -6,7 +6,10 @@ mod checkpoint;
 mod diff;
 mod fork;
 mod materialize;
+mod mutation;
 mod restore;
+#[cfg(all(test, unix))]
+mod s1_2_tests;
 mod stats;
 #[cfg(test)]
 mod tests;

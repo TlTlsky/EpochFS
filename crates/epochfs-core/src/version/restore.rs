@@ -1,6 +1,6 @@
 //! Restoring a branch, or selected paths, to an earlier revision.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -14,10 +14,11 @@ use crate::model::{
     TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::security_gc::redact::redact_str;
-use crate::wal_meta::{Journal, RestoreIntent};
+use crate::wal_meta::{Journal, RestoreIntent, touch_needs_sync};
 
-use super::availability::verify_cas_for_entries;
-use super::materialize::{ancestor_rel_paths, materialize_tree};
+use super::availability::unavailable_content_error;
+use super::materialize::{ancestor_rel_paths, materialize_tree, plan_content_sources};
+use super::mutation::MutationLog;
 use super::{
     RevisionSpec, RevisionTarget, TreeEntry, default_tool, matches_path_filter, resolve_db_revision,
 };
@@ -38,8 +39,10 @@ pub struct RestoreOptions {
 
 /// Restores (or rolls back) `work_dir` on `branch_id` using an already-open [`Journal`].
 ///
-/// Performs pre-flight `.git/index.lock` / `.git/HEAD.lock` checks and full CAS object verification
-/// before writing WAL `Prepare` or touching `work_dir`, guaranteeing zero side effects on failure.
+/// Everything that can be known in advance is checked before writing WAL `Prepare` or touching
+/// `work_dir`: git locks, parents that are not directories, and content that cannot be obtained.
+/// If applying the restore fails later, `work_dir` is rolled back before the transaction aborts.
+/// Both cases are reported as errors that leave a live engine writable.
 pub fn restore_with_journal(
     journal: &mut Journal,
     work_dir: &Path,
@@ -130,7 +133,21 @@ pub fn restore_with_journal(
     }
 
     let target_list: Vec<TreeEntry> = target_map.values().cloned().collect();
-    verify_cas_for_entries(cas, &target_list)?;
+    check_parents_are_dirs(work_dir, router, &target_map, &opts.rev)?;
+    let (sources, unavailable) = plan_content_sources(
+        work_dir,
+        cas,
+        router,
+        &tombstones,
+        &target_list,
+        &current_all,
+    );
+    if !unavailable.is_empty() {
+        return Err(unavailable_content_error(
+            &format!("restore '{}'", opts.rev),
+            &unavailable,
+        ));
+    }
 
     let mut deltas = Vec::new();
     let mut restored_files = 0u64;
@@ -144,7 +161,12 @@ pub fn restore_with_journal(
     all_paths.dedup();
 
     for rel_path in all_paths {
-        if tombstoned_paths.contains(&rel_path) {
+        // Skipped paths stay as they are on disk, including anything below them.
+        if tombstoned_paths.contains(&rel_path)
+            || ancestor_rel_paths(&rel_path)
+                .iter()
+                .any(|anc| tombstoned_paths.contains(anc))
+        {
             continue;
         }
         match router.route(&rel_path) {
@@ -176,15 +198,30 @@ pub fn restore_with_journal(
 
     let mut skipped_git = false;
     let mut skipped_bypass = false;
-    let receipt = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
-        let mat = materialize_tree(
+    let mut applied: Option<MutationLog> = None;
+    let committed = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
+        let mut log = MutationLog::reversible();
+        let mat = match materialize_tree(
             work_dir,
             cas,
             router,
             &target_list,
             &opts.paths,
             &tombstoned_paths,
-        )?;
+            &sources,
+            &mut log,
+        ) {
+            Ok(mat) => mat,
+            Err(err) => {
+                roll_back(log, cas, branch_id, &err)?;
+                // Disk and metadata agree again, so this must not halt a live engine.
+                return Err(EpochError::Conflict(format!(
+                    "restore '{}' failed and was rolled back, nothing was changed: {err}",
+                    opts.rev
+                )));
+            }
+        };
+        applied = Some(log);
         skipped_git = mat.skipped_git;
         skipped_bypass = mat.skipped_bypass;
 
@@ -238,7 +275,23 @@ pub fn restore_with_journal(
                 ..EventMeta::default()
             },
         })
-    })?;
+    });
+    let receipt = match (committed, applied) {
+        (Ok(receipt), log) => {
+            if let Some(log) = log {
+                log.finish();
+            }
+            receipt
+        }
+        (Err(err), Some(log)) => {
+            // The WAL refused the commit. Its own error is kept: the journal needs reopening. After
+            // a failed fsync the commit may still turn out durable, so let the next mount check.
+            let _ = mark_for_sync(cas, branch_id);
+            roll_back(log, cas, branch_id, &err)?;
+            return Err(err);
+        }
+        (Err(err), None) => return Err(err),
+    };
 
     Ok(RestoreReport {
         branch_id: branch_id.clone(),
@@ -265,6 +318,71 @@ pub fn restore_workspace(
     let cas = CasStore::open(state_dir, CasConfig::default())?;
     let router = PathRouter::load(work_dir)?;
     restore_with_journal(&mut journal, work_dir, branch_id, &cas, &router, opts)
+}
+
+/// Undoes a failed restore. If that fails too, the next mount is told to converge the work
+/// directory to `meta.db`, and the returned error halts a live engine.
+fn roll_back(
+    log: MutationLog,
+    cas: &CasStore,
+    branch_id: &BranchId,
+    cause: &EpochError,
+) -> Result<()> {
+    log.rollback().map_err(|err| {
+        let advice = if mark_for_sync(cas, branch_id) {
+            "remount the workspace to repair it"
+        } else {
+            "run `epochfs fsck` to repair it"
+        };
+        EpochError::Storage(format!(
+            "restore failed ({cause}) and could not be rolled back ({err}); {advice}"
+        ))
+    })
+}
+
+/// Tells the next mount to converge the work directory to `meta.db`; returns whether that worked.
+fn mark_for_sync(cas: &CasStore, branch_id: &BranchId) -> bool {
+    cas.cas_dir()
+        .parent()
+        .is_some_and(|state_dir| touch_needs_sync(state_dir, branch_id).is_ok())
+}
+
+/// Refuses a restore below something that is not a directory and is not part of the restore.
+fn check_parents_are_dirs(
+    work_dir: &Path,
+    router: &PathRouter,
+    target_map: &BTreeMap<RelPath, TreeEntry>,
+    rev: &str,
+) -> Result<()> {
+    let mut blocking = BTreeSet::new();
+    for path in target_map.keys() {
+        if !matches!(router.route(path), PathRoute::Tracked) {
+            continue;
+        }
+        for anc in ancestor_rel_paths(path) {
+            if target_map
+                .get(&anc)
+                .is_some_and(|e| e.kind == FileKind::Dir)
+            {
+                continue;
+            }
+            match fs::symlink_metadata(work_dir.join(anc.as_str())) {
+                Ok(meta) if !meta.is_dir() => {
+                    blocking.insert(anc);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    if blocking.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = blocking.iter().map(|p| format!("'{p}'")).collect();
+    Err(EpochError::Conflict(format!(
+        "cannot restore '{rev}': {} should be a directory but is not; include it in the restored paths (nothing was changed)",
+        list.join(", ")
+    )))
 }
 
 fn check_git_locks(work_dir: &Path) -> Result<()> {

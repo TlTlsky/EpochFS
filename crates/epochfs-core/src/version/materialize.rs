@@ -12,6 +12,8 @@ use crate::model::{ContentHash, EpochError, FileKind, RelPath, Result};
 use crate::staging::{PROMOTE_PREFIX, is_internal_promote_name, metadata_mode};
 use crate::{failpoint, fsutil};
 
+use super::availability::{ContentAvailability, verified_content_availability};
+use super::mutation::MutationLog;
 use super::{TreeEntry, matches_path_filter};
 
 pub(super) static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -21,6 +23,112 @@ pub(crate) struct MaterializeOutcome {
     pub skipped_bypass: bool,
 }
 
+/// Where the content of a target file or symlink comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ContentSource {
+    /// The work directory already holds this content at the target path.
+    InPlace,
+    Cas,
+    /// Not in CAS, but the work directory holds a file with this content, maybe at another path.
+    Disk(PathBuf),
+}
+
+/// Tracked files known to `meta.db`, indexed by content, as a source for bytes that CAS lacks.
+pub(super) struct LocalFiles<'a> {
+    root: &'a Path,
+    by_hash: HashMap<ContentHash, Vec<&'a TreeEntry>>,
+}
+
+impl<'a> LocalFiles<'a> {
+    pub(super) fn new(root: &'a Path, entries: &'a [TreeEntry]) -> Self {
+        let mut by_hash: HashMap<ContentHash, Vec<&TreeEntry>> = HashMap::new();
+        for entry in entries.iter().filter(|e| e.kind == FileKind::File) {
+            if let Some(hash) = entry.content_hash {
+                by_hash.entry(hash).or_default().push(entry);
+            }
+        }
+        Self { root, by_hash }
+    }
+
+    /// Paths that should hold the content of `entry`. Only type and size are checked, so users of
+    /// the bytes must verify the hash.
+    pub(super) fn candidates(&self, entry: &TreeEntry) -> Vec<PathBuf> {
+        entry
+            .content_hash
+            .and_then(|h| self.by_hash.get(&h))
+            .into_iter()
+            .flatten()
+            .map(|e| self.root.join(e.rel_path.as_str()))
+            .filter(|abs| {
+                fs::symlink_metadata(abs).is_ok_and(|m| m.is_file() && m.len() == entry.size)
+            })
+            .collect()
+    }
+}
+
+/// Decides for every tracked target file and symlink where its content comes from, without
+/// changing anything. Paths whose content cannot be obtained are returned separately.
+pub(super) fn plan_content_sources(
+    work_dir: &Path,
+    cas: &CasStore,
+    router: &PathRouter,
+    tombstones: &HashSet<ContentHash>,
+    target_entries: &[TreeEntry],
+    current_entries: &[TreeEntry],
+) -> (
+    HashMap<RelPath, ContentSource>,
+    Vec<(RelPath, ContentAvailability)>,
+) {
+    let local = LocalFiles::new(work_dir, current_entries);
+    let mut verified: HashMap<ContentHash, ContentAvailability> = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut unavailable = Vec::new();
+    for entry in target_entries {
+        if entry.kind == FileKind::Dir
+            || !matches!(router.route(&entry.rel_path), PathRoute::Tracked)
+        {
+            continue;
+        }
+        let Some(hash) = entry.content_hash else {
+            unavailable.push((entry.rel_path.clone(), ContentAvailability::NoHash));
+            continue;
+        };
+        // An unreadable file cannot be proven equal, so it is replaced like a different one.
+        let abs = work_dir.join(entry.rel_path.as_str());
+        let in_place = match entry.kind {
+            FileKind::Symlink => symlink_target_hash(&abs) == Some(hash),
+            _ => file_matches_target(&abs, entry, &hash).unwrap_or(false),
+        };
+        let source = if in_place {
+            ContentSource::InPlace
+        } else {
+            let state = *verified
+                .entry(hash)
+                .or_insert_with(|| verified_content_availability(cas, tombstones, entry));
+            if state.is_retrievable() {
+                ContentSource::Cas
+            } else {
+                let on_disk = (entry.kind == FileKind::File)
+                    .then(|| local.candidates(entry))
+                    .into_iter()
+                    .flatten()
+                    .find(|p| fsutil::hash_path_blake3(p).is_ok_and(|(h, _)| h == hash));
+                match on_disk {
+                    Some(path) => ContentSource::Disk(path),
+                    None => {
+                        unavailable.push((entry.rel_path.clone(), state));
+                        continue;
+                    }
+                }
+            }
+        };
+        sources.insert(entry.rel_path.clone(), source);
+    }
+    (sources, unavailable)
+}
+
+/// Applies a restore planned by [`plan_content_sources`]. On error the caller rolls `log` back.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn materialize_tree(
     work_dir: &Path,
     cas: &CasStore,
@@ -28,6 +136,8 @@ pub(super) fn materialize_tree(
     target_entries: &[TreeEntry],
     paths_filter: &[RelPath],
     skip_paths: &HashSet<RelPath>,
+    sources: &HashMap<RelPath, ContentSource>,
+    log: &mut MutationLog,
 ) -> Result<MaterializeOutcome> {
     materialize_tree_inner::<fn(&Path, &Path) -> io::Result<()>>(
         work_dir,
@@ -36,8 +146,9 @@ pub(super) fn materialize_tree(
         target_entries,
         paths_filter,
         skip_paths,
-        true,
+        Some(sources),
         None,
+        log,
     )
 }
 
@@ -55,8 +166,9 @@ pub(crate) fn materialize_tree_for_recovery(
         target_entries,
         &[],
         skip_paths,
-        false,
         None,
+        None,
+        &mut MutationLog::irreversible(),
     )
 }
 
@@ -64,6 +176,8 @@ pub(crate) fn materialize_tree_for_recovery(
 struct CowHardlinkSource<'a, F> {
     source_dir: &'a Path,
     head_entries: BTreeMap<RelPath, &'a TreeEntry>,
+    /// Fallback for content that is neither linkable nor in CAS (files above the size limit).
+    local: LocalFiles<'a>,
     hard_link_fn: F,
 }
 
@@ -109,6 +223,7 @@ where
     let cow = CowHardlinkSource {
         source_dir: source_lower_dir,
         head_entries: head_map,
+        local: LocalFiles::new(source_lower_dir, source_head_entries),
         hard_link_fn,
     };
     materialize_tree_inner(
@@ -118,8 +233,9 @@ where
         target_entries,
         &[],
         &HashSet::new(),
-        false,
+        None,
         Some(&cow),
+        &mut MutationLog::irreversible(),
     )?;
     Ok(())
 }
@@ -132,8 +248,9 @@ fn materialize_tree_inner<F>(
     target_entries: &[TreeEntry],
     paths_filter: &[RelPath],
     skip_paths: &HashSet<RelPath>,
-    allow_failpoint: bool,
+    planned: Option<&HashMap<RelPath, ContentSource>>,
     cow_source: Option<&CowHardlinkSource<'_, F>>,
+    log: &mut MutationLog,
 ) -> Result<MaterializeOutcome>
 where
     F: Fn(&Path, &Path) -> io::Result<()>,
@@ -169,6 +286,8 @@ where
         &mut dirs_to_restore,
         &mut outcome,
         &mut removed_count,
+        work_dir,
+        log,
     )?;
 
     // 2. Ensure parent directories and target directories exist top-down.
@@ -181,7 +300,7 @@ where
 
     for dir_entry in &target_dirs {
         let abs = work_dir.join(dir_entry.rel_path.as_str());
-        ensure_target_dir(&abs, dir_entry.mode, &mut dirs_to_restore)?;
+        ensure_target_dir(&abs, dir_entry.mode, &mut dirs_to_restore, log)?;
     }
 
     // Also ensure ancestor directories for all target Files/Symlinks (e.g. subset restore).
@@ -190,47 +309,29 @@ where
             for anc in ancestor_rel_paths(&entry.rel_path) {
                 let abs_anc = work_dir.join(anc.as_str());
                 if let Some(dir_entry) = target_map.get(&anc) {
-                    ensure_target_dir(&abs_anc, dir_entry.mode, &mut dirs_to_restore)?;
+                    ensure_target_dir(&abs_anc, dir_entry.mode, &mut dirs_to_restore, log)?;
                 } else {
-                    ensure_writable_ancestor_dir(&abs_anc, &mut dirs_to_restore)?;
+                    ensure_writable_ancestor_dir(&abs_anc, &mut dirs_to_restore, log)?;
                 }
             }
         }
     }
 
-    let armed_restore_fp = allow_failpoint && failpoint::armed(failpoint::RESTORE_MID_APPLY);
-    let planned_file_ops = if armed_restore_fp {
-        let mut count = 0usize;
-        for entry in target_map.values() {
-            match entry.kind {
-                FileKind::Dir => {}
-                FileKind::File => {
-                    let abs = work_dir.join(entry.rel_path.as_str());
-                    if let Some(hash) = entry.content_hash {
-                        let matches = file_matches_target(&abs, entry, &hash).unwrap_or(false)
-                            && fs::symlink_metadata(&abs)
-                                .map(|m| metadata_mode(&m) == (entry.mode & 0o7777))
-                                .unwrap_or(false);
-                        if !matches {
-                            count += 1;
-                        }
-                    }
+    // Only a planned restore can hit the failpoint; recovery and fork share this code.
+    let armed_restore_fp = planned.is_some() && failpoint::armed(failpoint::RESTORE_MID_APPLY);
+    let planned_file_ops = planned.filter(|_| armed_restore_fp).map_or(0, |sources| {
+        target_map
+            .values()
+            .filter(|e| match sources.get(&e.rel_path) {
+                None => false,
+                Some(ContentSource::InPlace) => {
+                    e.kind == FileKind::File
+                        && !path_mode_is(&work_dir.join(e.rel_path.as_str()), e.mode)
                 }
-                FileKind::Symlink => {
-                    let abs = work_dir.join(entry.rel_path.as_str());
-                    if let Some(hash) = entry.content_hash
-                        && let Ok(bytes) = cas.get(&hash)
-                        && !symlink_matches_target(&abs, &bytes).unwrap_or(false)
-                    {
-                        count += 1;
-                    }
-                }
-            }
-        }
-        count
-    } else {
-        0
-    };
+                Some(_) => true,
+            })
+            .count()
+    });
     if armed_restore_fp && planned_file_ops == 0 && removed_count > 0 {
         failpoint::hit(failpoint::RESTORE_MID_APPLY);
     }
@@ -253,7 +354,7 @@ where
             FileKind::File => {
                 let abs = work_dir.join(entry.rel_path.as_str());
                 let parent = abs.parent().unwrap_or(work_dir);
-                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore)?;
+                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore, log)?;
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
@@ -277,28 +378,45 @@ where
                 if hardlinked {
                     hardlinked_parent_dirs.insert(parent.to_path_buf());
                     mutated = true;
-                } else if file_matches_target(&abs, entry, &hash)? {
-                    if let Ok(meta) = fs::symlink_metadata(&abs)
-                        && metadata_mode(&meta) != (entry.mode & 0o7777)
-                    {
-                        fsutil::set_path_mode(&abs, entry.mode)?;
-                        mutated = true;
-                    }
                 } else {
-                    promote_cas_file_copy(cas, &hash, parent, &abs, entry.mode)?;
-                    mutated = true;
+                    let source = match planned.and_then(|p| p.get(&entry.rel_path)) {
+                        Some(source) => source.clone(),
+                        None if file_matches_target(&abs, entry, &hash)? => ContentSource::InPlace,
+                        None => ContentSource::Cas,
+                    };
+                    mutated = match source {
+                        ContentSource::InPlace => {
+                            converge_file_mode(&abs, parent, entry.mode, &hash, log)?
+                        }
+                        ContentSource::Cas => {
+                            if cas.contains(&hash) || cow_source.is_none() {
+                                let tmp = stage_file(cas.open_object(&hash)?, parent, entry.mode)?;
+                                promote(tmp, &abs, parent, log)?;
+                            } else {
+                                let candidates = cow_source
+                                    .map(|c| c.local.candidates(entry))
+                                    .unwrap_or_default();
+                                copy_first_verified(&candidates, &hash, entry, &abs, parent, log)?;
+                            }
+                            true
+                        }
+                        ContentSource::Disk(path) => {
+                            let from = log.original_location(&path).to_path_buf();
+                            copy_first_verified(&[from], &hash, entry, &abs, parent, log)?;
+                            true
+                        }
+                    };
                 }
             }
             FileKind::Symlink => {
                 let abs = work_dir.join(entry.rel_path.as_str());
                 let parent = abs.parent().unwrap_or(work_dir);
-                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore)?;
+                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore, log)?;
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
-                let target_bytes = cas.get(&hash)?;
-                if !symlink_matches_target(&abs, &target_bytes)? {
-                    promote_symlink(parent, &abs, &target_bytes)?;
+                if symlink_target_hash(&abs) != Some(hash) {
+                    promote_symlink(parent, &abs, &cas.get(&hash)?, log)?;
                     mutated = true;
                 }
             }
@@ -328,7 +446,7 @@ where
             && !meta.file_type().is_symlink()
             && meta.is_dir()
         {
-            fsutil::set_path_mode(&dir_path, mode)?;
+            log.set_mode(&dir_path, mode)?;
         }
     }
 
@@ -347,6 +465,8 @@ fn clean_work_dir_recursive(
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
     outcome: &mut MaterializeOutcome,
     removed_count: &mut usize,
+    backup_dir: &Path,
+    log: &mut MutationLog,
 ) -> Result<bool> {
     let mut kept_any_child = false;
     let mut entries = Vec::new();
@@ -398,6 +518,15 @@ fn clean_work_dir_recursive(
                 kept_any_child = true;
                 continue;
             }
+            let expected_dir = target_map
+                .get(&rel_path)
+                .is_some_and(|e| e.kind == FileKind::Dir);
+            // Originals must not be kept inside a directory that is itself about to be removed.
+            let child_backup_dir = if expected_dir || !in_filter {
+                abs_path.as_path()
+            } else {
+                backup_dir
+            };
             let child_kept = clean_work_dir_recursive(
                 work_dir,
                 &abs_path,
@@ -409,21 +538,16 @@ fn clean_work_dir_recursive(
                 dirs_to_restore,
                 outcome,
                 removed_count,
+                child_backup_dir,
+                log,
             )?;
-            let expected_dir = target_map
-                .get(&rel_path)
-                .is_some_and(|e| e.kind == FileKind::Dir);
             if in_filter && !expected_dir && !child_kept {
-                ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
-                ensure_dir_writable_temporarily(&abs_path, dirs_to_restore)?;
-                match fs::remove_dir(&abs_path) {
-                    Ok(()) => {
-                        dirs_to_restore.remove(&abs_path);
-                    }
-                    Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
-                        kept_any_child = true;
-                    }
-                    Err(e) => return Err(EpochError::Io(e)),
+                ensure_dir_writable_temporarily(dir, dirs_to_restore, log)?;
+                ensure_dir_writable_temporarily(&abs_path, dirs_to_restore, log)?;
+                if log.remove_empty_dir(&abs_path)? {
+                    dirs_to_restore.remove(&abs_path);
+                } else {
+                    kept_any_child = true;
                 }
             } else {
                 kept_any_child = true;
@@ -442,8 +566,11 @@ fn clean_work_dir_recursive(
                 .get(&rel_path)
                 .is_some_and(|e| e.kind == disk_kind);
             if !matches_kind {
-                ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
-                fs::remove_file(&abs_path)?;
+                ensure_dir_writable_temporarily(dir, dirs_to_restore, log)?;
+                if log.needs_backup_dir() {
+                    ensure_dir_writable_temporarily(backup_dir, dirs_to_restore, log)?;
+                }
+                log.remove_file(&abs_path, backup_dir)?;
                 *removed_count += 1;
             } else {
                 kept_any_child = true;
@@ -487,26 +614,27 @@ fn ensure_target_dir(
     abs: &Path,
     target_mode: u32,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    log: &mut MutationLog,
 ) -> Result<()> {
     if let Some(parent) = abs.parent() {
-        ensure_dir_writable_temporarily(parent, dirs_to_restore)?;
+        ensure_dir_writable_temporarily(parent, dirs_to_restore, log)?;
     }
     match fs::symlink_metadata(abs) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                fs::remove_file(abs)?;
-                fs::create_dir(abs)?;
-                fsutil::set_path_mode(abs, target_mode | 0o700)?;
+                log.remove_file(abs, abs.parent().unwrap_or(abs))?;
+                log.create_dir(abs)?;
+                log.set_mode(abs, target_mode | 0o700)?;
             } else {
                 let cur = metadata_mode(&meta);
                 if (cur & 0o700) != 0o700 {
-                    fsutil::set_path_mode(abs, cur | 0o700)?;
+                    log.set_mode(abs, cur | 0o700)?;
                 }
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir(abs)?;
-            fsutil::set_path_mode(abs, target_mode | 0o700)?;
+            log.create_dir(abs)?;
+            log.set_mode(abs, target_mode | 0o700)?;
         }
         Err(e) => return Err(EpochError::Io(e)),
     }
@@ -517,6 +645,7 @@ fn ensure_target_dir(
 fn ensure_writable_ancestor_dir(
     abs: &Path,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    log: &mut MutationLog,
 ) -> Result<()> {
     match fs::symlink_metadata(abs) {
         Ok(meta) => {
@@ -526,14 +655,14 @@ fn ensure_writable_ancestor_dir(
                     abs.display()
                 )));
             }
-            ensure_dir_writable_temporarily(abs, dirs_to_restore)?;
+            ensure_dir_writable_temporarily(abs, dirs_to_restore, log)?;
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if let Some(parent) = abs.parent() {
-                ensure_dir_writable_temporarily(parent, dirs_to_restore)?;
+                ensure_dir_writable_temporarily(parent, dirs_to_restore, log)?;
             }
-            fs::create_dir(abs)?;
-            fsutil::set_path_mode(abs, 0o755)?;
+            log.create_dir(abs)?;
+            log.set_mode(abs, 0o755)?;
         }
         Err(e) => return Err(EpochError::Io(e)),
     }
@@ -543,6 +672,7 @@ fn ensure_writable_ancestor_dir(
 fn ensure_dir_writable_temporarily(
     dir: &Path,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    log: &mut MutationLog,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -554,7 +684,7 @@ fn ensure_dir_writable_temporarily(
     let cur = metadata_mode(&meta);
     if (cur & 0o700) != 0o700 {
         dirs_to_restore.entry(dir.to_path_buf()).or_insert(cur);
-        fsutil::set_path_mode(dir, cur | 0o700)?;
+        log.set_mode(dir, cur | 0o700)?;
     }
     Ok(())
 }
@@ -572,17 +702,43 @@ fn file_matches_target(abs: &Path, entry: &TreeEntry, expected_hash: &ContentHas
     Ok(actual_hash == *expected_hash)
 }
 
-fn symlink_matches_target(abs: &Path, expected_bytes: &[u8]) -> Result<bool> {
-    let meta = match fs::symlink_metadata(abs) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(EpochError::Io(e)),
-    };
-    if !meta.file_type().is_symlink() {
+fn symlink_target_hash(abs: &Path) -> Option<ContentHash> {
+    let target = fs::read_link(abs).ok()?;
+    Some(ContentHash::of(target.as_os_str().as_encoded_bytes()))
+}
+
+fn path_mode_is(abs: &Path, mode: u32) -> bool {
+    fs::symlink_metadata(abs).is_ok_and(|m| metadata_mode(&m) == (mode & 0o7777))
+}
+
+/// Gives the file at `abs`, whose content already matches `hash`, the wanted mode.
+///
+/// The mode belongs to the inode, which a forked branch may share through a hardlink. A shared
+/// file is therefore replaced by a private copy instead of being changed in place.
+fn converge_file_mode(
+    abs: &Path,
+    parent: &Path,
+    mode: u32,
+    hash: &ContentHash,
+    log: &mut MutationLog,
+) -> Result<bool> {
+    let meta = fs::symlink_metadata(abs)?;
+    if metadata_mode(&meta) == (mode & 0o7777) {
         return Ok(false);
     }
-    let current = fs::read_link(abs)?;
-    Ok(current.as_os_str().as_encoded_bytes() == expected_bytes)
+    if fsutil::metadata_nlink(&meta) > 1 {
+        let tmp = stage_verified_copy(abs, parent, mode, hash)?.ok_or_else(|| {
+            EpochError::Storage(format!("'{}' changed during restore", abs.display()))
+        })?;
+        // Only the mode changes, so build tools must not see newer content.
+        if let (Ok(copy), Ok(mtime)) = (fs::File::open(&tmp.0), meta.modified()) {
+            let _ = copy.set_modified(mtime);
+        }
+        promote(tmp, abs, parent, log)?;
+    } else {
+        log.set_mode(abs, mode)?;
+    }
+    Ok(true)
 }
 
 fn try_cow_hardlink_entry<F>(
@@ -748,14 +904,17 @@ fn has_any_deferred_snapshots(state_dir: Option<&Path>) -> bool {
     false
 }
 
-fn promote_cas_file_copy(
-    cas: &CasStore,
-    hash: &ContentHash,
-    parent: &Path,
-    dst: &Path,
-    mode: u32,
-) -> Result<()> {
-    let mut src = cas.open_object(hash)?;
+/// A finished temporary file next to its destination, removed on drop unless promoted.
+struct StagedFile(PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Copies `src` into a durable temporary file in `parent` with the final `mode`.
+fn stage_file(mut src: fs::File, parent: &Path, mode: u32) -> Result<StagedFile> {
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
 
@@ -768,22 +927,63 @@ fn promote_cas_file_copy(
     }
     fsutil::open_nofollow(&mut opts);
     let mut tmp_file = opts.open(&tmp_path)?;
-    let res = (|| -> Result<()> {
-        io::copy(&mut src, &mut tmp_file)?;
-        tmp_file.sync_all()?;
-        fsutil::set_file_mode(&tmp_file, mode & 0o7777)?;
-        drop(tmp_file);
-        fs::rename(&tmp_path, dst)?;
-        fsutil::fsync_dir(parent)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res
+    let staged = StagedFile(tmp_path);
+    io::copy(&mut src, &mut tmp_file)?;
+    tmp_file.sync_all()?;
+    fsutil::set_file_mode(&tmp_file, mode & 0o7777)?;
+    Ok(staged)
 }
 
-fn promote_symlink(parent: &Path, dst: &Path, target_bytes: &[u8]) -> Result<()> {
+/// Copies a work-directory file, which others may be changing, and returns `None` unless the copy
+/// has the expected content.
+fn stage_verified_copy(
+    src: &Path,
+    parent: &Path,
+    mode: u32,
+    hash: &ContentHash,
+) -> Result<Option<StagedFile>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    fsutil::open_nofollow(&mut opts);
+    // Hash while the owner can still read the copy, then set the final mode.
+    let staged = stage_file(opts.open(src)?, parent, 0o600)?;
+    if fsutil::hash_path_blake3(&staged.0)?.0 != *hash {
+        return Ok(None);
+    }
+    fsutil::set_path_mode(&staged.0, mode & 0o7777)?;
+    Ok(Some(staged))
+}
+
+fn copy_first_verified(
+    candidates: &[PathBuf],
+    hash: &ContentHash,
+    entry: &TreeEntry,
+    dst: &Path,
+    parent: &Path,
+    log: &mut MutationLog,
+) -> Result<()> {
+    for src in candidates {
+        if let Some(tmp) = stage_verified_copy(src, parent, entry.mode, hash)? {
+            return promote(tmp, dst, parent, log);
+        }
+    }
+    Err(EpochError::NotFound(format!(
+        "content of '{}' ({hash}) is no longer on disk",
+        entry.rel_path
+    )))
+}
+
+fn promote(tmp: StagedFile, dst: &Path, parent: &Path, log: &mut MutationLog) -> Result<()> {
+    log.replace_file(&tmp.0, dst)?;
+    fsutil::fsync_dir(parent)
+}
+
+fn promote_symlink(
+    parent: &Path,
+    dst: &Path,
+    target_bytes: &[u8],
+    log: &mut MutationLog,
+) -> Result<()> {
     let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
 
@@ -792,16 +992,11 @@ fn promote_symlink(parent: &Path, dst: &Path, target_bytes: &[u8]) -> Result<()>
         use std::os::unix::ffi::OsStrExt;
         let target_os = std::ffi::OsStr::from_bytes(target_bytes);
         std::os::unix::fs::symlink(target_os, &tmp_path)?;
-        if let Err(err) = fs::rename(&tmp_path, dst) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(EpochError::Io(err));
-        }
-        fsutil::fsync_dir(parent)?;
-        Ok(())
+        promote(StagedFile(tmp_path), dst, parent, log)
     }
     #[cfg(not(unix))]
     {
-        let _ = (parent, dst, target_bytes, &tmp_path);
+        let _ = (parent, dst, target_bytes, &tmp_path, log);
         Err(EpochError::Platform(
             "symlink materialization requires Unix".into(),
         ))

@@ -138,31 +138,6 @@ pub(super) fn verified_content_availability(
     }
 }
 
-pub(super) fn verify_cas_for_entries(cas: &CasStore, entries: &[TreeEntry]) -> Result<()> {
-    for entry in entries {
-        if matches!(entry.kind, FileKind::File | FileKind::Symlink) {
-            let hash = entry.content_hash.ok_or_else(|| {
-                EpochError::Storage(format!(
-                    "missing content_hash for {} '{}'",
-                    match entry.kind {
-                        FileKind::File => "file",
-                        FileKind::Symlink => "symlink",
-                        FileKind::Dir => "dir",
-                    },
-                    entry.rel_path
-                ))
-            })?;
-            if !cas.verify(&hash)? {
-                return Err(EpochError::Storage(format!(
-                    "CAS object integrity verification failed for '{}' ({hash})",
-                    entry.rel_path
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 const MAX_LISTED_PATHS: usize = 20;
 
 /// Builds the error for an operation refused because the content of some paths is gone.

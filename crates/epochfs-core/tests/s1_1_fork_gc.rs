@@ -80,6 +80,10 @@ impl Ws {
         fs::write(&path, data).unwrap();
         set_mode_0644(&path);
         self.cas().put_bytes(data).unwrap();
+        self.commit(branch, name, before, state_of(data))
+    }
+
+    fn commit(&self, branch: &str, name: &str, before: FileState, after: FileState) -> u64 {
         let op = if before.exists {
             OpKind::Write
         } else {
@@ -105,7 +109,7 @@ impl Ws {
             dst_path: None,
             inode_id: InodeId(1),
             before_state: before,
-            after_state: state_of(data),
+            after_state: after,
             meta: EventMeta::default(),
         };
         let (mut journal, _) = Journal::open(&self.state).unwrap();
@@ -287,4 +291,60 @@ fn e05_fork_from_collected_history_names_every_missing_path_and_changes_nothing(
     ws.fork(&format!("@seq:{kept}"), "old").unwrap();
     assert_eq!(fs::read(ws.dir("old").join("one")).unwrap(), b"one-B");
     ws.assert_consistent("old");
+}
+
+/// One byte above the 64 MiB limit, mostly sparse.
+fn write_big(path: &std::path::Path, tag: &[u8]) {
+    let _ = fs::remove_file(path);
+    let file = fs::File::create(path).unwrap();
+    file.set_len(CasConfig::default().large_file_threshold + 1)
+        .unwrap();
+    drop(file);
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    std::io::Write::write_all(&mut file, tag).unwrap();
+    set_mode_0644(path);
+}
+
+fn same_content(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fs::read(a).unwrap() == fs::read(b).unwrap()
+}
+
+#[test]
+fn large_file_is_forked_from_disk_or_named_when_that_version_is_gone() {
+    let ws = Ws::new(&[("a", b"a")]);
+    let big = ws.lower.join("big");
+    write_big(&big, b"v1");
+    // Committed as a hash only, the way the mount records files above the limit.
+    let seq = commit_big(&ws, FileState::default());
+    let v1 = big_state(&big);
+    ws.fork("@head", "head").unwrap();
+    assert!(same_content(&big, &ws.dir("head").join("big")));
+    ws.assert_consistent("head");
+
+    write_big(&big, b"v2");
+    commit_big(&ws, v1);
+    let err = ws.fork(&format!("@seq:{seq}"), "old").unwrap_err();
+    assert!(matches!(err, EpochError::NotFound(_)), "{err:?}");
+    assert!(err.to_string().contains("'big'"), "{err}");
+    assert!(!ws.dir("old").exists());
+
+    // Uncommitted changes on disk must not leak into a fork under the committed hash.
+    write_big(&big, b"v3");
+    let err = ws.fork("@head", "dirty").unwrap_err();
+    assert!(err.to_string().contains("'big'"), "{err}");
+    assert!(!ws.dir("dirty").exists());
+    let names: Vec<_> = fs::read_dir(ws.state.join("forks"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["head"], "failed forks leave nothing behind");
+}
+
+fn big_state(path: &std::path::Path) -> FileState {
+    state_of(&fs::read(path).unwrap())
+}
+
+fn commit_big(ws: &Ws, before: FileState) -> u64 {
+    let after = big_state(&ws.lower.join("big"));
+    ws.commit("main", "big", before, after)
 }
