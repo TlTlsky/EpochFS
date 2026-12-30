@@ -736,6 +736,18 @@ impl SharedInterceptRuntime {
             .map_err(|_| errno::EIO)
     }
 
+    /// Flushes any buffered coalescer drafts touching `prefix` and commits `events` in a single
+    /// group commit batch, mapping errors to `EIO`.
+    pub fn flush_prefix_and_commit_errno(
+        &self,
+        prefix: &RelPath,
+        events: Vec<WorkspaceEvent>,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.engine
+            .flush_prefix_and_commit(&self.branch_id, prefix, events)
+            .map_err(|_| errno::EIO)
+    }
+
     #[must_use]
     pub(crate) fn is_linked_worktree_mode(&self) -> bool {
         self.linked_worktree_mode.load(Ordering::Acquire)
@@ -1049,11 +1061,10 @@ impl ViewInterceptContext {
         caller_pid: u32,
         caller_uid: u32,
     ) -> std::result::Result<(), VfsErrno> {
-        if self.shared.engine.coalesce_window().is_zero()
-            || !self
-                .shared
-                .engine
-                .has_pending_write(&self.shared.branch_id, rel_path)
+        if !self
+            .shared
+            .engine
+            .has_pending_write(&self.shared.branch_id, rel_path)
         {
             return Ok(());
         }
@@ -1075,11 +1086,10 @@ impl ViewInterceptContext {
         rel_path: &RelPath,
         ident: &AttributedIdentity,
     ) -> std::result::Result<(), VfsErrno> {
-        if self.shared.engine.coalesce_window().is_zero()
-            || !self
-                .shared
-                .engine
-                .has_pending_write(&self.shared.branch_id, rel_path)
+        if !self
+            .shared
+            .engine
+            .has_pending_write(&self.shared.branch_id, rel_path)
         {
             return Ok(());
         }

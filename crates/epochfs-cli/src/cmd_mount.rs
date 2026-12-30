@@ -21,8 +21,9 @@ use epochfs_core::wal_meta::{
 use epochfs_linux::fuse_fs::InterceptConfig;
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
-    build_multiview_probe, run_mount as run_passthrough_mount, run_mount_multiview_with_cache,
-    unmount, validate_lower_dir, validate_mount_paths, validate_state_dir_placement_for_branch,
+    TtlPolicy, build_multiview_probe, run_mount as run_passthrough_mount,
+    run_mount_multiview_with_ttl_policy, unmount, validate_lower_dir, validate_mount_paths,
+    validate_state_dir_placement_for_branch,
 };
 
 #[cfg(target_os = "linux")]
@@ -280,12 +281,17 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         bypass_enabled
     );
 
+    let ttl_policy = match args.ttl_policy.as_str() {
+        "fixed" => TtlPolicy::Fixed,
+        "adaptive" => TtlPolicy::Adaptive,
+        other => bail!("unsupported --ttl-policy '{other}'; expected 'fixed' or 'adaptive'"),
+    };
     let cfg = InterceptConfig {
         state_dir: state_dir.clone(),
         branch_id: branch_id.clone(),
         coalesce_window: Duration::from_millis(args.coalesce_ms),
     };
-    run_mount_multiview_with_cache(
+    run_mount_multiview_with_ttl_policy(
         &canon_branch_lower,
         &canon_mnt,
         &ws_id,
@@ -298,6 +304,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         args.conflict_mode,
         bypass_enabled,
         Duration::from_millis(args.attr_ttl_ms),
+        ttl_policy,
     )?;
     clear_mounted(&state_dir, &branch_id)?;
     let mount_started_clean_or_repaired = recovery_report.ok
@@ -332,4 +339,45 @@ pub fn run_unmount(mountpoint: PathBuf) -> Result<()> {
 pub fn run_unmount(mountpoint: PathBuf) -> Result<()> {
     let _ = mountpoint;
     bail!("FUSE unmount (`epochfs unmount`) is only supported on Linux")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::MountArgs;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        mount: MountArgs,
+    }
+
+    #[test]
+    fn mount_args_parse_ttl_policy_defaults_and_adaptive() {
+        let def = TestCli::try_parse_from(["epochfs-mount", "--mountpoint", "/tmp/mnt"]).unwrap();
+        assert_eq!(def.mount.ttl_policy, "fixed");
+        assert_eq!(def.mount.attr_ttl_ms, 0);
+
+        let adaptive = TestCli::try_parse_from([
+            "epochfs-mount",
+            "--mountpoint",
+            "/tmp/mnt",
+            "--ttl-policy",
+            "adaptive",
+        ])
+        .unwrap();
+        assert_eq!(adaptive.mount.ttl_policy, "adaptive");
+
+        assert!(
+            TestCli::try_parse_from([
+                "epochfs-mount",
+                "--mountpoint",
+                "/tmp/mnt",
+                "--ttl-policy",
+                "invalid",
+            ])
+            .is_err()
+        );
+    }
 }

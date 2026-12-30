@@ -1415,7 +1415,9 @@ impl ViewSessionCore {
                     Ok(())
                 }
                 PathRoute::Tracked => {
-                    shared.flush_path_or_prefix_errno(&rel_path)?;
+                    if is_dir {
+                        shared.flush_path_or_prefix_errno(&rel_path)?;
+                    }
                     let before_state = capture_runtime_tracked_state(&abs, &rel_path, &shared)
                         .map_err(|e| io_errno(&e))?;
                     let branch_id = shared.branch_id.clone();
@@ -1427,20 +1429,20 @@ impl ViewSessionCore {
                     if removed_ino != ROOT_INODE_ID {
                         inval.push_inode(Some(&self.view_id), removed_ino);
                     }
+                    let ident = self
+                        .intercept
+                        .as_ref()
+                        .expect("intercept checked")
+                        .resolve_caller(caller_pid, caller_uid);
                     if !is_dir && removed_ino != 0 {
                         self.mark_unlinked_handles(removed_ino);
                         shared.active_handles.mark_ino_unlinked(removed_ino);
-                        let ident = self
-                            .intercept
-                            .as_ref()
-                            .expect("intercept checked")
-                            .resolve_caller(caller_pid, caller_uid);
                         shared.concurrency.record_unlink_tombstone(TombstoneRecord {
                             branch_id: branch_id.clone(),
                             rel_path: rel_path.clone(),
                             unlinked_ino: removed_ino,
-                            actor_id: ident.actor_id,
-                            session_id: ident.session_id,
+                            actor_id: ident.actor_id.clone(),
+                            session_id: ident.session_id.clone(),
                             unlinked_at_ns: now_unix_ns(),
                         });
                     }
@@ -1461,19 +1463,30 @@ impl ViewSessionCore {
                             }),
                         )
                     };
-                    self.commit_metadata_event(
-                        caller_pid,
-                        caller_uid,
-                        removed_ino,
+                    let draft = DraftEvent::from_identity(
+                        &ident,
                         op,
                         branch_id,
                         rel_path.clone(),
+                        InodeId(removed_ino),
                         before_state,
                         FileState::default(),
+                    )
+                    .with_meta(EventMeta {
+                        coalesced_count: 1,
                         audit_reason,
                         concurrency,
-                    )?;
+                        ..EventMeta::default()
+                    });
                     shared.tracked_hash_cache.remove(&abs);
+                    if is_dir {
+                        shared.commit_events_errno(vec![draft.into_workspace_event()])?;
+                    } else {
+                        shared.flush_prefix_and_commit_errno(
+                            &rel_path,
+                            vec![draft.into_workspace_event()],
+                        )?;
+                    }
                     drop(_conc_lock);
                     if !is_dir && rel_path.as_str() == ".epochfsignore" {
                         shared.reload_router();
@@ -1616,6 +1629,8 @@ impl ViewSessionCore {
 
             let exchange =
                 execute_lower_rename(&old_abs, &new_abs, flags, Some(shared.backing.as_ref()))?;
+            shared.tracked_hash_cache.remove(&old_abs);
+            shared.tracked_hash_cache.remove(&new_abs);
 
             let overwritten = self.inodes.rename(&old_rel, &new_rel, exchange);
             inval.push_entry(Some(&self.view_id), parent, name);
@@ -6985,5 +7000,88 @@ mod tests {
         assert_eq!(shared.engine.pending_readset_len(), 2);
         view.release_handle(1, 1000, s_fh).unwrap();
         view.release_handle(1, 1000, l_fh).unwrap();
+    }
+
+    #[test]
+    fn unlink_within_coalesce_window_batches_flushed_write_and_passes_fsck() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        let branch = BranchId::new("main");
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, crate::cas::CasConfig::default()).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id: branch.clone(),
+                coalesce_window: Duration::from_secs(10),
+            },
+            Arc::new(PerViewProbe),
+        )
+        .unwrap();
+        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+
+        let (attr, fh, _) = view
+            .create_file(
+                10,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("short_lived.txt"),
+                0o644,
+                0,
+                open_flags::O_WRONLY | open_flags::O_CREAT | open_flags::O_TRUNC,
+            )
+            .unwrap();
+        view.write_handle(10, fh, 0, b"v0").unwrap();
+        view.release_handle(10, 1000, fh).unwrap();
+
+        for payload in [b"v1-overwrite".as_slice(), b"v2-final".as_slice()] {
+            let (wfh, _) = view
+                .open_existing(
+                    10,
+                    1000,
+                    attr.ino,
+                    open_flags::O_WRONLY | open_flags::O_TRUNC,
+                )
+                .unwrap();
+            view.write_handle(10, wfh, 0, payload).unwrap();
+            view.release_handle(10, 1000, wfh).unwrap();
+        }
+
+        let rel = RelPath::new("short_lived.txt").unwrap();
+        // Write is still buffered in the 10s coalescer window before unlink.
+        assert!(shared.engine.has_pending_write(&branch, &rel));
+
+        view.remove_entry_op(10, 1000, ROOT_INODE_ID, OsStr::new("short_lived.txt"), false)
+            .unwrap();
+        assert!(!lower_dir.join("short_lived.txt").exists());
+        assert!(!shared.engine.has_pending_write(&branch, &rel));
+
+        shared.shutdown();
+        drop(view);
+        drop(shared);
+
+        let report =
+            crate::wal_meta::check_offline_read_only(&state_dir, &lower_dir, &branch, true)
+                .unwrap();
+        assert!(report.ok, "fsck failed: {report:?}");
+
+        let (reopened, _) = Journal::open(&state_dir).unwrap();
+        let events = reopened.db().events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].op, OpKind::Create);
+        assert_eq!(events[1].op, OpKind::Unlink);
+        assert_eq!(
+            events[0].after_state.content_hash,
+            events[1].before_state.content_hash
+        );
+        let reopen_cas = CasStore::open(&state_dir, crate::cas::CasConfig::default()).unwrap();
+        let hash = events[0].after_state.content_hash.unwrap();
+        assert_eq!(reopen_cas.get(&hash).unwrap(), b"v2-final");
     }
 }
