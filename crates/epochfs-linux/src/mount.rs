@@ -1262,6 +1262,10 @@ pub fn run_mount_multiview_with_cache(
 }
 
 /// Mounts the primary intercepted view with an explicit kernel cache [`TtlPolicy`].
+///
+/// Returns an error after unmounting if `lower_dir` may disagree with committed history (a commit
+/// failed while mounted or during the final flush). The caller must then leave the branch's
+/// `mounted` marker in place, so that the next mount realigns `lower_dir`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount_multiview_with_ttl_policy(
     lower: &Path,
@@ -1465,7 +1469,14 @@ pub fn run_mount_multiview_with_ttl_policy(
     shared.shutdown();
 
     let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
-    run_res.map_err(|e| EpochError::Platform(format!("FUSE session error: {e}")))
+    run_res.map_err(|e| EpochError::Platform(format!("FUSE session error: {e}")))?;
+    match shared.engine().lower_realign_reason() {
+        None => Ok(()),
+        Some(reason) => Err(EpochError::Storage(format!(
+            "unmounted with changes that were never committed ({reason}); the next mount restores \
+             the lower dir to the committed history and moves other file contents to lost+found"
+        ))),
+    }
 }
 
 fn daemon_accept_loop(

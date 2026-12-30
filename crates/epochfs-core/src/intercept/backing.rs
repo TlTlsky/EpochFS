@@ -78,6 +78,21 @@ pub mod errno {
     pub const EISDIR: VfsErrno = 21;
 
     #[cfg(unix)]
+    pub const EROFS: VfsErrno = libc::EROFS;
+    #[cfg(not(unix))]
+    pub const EROFS: VfsErrno = 30;
+
+    #[cfg(unix)]
+    pub const ENOSPC: VfsErrno = libc::ENOSPC;
+    #[cfg(not(unix))]
+    pub const ENOSPC: VfsErrno = 28;
+
+    #[cfg(unix)]
+    pub const EDQUOT: VfsErrno = libc::EDQUOT;
+    #[cfg(not(unix))]
+    pub const EDQUOT: VfsErrno = 122;
+
+    #[cfg(unix)]
     pub const EINVAL: VfsErrno = libc::EINVAL;
     #[cfg(not(unix))]
     pub const EINVAL: VfsErrno = 22;
@@ -276,6 +291,16 @@ pub(crate) fn sync_file_compat(file: &File, abs: Option<&Path>, datasync: bool) 
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+/// Maps a failed commit or CAS store to an errno: a full disk or quota is the user's to fix and
+/// keeps its own code; everything else is a storage fault (`EIO`).
+pub(crate) fn commit_errno(err: &EpochError) -> VfsErrno {
+    match err {
+        EpochError::Io(e) if e.kind() == io::ErrorKind::StorageFull => errno::ENOSPC,
+        EpochError::Io(e) if e.kind() == io::ErrorKind::QuotaExceeded => errno::EDQUOT,
+        _ => errno::EIO,
     }
 }
 

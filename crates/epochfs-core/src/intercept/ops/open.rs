@@ -10,13 +10,13 @@ use crate::coalesce::{DraftEvent, PathRoute};
 use crate::git_bridge::{is_relevant_git_file, virtualized_worktree_dot_git_bytes};
 use crate::intercept::SharedInterceptRuntime;
 use crate::intercept::backing::{
-    VfsAttr, VfsErrno, advise_sequential_read, capture_tracked_state_with_head,
+    VfsAttr, VfsErrno, advise_sequential_read, capture_tracked_state_with_head, commit_errno,
     create_exclusive_with_mode, errno, io_errno, metadata_to_vfs_attr, open_flags,
     open_or_create_untracked, open_with_raw_flags,
 };
 use crate::intercept::handles::{
-    HandleEntry, HandleKind, OpenHandle, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
-    path_to_relpath,
+    HandleEntry, HandleKind, OpenHandle, SetattrSpec, TrackedOpenMode, TrackedWritableState,
+    ViewSessionCore, path_to_relpath,
 };
 use crate::model::{
     ConcurrencyEventMeta, EventMeta, FileKind, FileState, InodeId, OpKind, RelPath,
@@ -36,6 +36,30 @@ enum OpenTrackedOutcome {
 }
 
 impl ViewSessionCore {
+    /// Applies the truncation of `open(O_RDONLY | O_TRUNC)` to tracked file `ino`, as native Linux
+    /// filesystems do. The returned handle is then an ordinary read-only one. Write permission is
+    /// the platform adapter's check, as for every open (the kernel demands it for `O_TRUNC`).
+    ///
+    /// The caller holds the restore barrier and no path or inode lock.
+    fn truncate_for_read_only_open(
+        &mut self,
+        (caller_pid, caller_uid): (u32, u32),
+        ino: u64,
+        abs: &Path,
+        inval: &mut CacheInvalidationBatch,
+    ) -> std::result::Result<(), VfsErrno> {
+        // An open that is going to fail must not truncate.
+        open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW)
+            .map_err(|e| io_errno(&e))?;
+        let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
+        let spec = SetattrSpec {
+            size: Some(0),
+            ..SetattrSpec::default()
+        };
+        self.setattr_intercepted(&shared, caller_pid, caller_uid, ino, spec, inval)
+            .map(drop)
+    }
+
     fn open_passthrough_handle(
         &mut self,
         ino: u64,
@@ -458,8 +482,15 @@ impl ViewSessionCore {
         flags: i32,
     ) -> std::result::Result<(u64, u32), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
-        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
-        self.open_existing_inner(caller_pid, caller_uid, ino, flags)
+        let mut inval = CacheInvalidationBatch::default();
+        let res = {
+            let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            self.open_existing_inner(caller_pid, caller_uid, ino, flags, &mut inval)
+        };
+        if let Some(ref shared) = barrier {
+            inval.dispatch(shared);
+        }
+        res
     }
 
     fn open_existing_inner(
@@ -467,10 +498,16 @@ impl ViewSessionCore {
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
-        flags: i32,
+        mut flags: i32,
+        inval: &mut CacheInvalidationBatch,
     ) -> std::result::Result<(u64, u32), VfsErrno> {
         const MAX_RENAME_RETRIES: usize = 64;
 
+        if let Some(ctx) = self.intercept.as_ref()
+            && opens_for_change(flags)
+        {
+            ctx.shared.ensure_accepts_changes()?;
+        }
         for _ in 0..MAX_RENAME_RETRIES {
             let (rel, abs) = self.resolve_abs(ino)?;
 
@@ -584,6 +621,24 @@ impl ViewSessionCore {
                     return Ok((fh, reply_flags));
                 }
                 PathRoute::Tracked => {
+                    if truncates_read_only(flags) {
+                        match self.truncate_for_read_only_open(
+                            (caller_pid, caller_uid),
+                            ino,
+                            &abs,
+                            inval,
+                        ) {
+                            Ok(()) => flags &= !open_flags::O_TRUNC,
+                            // Renamed since `resolve_abs`: retry at the new path.
+                            Err(errno::ENOENT)
+                                if self.inodes.get_live_rel(ino).is_some_and(|now| now != rel) =>
+                            {
+                                std::thread::yield_now();
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
                     match self.open_existing_tracked_ino(
                         caller_pid, caller_uid, ino, &abs, &rel_path, flags,
                     )? {
@@ -611,7 +666,7 @@ impl ViewSessionCore {
         name: &OsStr,
         mode: u32,
         umask: u32,
-        flags: i32,
+        mut flags: i32,
     ) -> std::result::Result<(VfsAttr, u64, u32), VfsErrno> {
         if is_internal_promote_name(&name.to_string_lossy()) {
             return Err(errno::EACCES);
@@ -732,10 +787,10 @@ impl ViewSessionCore {
                                     let ctx = self.intercept.as_ref().expect("intercept checked");
                                     let o = match ctx.shared.cas.put_bytes(b"") {
                                         Ok(o) => o,
-                                        Err(_) => {
-                                            let _ = fs::remove_file(&abs);
+                                        Err(e) => {
+                                            self.undo_lower_create(&abs, false);
                                             self.rollback_created_lookup(ino);
-                                            return Err(errno::EIO);
+                                            return Err(commit_errno(&e));
                                         }
                                     };
                                     let ident = ctx.resolve_caller(caller_pid, caller_uid);
@@ -759,7 +814,7 @@ impl ViewSessionCore {
                                 ) {
                                     Ok(v) => v,
                                     Err(err) => {
-                                        let _ = fs::remove_file(&abs);
+                                        self.undo_lower_create(&abs, false);
                                         self.rollback_created_lookup(ino);
                                         return Err(err);
                                     }
@@ -804,7 +859,7 @@ impl ViewSessionCore {
                                         {
                                             let _ = fs::remove_file(st.path());
                                         }
-                                        let _ = fs::remove_file(&abs);
+                                        self.undo_lower_create(&abs, false);
                                         self.rollback_created_lookup(ino);
                                         return Err(err);
                                     }
@@ -830,9 +885,25 @@ impl ViewSessionCore {
                                 drop(conc_lock);
                                 let ino = self.inodes.get_or_alloc(rel.clone());
                                 self.bump_nlookup(ino);
-                                let (fh, reply_flags) = match self.open_existing_tracked_ino(
-                                    caller_pid, caller_uid, ino, &abs, &rel_path, flags,
-                                ) {
+                                let truncated = if truncates_read_only(flags) {
+                                    self.truncate_for_read_only_open(
+                                        (caller_pid, caller_uid),
+                                        ino,
+                                        &abs,
+                                        &mut inval,
+                                    )
+                                } else {
+                                    Ok(())
+                                };
+                                if truncated.is_ok() && truncates_read_only(flags) {
+                                    flags &= !open_flags::O_TRUNC;
+                                }
+                                let opened = truncated.and_then(|()| {
+                                    self.open_existing_tracked_ino(
+                                        caller_pid, caller_uid, ino, &abs, &rel_path, flags,
+                                    )
+                                });
+                                let (fh, reply_flags) = match opened {
                                     Ok(OpenTrackedOutcome::Opened(fh, reply_flags)) => {
                                         (fh, reply_flags)
                                     }
@@ -883,6 +954,14 @@ impl ViewSessionCore {
         inval.dispatch(&shared);
         res
     }
+}
+
+fn opens_for_change(flags: i32) -> bool {
+    (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || (flags & open_flags::O_TRUNC) != 0
+}
+
+fn truncates_read_only(flags: i32) -> bool {
+    (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY && (flags & open_flags::O_TRUNC) != 0
 }
 
 /// In POSIX, `open(..., O_TRUNC)` truncates the inode immediately upon open, superseding any

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::intercept::backing::{VfsErrno, errno, io_errno, sync_file_compat, write_all_at};
+use crate::intercept::backing::{
+    VfsErrno, commit_errno, errno, io_errno, sync_file_compat, write_all_at,
+};
 use crate::intercept::handles::{
     HandleEntry, HandleKind, TrackedWritableState, ViewSessionCore, record_writer_pid,
 };
@@ -27,6 +29,9 @@ impl ViewSessionCore {
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<u32, VfsErrno> {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+            if let Some(ref shared) = barrier {
+                shared.ensure_accepts_changes()?;
+            }
             let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
             self.seal_dirty_sibling_writers(fh, &mut inval);
             if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh)
@@ -258,7 +263,7 @@ impl ViewSessionCore {
                 }
                 shared
                     .flush_pending_readsets_sync()
-                    .map_err(|_| errno::EIO)?;
+                    .map_err(|e| commit_errno(&e))?;
                 return Ok(());
             }
             let Some(HandleEntry::Local(handle)) = self.handles.get_entry(fh) else {

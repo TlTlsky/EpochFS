@@ -36,6 +36,20 @@ fn sorted_prefix_entries(inodes: &SharedInodeTable, prefix: &Path) -> Vec<(u64, 
 }
 
 impl ViewSessionCore {
+    /// Removes a `lower_dir` entry whose creation could not be recorded; if that fails too, asks
+    /// the next mount to realign.
+    pub(super) fn undo_lower_create(&self, abs: &Path, is_dir: bool) {
+        if let Err(err) = remove_lower_entry(abs, is_dir, None)
+            && err != errno::ENOENT
+            && let Some(ctx) = self.intercept.as_ref()
+        {
+            ctx.shared.engine.mark_lower_diverged(&format!(
+                "cannot remove unrecorded '{}' (errno {err})",
+                abs.display()
+            ));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_created_node(
         &mut self,
@@ -54,7 +68,7 @@ impl ViewSessionCore {
             let (rel_path, route) = match self.route_for(&rel) {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = remove_lower_entry(abs, is_dir, None);
+                    self.undo_lower_create(abs, is_dir);
                     self.rollback_created_lookup(ino);
                     return Err(err);
                 }
@@ -74,7 +88,7 @@ impl ViewSessionCore {
                             &matched_rule,
                         )
                     {
-                        let _ = remove_lower_entry(abs, is_dir, None);
+                        self.undo_lower_create(abs, is_dir);
                         self.rollback_created_lookup(ino);
                         return Err(err);
                     }
@@ -93,7 +107,7 @@ impl ViewSessionCore {
                         match capture_state_from_path(abs, cas) {
                             Ok(s) => s,
                             Err(e) => {
-                                let _ = remove_lower_entry(abs, is_dir, None);
+                                self.undo_lower_create(abs, is_dir);
                                 self.rollback_created_lookup(ino);
                                 return Err(io_errno(&e));
                             }
@@ -118,7 +132,7 @@ impl ViewSessionCore {
                         None,
                         None,
                     ) {
-                        let _ = remove_lower_entry(abs, is_dir, None);
+                        self.undo_lower_create(abs, is_dir);
                         self.rollback_created_lookup(ino);
                         return Err(err);
                     }
@@ -326,7 +340,7 @@ impl ViewSessionCore {
                 let meta = match fs::symlink_metadata(&abs) {
                     Ok(m) => m,
                     Err(e) => {
-                        let _ = fs::remove_file(&abs);
+                        self.undo_lower_create(&abs, false);
                         return Err(io_errno(&e));
                     }
                 };
@@ -416,6 +430,7 @@ impl ViewSessionCore {
                 }
                 return Err(EAGAIN_ERRNO);
             };
+            shared.ensure_accepts_changes()?;
 
             match route {
                 PathRoute::GitProtected => {
@@ -470,6 +485,7 @@ impl ViewSessionCore {
                         .map_err(|e| io_errno(&e))?;
                     let branch_id = shared.branch_id.clone();
 
+                    shared.ensure_accepts_changes()?;
                     remove_lower_entry(&abs, is_dir, Some(shared.backing.as_ref()))?;
 
                     let removed_ino = self.inodes.remove_path(&rel).unwrap_or(0);
@@ -652,6 +668,7 @@ impl ViewSessionCore {
                 return Err(EAGAIN_ERRNO);
             };
 
+            shared.ensure_accepts_changes()?;
             validate_rename_flags(
                 flags,
                 matches!(old_route, PathRoute::Tracked),
@@ -681,7 +698,11 @@ impl ViewSessionCore {
                 };
                 (ob, nb)
             };
+            if matches!(new_route, PathRoute::Tracked) && !matches!(old_route, PathRoute::Tracked) {
+                ensure_recordable_tree(&old_abs, &new_rel)?;
+            }
 
+            shared.ensure_accepts_changes()?;
             let exchange =
                 execute_lower_rename(&old_abs, &new_abs, flags, Some(shared.backing.as_ref()))?;
             shared.tracked_hash_cache.remove(&old_abs);
@@ -716,6 +737,15 @@ impl ViewSessionCore {
             let mut events_to_commit = Vec::new();
             let mut bypass_ops: Vec<(String, RelPath)> = Vec::new();
 
+            // From here `lower_dir` holds the rename: any exit before its events are committed
+            // leaves the two out of step.
+            let mut unrecorded = UnrecordedRename {
+                shared: &shared,
+                old: &old_rel_path,
+                new: &new_rel_path,
+                armed: matches!(old_route, PathRoute::Tracked)
+                    || matches!(new_route, PathRoute::Tracked),
+            };
             {
                 let ctx = self.intercept.as_ref().expect("intercept checked");
                 let shared = &ctx.shared;
@@ -854,6 +884,7 @@ impl ViewSessionCore {
                 if !events_to_commit.is_empty() {
                     shared.commit_events_errno(events_to_commit)?;
                 }
+                unrecorded.armed = false;
                 for (matched_rule, group_prefix) in bypass_ops {
                     ctx.record_bypass_write(
                         group_prefix,
@@ -884,6 +915,42 @@ impl ViewSessionCore {
         inval.dispatch(&shared);
         res
     }
+}
+
+/// Asks the next mount to realign `lower_dir` if dropped while a completed `lower_dir` rename
+/// still has no committed event.
+struct UnrecordedRename<'a> {
+    shared: &'a SharedInterceptRuntime,
+    old: &'a RelPath,
+    new: &'a RelPath,
+    armed: bool,
+}
+
+impl Drop for UnrecordedRename<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.engine.mark_lower_diverged(&format!(
+                "rename '{}' -> '{}' has no committed event",
+                self.old, self.new
+            ));
+        }
+    }
+}
+
+/// Checks, before an untracked tree is renamed to the tracked path `new_rel`, that every entry
+/// below it has a name that can be recorded.
+fn ensure_recordable_tree(old_abs: &Path, new_rel: &Path) -> std::result::Result<(), VfsErrno> {
+    let meta = fs::symlink_metadata(old_abs).map_err(|e| io_errno(&e))?;
+    if !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    for item in fs::read_dir(old_abs).map_err(|e| io_errno(&e))? {
+        let name = item.map_err(|e| io_errno(&e))?.file_name();
+        let child_rel = new_rel.join(&name);
+        path_to_relpath(&child_rel)?;
+        ensure_recordable_tree(&old_abs.join(&name), &child_rel)?;
+    }
+    Ok(())
 }
 
 fn collect_moved_dir_children(

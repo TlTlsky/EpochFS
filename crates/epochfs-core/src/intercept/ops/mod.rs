@@ -46,6 +46,32 @@ fn capture_runtime_tracked_state(
     )
 }
 
+impl SharedInterceptRuntime {
+    /// Refuses a change with `EROFS` once a failed commit has halted the engine, like ext4 after
+    /// it aborts its journal and remounts read-only.
+    ///
+    /// Every operation that changes `lower_dir` calls this before touching it; those that flush
+    /// or hash first call it again right before the change. A commit failing on another thread
+    /// after the last call is covered by [`crate::runtime::EngineState::lower_realign_reason`].
+    fn ensure_accepts_changes(&self) -> std::result::Result<(), VfsErrno> {
+        if self.engine.has_error() {
+            return Err(errno::EROFS);
+        }
+        Ok(())
+    }
+
+    /// After a failed operation on a tracked path that commits no event: if `abs` no longer looks
+    /// like `before`, asks the next mount to realign `lower_dir`.
+    fn mark_diverged_if_changed(&self, abs: &Path, rel_path: &RelPath, before: &FileState) {
+        let unchanged =
+            capture_runtime_tracked_state(abs, rel_path, self).is_ok_and(|now| now == *before);
+        if !unchanged {
+            self.engine
+                .mark_lower_diverged(&format!("'{rel_path}' changed without a committed event"));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct CacheInvalidationBatch {
     ops: Vec<CacheInvalidationOp>,
@@ -143,6 +169,7 @@ impl ViewSessionCore {
         let lock = shared
             .concurrency
             .acquire_with_modes(collect_create_lock_keys(parent, rel_path));
+        shared.ensure_accepts_changes()?;
         let Some(live_parent_rel) = self.inodes.get_live_rel(parent) else {
             return Err(errno::ENOENT);
         };
@@ -158,6 +185,7 @@ impl ViewSessionCore {
         }
         if matches!(expected_route, PathRoute::Tracked) {
             shared.flush_path_or_prefix_errno(rel_path)?;
+            shared.ensure_accepts_changes()?;
         }
         Ok(CreateLock::Acquired(lock))
     }

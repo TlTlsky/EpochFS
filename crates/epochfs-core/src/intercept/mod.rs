@@ -35,6 +35,7 @@ use crate::version::{
     restore_with_journal,
 };
 use crate::wal_meta::Journal;
+use backing::commit_errno;
 
 pub(crate) use crate::fsutil::{now_unix_ms, now_unix_ns};
 pub use backing::{
@@ -687,17 +688,21 @@ impl SharedInterceptRuntime {
         resolve_with_probe(self.probe.as_ref(), view_id, pid, uid)
     }
 
-    /// Commits finalized workspace events to the journal, mapping storage errors to `EIO`.
+    /// Commits finalized workspace events to the journal, mapping errors with `commit_errno`.
     pub fn commit_events_errno(
         &self,
         events: Vec<WorkspaceEvent>,
     ) -> std::result::Result<(), VfsErrno> {
-        self.engine.commit_events(events).map_err(|_| errno::EIO)
+        self.engine
+            .commit_events(events)
+            .map_err(|e| commit_errno(&e))
     }
 
-    /// Submits a write draft to the coalescer, mapping storage errors to `EIO`.
+    /// Submits a write draft to the coalescer, mapping errors with `commit_errno`.
     pub fn submit_write_errno(&self, draft: DraftEvent) -> std::result::Result<(), VfsErrno> {
-        self.engine.submit_write(draft).map_err(|_| errno::EIO)
+        self.engine
+            .submit_write(draft)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Submits an [`OpKind::Unlink`] draft (buffering same-session ephemeral `Create..Unlink` bursts
@@ -709,10 +714,10 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_unlink(draft, allow_ephemeral_buffer)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
-    /// Submits a write draft to the coalescer with `absorb_create_unit`, mapping errors to `EIO`.
+    /// Submits a write draft to the coalescer with `absorb_create_unit`, mapping errors with `commit_errno`.
     pub fn submit_write_with_create_flag_errno(
         &self,
         draft: DraftEvent,
@@ -720,7 +725,7 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_write_with_create_flag(draft, absorb_create_unit)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Submits a write draft carrying an optional [`DeferredCasBlob`] snapshot to the coalescer.
@@ -732,21 +737,21 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_write_deferred(draft, deferred_cas, absorb_create_unit)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
-    /// Flushes any buffered coalescer drafts touching `prefix`, mapping errors to `EIO`.
+    /// Flushes any buffered coalescer drafts touching `prefix`, mapping errors with `commit_errno`.
     pub fn flush_path_or_prefix_errno(
         &self,
         prefix: &RelPath,
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .flush_path_or_prefix(&self.branch_id, prefix)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Flushes any buffered coalescer drafts touching `prefix` and commits `events` in a single
-    /// group commit batch, mapping errors to `EIO`.
+    /// group commit batch, mapping errors with `commit_errno`.
     pub fn flush_prefix_and_commit_errno(
         &self,
         prefix: &RelPath,
@@ -754,7 +759,7 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .flush_prefix_and_commit(&self.branch_id, prefix, events)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     #[must_use]
@@ -793,7 +798,7 @@ impl SharedInterceptRuntime {
         fallback_fn: impl FnOnce() -> AttributedIdentity,
     ) -> std::result::Result<(), VfsErrno> {
         self.poll_linked_worktree_git_change_inner(|| Some(fallback_fn()))
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     fn poll_linked_worktree_git_change_inner(
@@ -844,7 +849,7 @@ impl SharedInterceptRuntime {
         fallback_ident: Option<AttributedIdentity>,
     ) -> std::result::Result<(), VfsErrno> {
         self.poll_linked_worktree_git_change(fallback_ident)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     pub(crate) fn register_git_passthrough(
@@ -966,7 +971,7 @@ impl SharedInterceptRuntime {
             build_git_transition_event(self.branch_id.clone(), ident, now_unix_ns(), &transition);
         self.engine
             .record_git_transition_event(ev)
-            .map_err(|_| errno::EIO)?;
+            .map_err(|e| commit_errno(&e))?;
         guard.mark_committed(after);
         Ok(())
     }
@@ -1047,7 +1052,7 @@ impl ViewInterceptContext {
                 now_unix_ns(),
                 matched_rule,
             )
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Observes potential `.git` milestone state changes and emits a `GitTransition` event if
@@ -1086,7 +1091,7 @@ impl ViewInterceptContext {
                 &ident.actor_id,
                 &ident.session_id,
             )
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Flushes a pending coalesced write on `rel_path` using an already-resolved caller `ident`.
@@ -1110,7 +1115,7 @@ impl ViewInterceptContext {
                 &ident.actor_id,
                 &ident.session_id,
             )
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 }
 
