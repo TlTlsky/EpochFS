@@ -213,7 +213,7 @@ bash scripts/build_win.sh --check --test --demo
 
 > 本节的归因、性能与 Windows 数字，以及下面的 E3 表格，均来自比赛定稿时的归档评测（`eval/raw_results/`），**测的是旧提交，不代表当前代码，待重测**。
 
-- **当前代码的测试**：Rust 测试 576 项、Python 单元测试 66 项全部通过（2026-12-30，Linux 容器、ext4、普通用户、真实 FUSE 挂载；其中 cgroup 归因 1 项因容器没有 `systemd --user` 未实际执行）。
+- **当前代码的测试**：Rust 测试 578 项、Python 单元测试 66 项全部通过（2026-12-30，Linux 容器、ext4、普通用户、真实 FUSE 挂载；其中 cgroup 归因 1 项因容器没有 `systemd --user` 未实际执行）。
 - **基础测试与兼容性（归档，提交 `8b7c4e6`）**：当时全量回归实测 **Rust 测试 391 项 + Python 单元测试 25 项全部通过**，POSIX 语义、静态编译程序拦截、Git（`commit`/`switch`/`reset`/`rebase` + `git fsck --full --strict`）、5 场景并发矩阵与 5 项崩溃故障注入全部验证通过（详见 [compat_report.json](eval/raw_results/regression_full/compat_report.json)）。
 - **多主体归因与 ReadSet（E2，`full_eval_run`）**：独立视图多主体混测 900 次读写零漏报（FNR 0.00%）、会话级（Session）归因准确率 100.00%（900/900），其中 720 次文件变更事件的主体、会话与工具级（Tool）归因准确率均达 100.00%（720/720；180 次纯读取按会话去重记入 `ReadSet`，两表无权合并全操作口径为 80.00%）；ReadSet 因果失效实验组检出 `15/15`，元数据对照组零误报 `15/15`。
 - **跨平台扩展（Windows）**：已完成 `x86_64-pc-windows-gnu` 交叉编译，并在 Windows 11 真实 NTFS 目录通过了进程内调度器（`WinFsDispatcher`）与 Job Object 进程归因测试（25 项测试及演示校验通过，结果归档于 [eval/raw_results/windows_ntfs/](eval/raw_results/windows_ntfs/)）；注：因宿主机未安装管理员权限的 WinFsp 内核驱动，未执行盘符挂载实测。
