@@ -129,16 +129,17 @@ fn resolve_conflict_for_args(args: &ConflictResolveArgs) -> Result<ConflictResol
         actor_id,
         session_id,
     };
+    let work_dir = ws.work_dir(&target_branch)?;
     run_branch_daemon_or_offline(
         &ws.state_dir,
         &branch_id,
         &req,
+        Some(&work_dir),
         |resp| match resp {
             DaemonResponse::ConflictResolved { report } => Ok(report),
             other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
         },
         |journal| {
-            let work_dir = ws.work_dir(&target_branch)?;
             let cas = CasStore::open(&ws.state_dir, CasConfig::default())?;
             Ok(resolve_conflict_with_journal(
                 journal,

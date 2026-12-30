@@ -972,21 +972,6 @@ fn query_branch_views(state_dir: &Path, branch: &str) -> Vec<ActiveViewInfo> {
     }
 }
 
-/// Waits until every live view of `branch` has processed the file closes that already returned.
-///
-/// The kernel sends `FUSE_RELEASE` asynchronously: `close()` returns once the request is queued,
-/// not once the daemon has dropped the handle. A restore arriving on `daemon.sock` could overtake
-/// it and be refused with 409 for a file nobody has open. Each view serves its queue in order on a
-/// single thread, so when a synchronous request (`FUSE_OPENDIR` on the root) sent now is answered,
-/// the releases queued before it are done. Handles that are really open still block the restore.
-///
-/// Errors are ignored: the daemon's own handle check stays authoritative.
-fn wait_for_queued_releases(state_dir: &Path, branch: &str) {
-    for view in query_branch_views(state_dir, branch) {
-        let _ = fs::read_dir(&view.mountpoint);
-    }
-}
-
 fn open_meta_db_ro(state_dir: &Path) -> std::result::Result<MetaDb, ApiError> {
     MetaDb::open_read_only(state_dir.join("meta.db"))
         .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))
@@ -2006,6 +1991,7 @@ fn api_checkpoints_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Resul
         &app.state_dir,
         &branch_id,
         &req,
+        None,
         |resp| match resp {
             DaemonResponse::CheckpointCreated { checkpoint } => Ok(checkpoint),
             other => bail!("unexpected daemon response to CheckpointCreate: {other:?}"),
@@ -2064,12 +2050,13 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
         Some(_) => return Err(ApiError::bad_request("preview_token 必须是字符串")),
     };
 
-    wait_for_queued_releases(&app.state_dir, &branch);
+    let branch_id = BranchId::new(&branch);
+    let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)
+        .map_err(ApiError::from_restore_anyhow)?;
     if let Some(token) = preview_token {
         ensure_preview_is_current(app, &branch, &spec, &parsed_paths, token)?;
     }
 
-    let branch_id = BranchId::new(&branch);
     let req = DaemonRequest::Restore {
         rev: rev.clone(),
         paths: parsed_paths.clone(),
@@ -2079,16 +2066,25 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
         session_id: None,
     };
 
+    let mut stale_preview = None;
     let report = run_branch_daemon_or_offline(
         &app.state_dir,
         &branch_id,
         &req,
+        Some(&work_dir),
         |resp| match resp {
             DaemonResponse::Restored { report } => Ok(report),
             other => bail!("unexpected daemon response to Restore: {other:?}"),
         },
         |journal| {
-            let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)?;
+            // Changes made without a mount were only just recorded, after the check above.
+            if let Some(token) = preview_token
+                && let Err(err) =
+                    ensure_preview_is_current(app, &branch, &spec, &parsed_paths, token)
+            {
+                stale_preview = Some(err);
+                bail!("preview is stale");
+            }
             let cas = CasStore::open(&app.state_dir, CasConfig::default())?;
             let router = PathRouter::load(&work_dir)?;
             let opts = RestoreOptions {
@@ -2104,8 +2100,11 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
                 journal, &work_dir, &branch_id, &cas, &router, &opts,
             )?)
         },
-    )
-    .map_err(ApiError::from_restore_anyhow)?;
+    );
+    if let Some(err) = stale_preview {
+        return Err(err);
+    }
+    let report = report.map_err(ApiError::from_restore_anyhow)?;
 
     let mut payload =
         serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
@@ -2141,9 +2140,9 @@ fn api_conflicts_resolve_post(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
 
-    wait_for_queued_releases(&app.state_dir, &branch);
-
     let branch_id = BranchId::new(&branch);
+    let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)
+        .map_err(ApiError::from_restore_anyhow)?;
     let req = DaemonRequest::ResolveConflict {
         conflict: target.clone(),
         strategy: keep,
@@ -2156,12 +2155,12 @@ fn api_conflicts_resolve_post(
         &app.state_dir,
         &branch_id,
         &req,
+        Some(&work_dir),
         |resp| match resp {
             DaemonResponse::ConflictResolved { report } => Ok(report),
             other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
         },
         |journal| {
-            let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)?;
             let cas = CasStore::open(&app.state_dir, CasConfig::default())?;
             Ok(resolve_conflict_with_journal(
                 journal, &work_dir, &branch_id, &cas, &target, keep, None,

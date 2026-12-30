@@ -719,7 +719,10 @@
             const jumpBtn = culpritSeq
               ? `<div style="margin-top:6px;"><button type="button" class="btn btn-primary btn-sm" data-jump-seq="${culpritSeq}">查看致失效修改差异 (@#${culpritSeq})</button></div>`
               : "";
-            reasonCell = `<div>${escapeHtml(sr.cause_zh || "")}</div>${jumpBtn}`;
+            const reverted = sr.content_reverted
+              ? '<div class="muted-meta">内容已改回，但结论登记后文件被改动过</div>'
+              : "";
+            reasonCell = `<div>${escapeHtml(sr.cause_zh || "")}</div>${reverted}${jumpBtn}`;
           }
 
           const depsList = (c.deps || [])

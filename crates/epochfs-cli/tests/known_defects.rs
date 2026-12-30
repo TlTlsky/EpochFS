@@ -1,12 +1,9 @@
-//! Regression tests for defects that are known but not fixed yet.
-//!
-//! Every test asserts the *correct* behaviour, so it fails until its defect is fixed. All of them
-//! are `#[ignore]`d with the defect ID (`E..` = issue #22, `N..` / `A..` / `BIG` = the 2026-12-30
-//! assessment); the change that fixes a defect removes the matching `#[ignore]`.
+//! Regression tests for the defects listed in issue #22 (`E..`) and in the 2026-12-30 assessment
+//! (`N..`, `A..`, `BIG`). Each test was written against the unfixed code, where it failed.
 //!
 //! ```text
-//! cargo test -p epochfs-cli --test known_defects -- --ignored        # all
-//! cargo test -p epochfs-cli --test known_defects -- --ignored n1_    # one defect
+//! cargo test -p epochfs-cli --test known_defects        # all
+//! cargo test -p epochfs-cli --test known_defects n1_    # one defect
 //! ```
 //!
 //! Reading a failure: `[E01] ...` is the defect itself. `SETUP: ...` means the scenario could not
@@ -433,19 +430,16 @@ fn check_failed_restore_changes_nothing(online: bool) {
 }
 
 #[test]
-#[ignore = "known defect E01"]
 fn e01_refused_online_restore_changes_nothing() {
     check_failed_restore_changes_nothing(true);
 }
 
 #[test]
-#[ignore = "known defect E01"]
 fn e01_refused_offline_restore_changes_nothing() {
     check_failed_restore_changes_nothing(false);
 }
 
 #[test]
-#[ignore = "known defect N3"]
 fn n3_mount_stays_writable_after_refused_restore() {
     let mut ws = Workspace::new("n3");
     let mnt = dir_replaced_by_file(&mut ws);
@@ -513,7 +507,6 @@ fn workspace_with_stopped_engine(tag: &str) -> (Workspace, PathBuf) {
 }
 
 #[test]
-#[ignore = "known defect A1"]
 fn a1_stopped_engine_rejects_changes_before_touching_files() {
     let (ws, mnt) = workspace_with_stopped_engine("a1-reject");
     let snapshot = || {
@@ -569,7 +562,6 @@ fn a1_stopped_engine_rejects_changes_before_touching_files() {
 }
 
 #[test]
-#[ignore = "known defect A1"]
 fn a1_remount_realigns_files_after_failed_commits() {
     let (mut ws, mnt) = workspace_with_stopped_engine("a1-remount");
     let _ = fs::remove_file(mnt.join("t.txt"));
@@ -592,7 +584,6 @@ fn a1_remount_realigns_files_after_failed_commits() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known defect E03"]
 fn e03_restoring_mode_on_child_branch_keeps_parent_mode() {
     let mut ws = Workspace::new("e03");
     let parent_file = ws.lower.join("run.sh");
@@ -675,7 +666,6 @@ fn first_version_after_gc(interleave: bool) -> String {
 }
 
 #[test]
-#[ignore = "known defect E04"]
 fn e04_writes_on_other_branches_do_not_shrink_gc_retention() {
     assert_eq!(
         first_version_after_gc(false),
@@ -690,7 +680,6 @@ fn e04_writes_on_other_branches_do_not_shrink_gc_retention() {
 }
 
 #[test]
-#[ignore = "known defect E05"]
 fn e05_fork_from_collected_history_is_refused() {
     let mut ws = Workspace::new("e05");
     put(&ws.lower.join("z"), "z");
@@ -799,7 +788,6 @@ fn verify_bundle(ws: &Workspace, mnt: &Path, extra: &[&str]) -> Output {
 }
 
 #[test]
-#[ignore = "known defect E06"]
 fn e06_old_bundle_stays_rejected_after_content_is_changed_back() {
     let mut ws = Workspace::new("e06");
     let main = exported_claim(&mut ws);
@@ -837,7 +825,6 @@ fn e06_old_bundle_stays_rejected_after_content_is_changed_back() {
 }
 
 #[test]
-#[ignore = "known defect E08"]
 fn e08_verify_on_another_branch_does_not_silently_use_the_source_branch() {
     let mut ws = Workspace::new("e08");
     let main = exported_claim(&mut ws);
@@ -873,7 +860,6 @@ fn e08_verify_on_another_branch_does_not_silently_use_the_source_branch() {
 }
 
 #[test]
-#[ignore = "known defect E09"]
 fn e09_export_and_verify_reject_unknown_branches() {
     let ws = Workspace::new("e09");
     put(&ws.lower.join("foo"), "A");
@@ -931,7 +917,6 @@ fn e09_export_and_verify_reject_unknown_branches() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known defect E10"]
 fn e10_read_only_open_with_truncate_matches_native() {
     /// `O_TRUNC` on every Linux target Rust supports except the MIPS/SPARC families.
     const O_TRUNC: i32 = 0o1000;
@@ -995,7 +980,6 @@ fn crash_with_uncommitted_big_file(tag: &str) -> Workspace {
 }
 
 #[test]
-#[ignore = "known defect N1"]
 fn n1_workspace_opens_after_crash_during_big_file_write() {
     let mut ws = crash_with_uncommitted_big_file("n1-open");
     let mnt = ws
@@ -1015,10 +999,14 @@ fn n1_workspace_opens_after_crash_during_big_file_write() {
         ),
         "[N1] the big file cannot be rolled back, so its new content must be kept"
     );
+    let log = ws.mount_log();
+    assert!(
+        log.contains("cannot roll back 'big'"),
+        "[N1] the mount must say that it kept uncommitted content: {log}"
+    );
 }
 
 #[test]
-#[ignore = "known defect N1"]
 fn n1_repeated_mounts_do_not_pile_up_big_file_copies() {
     let mut ws = crash_with_uncommitted_big_file("n1-copies");
     for _ in 0..3 {
@@ -1048,7 +1036,6 @@ fn big_files_below(dir: &Path) -> usize {
 }
 
 #[test]
-#[ignore = "known defect BIG (file above 64 MiB)"]
 fn big_untouched_file_does_not_block_restore() {
     let mut ws = Workspace::new("big-restore");
     put_big(&ws.lower.join("big"), "same");
@@ -1070,7 +1057,6 @@ fn big_untouched_file_does_not_block_restore() {
 }
 
 #[test]
-#[ignore = "known defect BIG (file above 64 MiB)"]
 fn big_modified_file_is_named_when_restore_cannot_roll_it_back() {
     let mut ws = Workspace::new("modified");
     put_big(&ws.lower.join("blob.bin"), "old!");
@@ -1110,7 +1096,6 @@ fn big_modified_file_is_named_when_restore_cannot_roll_it_back() {
 }
 
 #[test]
-#[ignore = "known defect BIG (file above 64 MiB)"]
 fn big_file_does_not_block_fork() {
     let mut ws = Workspace::new("big-fork");
     put_big(&ws.lower.join("big"), "same");
@@ -1157,7 +1142,6 @@ fn cleanly_unmounted_with_damaged_wal(tag: &str) -> Workspace {
 }
 
 #[test]
-#[ignore = "known defect N2"]
 fn n2_first_mount_reports_damage_in_the_middle_of_the_wal() {
     let mut ws = cleanly_unmounted_with_damaged_wal("n2-detect");
     let report = match ws.try_mount("main", NO_COALESCE, &[]) {
@@ -1173,7 +1157,6 @@ fn n2_first_mount_reports_damage_in_the_middle_of_the_wal() {
 /// The mount error tells the user to run `epochfs fsck`; `meta.db` is intact here, so that has to
 /// work. If the repair ends up under another command or flag, only `repair` below changes.
 #[test]
-#[ignore = "known defect N2"]
 fn n2_fsck_repairs_a_damaged_wal_when_metadata_is_intact() {
     let mut ws = cleanly_unmounted_with_damaged_wal("n2-repair");
     let repair = ws.cli(&["fsck", "--state-dir", path_str(&ws.state)]);
@@ -1213,7 +1196,6 @@ fn mounted_after_offline_edit(tag: &str) -> (Workspace, PathBuf) {
 }
 
 #[test]
-#[ignore = "known defect N4"]
 fn n4_mount_reports_and_records_offline_edits() {
     let (ws, _mnt) = mounted_after_offline_edit("n4-report");
     let (events, log) = (ws.events("top"), ws.mount_log());
@@ -1226,7 +1208,6 @@ fn n4_mount_reports_and_records_offline_edits() {
 }
 
 #[test]
-#[ignore = "known defect N4"]
 fn n4_offline_edit_survives_a_later_crash() {
     let (mut ws, mnt) = mounted_after_offline_edit("n4-crash");
     put_synced(&mnt.join("other"), "y");
@@ -1323,7 +1304,6 @@ impl Ui {
 }
 
 #[test]
-#[ignore = "known defect A5"]
 fn a5_workbench_rejects_foreign_host_and_origin() {
     let ws = Workspace::new("a5");
     put(&ws.lower.join("f"), "x");
@@ -1453,7 +1433,6 @@ const scenarios = {
 "#;
 
 #[test]
-#[ignore = "known defect E02 (needs node)"]
 fn e02_confirmed_restore_matches_the_preview_on_screen() {
     let ws = Workspace::new("e02");
     let driver = ws.root.join("driver.js");
@@ -1490,5 +1469,54 @@ fn e02_confirmed_restore_matches_the_preview_on_screen() {
     assert!(
         wrong.is_empty(),
         "[E02] the submitted branch~checkpoint must be the one on screen: {wrong:#?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour that only exists once the individual fixes work together
+// ---------------------------------------------------------------------------------------------
+
+/// Restoring without a mount used to overwrite offline edits that existed nowhere else.
+#[test]
+fn offline_restore_records_offline_edits_before_replacing_them() {
+    let mut ws = Workspace::new("offline-restore");
+    put(&ws.lower.join("a"), "v1");
+    ws.init();
+    let mnt = ws.mount(NO_COALESCE);
+    put_synced(&mnt.join("a"), "v2");
+    let state = path_str(&ws.state).to_string();
+    ws.ok(&["checkpoint", "create", "cp", "--state-dir", &state]);
+    ws.unmount();
+
+    put(&ws.lower.join("a"), "edited offline");
+    ws.ok(&["restore", "cp", "--state-dir", &state]);
+    assert_eq!(show(&ws.lower.join("a")), "v2");
+
+    let events = ws.events("a");
+    let (edit, _) = *events
+        .iter()
+        .rfind(|(_, op)| op == "Write")
+        .unwrap_or_else(|| panic!("no write event for the offline edit: {events:?}"));
+    ws.ok(&["restore", &format!("@seq:{edit}"), "--state-dir", &state]);
+    assert_eq!(
+        show(&ws.lower.join("a")),
+        "edited offline",
+        "the replaced edit must stay recoverable"
+    );
+}
+
+#[test]
+fn readset_show_rejects_an_unknown_branch() {
+    let mut ws = Workspace::new("readset-branch");
+    put(&ws.lower.join("a"), "1");
+    ws.init();
+    ws.mount(NO_COALESCE);
+    ws.unmount();
+    let state = path_str(&ws.state);
+    let out = ws.cli(&["readset", "show", "--state-dir", state, "--branch", "mian"]);
+    assert!(
+        !out.status.success() && describe(&out).contains("mian"),
+        "{}",
+        describe(&out)
     );
 }

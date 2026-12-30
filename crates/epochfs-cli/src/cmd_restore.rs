@@ -71,16 +71,17 @@ pub fn run_restore(args: RestoreArgs, is_rollback: bool) -> Result<()> {
         actor_id: actor_id.clone(),
         session_id: session_id.clone(),
     };
+    let work_dir = ws.work_dir(&target_branch)?;
     let report = run_branch_daemon_or_offline(
         &ws.state_dir,
         &branch_id,
         &req,
+        Some(&work_dir),
         |resp| match resp {
             DaemonResponse::Restored { report } => Ok(report),
             other => bail!("unexpected daemon response to Restore: {other:?}"),
         },
         |journal| {
-            let work_dir = ws.work_dir(&target_branch)?;
             let cas = CasStore::open(&ws.state_dir, CasConfig::default())?;
             let router = PathRouter::load(&work_dir)?;
             let opts = RestoreOptions {

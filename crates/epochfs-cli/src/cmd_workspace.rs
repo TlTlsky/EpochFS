@@ -16,7 +16,7 @@ use epochfs_core::runtime::{
 use epochfs_core::security_gc::{
     policy::active_sensitive_rules_or_default, redact::RULE_NAMES as REDACTION_RULE_NAMES,
 };
-use epochfs_core::wal_meta::{Journal, JournalStatus};
+use epochfs_core::wal_meta::{Journal, JournalStatus, open_and_recover_branch_for_mount};
 use epochfs_core::workspace as ws_core;
 #[cfg(not(target_os = "linux"))]
 use epochfs_core::workspace::validate_lower_dir_basic;
@@ -640,32 +640,67 @@ pub fn try_flush_all_reachable_daemons(state_dir: &Path) -> Result<()> {
 }
 
 pub fn open_offline_branch_journal(state_dir: &Path, branch_id: &BranchId) -> Result<Journal> {
-    match Journal::open_for_branch(state_dir, branch_id) {
-        Ok((journal, _)) => Ok(journal),
-        Err(EpochError::Conflict(msg)) => {
-            #[cfg(target_os = "linux")]
-            let sock_hint = format!(
-                " at '{}'",
-                daemon_socket_for_branch(state_dir, branch_id.as_str()).display()
-            );
-            #[cfg(not(target_os = "linux"))]
-            let sock_hint = String::new();
-            Err(EpochError::Conflict(format!(
-                "branch '{}' lock is held without a reachable daemon socket{sock_hint}: {msg}",
-                branch_id
-            ))
-            .into())
-        }
-        Err(err) => Err(err.into()),
+    Journal::open_for_branch(state_dir, branch_id)
+        .map(|(journal, _)| journal)
+        .map_err(|err| explain_offline_lock_conflict(state_dir, branch_id, err))
+}
+
+/// Opens an unmounted branch for a command that replaces files in its work directory, running mount
+/// recovery first.
+///
+/// Changes made there while nothing was mounted exist nowhere else. A restore would overwrite them
+/// for good, so they are committed to history first (and leftovers of a crash are rolled back),
+/// exactly as the next mount would have done.
+fn open_settled_branch_journal(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    work_dir: &Path,
+) -> Result<Journal> {
+    let cas = CasStore::open(state_dir, CasConfig::default())?;
+    let router = PathRouter::load(work_dir)?;
+    let (journal, _, report) =
+        open_and_recover_branch_for_mount(state_dir, work_dir, branch_id, &cas, &router)
+            .map_err(|err| explain_offline_lock_conflict(state_dir, branch_id, err))?;
+    for warning in &report.warnings {
+        eprintln!("epochfs: {warning}");
     }
+    Ok(journal)
+}
+
+fn explain_offline_lock_conflict(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    err: EpochError,
+) -> anyhow::Error {
+    let EpochError::Conflict(msg) = err else {
+        return err.into();
+    };
+    #[cfg(target_os = "linux")]
+    let sock_hint = format!(
+        " at '{}'",
+        daemon_socket_for_branch(state_dir, branch_id.as_str()).display()
+    );
+    #[cfg(not(target_os = "linux"))]
+    let sock_hint = {
+        let _ = state_dir;
+        String::new()
+    };
+    EpochError::Conflict(format!(
+        "branch '{branch_id}' lock is held without a reachable daemon socket{sock_hint}: {msg}"
+    ))
+    .into()
 }
 
 /// Sends `req` to the live branch daemon if reachable, falling back to an offline [`Journal`]
 /// (verifying non-`main` branches exist in `meta.db`) when the daemon socket is unreachable.
+///
+/// Pass `replaces_files_in` when `offline` replaces files in that work directory; mount recovery
+/// then runs before `offline`, so that changes made without a mount are not lost.
 pub fn run_branch_daemon_or_offline<T, E, F>(
     state_dir: &Path,
     branch_id: &BranchId,
     req: &DaemonRequest,
+    replaces_files_in: Option<&Path>,
     extract: E,
     offline: F,
 ) -> Result<T>
@@ -677,7 +712,10 @@ where
         BranchDaemonCall::Responded(DaemonResponse::Error { message }) => bail!("{message}"),
         BranchDaemonCall::Responded(resp) => extract(resp),
         BranchDaemonCall::Unreachable => {
-            let mut journal = open_offline_branch_journal(state_dir, branch_id)?;
+            let mut journal = match replaces_files_in {
+                Some(work_dir) => open_settled_branch_journal(state_dir, branch_id, work_dir)?,
+                None => open_offline_branch_journal(state_dir, branch_id)?,
+            };
             if branch_id.as_str() != "main" && journal.db().get_branch(branch_id)?.is_none() {
                 bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
             }

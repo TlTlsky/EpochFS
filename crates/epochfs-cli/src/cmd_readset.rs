@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Subcommand;
 use epochfs_core::model::BranchId;
-use epochfs_core::readset::readset_status;
+use epochfs_core::readset::{readset_status, require_branch};
 use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
@@ -53,6 +53,7 @@ fn run_readset_show(
 
     let branch_id = BranchId::new(&target_branch);
     let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
+    require_branch(&db, &branch_id)?;
     let entries = readset_status(&db, session_id.as_ref(), &branch_id, all_versions)?;
 
     if json_out {

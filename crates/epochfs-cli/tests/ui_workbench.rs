@@ -7,6 +7,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,13 @@ fn fuse_available() -> bool {
     fuse_ok && fusermount_ok
 }
 
+/// One test at a time. These tests hold branch locks and files on the mounts in this process, and a
+/// child spawned by a parallel test inherits those descriptors until it calls `exec`, which looks
+/// like a lock or a write handle that was never released.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 struct UiTestEnv {
+    _serial: MutexGuard<'static, ()>,
     root: PathBuf,
     lower: PathBuf,
     state_dir: PathBuf,
@@ -52,6 +59,7 @@ struct UiTestEnv {
 
 impl UiTestEnv {
     fn new(tag: &str) -> Self {
+        let serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("epochfs_ui_e2e_{tag}_{}_{id}", std::process::id()));
@@ -67,6 +75,7 @@ impl UiTestEnv {
         fs::write(lower.join("src/shared.py"), b"x = 0\n").unwrap();
 
         let env = Self {
+            _serial: serial,
             root,
             lower,
             state_dir,
@@ -1225,6 +1234,14 @@ fn ui_restore_right_after_close_is_not_refused_while_the_view_is_busy() {
     assert_eq!(status, 200, "{body}");
 
     let restore = json!({ "branch": "main", "rev": "cp", "paths": ["src/calc.py"] });
+    let cli_restore = [
+        "restore",
+        "cp",
+        "--workspace",
+        "ui-demo",
+        "--paths",
+        "src/calc.py",
+    ];
     let stop = AtomicBool::new(false);
     let refused = thread::scope(|scope| {
         for id in 0..4 {
@@ -1250,11 +1267,23 @@ fn ui_restore_right_after_close_is_not_refused_while_the_view_is_busy() {
             if status != 200 {
                 refused.push(format!("{status}: {body}"));
             }
+            // The daemon does the waiting, so the command line is covered as well.
+            match OpenOptions::new().write(true).open(mnt.join("src/calc.py")) {
+                Ok(file) => drop(file),
+                Err(err) => {
+                    refused.push(format!("open: {err}"));
+                    continue;
+                }
+            }
+            let out = env.cmd().args(cli_restore).output().unwrap();
+            if !out.status.success() {
+                refused.push(format!("CLI: {}", String::from_utf8_lossy(&out.stderr)));
+            }
         }
         stop.store(true, Ordering::Relaxed);
         refused
     });
-    assert!(refused.is_empty(), "{} of 40: {refused:#?}", refused.len());
+    assert!(refused.is_empty(), "{} of 80: {refused:#?}", refused.len());
 
     // The barrier must not hide a handle that is really open.
     let writer = OpenOptions::new()
@@ -1266,6 +1295,7 @@ fn ui_restore_right_after_close_is_not_refused_while_the_view_is_busy() {
         (status, &body["code"]),
         (409, &json!("ACTIVE_WRITABLE_HANDLES"))
     );
+    env.run_cli(&cli_restore, 1);
     drop(writer);
 }
 

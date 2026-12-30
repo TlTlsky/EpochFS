@@ -110,6 +110,7 @@ fn run_checkpoint_create(
         &ws.state_dir,
         &branch_id,
         &req,
+        None,
         |resp| match resp {
             DaemonResponse::CheckpointCreated { checkpoint } => Ok(checkpoint),
             other => bail!("unexpected daemon response to CheckpointCreate: {other:?}"),
