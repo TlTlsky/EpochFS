@@ -2490,12 +2490,12 @@ impl ViewSessionCore {
         }
     }
 
-    /// Returns the current workspace `ReadSet` generation counter (or `0` in pass-through mode).
+    /// Returns `true` when the workspace `.git` entry is a linked-worktree pointer file.
     #[must_use]
-    pub fn readset_generation(&self) -> u64 {
+    pub fn is_linked_worktree_mode(&self) -> bool {
         self.intercept
             .as_ref()
-            .map_or(0, |ctx| ctx.shared.concurrency.readset_generation())
+            .is_some_and(|ctx| ctx.shared.is_linked_worktree_mode())
     }
 
     /// Returns `true` while `ino` still holds a non-zero kernel `nlookup` reference count.

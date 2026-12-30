@@ -599,6 +599,7 @@ struct GroupCommitQueue {
     /// Every ticket below this has a published result.
     completed: u64,
     leader_active: bool,
+    in_flight_solidifying: usize,
     ready: BTreeMap<u64, PreparedTicket>,
     done: HashMap<u64, std::result::Result<(), String>>,
     /// Active `(branch, rel_path)` write paths currently in flight across tickets/expired flushes.
@@ -884,13 +885,26 @@ impl EngineState {
             guard.gc.track_paths(&paths);
             guard.gc.ticket_paths.insert(ticket, paths);
         }
+        let has_deferred_cas = batches
+            .iter()
+            .flatten()
+            .any(|c| c.deferred_cas.is_some());
+        if has_deferred_cas {
+            guard.gc.in_flight_solidifying += 1;
+        }
         let cas = guard.cas.clone();
         drop(guard);
 
         let prepared = prepare_ticket(cas.as_ref(), batches);
 
         let mut guard = self.lock_inner_raw();
+        if has_deferred_cas {
+            guard.gc.in_flight_solidifying = guard.gc.in_flight_solidifying.saturating_sub(1);
+        }
         guard.gc.ready.insert(ticket, prepared);
+        if guard.gc.leader_active {
+            self.gc_cv.notify_all();
+        }
         loop {
             if let Some(res) = guard.gc.done.remove(&ticket) {
                 return res.map_err(EpochError::Storage);
@@ -912,6 +926,29 @@ impl EngineState {
         mut guard: MutexGuard<'a, EngineInner>,
     ) -> MutexGuard<'a, EngineInner> {
         guard.gc.leader_active = true;
+        // If sibling writers have already issued tickets with deferred CAS blobs currently
+        // solidifying on disk, wait briefly (0 ns on single-thread or pure-metadata commits) so
+        // concurrent CAS solidifications fold into one shard-sync + WAL fsync + SQLite tx.
+        let target_ticket = guard.gc.next_ticket;
+        if guard.gc.in_flight_solidifying > 0 && target_ticket > guard.gc.next_commit + 1 {
+            let deadline = Instant::now() + Duration::from_micros(1600);
+            while guard.gc.in_flight_solidifying > 0
+                && (guard.gc.next_commit..target_ticket).any(|t| !guard.gc.ready.contains_key(&t))
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_guard, res) = self
+                    .gc_cv
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
         let mut taken = Vec::new();
         loop {
             let head = guard.gc.next_commit;

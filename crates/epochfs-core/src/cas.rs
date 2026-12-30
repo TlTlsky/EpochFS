@@ -164,20 +164,7 @@ impl CasStore {
 
     /// Stores an in-memory byte slice using atomic `tmp -> fsync -> link` durability.
     pub fn put_bytes(&self, data: &[u8]) -> Result<PutOutcome> {
-        let size = data.len() as u64;
-        let hash = ContentHash::of(data);
-        if size > self.cfg.large_file_threshold {
-            return Ok(PutOutcome::skipped(hash, size));
-        }
-        if fsutil::is_regular_file(&self.object_path(&hash))? {
-            return Ok(PutOutcome::stored(hash, size, true));
-        }
-
-        let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
-        let guard = TempPartGuard::new(tmp_path);
-        tmp_file.write_all(data)?;
-        let deduped = self.finalize_tmp_file(tmp_file, guard, &hash)?;
-        Ok(PutOutcome::stored(hash, size, deduped))
+        self.put_bytes_inner(data, true)
     }
 
     /// Streams `path` in a single pass into `cas/tmp/<unique>.part` while computing its BLAKE3
@@ -185,43 +172,7 @@ impl CasStore {
     ///
     /// Files up to [`SMALL_FILE_MAX`] are read once into memory so a dedup hit creates no temp file.
     pub fn put_file(&self, path: &Path) -> Result<PutOutcome> {
-        let mut src = open_regular_source(path)?;
-        let len = src.metadata()?.len();
-        if len <= SMALL_FILE_MAX as u64 {
-            let mut data = Vec::with_capacity(len as usize);
-            (&mut src)
-                .take(SMALL_FILE_MAX as u64 + 1)
-                .read_to_end(&mut data)?;
-            if data.len() <= SMALL_FILE_MAX {
-                return self.put_bytes(&data);
-            }
-            src.seek(SeekFrom::Start(0))?;
-        }
-
-        let mut hasher = blake3::Hasher::new();
-        if len > self.cfg.large_file_threshold {
-            let (hash, size) = hash_reader_from(&mut src, hasher, 0)?;
-            return Ok(PutOutcome::skipped(hash, size));
-        }
-
-        let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
-        let mut guard = TempPartGuard::new(tmp_path);
-        let (within_threshold, copied) = stream_copy_and_hash(
-            &mut src,
-            &mut tmp_file,
-            &mut hasher,
-            self.cfg.large_file_threshold,
-        )?;
-        if !within_threshold {
-            drop(tmp_file);
-            guard.remove_now()?;
-            let (hash, full_size) = hash_reader_from(&mut src, hasher, copied)?;
-            return Ok(PutOutcome::skipped(hash, full_size));
-        }
-
-        let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
-        let deduped = self.finalize_tmp_file(tmp_file, guard, &hash)?;
-        Ok(PutOutcome::stored(hash, copied, deduped))
+        self.put_file_inner(path, true)
     }
 
     /// Like [`Self::put_file`], but with a caller-known `(hash, size)`: above-threshold sizes are
@@ -272,6 +223,22 @@ impl CasStore {
         self.dirty_shards[shard / 64].fetch_or(1u64 << (shard % 64), Ordering::Release);
     }
 
+    fn sync_shard_if_dirty(&self, hash: &ContentHash) -> Result<()> {
+        let shard = hash.as_bytes()[0] as usize;
+        let slot = &self.dirty_shards[shard / 64];
+        let mask = 1u64 << (shard % 64);
+        if (slot.load(Ordering::Acquire) & mask) != 0
+            && (slot.fetch_and(!mask, Ordering::AcqRel) & mask) != 0
+        {
+            let shard_dir = self.cas_dir.join(format!("{shard:02x}"));
+            if let Err(err) = fsutil::fsync_dir(&shard_dir) {
+                slot.fetch_or(mask, Ordering::Release);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     fn put_file_with_hint_inner(
         &self,
         path: &Path,
@@ -285,6 +252,9 @@ impl CasStore {
             return Ok(PutOutcome::skipped(hash, size));
         }
         if fsutil::is_regular_file(&self.object_path(&hash))? {
+            if sync_shard_now {
+                self.sync_shard_if_dirty(&hash)?;
+            }
             return Ok(PutOutcome::stored(hash, size, true));
         }
         #[cfg(target_os = "linux")]
@@ -343,6 +313,9 @@ impl CasStore {
             return Ok(PutOutcome::skipped(hash, size));
         }
         if fsutil::is_regular_file(&self.object_path(&hash))? {
+            if sync_shard_now {
+                self.sync_shard_if_dirty(&hash)?;
+            }
             return Ok(PutOutcome::stored(hash, size, true));
         }
 
@@ -490,15 +463,6 @@ impl CasStore {
         Ok((path, file))
     }
 
-    fn finalize_tmp_file(
-        &self,
-        tmp_file: File,
-        guard: TempPartGuard,
-        hash: &ContentHash,
-    ) -> Result<bool> {
-        self.finalize_tmp_file_opts(tmp_file, guard, hash, true)
-    }
-
     fn finalize_tmp_file_opts(
         &self,
         tmp_file: File,
@@ -525,6 +489,9 @@ impl CasStore {
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
         fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
         if fsutil::is_regular_file(&obj_path)? {
+            if sync_shard_now {
+                self.sync_shard_if_dirty(hash)?;
+            }
             guard.remove_now()?;
             return Ok(true);
         }
@@ -546,6 +513,9 @@ impl CasStore {
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     if fsutil::is_regular_file(&obj_path)? {
+                        if sync_shard_now {
+                            self.sync_shard_if_dirty(hash)?;
+                        }
                         guard.remove_now()?;
                         Ok(true)
                     } else {
@@ -572,6 +542,9 @@ impl CasStore {
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     if fsutil::is_regular_file(&obj_path)? {
+                        if sync_shard_now {
+                            self.sync_shard_if_dirty(hash)?;
+                        }
                         guard.remove_now()?;
                         Ok(true)
                     } else {
@@ -597,13 +570,16 @@ impl CasStore {
                             Ok(false)
                         }
                         Err(_) if fsutil::is_regular_file(&obj_path)? => {
+                            if sync_shard_now {
+                                self.sync_shard_if_dirty(hash)?;
+                            }
                             guard.remove_now()?;
                             Ok(true)
                         }
                         Err(rerr) => Err(EpochError::Io(rerr)),
                     }
                 }
-                Err(err) => Err(EpochError::Io(rerr)),
+                Err(err) => Err(EpochError::Io(err)),
             }
         }
     }

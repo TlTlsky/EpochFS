@@ -1230,14 +1230,11 @@ fn capture_state_inner(
                     .filter(|st| st.kind == Some(FileKind::File) && st.size == meta.len())
                     .and_then(|st| st.content_hash);
                 let can_use_hash_cache = open_file.is_some() || (mode & 0o400) != 0;
+                // TrackedHashCache only records hashes already verified in `cas/` (or pending /
+                // > large_file_threshold), and workspace GC cannot run while `state.lock` is held.
                 let cached = can_use_hash_cache
                     .then(|| hash_cache.and_then(|cache| cache.get(abs, &meta)))
-                    .flatten()
-                    .filter(|hash| {
-                        pending_hash == Some(*hash)
-                            || meta.len() > cas.config().large_file_threshold
-                            || cas.contains(hash)
-                    });
+                    .flatten();
                 if let Some(hash) = cached {
                     (meta.len(), Some(hash))
                 } else {
