@@ -1079,7 +1079,7 @@ impl Journal {
         router: &PathRouter,
         branch_id: &BranchId,
     ) -> Result<usize> {
-        if self.db.event_count()? == 0 && !self.db.has_any_tree_entries(branch_id)? {
+        if !self.db.has_events()? && !self.db.has_any_tree_entries(branch_id)? {
             let entries = seed_workspace_baseline(lower_dir, cas, router, branch_id)?;
             let seeded = self.db.replace_baseline_entries(branch_id, &entries)?;
             if self.format == FormatVersion::V3 {

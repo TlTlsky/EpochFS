@@ -76,8 +76,12 @@ impl WorkspaceLocks {
         })?;
         let locks_dir = state_dir.join("locks");
         let mut names: Vec<String> = Vec::new();
-        for b in MetaDb::open_read_only(state_dir.join("meta.db"))?.list_branches()? {
-            names.push(b.branch_id.as_str().to_owned());
+        let db_path = state_dir.join("meta.db");
+        // Missing if going back to the backup was interrupted: [`settle_all`] finishes that first.
+        if fsutil::is_regular_file(&db_path)? {
+            for b in MetaDb::open_read_only(&db_path)?.list_branches()? {
+                names.push(b.branch_id.as_str().to_owned());
+            }
         }
         if fsutil::is_real_dir(&locks_dir)? {
             for entry in fs::read_dir(&locks_dir)? {
@@ -108,13 +112,26 @@ impl WorkspaceLocks {
     }
 }
 
+/// [`settle`] for a command that then works on `meta.db`, which must not create an empty one.
+fn settle_all(state_dir: &Path) -> Result<LogLayout> {
+    let layout = settle(state_dir)?;
+    let db_path = state_dir.join("meta.db");
+    if fsutil::is_regular_file(&db_path)? {
+        return Ok(layout);
+    }
+    Err(EpochError::NotFound(format!(
+        "meta.db not found: {}; run `epochfs fsck` first",
+        db_path.display()
+    )))
+}
+
 /// Upgrades the workspace at `state_dir` to format 3 and keeps a backup of the v2 files.
 ///
 /// All branches must be unmounted cleanly and the workspace must pass `fsck`. Otherwise the reasons are
 /// returned as an [`EpochError::Conflict`] and nothing is changed.
 pub fn migrate_to_v3(state_dir: &Path) -> Result<MigrateReport> {
     let locks = WorkspaceLocks::acquire(state_dir)?;
-    if let LogLayout::V3(m) = settle(state_dir)? {
+    if let LogLayout::V3(m) = settle_all(state_dir)? {
         return report(state_dir, "3", "3", m.v2.as_ref());
     }
     let mut db = MetaDb::open(state_dir.join("meta.db"))?;
@@ -632,7 +649,7 @@ fn exchange(_a: &Path, _b: &Path) -> Result<bool> {
 /// Read sources, directory listings, and gap records are dropped: format 2 has no place for them.
 pub fn migrate_to_v2(state_dir: &Path) -> Result<MigrateReport> {
     let _locks = WorkspaceLocks::acquire(state_dir)?;
-    let LogLayout::V3(manifest) = settle(state_dir)? else {
+    let LogLayout::V3(manifest) = settle_all(state_dir)? else {
         return report(state_dir, "2", "2", None);
     };
     let mut db = MetaDb::open(state_dir.join("meta.db"))?;
@@ -762,7 +779,7 @@ fn compare_log(path: &Path, db: &MetaDb) -> Result<()> {
 /// The user's files stay as they are; the next mount records the difference as one offline change.
 pub fn restore_v2_backup(state_dir: &Path) -> Result<MigrateReport> {
     let _locks = WorkspaceLocks::acquire(state_dir)?;
-    let LogLayout::V3(manifest) = settle(state_dir)? else {
+    let LogLayout::V3(manifest) = settle_all(state_dir)? else {
         return report(state_dir, "2", "2", None);
     };
     let backup = backup_of(&manifest)?.clone();
@@ -871,7 +888,7 @@ fn move_unknown_branches(state_dir: &Path, backup_db: &Path) -> Result<Vec<Strin
 /// Deletes the backup made by [`migrate_to_v3`]. Returns whether there was one.
 pub fn drop_v2_backup(state_dir: &Path) -> Result<bool> {
     let locks = WorkspaceLocks::acquire(state_dir)?;
-    let LogLayout::V3(manifest) = settle(state_dir)? else {
+    let LogLayout::V3(manifest) = settle_all(state_dir)? else {
         return Err(EpochError::InvalidArgument(
             "only a format 3 workspace has a migration backup to drop".into(),
         ));

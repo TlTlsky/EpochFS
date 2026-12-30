@@ -84,10 +84,12 @@ CREATE TABLE readset_lookups (session_id TEXT NOT NULL, branch_id TEXT NOT NULL,
 CREATE TABLE readset_gaps (gap_id INTEGER PRIMARY KEY, branch_id TEXT NOT NULL, start_seq INTEGER NOT NULL, end_seq INTEGER, start_ns INTEGER NOT NULL, end_ns INTEGER, reason TEXT NOT NULL);
 CREATE INDEX idx_readset_gaps_branch ON readset_gaps(branch_id, start_seq);
 CREATE TABLE unstored_content (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, reason TEXT NOT NULL);
+CREATE INDEX idx_events_branch_seq ON events(branch_id, seq);
 UPDATE meta_kv SET value = '3' WHERE key = 'schema_version';";
 
 /// Exact inverse of [`UPGRADE_TO_V3_SQL`]; the content of what v3 added is lost.
 const DOWNGRADE_TO_V2_SQL: &str = "\
+DROP INDEX idx_events_branch_seq;
 DROP TABLE unstored_content;
 DROP TABLE readset_gaps;
 DROP TABLE readset_lookups;
