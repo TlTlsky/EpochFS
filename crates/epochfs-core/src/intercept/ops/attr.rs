@@ -404,6 +404,9 @@ impl ViewSessionCore {
                         }
                         Err(err) => return Err(err),
                     };
+                    if let Some(mode) = mode {
+                        set_mode_of_open_handles(shared, ino, mode);
+                    }
                     match route {
                         PathRoute::Bypassed {
                             matched_rule,
@@ -1020,6 +1023,23 @@ fn reopen_broken_link_fd(abs: &Path, existing: &fs::File) -> Option<fs::File> {
         .or_else(|_| open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW))
         .or_else(|_| open_with_raw_flags(abs, open_flags::O_WRONLY, None, open_flags::O_NOFOLLOW))
         .ok()
+}
+
+/// Handles that were opened while the file had a tracked name replace the file when they are sealed,
+/// so they have to know its new mode.
+fn set_mode_of_open_handles(shared: &SharedInterceptRuntime, ino: u64, mode: u32) {
+    for entry in shared.active_handles.snapshot() {
+        if entry.ino != ino || entry.detached.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tw) = guard.as_deref_mut() {
+            tw.pending_mode = mode & 0o7777;
+            if let Some(staged) = tw.staged.as_mut() {
+                staged.set_mode(tw.pending_mode);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

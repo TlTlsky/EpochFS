@@ -9,6 +9,7 @@ use std::io;
 use std::path::Path;
 
 use crate::coalesce::{DraftEvent, PathRoute};
+use crate::fsutil::open_unsearchable_parents;
 use crate::intercept::ViewInterceptContext;
 use crate::intercept::backing::{VfsErrno, capture_state_from_path, errno, io_errno, open_flags};
 use crate::intercept::handles::{HandleKind, ViewSessionCore, path_to_relpath};
@@ -84,6 +85,7 @@ impl ViewSessionCore {
                 continue;
             }
             let abs = shared.lower_dir.join(rel_path.as_str());
+            let _dirs = open_unsearchable_parents(&shared.lower_dir, Path::new(rel_path.as_str()));
             ensure_same_file(file, &abs)?;
             ctx.on_external_access_with_identity(&rel_path, &identity)?;
             let before = super::capture_runtime_tracked_state(&abs, &rel_path, shared)
@@ -131,6 +133,7 @@ pub(super) fn record_in_place_change(
             continue;
         }
         let abs = shared.lower_dir.join(rel_path.as_str());
+        let _dirs = open_unsearchable_parents(&shared.lower_dir, Path::new(rel_path.as_str()));
         ensure_same_file(file, &abs)?;
         shared.flush_path_or_prefix_errno(&rel_path)?;
         let before = shared

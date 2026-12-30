@@ -1499,6 +1499,110 @@ fn model_ops_replay() {
     }
 }
 
+/// Sequences that once diverged from ext4.
+const REGRESSIONS: &[&str] = &[
+    "# close a file whose directory became unsearchable\n\
+     window-ms 200\n\
+     format 2\n\
+     chmod a 644\n\
+     mkdir c 755\n\
+     rename long-name.txt long-name.txt\n\
+     save-fsync c/b 11:14\n\
+     open 0 rw+creat+trunc c/b\n\
+     patch c/b 18 8:29\n\
+     chmod c 644\n\
+     hclose 0\n\
+     truncate c/b 16\n\
+     ",
+    "# write through a handle of a bypassed file in a directory that got a tracked name\n\
+     window-ms 200\n\
+     format 3\n\
+     chmod a 644\n\
+     settle\n\
+     save a 22:0\n\
+     save c 13:4097\n\
+     mkdir x.o 700\n\
+     open 1 rw+creat+trunc x.o/long-name.txt\n\
+     chmod c 600\n\
+     check\n\
+     patch x.o/long-name.txt 0 8:39\n\
+     chmod x.o 644\n\
+     hread 1 26 131075\n\
+     rename-noreplace x.o long-name.txt\n\
+     save a 22:4096\n\
+     mkdir long-name.txt/b 700\n\
+     read-trunc c\n\
+     rename long-name.txt long-name.txt/long-name.txt\n\
+     save b 19:9\n\
+     hwrite 1 131071 7:38\n\
+     chmod long-name.txt 644\n\
+     unlink b\n\
+     ",
+    "# write after the file got a bypassed name and a new mode\n\
+     window-ms 200\n\
+     format 3\n\
+     save c 20:0\n\
+     chmod c 640\n\
+     open 0 append c\n\
+     rename c x.o\n\
+     chmod x.o 644\n\
+     hwrite 0 0 23:1\n\
+     ",
+    "# fsync a directory that was removed\n\
+     window-ms 10\n\
+     format 3\n\
+     mkdir c 775\n\
+     open 2 r c\n\
+     rmdir c\n\
+     hfsync 2\n\
+     ",
+    "# rename an unsearchable bypassed directory to a tracked name\n\
+     window-ms 200\n\
+     format 3\n\
+     open 1 rw+creat+trunc b\n\
+     rename-exchange a a\n\
+     patch b 0 3:22\n\
+     chmod b 644\n\
+     mkdir target 700\n\
+     mkdir target/long-name.txt 700\n\
+     rename target/long-name.txt target/long-name.txt\n\
+     chmod target 644\n\
+     append b 17:17\n\
+     remount\n\
+     save target/x.o 25:0\n\
+     save a 23:31\n\
+     patch target/long-name.txt 0 6:9\n\
+     rename target b\n\
+     read target\n\
+     chmod target 644\n\
+     rename target long-name.txt\n\
+     save long-name.txt/a 18:0\n\
+     open 0 append long-name.txt/long-name.txt\n\
+     settle\n\
+     mkdir long-name.txt/b 700\n\
+     mkdir b 775\n\
+     save long-name.txt/b 2:17\n\
+     chmod a 600\n\
+     rename-noreplace long-name.txt long-name.txt\n\
+     chmod long-name.txt 644\n\
+     settle\n\
+     unlink a\n\
+     open 1 r long-name.txt/long-name.txt\n\
+     save-fsync long-name.txt/b 15:0\n\
+     ",
+];
+
+#[test]
+fn model_ops_fixed_divergences_stay_fixed() {
+    require_fuse();
+    for text in REGRESSIONS {
+        let case: Case = text.parse().unwrap();
+        if let Some(d) = with_watchdog(text, || run_case(&case, None)) {
+            panic!("{}", report(None, &case, &d));
+        }
+    }
+}
+
 /// The text form must round-trip, otherwise a saved failure would replay as something else.
 #[test]
 fn model_ops_text_form_round_trips_and_generation_is_deterministic() {

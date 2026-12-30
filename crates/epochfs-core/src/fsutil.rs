@@ -757,6 +757,48 @@ fn open_unreadable_dirs(dir: &Path, guards: &mut Vec<TempWritableDirGuard>) {
     }
 }
 
+/// Makes every directory in the tree at `dir` accessible to EpochFS, as far as the user lets it.
+pub(crate) fn open_unreadable_dirs_below(dir: &Path) -> Vec<TempWritableDirGuard> {
+    #[cfg(unix)]
+    {
+        let mut guards = Vec::new();
+        if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            open_unreadable_dirs(dir, &mut guards);
+        }
+        guards
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+/// Makes the directories between `work_dir` and `work_dir/rel` accessible to EpochFS if `rel` cannot
+/// be reached otherwise. A file that was opened before its directory became unsearchable has to stay
+/// usable through the handle.
+pub(crate) fn open_unsearchable_parents(work_dir: &Path, rel: &Path) -> Vec<TempWritableDirGuard> {
+    #[cfg(unix)]
+    {
+        let blocked = fs::symlink_metadata(work_dir.join(rel))
+            .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied);
+        if !blocked {
+            return Vec::new();
+        }
+        let mut parents: Vec<_> = rel.ancestors().skip(1).collect();
+        parents.reverse();
+        parents
+            .into_iter()
+            .filter_map(|dir| TempWritableDirGuard::acquire_for(&work_dir.join(dir), 0o500).ok())
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (work_dir, rel);
+        Vec::new()
+    }
+}
+
 /// Makes those directories of `branch_id` accessible that are recorded as unreadable or
 /// unsearchable. For operations that cannot simply be repeated.
 pub(crate) fn open_recorded_unreadable_dirs(

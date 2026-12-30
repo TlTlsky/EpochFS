@@ -2475,3 +2475,32 @@ mod wht02_deferred_cas_tests {
         shared.shutdown();
     }
 }
+
+#[test]
+fn unlink_never_overtakes_the_create_of_the_same_path() {
+    // An `O_CREAT` handle is still open on a file that was renamed away from `c`, which is why the
+    // path is pinned. Then another `c` is created and deleted.
+    let win = Duration::from_millis(25);
+    let t0 = Instant::now();
+    let (branch, path) = (BranchId::new("main"), RelPath::new("c").unwrap());
+    let mut coal = WriteCoalescer::new(win);
+    coal.pin_open_create(branch, path, t0);
+    let created = file_state(b"new", 0o644);
+    let draft = |op, before, after, ts| make_draft(op, "c", "agent:a", "s1", before, after, ts);
+    assert!(
+        coal.submit_write(
+            draft(OpKind::Create, FileState::default(), created.clone(), 1),
+            t0,
+        )
+        .is_empty()
+    );
+    assert!(
+        coal.try_buffer_ephemeral_unlink(
+            draft(OpKind::Unlink, created, FileState::default(), 2),
+            t0,
+        )
+        .is_none()
+    );
+    let ops: Vec<OpKind> = coal.drain_expired(t0 + win).iter().map(|e| e.op).collect();
+    assert_eq!(ops, [OpKind::Create, OpKind::Unlink]);
+}

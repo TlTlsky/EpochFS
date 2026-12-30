@@ -506,6 +506,9 @@ pub(super) fn seal_shared_tracked_slot(
         let rel_opt = inodes.get_live_rel(ino);
         let fallback_rel_opt = inodes.get_rel(ino);
         let ino_is_live = inodes.is_live(ino);
+        let _dirs = rel_opt
+            .as_deref()
+            .map(|rel| crate::fsutil::open_unsearchable_parents(lower_dir, rel));
 
         let (rel, rel_path, abs, opened_rel_path) = {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());

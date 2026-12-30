@@ -34,6 +34,10 @@ impl ViewSessionCore {
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        if !self.inodes.is_live(ino) {
+            // Removed while it was open: it is empty, so there is nothing to make durable.
+            return Ok(());
+        }
         let (rel, abs) = self.resolve_abs(ino)?;
         if let Some(ref shared) = barrier {
             let rel_path = path_to_relpath(&rel)?;

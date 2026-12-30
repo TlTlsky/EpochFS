@@ -729,7 +729,10 @@ impl ViewSessionCore {
                 };
                 (ob, nb)
             };
+            // Until everything below the new name is recorded.
+            let mut _dirs = Vec::new();
             if matches!(new_route, PathRoute::Tracked) && !matches!(old_route, PathRoute::Tracked) {
+                _dirs = crate::fsutil::open_unreadable_dirs_below(&old_abs);
                 ensure_recordable_tree(&old_abs, &new_rel)?;
             }
 
