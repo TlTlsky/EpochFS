@@ -4245,3 +4245,110 @@ fn o_append_post_rename_parent_fsync_eio_does_not_duplicate_on_retry_or_close() 
         Some(ContentHash::of(expected_final))
     );
 }
+
+/// A resolution that fails after changing files must not be mistaken for an offline edit.
+#[test]
+fn failed_conflict_resolution_is_undone_by_the_next_mount() {
+    use epochfs_core::wal_meta::{MAX_PAYLOAD_LEN, open_and_recover_branch_for_mount};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let branch = BranchId::new("main");
+
+    let (mut journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let h_prev = cas.put_bytes(b"first").unwrap().hash;
+    let h_curr = cas.put_bytes(b"second").unwrap().hash;
+    fs::write(work_dir.join("raced.txt"), b"second").unwrap();
+
+    // Synthesize a WriteWriteConflict where `base == None` (created concurrently).
+    let ev = epochfs_core::model::WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("agent:antigravity"),
+        session_id: SessionId::new("s2"),
+        tool: ToolContext {
+            tool_name: "test".into(),
+            pid: 1,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Write,
+        branch_id: BranchId::new("main"),
+        rel_path: RelPath::new("raced.txt").unwrap(),
+        dst_path: None,
+        inode_id: epochfs_core::model::InodeId(2),
+        before_state: epochfs_core::model::FileState {
+            exists: true,
+            kind: Some(epochfs_core::model::FileKind::File),
+            size: 5,
+            mode: 0o644,
+            content_hash: Some(h_prev),
+        },
+        after_state: epochfs_core::model::FileState {
+            exists: true,
+            kind: Some(epochfs_core::model::FileKind::File),
+            size: 6,
+            mode: 0o644,
+            content_hash: Some(h_curr),
+        },
+        meta: EventMeta {
+            coalesced_count: 1,
+            conflict_status: ConflictStatus::WriteWriteConflict {
+                base: None,
+                prev: Some(h_prev),
+                curr: Some(h_curr),
+            },
+            conflict: Some(epochfs_core::model::ConflictEventMeta {
+                conflict_id: Some("cfl-base-none".into()),
+                mode: ConflictMode::Sidecar,
+                base_hash: None,
+                prev_hash: Some(h_prev),
+                curr_hash: Some(h_curr),
+                base_mode: None,
+                base_size: None,
+                prev_mode: Some(0o644),
+                prev_size: Some(5),
+                curr_mode: Some(0o644),
+                curr_size: Some(6),
+                prev_actor: Some(ActorId::new("agent:antigravity")),
+                prev_session: Some(SessionId::new("s1")),
+                sidecar_path: Some(RelPath::new("raced.txt.epochfs-conflict.s1.1").unwrap()),
+            }),
+            ..EventMeta::default()
+        },
+    };
+    journal.commit(vec![ev]).unwrap();
+
+    // The audit event exceeds the maximum WAL payload, which is noticed after the files changed.
+    let session = SessionId::new("x".repeat(MAX_PAYLOAD_LEN + 1));
+    resolve_conflict_with_journal(
+        &mut journal,
+        &work_dir,
+        &branch,
+        &cas,
+        "cfl-base-none",
+        ConflictKeepStrategy::Prev,
+        Some((ActorId::new("user:local"), session)),
+    )
+    .unwrap_err();
+    assert_eq!(fs::read(work_dir.join("raced.txt")).unwrap(), b"first");
+    drop(journal);
+
+    let router = PathRouter::load(&work_dir).unwrap();
+    let (journal, _, report) =
+        open_and_recover_branch_for_mount(&state_dir, &work_dir, &branch, &cas, &router).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(fs::read(work_dir.join("raced.txt")).unwrap(), b"second");
+    let offline = journal.db().query_history_ext(&HistoryFilterExt {
+        actor: Some("unknown:offline".into()),
+        limit: 10,
+        ..Default::default()
+    });
+    assert_eq!(offline.unwrap(), Vec::new());
+}

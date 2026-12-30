@@ -17,7 +17,7 @@ use crate::model::{
     TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use crate::staging::metadata_mode;
-use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
+use crate::wal_meta::{Journal, MetaDb, RestoreIntent, touch_needs_sync};
 
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
 const CONFLICT_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.conflict.";
@@ -835,8 +835,10 @@ pub fn commit_prepared_conflict_resolve(
         .is_some_and(|(b, a)| b.kind != a.kind);
     let deleted_target = prepared.target_bytes.is_none();
     let mut removed_sidecar = None;
+    let mut touched_work_dir = false;
 
-    let receipt = journal.commit_restore_with_prepare(&prepared.intent, |_db, audit_seq| {
+    let committed = journal.commit_restore_with_prepare(&prepared.intent, |_db, audit_seq| {
+        touched_work_dir = true;
         let mut dir_guard = DirModeRestoreGuard::default();
         let target_abs = work_dir.join(prepared.rel_path.as_str());
         if let Some(ref bytes) = prepared.target_bytes {
@@ -936,7 +938,22 @@ pub fn commit_prepared_conflict_resolve(
                 ..EventMeta::default()
             },
         })
-    })?;
+    });
+    let receipt = match committed {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            // The aborted transaction no longer tells recovery that `work_dir` was changed. Without
+            // this marker the next mount would record the half-applied result as an offline edit.
+            if touched_work_dir
+                && let Err(mark_err) = touch_needs_sync(journal.state_dir(), &prepared.branch_id)
+            {
+                return Err(EpochError::Storage(format!(
+                    "{err}; the next mount could not be told to realign the work directory ({mark_err})"
+                )));
+            }
+            return Err(err);
+        }
+    };
 
     Ok((
         ConflictResolveReport {

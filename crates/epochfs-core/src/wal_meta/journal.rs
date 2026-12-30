@@ -143,6 +143,11 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// The state directory this journal belongs to.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     /// Acquires the exclusive state-dir lock (`<state_dir>/lock`), opens WAL and `meta.db`, and replays committed WAL txs.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<(Self, JournalOpenReport)> {
         Self::open_for_branch(state_dir, &BranchId::new("main"))
