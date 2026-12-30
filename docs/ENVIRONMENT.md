@@ -45,7 +45,7 @@
 
 | Crate 名称 | `Cargo.lock` 锁定版本 | SPDX 许可证 | §8.3.1 规划口径 | 漂移与核对说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`fuser`** | `0.15.1` | `MIT` | `0.15.x`（`MIT`，禁用 `libfuse`） | **一致**；`default-features = false, features = ["abi-7-31"]` |
+| **`fuser`** | `0.18.0` | `MIT` | `0.18.x`（`MIT`，禁用 `libfuse`） | **一致**；`default-features = false`。0.15 只能单线程处理请求，2026-12 升级到 0.18 |
 | **`rusqlite`** | `0.43.0` | `MIT` | `0.43.x`（`MIT`，`bundled`） | **一致**；已从镜像源解析 `0.43.0`（非旧缓存 `0.32.1`），启用 `bundled` 特性 |
 | **`libsqlite3-sys`** | `0.40.0` | `MIT` | （随 `rusqlite` 内置 SQLite Public Domain） | `rusqlite 0.43.0` 传递依赖，内置 SQLite C 源码由 `cc` 编译 |
 | **`blake3`** | `1.8.8` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | `1.5.x` / `1.8.x`（`CC0-1.0 OR Apache-2.0`） | **版本一致，许可证字段补充**：`1.8.8` 元数据附带 `OR Apache-2.0 WITH LLVM-exception` 宽松选项 |

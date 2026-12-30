@@ -390,7 +390,9 @@ v2 的"已经记录过"缓存会吞掉后面的读者(读码:`concurrency.rs`、
 
 ## 13. 加锁顺序
 
-`snapshot.lock → inner → pending_readsets → journal → wal/commit.lock`。
+`wal/gc.lock → 分支锁 → snapshot.lock → inner → pending_readsets → journal → wal/commit.lock`。
+
+`wal/gc.lock` 是集成时加的，v2 也用：`fork` 持共享锁直到新分支提交，`gc` 和 `purge` 删对象时持独占锁并拿到全部分支锁，所以不会删掉正在被新分支引用的内容。
 
 `snapshot.lock` 只用 `try_lock` 获取,从不等待,所以持有 `journal` 时去试也不会死锁;拿不到就放弃这次快照。`gc` 和 `purge` 删对象之前必须有快照,拿不到就放开其他锁后重试,最多 60 秒。压缩、校验和 `VACUUM INTO` 期间不得持有 core 锁。
 

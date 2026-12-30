@@ -93,16 +93,18 @@ agent 之间不能直接通信,**GitHub issue 是唯一的任务板**。聊天�
 
 ## 7. 工程红线
 
-以下均已对照基线 `6987b08` 的源码。需要突破任何一条时,先发 `BLOCKED`。
+以下均已对照第 2、3 阶段集成后的源码(分支 `upgrade/final`)。需要突破任何一条时,先发 `BLOCKED`。
 
-1. **提交点**:`Journal::commit_batch` 先写完所有帧并对 `wal.log` 执行 fsync,再物化到 SQLite。fsync 之前失败,该批事件不得生效;之后失败,必须能重放。
+1. **提交点**:`Journal::commit_batch` 先写完所有帧并对日志执行 fsync(v2 是 `wal.log`,v3 是 `wal/v3/` 的当前段),再物化到 SQLite。fsync 之前失败,该批事件不得生效;之后失败,必须能重放。
 2. **`lower_dir` 不受 WAL 先行保护**:封口和删除会先改 `lower_dir`,后提交事件。改这类路径时,必须说明事件提交失败后如何补偿。现有约定:引擎停写后,改动在碰 `lower_dir` 之前就返回 EROFS(`ensure_accepts_changes`);已改动却没提交时,保留 `recovery/<branch>.mounted` 或写 `.needs_sync`,由下次挂载对齐。两个标记都不存在时,挂载会把差异当作离线改动记入历史,所以漏标记等于把半成品写进历史。
-3. **`meta.db` 不可随意删除**:基线树、ReadSet、claim 和 CAS 墓碑只写进 SQLite,无法由 `wal.log` 重建。
+3. **`meta.db` 不可随意删除**:基线树、ReadSet、claim 和 CAS 墓碑只写进 SQLite,v2 无法由 `wal.log` 重建。v3 可由快照加日志重建,但最后一次快照之后的 ReadSet 和 claim 会丢。
 4. **WAL 尾部**:`TailState::Torn` 可以截断,`TailState::Corrupt` 必须拒绝并报告,两者不能合并处理。干净卸载封条覆盖范围内的坏帧一律算损坏,校验必须在 `Journal::open` 之前。
-5. **引擎 lock ordering**:`inner` → `pending_readsets` → `journal` → `wal/commit.lock`。持有 `journal` 时不得再取 `inner`。新增的锁要写明在其中的位置。
+5. **lock ordering**:`wal/gc.lock` → 分支锁 → `wal/snapshot.lock`(只 try,从不等待)→ `inner` → `pending_readsets` → `journal` → `wal/commit.lock`。持有 `journal` 时不得再取 `inner`。FUSE 操作在引擎锁之前依次取:restore barrier(读)→ 会话 inode 锁 → 句柄状态 → path/inode 锁 → 可写句柄的 slot。同一线程不得两次取 restore barrier 的读锁(debug 构建会 panic)。新增的锁要写明在其中的位置。
 6. **路径锁和 inode 锁**:一次操作所需的锁通过 `ConcurrencyManager::acquire` 或 `acquire_with_modes` 一次取齐,由它统一排序。已持有时不要在同一线程再次获取相同的键,否则会自死锁。
 7. **内核缓存失效**:向 `/dev/fuse` 写通知时,不得持有 core 锁或 registry 锁。
-8. **多处实现须同步**:`tree_root` 的字节格式有三份实现(`compute_tree_root_conn`、`compute_tree_root_from_map`、`compute_tree_root_fast`),事件倒放有两份(`unwind_tree_event`、`unwind_tree_event_fields`)。改格式或新增 `OpKind` 时全部核对。
-9. **on-disk 格式**:改动 WAL 帧、SQLite schema 或 CAS 布局,要先有 Goudu 批准的兼容或迁移方案。
+8. **单一实现**:`tree_root` 的字节格式只在 `wal_meta/tree_root.rs`,事件倒放只在 `wal_meta/unwind.rs`。不要再写第二份;改格式或新增 `OpKind` 时先看 `s2_1_tests.rs` 的 golden 测试。
+9. **on-disk 格式**:改动 WAL 帧、SQLite schema 或 CAS 布局,要先有 Goudu 批准的兼容或迁移方案。v2 与 v3 并存,格式见 `docs/format-v3.md`;改动要在两种工作区上都测。
+10. **多查询读取**:守护进程会随时提交,所以从 `meta.db` 用几条查询拼出一个结果时,放进同一个读事务(`MetaDb::read_consistently`)。
+11. **落盘顺序**:清除 `.mounted`、`.needs_sync` 或提交新分支之前,先让工作文件落盘(`fsutil::sync_filesystem`),否则断电后会把空文件当成离线改动。
 
 用词:写清 visible(别的进程能看到)还是 durable(崩溃后还在);checkpoint 要注明是用户检查点还是 SQLite 的;`Prepare/Commit` 帧是单日志事务,不是 2PC;`epochfs gc` 是可达性扫描,不是引用计数。
