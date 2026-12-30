@@ -1,7 +1,7 @@
 //! Thin Linux `fuser::Filesystem` protocol adapter delegating VFS handle/staging state and write
 //! interception to [`epochfs_core::intercept::ViewSessionCore`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -10,15 +10,18 @@ use std::time::{Duration, SystemTime};
 
 use epochfs_core::cas::CasStore;
 pub use epochfs_core::intercept::{InterceptConfig, SharedInterceptRuntime, ViewInterceptContext};
-use epochfs_core::intercept::{SetattrSpec, VfsAttr, VfsEntryKind, ViewSessionCore, open_flags};
-use epochfs_core::model::Result as CoreResult;
+use epochfs_core::intercept::{
+    CacheTier, SetattrSpec, VfsAttr, VfsEntryKind, ViewSessionCore, open_flags,
+};
+use epochfs_core::model::{ContentHash, Result as CoreResult};
 use epochfs_core::platform::{AttributedIdentity, AttributionProbe};
 pub use epochfs_core::runtime::EngineState;
 use epochfs_core::staging::PendingFileTime;
 use epochfs_core::wal_meta::Journal;
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    TimeOrNow,
 };
 use nix::sys::statvfs::statvfs;
 
@@ -27,6 +30,18 @@ use crate::proc_probe::probe_caller;
 
 use crate::cache::LinuxFuseCacheInvalidator;
 const _: () = assert!(open_flags::VFS_FOPEN_DIRECT_IO == fuser::consts::FOPEN_DIRECT_IO);
+const _: () = assert!(open_flags::VFS_FOPEN_KEEP_CACHE == fuser::consts::FOPEN_KEEP_CACHE);
+
+/// Kernel attribute/entry TTL policy for intercepted mounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TtlPolicy {
+    /// Every cacheable reply uses the configured `attr_ttl` (`0` disables metadata caching).
+    #[default]
+    Fixed,
+    /// Path-tiered TTLs (volatile Git/lock state `0`, tracked files `attr_ttl` or 1 s, immutable
+    /// Git objects and bypassed build outputs 3 s) with contention backoff.
+    Adaptive,
+}
 
 /// Returns the standard mount options for an EpochFS workspace view.
 #[must_use]
@@ -62,8 +77,17 @@ impl AttributionProbe for DefaultProcProbe {
 pub struct EpochFuseFs {
     core: ViewSessionCore,
     cache: Option<Arc<LinuxFuseCacheInvalidator>>,
-    writer_fhs: HashMap<u64, u64>,
+    /// Maps open writable handle `fh` -> `(ino, needs_same_view_page_evict)`.
+    writer_fhs: HashMap<u64, (u64, bool)>,
     writing_inodes: HashMap<u64, usize>,
+    /// Open handles opened with `FOPEN_DIRECT_IO` (never populate this view's page cache).
+    direct_io_fhs: HashSet<u64>,
+    /// Inodes that have had at least one non-`DIRECT_IO` open/read since last eviction.
+    page_cached_inodes: HashSet<u64>,
+    /// Last `TrackedReadOnly` content hash observed in this view's page cache per inode.
+    cached_content_hash: HashMap<u64, ContentHash>,
+    /// Reusable read buffer eliminating per-`FUSE_READ` `mmap`/zero-fill/`munmap` overhead.
+    read_buf: Vec<u8>,
 }
 
 impl EpochFuseFs {
@@ -74,6 +98,10 @@ impl EpochFuseFs {
             cache: None,
             writer_fhs: HashMap::new(),
             writing_inodes: HashMap::new(),
+            direct_io_fhs: HashSet::new(),
+            page_cached_inodes: HashSet::new(),
+            cached_content_hash: HashMap::new(),
+            read_buf: Vec::new(),
             core: ViewSessionCore::new(lower_dir),
         }
     }
@@ -88,6 +116,10 @@ impl EpochFuseFs {
             cache: None,
             writer_fhs: HashMap::new(),
             writing_inodes: HashMap::new(),
+            direct_io_fhs: HashSet::new(),
+            page_cached_inodes: HashSet::new(),
+            cached_content_hash: HashMap::new(),
+            read_buf: Vec::new(),
             core: ViewSessionCore::with_shared_runtime(shared, view_id),
         }
     }
@@ -124,38 +156,93 @@ impl EpochFuseFs {
             .map_or(0, |c| c.epoch(self.core.view_id()))
     }
 
+    fn metadata_cache_enabled(&self) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|c| c.metadata_cache_enabled())
+    }
+
+    fn is_adaptive(&self) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|c| c.policy() == TtlPolicy::Adaptive)
+    }
+
     fn is_writing(&self, ino: u64) -> bool {
         self.writing_inodes.contains_key(&ino)
     }
 
-    fn track_writer(&mut self, fh: u64, ino: u64) {
-        if self.cache.is_some() && self.writer_fhs.insert(fh, ino).is_none() {
+    fn track_writer(&mut self, fh: u64, ino: u64, dirty: bool) {
+        if self.cache.is_some() && self.writer_fhs.insert(fh, (ino, dirty)).is_none() {
             *self.writing_inodes.entry(ino).or_insert(0) += 1;
         }
     }
 
-    fn untrack_writer(&mut self, fh: u64) {
-        if let Some(ino) = self.writer_fhs.remove(&fh)
-            && let Some(count) = self.writing_inodes.get_mut(&ino)
-        {
+    fn mark_writer_dirty(&mut self, fh: u64) {
+        if let Some((_, dirty)) = self.writer_fhs.get_mut(&fh) {
+            *dirty = true;
+        }
+    }
+
+    fn clear_writer_dirty(&mut self, fh: u64) -> Option<u64> {
+        let (ino, dirty) = self.writer_fhs.get_mut(&fh)?;
+        if *dirty {
+            *dirty = false;
+            Some(*ino)
+        } else {
+            None
+        }
+    }
+
+    fn untrack_writer(&mut self, fh: u64) -> Option<(u64, bool)> {
+        let (ino, was_dirty) = self.writer_fhs.remove(&fh)?;
+        if let Some(count) = self.writing_inodes.get_mut(&ino) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.writing_inodes.remove(&ino);
             }
         }
+        Some((ino, was_dirty))
     }
 
-    fn publish(&self, ino: u64, before: u64, reply: impl FnOnce(Duration)) {
-        // Keep only inodes with an active open writer on this view uncached so a linker
-        // renaming an unsealed file never caches the pre-seal lower size, without degrading
-        // metadata caching for unrelated files in the workspace.
+    fn evict_self_page_cache(&mut self, ino: u64) {
+        if !self.page_cached_inodes.remove(&ino) {
+            return;
+        }
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        if cache.invalidate_self_inode(self.core.view_id(), ino) {
+            self.cached_content_hash.remove(&ino);
+        }
+    }
+
+    fn publish_with_parent(
+        &self,
+        ino: u64,
+        parent_ino: Option<u64>,
+        before: u64,
+        reply: impl FnOnce(Duration),
+    ) {
+        // Keep inodes with an active open writer on this view uncached so a linker renaming an
+        // unsealed file never caches pre-seal lower size, without degrading unrelated files.
         if let Some(cache) = &self.cache
             && !self.is_writing(ino)
         {
-            cache.publish(self.core.view_id(), before, reply);
+            let tier = if cache.policy() == TtlPolicy::Adaptive {
+                self.core.cache_tier(ino)
+            } else {
+                CacheTier::Normal
+            };
+            cache.publish_with_tier(self.core.view_id(), ino, parent_ino, tier, before, reply);
         } else {
             reply(Duration::ZERO);
         }
+    }
+
+    #[cfg(test)]
+    fn publish(&self, ino: u64, before: u64, reply: impl FnOnce(Duration)) {
+        self.publish_with_parent(ino, None, before, reply);
     }
 
     fn lookup_with_ttl(
@@ -166,7 +253,7 @@ impl EpochFuseFs {
         let epoch = self.epoch();
         let attr = self.core.lookup_op(parent, name)?;
         let mut ttl = Duration::ZERO;
-        self.publish(attr.ino, epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -181,7 +268,7 @@ impl EpochFuseFs {
         // Per-handle staged metadata must not leak into shared kernel attributes.
         let mut ttl = Duration::ZERO;
         if fh.is_none() {
-            self.publish(ino, epoch, |d| ttl = d);
+            self.publish_with_parent(ino, None, epoch, |d| ttl = d);
         }
         Ok((ttl, attr))
     }
@@ -195,10 +282,14 @@ impl EpochFuseFs {
     ) -> std::result::Result<(Duration, VfsAttr), libc::c_int> {
         let epoch = self.epoch();
         let fh = spec.fh;
+        let mutated_size = spec.size.is_some();
         let attr = self.core.setattr_op(pid, uid, ino, spec)?;
+        if mutated_size && let Some(id) = fh {
+            self.mark_writer_dirty(id);
+        }
         let mut ttl = Duration::ZERO;
         if fh.is_none() && !self.is_writing(ino) && self.core.inodes.is_live(ino) {
-            self.publish(ino, epoch, |d| ttl = d);
+            self.publish_with_parent(ino, None, epoch, |d| ttl = d);
         }
         Ok((ttl, attr))
     }
@@ -215,7 +306,7 @@ impl EpochFuseFs {
         let epoch = self.epoch();
         let attr = self.core.mkdir_op(pid, uid, parent, name, mode, umask)?;
         let mut ttl = Duration::ZERO;
-        self.publish(attr.ino, epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -230,7 +321,7 @@ impl EpochFuseFs {
         let epoch = self.epoch();
         let attr = self.core.symlink_op(pid, uid, parent, link_name, target)?;
         let mut ttl = Duration::ZERO;
-        self.publish(attr.ino, epoch, |d| ttl = d);
+        self.publish_with_parent(attr.ino, Some(parent), epoch, |d| ttl = d);
         Ok((ttl, attr))
     }
 
@@ -300,10 +391,22 @@ impl Filesystem for EpochFuseFs {
     ) -> std::result::Result<(), libc::c_int> {
         let _ = config.add_capabilities(fuser::consts::FUSE_ATOMIC_O_TRUNC);
         let _ = config.add_capabilities(fuser::consts::FUSE_FILE_OPS);
-        if self.cache.is_some() {
+        let _ = config.add_capabilities(fuser::consts::FUSE_ASYNC_READ);
+        let _ = config.add_capabilities(fuser::consts::FUSE_MAX_PAGES);
+        let _ = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS);
+        let _ = config.add_capabilities(fuser::consts::FUSE_DO_READDIRPLUS);
+        let _ = config.add_capabilities(fuser::consts::FUSE_READDIRPLUS_AUTO);
+        if self.metadata_cache_enabled() {
             let _ = config.add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS);
-            let _ = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS);
         }
+        if let Err(max_ra) = config.set_max_readahead(u32::MAX) {
+            let _ = config.set_max_readahead(max_ra);
+        }
+        if let Err(max_wr) = config.set_max_write(u32::MAX) {
+            let _ = config.set_max_write(max_wr);
+        }
+        let _ = config.set_max_background(64);
+        let _ = config.set_congestion_threshold(48);
         Ok(())
     }
 
@@ -320,6 +423,10 @@ impl Filesystem for EpochFuseFs {
 
     fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
         self.core.forget_op(ino, nlookup);
+        if !self.core.has_nlookup(ino) {
+            self.page_cached_inodes.remove(&ino);
+            self.cached_content_hash.remove(&ino);
+        }
     }
 
     fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
@@ -448,9 +555,30 @@ impl Filesystem for EpochFuseFs {
 
     fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
-            Ok((fh, reply_flags)) => {
+            Ok((fh, mut reply_flags)) => {
                 if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 {
-                    self.track_writer(fh, ino);
+                    self.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
+                }
+                if self.cache.is_none() {
+                    // Mounts without a cache Notifier cannot push page invalidations; drop
+                    // FOPEN_KEEP_CACHE so open() revalidates the inode's page cache.
+                    reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
+                } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
+                    && let Some(live_hash) = self.core.handle_content_hash(fh)
+                {
+                    if self
+                        .cached_content_hash
+                        .get(&ino)
+                        .is_some_and(|&cached| cached != live_hash)
+                    {
+                        reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
+                    }
+                    self.cached_content_hash.insert(ino, live_hash);
+                }
+                if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
+                    self.direct_io_fhs.insert(fh);
+                } else {
+                    self.page_cached_inodes.insert(ino);
                 }
                 reply.opened(fh, reply_flags);
             }
@@ -473,7 +601,12 @@ impl Filesystem for EpochFuseFs {
             .create_file(req.pid(), req.uid(), parent, name, mode, umask, flags)
         {
             Ok((attr, fh, reply_flags)) => {
-                self.track_writer(fh, attr.ino);
+                self.track_writer(fh, attr.ino, true);
+                if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
+                    self.direct_io_fhs.insert(fh);
+                } else {
+                    self.page_cached_inodes.insert(attr.ino);
+                }
                 reply.created(&Duration::ZERO, &to_fuse_attr(attr), 0, fh, reply_flags);
             }
             Err(err) => reply.error(err),
@@ -483,7 +616,7 @@ impl Filesystem for EpochFuseFs {
     fn read(
         &mut self,
         _: &Request<'_>,
-        _: u64,
+        ino: u64,
         fh: u64,
         offset: i64,
         size: u32,
@@ -491,8 +624,19 @@ impl Filesystem for EpochFuseFs {
         _: Option<u64>,
         reply: ReplyData,
     ) {
-        match self.core.read_handle(fh, offset, size) {
-            Ok(data) => reply.data(&data),
+        match self
+            .core
+            .read_handle_into(fh, offset, size, &mut self.read_buf)
+        {
+            Ok(n) => {
+                if !self.direct_io_fhs.contains(&fh) {
+                    self.page_cached_inodes.insert(ino);
+                    if let Some(h) = self.core.handle_content_hash(fh) {
+                        self.cached_content_hash.insert(ino, h);
+                    }
+                }
+                reply.data(&self.read_buf[..n]);
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -510,14 +654,22 @@ impl Filesystem for EpochFuseFs {
         reply: ReplyWrite,
     ) {
         match self.core.write_handle(req.pid(), fh, offset, data) {
-            Ok(written) => reply.written(written),
+            Ok(written) => {
+                self.mark_writer_dirty(fh);
+                reply.written(written);
+            }
             Err(err) => reply.error(err),
         }
     }
 
     fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
         match self.core.flush_handle(req.pid(), req.uid(), fh) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if let Some(ino) = self.clear_writer_dirty(fh) {
+                    self.evict_self_page_cache(ino);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -532,8 +684,15 @@ impl Filesystem for EpochFuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.untrack_writer(fh);
-        match self.core.release_handle(req.pid(), req.uid(), fh) {
+        self.direct_io_fhs.remove(&fh);
+        let dirty_ino = self
+            .untrack_writer(fh)
+            .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
+        let res = self.core.release_handle(req.pid(), req.uid(), fh);
+        if let Some(ino) = dirty_ino {
+            self.evict_self_page_cache(ino);
+        }
+        match res {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(err),
         }
@@ -541,7 +700,12 @@ impl Filesystem for EpochFuseFs {
 
     fn fsync(&mut self, req: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
         match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                if let Some(ino) = self.clear_writer_dirty(fh) {
+                    self.evict_self_page_cache(ino);
+                }
+                reply.ok();
+            }
             Err(err) => reply.error(err),
         }
     }
@@ -566,6 +730,43 @@ impl Filesystem for EpochFuseFs {
             .readdir_op(ino, fh, offset, |child_ino, next_off, kind, name| {
                 reply.add(child_ino, next_off, to_fuse_kind(kind), name)
             });
+        match res {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn readdirplus(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let epoch = self.epoch();
+        let compute_tier = self.is_adaptive();
+        let cache = self.cache.clone();
+        let view_id = self.core.view_id().to_owned();
+        let writing_inodes = &self.writing_inodes;
+        let res = self.core.readdirplus_with_tier(
+            ino,
+            fh,
+            offset,
+            req.pid(),
+            compute_tier,
+            |next_off, name, attr, tier| {
+                let mut ttl = Duration::ZERO;
+                if name != OsStr::new(".")
+                    && name != OsStr::new("..")
+                    && !writing_inodes.contains_key(&attr.ino)
+                    && let Some(ref c) = cache
+                {
+                    c.publish_with_tier(&view_id, attr.ino, Some(ino), tier, epoch, |d| ttl = d);
+                }
+                reply.add(attr.ino, next_off, name, &ttl, &to_fuse_attr(*attr), 0)
+            },
+        );
         match res {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(err),
@@ -1269,9 +1470,7 @@ mod tests {
             .unwrap();
 
         let ttl = Duration::from_millis(1000);
-        let cache = LinuxFuseCacheInvalidator::start(ttl)
-            .unwrap()
-            .expect("start cache invalidator");
+        let cache = LinuxFuseCacheInvalidator::start(ttl, TtlPolicy::Fixed).unwrap();
         let shared = SharedInterceptRuntime::new(
             lower_dir,
             journal,
@@ -1366,7 +1565,7 @@ mod tests {
             .core_mut()
             .open_existing(101, 1000, seed_attr.ino, libc::O_RDWR)
             .unwrap();
-        fs_a.track_writer(w_fh, seed_attr.ino);
+        fs_a.track_writer(w_fh, seed_attr.ino, false);
 
         let (setattr_fh_ttl, _) = fs_a
             .setattr_with_ttl(
@@ -1420,6 +1619,179 @@ mod tests {
             )
             .unwrap();
         assert_eq!(setattr_after_close_ttl, ttl);
+
+        drop(fs_a);
+        drop(fs_b);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn adaptive_lookup_tiers_negative_enoent_and_conflict_dir_drop_to_zero_and_recover() {
+        use epochfs_core::model::ConflictKeepStrategy;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        for rel in [
+            "src/app.rs",
+            "target/app.o",
+            ".git/HEAD",
+            ".git/index",
+            ".git/objects/ab/cdef",
+            ".git/objects/info/packs.lock",
+            "shared/conf.txt",
+        ] {
+            let p = lower_dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"seed\n").unwrap();
+        }
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let cache = LinuxFuseCacheInvalidator::start(Duration::ZERO, TtlPolicy::Adaptive).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        shared.set_cache_invalidator(
+            Arc::clone(&cache) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+
+        let mut fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+        let mut fs_b = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        // Path-tiered TTLs under Adaptive (default base_ttl = 1000ms, stable = 3000ms, volatile = 0ms).
+        let (src_ttl, src) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("src"))
+            .unwrap();
+        assert_eq!(src_ttl, Duration::from_millis(1000));
+        let (app_ttl, _) = fs_a.lookup_with_ttl(src.ino, OsStr::new("app.rs")).unwrap();
+        assert_eq!(app_ttl, Duration::from_millis(1000));
+
+        let (_, target) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("target"))
+            .unwrap();
+        let (obj_ttl, _) = fs_a
+            .lookup_with_ttl(target.ino, OsStr::new("app.o"))
+            .unwrap();
+        assert_eq!(obj_ttl, Duration::from_millis(3000));
+
+        let (git_ttl, git) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new(".git"))
+            .unwrap();
+        assert_eq!(git_ttl, Duration::ZERO);
+        assert_eq!(
+            fs_a.lookup_with_ttl(git.ino, OsStr::new("HEAD")).unwrap().0,
+            Duration::ZERO
+        );
+        assert_eq!(
+            fs_a.lookup_with_ttl(git.ino, OsStr::new("index")).unwrap().0,
+            Duration::ZERO
+        );
+        let (_, objs) = fs_a.lookup_with_ttl(git.ino, OsStr::new("objects")).unwrap();
+        let (_, ab) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("ab")).unwrap();
+        assert_eq!(
+            fs_a.lookup_with_ttl(ab.ino, OsStr::new("cdef")).unwrap().0,
+            Duration::from_millis(3000)
+        );
+        let (_, info) = fs_a.lookup_with_ttl(objs.ino, OsStr::new("info")).unwrap();
+        assert_eq!(
+            fs_a.lookup_with_ttl(info.ino, OsStr::new("packs.lock"))
+                .unwrap()
+                .0,
+            Duration::ZERO
+        );
+
+        // Negative ENOENT never caches.
+        assert_eq!(
+            fs_a.lookup_with_ttl(ROOT_INODE_ID, OsStr::new("missing.rs")),
+            Err(libc::ENOENT)
+        );
+
+        // Open conflict drops the containing directory & its files to 0ms, and resolving recovers 1000ms.
+        let (shared_ttl, shared_dir) = fs_a
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("shared"))
+            .unwrap();
+        assert_eq!(shared_ttl, Duration::from_millis(1000));
+        let (_, conf_a) = fs_a
+            .lookup_with_ttl(shared_dir.ino, OsStr::new("conf.txt"))
+            .unwrap();
+        let (_, shared_b) = fs_b
+            .lookup_with_ttl(ROOT_INODE_ID, OsStr::new("shared"))
+            .unwrap();
+        let (_, conf_b) = fs_b
+            .lookup_with_ttl(shared_b.ino, OsStr::new("conf.txt"))
+            .unwrap();
+
+        let (fh_a, _) = fs_a
+            .core_mut()
+            .open_existing(101, 1000, conf_a.ino, libc::O_WRONLY | libc::O_TRUNC)
+            .unwrap();
+        let (fh_b, _) = fs_b
+            .core_mut()
+            .open_existing(201, 1000, conf_b.ino, libc::O_WRONLY | libc::O_TRUNC)
+            .unwrap();
+        fs_a.core_mut().write_handle(101, fh_a, 0, b"from-a\n").unwrap();
+        fs_b.core_mut().write_handle(201, fh_b, 0, b"from-b\n").unwrap();
+        fs_a.core_mut().release_handle(101, 1000, fh_a).unwrap();
+        fs_b.core_mut().release_handle(201, 1000, fh_b).unwrap();
+
+        assert_eq!(
+            fs_a.lookup_with_ttl(ROOT_INODE_ID, OsStr::new("shared"))
+                .unwrap()
+                .0,
+            Duration::ZERO,
+            "directory containing open conflict must drop to 0ms"
+        );
+        assert_eq!(
+            fs_a.lookup_with_ttl(shared_dir.ino, OsStr::new("conf.txt"))
+                .unwrap()
+                .0,
+            Duration::ZERO
+        );
+
+        let conflicts = shared
+            .engine()
+            .with_journal_mut(false, |j| {
+                j.db().list_conflicts(
+                    Some(shared.branch_id()),
+                    epochfs_core::model::ConflictStatusFilter::Open,
+                    None,
+                )
+            })
+            .unwrap();
+        assert_eq!(conflicts.len(), 1);
+        shared
+            .resolve_conflict_live(
+                &conflicts[0].conflict_id,
+                ConflictKeepStrategy::Curr,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            fs_a.lookup_with_ttl(ROOT_INODE_ID, OsStr::new("shared"))
+                .unwrap()
+                .0,
+            Duration::from_millis(1000),
+            "directory TTL must recover after conflict resolution"
+        );
 
         drop(fs_a);
         drop(fs_b);

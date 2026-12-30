@@ -27,11 +27,12 @@ use crate::runtime::{ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode};
 
 use super::backing::{
-    LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, apply_fd_utimens, apply_handle_setattr,
-    apply_path_setattr, apply_path_utimens, capture_state_from_path, capture_tracked_state,
-    check_chown_noop, create_exclusive_with_mode, create_lower_dir_with_mode, epoch_err_errno,
-    errno, execute_lower_rename, io_errno, map_vfs_entry_kind, metadata_to_vfs_attr,
-    metadata_uid_gid, open_flags, open_or_create_untracked, open_with_raw_flags, read_up_to_at,
+    CacheTier, LocalBackingIo, VfsAttr, VfsEntryKind, VfsErrno, advise_sequential_read,
+    apply_fd_utimens, apply_handle_setattr, apply_path_setattr, apply_path_utimens,
+    capture_state_from_path, capture_tracked_state_cached, check_chown_noop,
+    create_exclusive_with_mode, create_lower_dir_with_mode, epoch_err_errno, errno,
+    execute_lower_rename, io_errno, map_vfs_entry_kind, metadata_to_vfs_attr, metadata_uid_gid,
+    open_flags, open_or_create_untracked, open_with_raw_flags, read_up_to_at_into,
     remove_lower_entry, sync_file_compat, validate_rename_flags, write_all_at,
 };
 use super::handles::{
@@ -51,13 +52,141 @@ fn capture_runtime_tracked_state(
     rel_path: &RelPath,
     shared: &SharedInterceptRuntime,
 ) -> io::Result<FileState> {
-    capture_tracked_state(
+    capture_tracked_state_cached(
         abs,
         rel_path,
         &shared.cas,
         &shared.engine,
         &shared.branch_id,
+        &shared.tracked_hash_cache,
+        None,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_tracked_readonly_read(
+    ctx: &ViewInterceptContext,
+    ino: u64,
+    rel_path: &RelPath,
+    committed_state: &FileState,
+    open_identity: &AttributedIdentity,
+    active_cross_writers: &[crate::model::InFlightHandleInfo],
+    recorded_read_gen: u64,
+) -> std::result::Result<u64, VfsErrno> {
+    let Some(hash) = committed_state.content_hash else {
+        return Ok(recorded_read_gen);
+    };
+    let cur_gen = ctx.shared.concurrency.readset_generation();
+    if recorded_read_gen == cur_gen {
+        return Ok(cur_gen);
+    }
+    let (already_recorded, checked_gen) = ctx.shared.concurrency.check_readset_recorded(
+        &open_identity.session_id,
+        &ctx.shared.branch_id,
+        rel_path,
+        hash,
+    );
+    let need_readset = !already_recorded;
+    let need_read_ev = !active_cross_writers.is_empty()
+        && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
+            &open_identity.session_id,
+            &ctx.shared.branch_id,
+            rel_path,
+            hash,
+        );
+    if need_readset {
+        ctx.on_external_access_with_identity(rel_path, open_identity)?;
+    }
+    let settled_gen = if need_read_ev {
+        let seq = ctx
+            .shared
+            .engine
+            .with_journal_mut(false, |journal| {
+                let emit_read_ev = !ctx.shared.concurrency.is_concurrent_read_event_emitted(
+                    &open_identity.session_id,
+                    &ctx.shared.branch_id,
+                    rel_path,
+                    hash,
+                );
+                if emit_read_ev {
+                    let ev = DraftEvent::from_identity(
+                        open_identity,
+                        OpKind::Read,
+                        ctx.shared.branch_id.clone(),
+                        rel_path.clone(),
+                        InodeId(ino),
+                        committed_state.clone(),
+                        committed_state.clone(),
+                    )
+                    .with_meta(EventMeta {
+                        coalesced_count: 1,
+                        audit_reason: Some("concurrent_active_writer".to_string()),
+                        concurrency: Some(ConcurrencyEventMeta {
+                            concurrent_active_writer: true,
+                            active_writers: active_cross_writers.to_vec(),
+                            ..Default::default()
+                        }),
+                        ..EventMeta::default()
+                    })
+                    .into_workspace_event();
+                    let receipt = journal.commit(vec![ev])?;
+                    ctx.shared.concurrency.mark_concurrent_read_event_emitted(
+                        &open_identity.session_id,
+                        &ctx.shared.branch_id,
+                        rel_path,
+                        hash,
+                    );
+                    Ok(receipt.seqs[0])
+                } else {
+                    Ok(journal
+                        .db()
+                        .max_seq_for_branch(&ctx.shared.branch_id)?
+                        .unwrap_or(0))
+                }
+            })
+            .map_err(|_| errno::EIO)?;
+        if need_readset {
+            ctx.shared.engine.record_pending_readset(
+                &open_identity.session_id,
+                &ctx.shared.branch_id,
+                rel_path,
+                hash,
+                seq,
+                &open_identity.actor_id,
+                &open_identity.tool.tool_name,
+                open_identity.trust_level,
+            );
+            ctx.shared.concurrency.mark_readset_recorded(
+                &open_identity.session_id,
+                &ctx.shared.branch_id,
+                rel_path,
+                hash,
+            )
+        } else {
+            checked_gen
+        }
+    } else if need_readset {
+        let seq = ctx.shared.engine.current_branch_seq(&ctx.shared.branch_id);
+        ctx.shared.engine.record_pending_readset(
+            &open_identity.session_id,
+            &ctx.shared.branch_id,
+            rel_path,
+            hash,
+            seq,
+            &open_identity.actor_id,
+            &open_identity.tool.tool_name,
+            open_identity.trust_level,
+        );
+        ctx.shared.concurrency.mark_readset_recorded(
+            &open_identity.session_id,
+            &ctx.shared.branch_id,
+            rel_path,
+            hash,
+        )
+    } else {
+        checked_gen
+    };
+    Ok(settled_gen)
 }
 
 #[derive(Debug, Default)]
@@ -386,7 +515,14 @@ impl ViewSessionCore {
     ) -> std::result::Result<OpenTrackedOutcome, VfsErrno> {
         let acc = flags & open_flags::O_ACCMODE;
         if acc == open_flags::O_RDONLY {
-            let (file, committed_state, open_identity, active_cross_writers) = {
+            let (
+                file,
+                committed_state,
+                open_identity,
+                active_cross_writers,
+                initial_read_gen,
+                has_active_writer,
+            ) = {
                 let ctx = self.intercept.as_ref().expect("intercept checked");
                 let _conc_lock = ctx
                     .shared
@@ -400,18 +536,100 @@ impl ViewSessionCore {
                 }
                 let open_identity = ctx.resolve_caller(caller_pid, caller_uid);
                 ctx.on_external_access_with_identity(rel_path, &open_identity)?;
-                let committed_state = capture_runtime_tracked_state(abs, rel_path, &ctx.shared)
-                    .map_err(|e| io_errno(&e))?;
                 let file =
                     open_with_raw_flags(abs, open_flags::O_RDONLY, None, open_flags::O_NOFOLLOW)
                         .map_err(|e| io_errno(&e))?;
-                let active_cross_writers = ctx.shared.active_handles.active_cross_writers(
+                let committed_state = capture_tracked_state_cached(
+                    abs,
+                    rel_path,
+                    &ctx.shared.cas,
+                    &ctx.shared.engine,
+                    &ctx.shared.branch_id,
+                    &ctx.shared.tracked_hash_cache,
+                    Some(&file),
+                )
+                .map_err(|e| io_errno(&e))?;
+                advise_sequential_read(&file, committed_state.size);
+                let active_cross_writers = if ctx.shared.active_handles.is_empty() {
+                    Vec::new()
+                } else {
+                    ctx.shared.active_handles.active_cross_writers(
+                        ino,
+                        rel_path,
+                        &open_identity.session_id,
+                        &ctx.shared.inodes,
+                    )
+                };
+                // Pre-bind ReadSet (and any concurrent-writer OpKind::Read) under `_conc_lock`
+                // so warm page-cache hits that never enter `FUSE_READ` remain 100% attributed.
+                let initial_read_gen = record_tracked_readonly_read(
+                    ctx,
                     ino,
                     rel_path,
-                    &open_identity.session_id,
-                    &ctx.shared.inodes,
-                );
-                (file, committed_state, open_identity, active_cross_writers)
+                    &committed_state,
+                    &open_identity,
+                    &active_cross_writers,
+                    0,
+                )?;
+                let has_active_writer = !active_cross_writers.is_empty()
+                    || (!ctx.shared.active_handles.is_empty()
+                        && ctx
+                            .shared
+                            .active_handles
+                            .snapshot()
+                            .into_iter()
+                            .any(|entry| {
+                                !entry.detached.load(Ordering::Acquire)
+                                    && !entry.unlinked.load(Ordering::Acquire)
+                                    && (entry.ino == ino
+                                        || ctx
+                                            .shared
+                                            .inodes
+                                            .get_live_rel(entry.ino)
+                                            .and_then(|p| path_to_relpath(&p).ok())
+                                            .as_ref()
+                                            == Some(rel_path))
+                            }));
+                (
+                    file,
+                    committed_state,
+                    open_identity,
+                    active_cross_writers,
+                    initial_read_gen,
+                    has_active_writer,
+                )
+            };
+            // Keep FOPEN_DIRECT_IO if an unsealed writer exists, if another open O_RDONLY handle
+            // on this view holds a different snapshot hash for `ino`, or for oversized streaming
+            // blobs (> large_file_threshold, default 64 MiB) so Linux FUSE issues full 1 MiB
+            // FUSE_MAX_PAGES reads instead of double-caching via 128 KiB readahead chunks.
+            let has_divergent_rdonly = self.handles.entries.values().any(|entry| {
+                matches!(
+                    entry,
+                    HandleEntry::Local(h)
+                        if h.ino == ino
+                            && matches!(
+                                &h.kind,
+                                HandleKind::TrackedReadOnly {
+                                    committed_state: other,
+                                    ..
+                                } if other.content_hash != committed_state.content_hash
+                            )
+                )
+            });
+            let is_streaming_large = committed_state.size
+                > self
+                    .intercept
+                    .as_ref()
+                    .expect("intercept checked")
+                    .shared
+                    .cas
+                    .config()
+                    .large_file_threshold;
+            let reply_flags = if has_active_writer || has_divergent_rdonly || is_streaming_large {
+                open_flags::VFS_FOPEN_DIRECT_IO
+            } else {
+                open_flags::VFS_FOPEN_KEEP_CACHE
             };
             let fh = self.alloc_fh();
             self.insert_handle(
@@ -424,14 +642,11 @@ impl ViewSessionCore {
                         committed_state,
                         open_identity,
                         active_cross_writers,
-                        recorded_read_gen: AtomicU64::new(0),
+                        recorded_read_gen: AtomicU64::new(initial_read_gen),
                     },
                 },
             );
-            Ok(OpenTrackedOutcome::Opened(
-                fh,
-                open_flags::VFS_FOPEN_DIRECT_IO,
-            ))
+            Ok(OpenTrackedOutcome::Opened(fh, reply_flags))
         } else {
             self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
@@ -855,8 +1070,8 @@ impl ViewSessionCore {
         let _restore_guard = shared.read_restore_barrier();
         for _attempt in 0..MAX_CREATE_RETRIES {
             let (parent_rel, rel, abs) = self.resolve_child_with_parent(parent, name)?;
-            let (rel_path, _route) = self.route_for(&rel)?;
-            let mut lock_keys = Vec::new();
+            let rel_path = path_to_relpath(&rel)?;
+            let mut lock_keys = Vec::with_capacity(4);
             if parent != ROOT_INODE_ID {
                 lock_keys.push(LockKey::Inode(parent));
             }
@@ -1258,6 +1473,7 @@ impl ViewSessionCore {
                         audit_reason,
                         concurrency,
                     )?;
+                    shared.tracked_hash_cache.remove(&abs);
                     drop(_conc_lock);
                     if !is_dir && rel_path.as_str() == ".epochfsignore" {
                         shared.reload_router();
@@ -1680,7 +1896,12 @@ impl ViewSessionCore {
                                 .register_git_passthrough(fh, truncated, open_identity);
                         }
                     }
-                    return Ok((fh, 0));
+                    let reply_flags = if is_ro {
+                        open_flags::VFS_FOPEN_KEEP_CACHE
+                    } else {
+                        0
+                    };
+                    return Ok((fh, reply_flags));
                 }
                 PathRoute::Bypassed {
                     matched_rule,
@@ -1689,22 +1910,22 @@ impl ViewSessionCore {
                     let file =
                         open_with_raw_flags(&abs, flags, None, 0).map_err(|e| io_errno(&e))?;
                     let dirty = (flags & open_flags::O_TRUNC) != 0;
+                    let is_ro = (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY && !dirty;
                     if dirty && let Some(ctx) = self.intercept.as_ref() {
                         ctx.shared
                             .cache_invalidator()
                             .invalidate_inode(Some(&self.view_id), ino);
                     }
-                    let open_identity =
-                        if (flags & open_flags::O_ACCMODE) != open_flags::O_RDONLY || dirty {
-                            Some(
-                                self.intercept
-                                    .as_ref()
-                                    .expect("intercept checked")
-                                    .resolve_caller(caller_pid, caller_uid),
-                            )
-                        } else {
-                            None
-                        };
+                    let open_identity = if !is_ro {
+                        Some(
+                            self.intercept
+                                .as_ref()
+                                .expect("intercept checked")
+                                .resolve_caller(caller_pid, caller_uid),
+                        )
+                    } else {
+                        None
+                    };
                     let fh = self.alloc_fh();
                     self.insert_handle(
                         fh,
@@ -1721,7 +1942,12 @@ impl ViewSessionCore {
                             },
                         },
                     );
-                    return Ok((fh, 0));
+                    let reply_flags = if is_ro {
+                        open_flags::VFS_FOPEN_KEEP_CACHE
+                    } else {
+                        0
+                    };
+                    return Ok((fh, reply_flags));
                 }
                 PathRoute::Tracked => {
                     match self.open_existing_tracked_ino(
@@ -2020,23 +2246,29 @@ impl ViewSessionCore {
         res
     }
 
-    fn read_tracked_writable_inner(
+    fn read_tracked_writable_into(
         &self,
         tw: &TrackedWritableState,
         offset: u64,
         size: u32,
-    ) -> std::result::Result<(Vec<u8>, Option<PendingReadSetRecord>), VfsErrno> {
+        buf: &mut Vec<u8>,
+    ) -> std::result::Result<(usize, Option<PendingReadSetRecord>), VfsErrno> {
         if tw.is_detached() {
             return Err(errno::ESTALE);
         }
         if let Some(ref st) = tw.staged {
             let bytes = st.read_at(offset, size).map_err(|e| io_errno(&e))?;
-            return Ok((bytes, None));
+            let n = bytes.len();
+            if buf.len() < n {
+                buf.resize(n, 0);
+            }
+            buf[..n].copy_from_slice(&bytes);
+            return Ok((n, None));
         }
         let Some(ref file) = tw.lower_file else {
             return Err(errno::EBADF);
         };
-        let bytes = read_up_to_at(file, offset, size)?;
+        let n = read_up_to_at_into(file, offset, size, buf)?;
         // Best-effort ReadSet capture on O_RDWR handles: O_RDWR is not opened with
         // `FOPEN_DIRECT_IO` (reply_flags=0), so the kernel page cache may serve
         // subsequent reads without invoking `read_handle`.
@@ -2056,14 +2288,14 @@ impl ViewSessionCore {
         } else {
             None
         };
-        Ok((bytes, pending_readset))
+        Ok((n, pending_readset))
     }
 
     fn finish_tracked_writable_read(
         &self,
-        bytes: Vec<u8>,
+        n: usize,
         pending_readset: Option<PendingReadSetRecord>,
-    ) -> std::result::Result<Vec<u8>, VfsErrno> {
+    ) -> std::result::Result<usize, VfsErrno> {
         if let Some((open_identity, opened_rel_path, hash)) = pending_readset
             && let Some(ctx) = self.intercept.as_ref()
         {
@@ -2094,7 +2326,91 @@ impl ViewSessionCore {
                 );
             }
         }
-        Ok(bytes)
+        Ok(n)
+    }
+
+    /// Reads up to `size` bytes at `offset` from open handle `fh` into caller-owned `buf`,
+    /// reusing `buf`'s capacity across calls and returning the byte count read (`&buf[..n]`).
+    pub fn read_handle_into(
+        &self,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        buf: &mut Vec<u8>,
+    ) -> std::result::Result<usize, VfsErrno> {
+        if offset < 0 {
+            return Err(errno::EINVAL);
+        }
+        if let Some((co_fh, ref co_h)) = self.handles.checked_out
+            && co_fh == fh
+            && let HandleKind::TrackedWritable(tw) = &co_h.kind
+        {
+            let (n, pending) = self.read_tracked_writable_into(tw, offset as u64, size, buf)?;
+            return self.finish_tracked_writable_read(n, pending);
+        }
+        let handle = match self.handles.get_entry(fh) {
+            Some(HandleEntry::SharedWritable { slot, .. }) => {
+                let (n, pending) = {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let tw = guard.as_deref().ok_or(errno::EBADF)?;
+                    self.read_tracked_writable_into(tw, offset as u64, size, buf)?
+                };
+                return self.finish_tracked_writable_read(n, pending);
+            }
+            Some(HandleEntry::Local(h)) => h,
+            None => return Err(errno::EBADF),
+        };
+        match &handle.kind {
+            HandleKind::TrackedWritable(tw) => {
+                let (n, pending) = self.read_tracked_writable_into(tw, offset as u64, size, buf)?;
+                self.finish_tracked_writable_read(n, pending)
+            }
+            HandleKind::Passthrough { file, .. } => {
+                if let Some(ctx) = self.intercept.as_ref()
+                    && let Some(vbytes) = ctx.shared.virtual_git_passthrough_bytes(fh)
+                {
+                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                    if start >= vbytes.len() {
+                        return Ok(0);
+                    }
+                    let end = start.saturating_add(size as usize).min(vbytes.len());
+                    let slice = &vbytes[start..end];
+                    if buf.len() < slice.len() {
+                        buf.resize(slice.len(), 0);
+                    }
+                    buf[..slice.len()].copy_from_slice(slice);
+                    return Ok(slice.len());
+                }
+                read_up_to_at_into(file, offset as u64, size, buf)
+            }
+            HandleKind::Bypassed { file, .. } => read_up_to_at_into(file, offset as u64, size, buf),
+            HandleKind::TrackedReadOnly {
+                file,
+                rel_path,
+                committed_state,
+                open_identity,
+                active_cross_writers,
+                recorded_read_gen,
+            } => {
+                let n = read_up_to_at_into(file, offset as u64, size, buf)?;
+                if let Some(ctx) = self.intercept.as_ref() {
+                    let prev_gen = recorded_read_gen.load(Ordering::Acquire);
+                    let settled_gen = record_tracked_readonly_read(
+                        ctx,
+                        handle.ino,
+                        rel_path,
+                        committed_state,
+                        open_identity,
+                        active_cross_writers,
+                        prev_gen,
+                    )?;
+                    if settled_gen > prev_gen {
+                        recorded_read_gen.fetch_max(settled_gen, Ordering::Release);
+                    }
+                }
+                Ok(n)
+            }
+        }
     }
 
     /// Reads up to `size` bytes at `offset` from open handle `fh`.
@@ -2104,176 +2420,84 @@ impl ViewSessionCore {
         offset: i64,
         size: u32,
     ) -> std::result::Result<Vec<u8>, VfsErrno> {
-        if offset < 0 {
-            return Err(errno::EINVAL);
+        let mut buf = Vec::new();
+        let n = self.read_handle_into(fh, offset, size, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Returns the committed content hash bound to an open `TrackedReadOnly` handle, if any.
+    #[must_use]
+    pub fn handle_content_hash(&self, fh: u64) -> Option<ContentHash> {
+        match self.handles.get_entry(fh)? {
+            HandleEntry::Local(h) => match &h.kind {
+                HandleKind::TrackedReadOnly {
+                    committed_state, ..
+                } => committed_state.content_hash,
+                _ => None,
+            },
+            HandleEntry::SharedWritable { .. } => None,
         }
-        if let Some((co_fh, ref co_h)) = self.handles.checked_out
-            && co_fh == fh
-            && let HandleKind::TrackedWritable(tw) = &co_h.kind
-        {
-            let (bytes, pending) = self.read_tracked_writable_inner(tw, offset as u64, size)?;
-            return self.finish_tracked_writable_read(bytes, pending);
-        }
-        let handle = match self.handles.get_entry(fh) {
-            Some(HandleEntry::SharedWritable { slot, .. }) => {
-                let (bytes, pending) = {
-                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let tw = guard.as_deref().ok_or(errno::EBADF)?;
-                    self.read_tracked_writable_inner(tw, offset as u64, size)?
-                };
-                return self.finish_tracked_writable_read(bytes, pending);
-            }
-            Some(HandleEntry::Local(h)) => h,
-            None => return Err(errno::EBADF),
+    }
+
+    /// Returns `true` while `ino` still holds a non-zero kernel `nlookup` reference count.
+    #[must_use]
+    pub fn has_nlookup(&self, ino: u64) -> bool {
+        self.nlookup.get(&ino).copied().unwrap_or(0) > 0
+    }
+
+    /// Classifies `ino` into an adaptive metadata caching tier (`Volatile` / `Normal` / `Stable`).
+    #[must_use]
+    pub fn cache_tier(&self, ino: u64) -> CacheTier {
+        let Some(rel) = self.inodes.get_live_rel(ino) else {
+            return CacheTier::Volatile;
         };
-        match &handle.kind {
-            HandleKind::TrackedWritable(tw) => {
-                let (bytes, pending) = self.read_tracked_writable_inner(tw, offset as u64, size)?;
-                self.finish_tracked_writable_read(bytes, pending)
+        self.cache_tier_for_rel(&rel)
+    }
+
+    pub(crate) fn cache_tier_for_rel(&self, rel: &Path) -> CacheTier {
+        if let Some(ctx) = self.intercept.as_ref()
+            && ctx.shared.has_open_conflict_in_dir(rel)
+        {
+            return CacheTier::Volatile;
+        }
+        let Ok(rel_path) = path_to_relpath(rel) else {
+            return CacheTier::Volatile;
+        };
+        let s = rel_path.as_str();
+        let name = s.rsplit('/').next().unwrap_or(s);
+        if name.ends_with(".lock") || name.contains(".epochfs-conflict.") {
+            return CacheTier::Volatile;
+        }
+        if matches!(
+            s,
+            ".epochfsignore" | ".git" | ".git/HEAD" | ".git/index" | ".git/packed-refs" | ".git/refs"
+        ) || s.starts_with(".git/refs/")
+        {
+            return CacheTier::Volatile;
+        }
+        if let Some(git_rest) = s.strip_prefix(".git/") {
+            if !git_rest.contains('/') && git_rest.ends_with("_HEAD") {
+                return CacheTier::Volatile;
             }
-            HandleKind::Passthrough { file, .. } => {
-                if let Some(ctx) = self.intercept.as_ref()
-                    && let Some(vbytes) = ctx.shared.virtual_git_passthrough_bytes(fh)
-                {
-                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-                    if start >= vbytes.len() {
-                        return Ok(Vec::new());
-                    }
-                    let end = start.saturating_add(size as usize).min(vbytes.len());
-                    return Ok(vbytes[start..end].to_vec());
-                }
-                read_up_to_at(file, offset as u64, size)
+            if git_rest.starts_with("objects/") {
+                return CacheTier::Stable;
             }
-            HandleKind::Bypassed { file, .. } => read_up_to_at(file, offset as u64, size),
-            HandleKind::TrackedReadOnly {
-                file,
-                rel_path,
-                committed_state,
-                open_identity,
-                active_cross_writers,
-                recorded_read_gen,
-            } => {
-                let bytes = read_up_to_at(file, offset as u64, size)?;
-                if let Some(ctx) = self.intercept.as_ref()
-                    && let Some(hash) = committed_state.content_hash
-                {
-                    let cur_gen = ctx.shared.concurrency.readset_generation();
-                    if recorded_read_gen.load(Ordering::Acquire) != cur_gen {
-                        let (already_recorded, checked_gen) =
-                            ctx.shared.concurrency.check_readset_recorded(
-                                &open_identity.session_id,
-                                &ctx.shared.branch_id,
-                                rel_path,
-                                hash,
-                            );
-                        let need_readset = !already_recorded;
-                        let need_read_ev = !active_cross_writers.is_empty()
-                            && !ctx.shared.concurrency.is_concurrent_read_event_emitted(
-                                &open_identity.session_id,
-                                &ctx.shared.branch_id,
-                                rel_path,
-                                hash,
-                            );
-                        if need_readset {
-                            ctx.on_external_access_with_identity(rel_path, open_identity)?;
-                        }
-                        let settled_gen = if need_read_ev {
-                            let seq = ctx
-                                .shared
-                                .engine
-                                .with_journal_mut(false, |journal| {
-                                    let emit_read_ev =
-                                        !ctx.shared.concurrency.is_concurrent_read_event_emitted(
-                                            &open_identity.session_id,
-                                            &ctx.shared.branch_id,
-                                            rel_path,
-                                            hash,
-                                        );
-                                    if emit_read_ev {
-                                        let ev = DraftEvent::from_identity(
-                                            open_identity,
-                                            OpKind::Read,
-                                            ctx.shared.branch_id.clone(),
-                                            rel_path.clone(),
-                                            InodeId(handle.ino),
-                                            committed_state.clone(),
-                                            committed_state.clone(),
-                                        )
-                                        .with_meta(EventMeta {
-                                            coalesced_count: 1,
-                                            audit_reason: Some(
-                                                "concurrent_active_writer".to_string(),
-                                            ),
-                                            concurrency: Some(ConcurrencyEventMeta {
-                                                concurrent_active_writer: true,
-                                                active_writers: active_cross_writers.clone(),
-                                                ..Default::default()
-                                            }),
-                                            ..EventMeta::default()
-                                        })
-                                        .into_workspace_event();
-                                        let receipt = journal.commit(vec![ev])?;
-                                        ctx.shared.concurrency.mark_concurrent_read_event_emitted(
-                                            &open_identity.session_id,
-                                            &ctx.shared.branch_id,
-                                            rel_path,
-                                            hash,
-                                        );
-                                        Ok(receipt.seqs[0])
-                                    } else {
-                                        Ok(journal
-                                            .db()
-                                            .max_seq_for_branch(&ctx.shared.branch_id)?
-                                            .unwrap_or(0))
-                                    }
-                                })
-                                .map_err(|_| errno::EIO)?;
-                            if need_readset {
-                                ctx.shared.engine.record_pending_readset(
-                                    &open_identity.session_id,
-                                    &ctx.shared.branch_id,
-                                    rel_path,
-                                    hash,
-                                    seq,
-                                    &open_identity.actor_id,
-                                    &open_identity.tool.tool_name,
-                                    open_identity.trust_level,
-                                );
-                                ctx.shared.concurrency.mark_readset_recorded(
-                                    &open_identity.session_id,
-                                    &ctx.shared.branch_id,
-                                    rel_path,
-                                    hash,
-                                )
-                            } else {
-                                checked_gen
-                            }
-                        } else if need_readset {
-                            let seq = ctx.shared.engine.current_branch_seq(&ctx.shared.branch_id);
-                            ctx.shared.engine.record_pending_readset(
-                                &open_identity.session_id,
-                                &ctx.shared.branch_id,
-                                rel_path,
-                                hash,
-                                seq,
-                                &open_identity.actor_id,
-                                &open_identity.tool.tool_name,
-                                open_identity.trust_level,
-                            );
-                            ctx.shared.concurrency.mark_readset_recorded(
-                                &open_identity.session_id,
-                                &ctx.shared.branch_id,
-                                rel_path,
-                                hash,
-                            )
-                        } else {
-                            checked_gen
-                        };
-                        recorded_read_gen.fetch_max(settled_gen, Ordering::Release);
+            return CacheTier::Normal;
+        }
+        if let Some(ctx) = self.intercept.as_ref() {
+            match ctx.shared.route(&rel_path) {
+                PathRoute::Bypassed { matched_rule, .. } => {
+                    if matched_rule.starts_with("secret:") {
+                        CacheTier::Volatile
+                    } else {
+                        CacheTier::Stable
                     }
                 }
-                Ok(bytes)
+                PathRoute::Tracked | PathRoute::GitProtected => CacheTier::Normal,
             }
+        } else {
+            CacheTier::Normal
         }
     }
 
@@ -2455,6 +2679,17 @@ impl ViewSessionCore {
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
+        if let Some(HandleEntry::Local(h)) = self.handles.get_entry(fh)
+            && matches!(h.kind, HandleKind::TrackedReadOnly { .. })
+        {
+            if let Some(ctx) = self.intercept.as_ref()
+                && ctx.shared.is_linked_worktree_mode()
+            {
+                let _restore_guard = ctx.shared.read_restore_barrier();
+                self.poll_linked_worktree_git(caller_pid, caller_uid)?;
+            }
+            return Ok(());
+        }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(), VfsErrno> {
@@ -2499,6 +2734,18 @@ impl ViewSessionCore {
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
         self.handles.check_in();
+        if let Some(HandleEntry::Local(h)) = self.handles.get_entry(fh)
+            && matches!(h.kind, HandleKind::TrackedReadOnly { .. })
+        {
+            self.remove_handle(fh);
+            if let Some(ctx) = self.intercept.as_ref()
+                && ctx.shared.is_linked_worktree_mode()
+            {
+                let _restore_guard = ctx.shared.read_restore_barrier();
+                self.poll_linked_worktree_git(caller_pid, caller_uid)?;
+            }
+            return Ok(());
+        }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(), VfsErrno> {
@@ -3592,6 +3839,115 @@ impl ViewSessionCore {
         Ok(())
     }
 
+    /// Streams directory entries with persistent inode allocation and full [`VfsAttr`] starting at
+    /// `offset`, bumping `nlookup` strictly for non-`.`/non-`..` entries accepted by `visit`
+    /// (`visit` returns `true` when the reply buffer is full).
+    pub fn readdirplus_op<F>(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut visit: F,
+    ) -> std::result::Result<(), VfsErrno>
+    where
+        F: FnMut(i64, &OsStr, &VfsAttr) -> bool,
+    {
+        self.readdirplus_with_tier(ino, fh, offset, 0, false, |next_off, name, attr, _tier| {
+            visit(next_off, name, attr)
+        })
+    }
+
+    /// Streams `readdirplus` entries along with optional adaptive [`CacheTier`] classification.
+    /// Never bumps `nlookup` for `"."`, `".."`, or any entry rejected (buffer full) by `visit`.
+    pub fn readdirplus_with_tier<F>(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        caller_pid: u32,
+        compute_tier: bool,
+        mut visit: F,
+    ) -> std::result::Result<(), VfsErrno>
+    where
+        F: FnMut(i64, &OsStr, &VfsAttr, CacheTier) -> bool,
+    {
+        if offset < 0 {
+            return Err(errno::EINVAL);
+        }
+        let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
+        let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
+        let (dir_rel, dir_abs) = self.resolve_abs(ino)?;
+        let dir_meta = fs::symlink_metadata(&dir_abs).map_err(|e| io_errno(&e))?;
+
+        let (entries, was_cached) = match self.dir_handles.remove(&fh) {
+            Some(cached) => (cached, true),
+            None => (self.read_dir_entries(ino)?, false),
+        };
+        let has_writers = caller_pid != 0 && !self.handles.entries.is_empty();
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            for (idx, entry) in entries.iter().enumerate().skip(offset as usize) {
+                let next_off = (idx + 1) as i64;
+                if entry.name == OsStr::new(".") || entry.name == OsStr::new("..") {
+                    // Kernel `fuse_direntplus_link` ignores entry counts for "." and ".."; never bump nlookup.
+                    let dot_attr = metadata_to_vfs_attr(entry.ino, &dir_meta);
+                    if visit(next_off, &entry.name, &dot_attr, CacheTier::Volatile) {
+                        break;
+                    }
+                    continue;
+                }
+                if is_internal_promote_name(&entry.name.to_string_lossy()) {
+                    continue;
+                }
+                if self.inodes.get_live_rel(ino).as_deref() != Some(dir_rel.as_path()) {
+                    break;
+                }
+                let child_rel = dir_rel.join(&entry.name);
+                let child_abs = self.lower_dir.join(&child_rel);
+                let meta = match fs::symlink_metadata(&child_abs) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(io_errno(&e)),
+                };
+                let child_ino = self.inodes.get_or_alloc(child_rel.clone());
+                let mut attr = if has_writers
+                    && let Some(staged_res) =
+                        self.stat_open_staged_handle_for_pid(child_ino, caller_pid)
+                {
+                    staged_res?
+                } else {
+                    metadata_to_vfs_attr(child_ino, &meta)
+                };
+                if ino == ROOT_INODE_ID
+                    && entry.name == OsStr::new(".git")
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && let Some(ref shared) = barrier
+                {
+                    shared.set_linked_worktree_mode(true);
+                    if let Some(vbytes) = virtualized_worktree_dot_git_bytes(&self.lower_dir) {
+                        attr.size = vbytes.len() as u64;
+                        attr.blocks = attr.size.div_ceil(512);
+                    }
+                }
+                let tier = if compute_tier {
+                    self.cache_tier_for_rel(&child_rel)
+                } else {
+                    CacheTier::Normal
+                };
+                if visit(next_off, &entry.name, &attr, tier) {
+                    // Reply buffer full: kernel did NOT link this entry, so do NOT bump nlookup.
+                    break;
+                }
+                self.bump_nlookup(child_ino);
+            }
+            Ok(())
+        })();
+        if was_cached {
+            self.dir_handles.insert(fh, entries);
+        }
+        res
+    }
+
     /// Releases cached directory entries associated with `fh`.
     pub fn releasedir_op(&mut self, fh: u64) {
         self.dir_handles.remove(&fh);
@@ -4475,6 +4831,19 @@ fn seal_live_tracked_route(
     };
     let dir_sync_res =
         tw.promote_staged_and_refresh_lower(&shared.staging, abs, fsync_requested)?;
+    if tw.lower_file.is_some()
+        && after_size >= 1024 * 1024
+        && let Some(st) = tw.staged.take()
+    {
+        // Release large promoted staging files immediately so subsequent FUSE_RELEASE doesn't
+        // stall the next open() on the single-threaded FUSE loop unlinking a multi-MiB temp file.
+        let _ = st.discard();
+    }
+    if let Ok(promoted_meta) = fs::symlink_metadata(abs) {
+        shared
+            .tracked_hash_cache
+            .insert(abs, &promoted_meta, after_hash);
+    }
 
     let after_state = FileState {
         exists: true,
@@ -4511,6 +4880,7 @@ fn seal_live_tracked_route(
 
     let sidecar_rel = conflict_meta.as_ref().and_then(|m| m.sidecar_path.clone());
 
+    let conflict_sidecar = sidecar_rel.clone();
     // The live `lower_dir` file was replaced (even if a later parent-dir fsync fails):
     // same-session sibling handles across all views on this branch must rebase onto `after_state`.
     *promoted_for_siblings = Some((after_state.clone(), tw.open_identity.clone(), sidecar_rel));
@@ -4539,6 +4909,10 @@ fn seal_live_tracked_route(
     if draft.meta.conflict.is_some() {
         shared.flush_path_or_prefix_errno(rel_path)?;
         shared.commit_events_errno(vec![draft.into_workspace_event()])?;
+        shared.record_conflict_dir(rel_path);
+        if let Some(ref sc) = conflict_sidecar {
+            shared.record_conflict_dir(sc);
+        }
     } else {
         shared.submit_write_deferred_errno(draft, deferred_cas, absorb_create_unit)?;
         if fsync_requested || tw.explicit_fsynced {
@@ -6325,5 +6699,291 @@ mod tests {
             expected_s1_winner
         );
         assert_eq!(shared_cs.session_inode_locks.active_keys_count(), 0);
+    }
+
+    #[test]
+    fn tracked_rdonly_open_prebinds_readset_and_keeps_cache_only_without_active_writers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_lower, shared) =
+            shared_runtime_with_files(dir.path(), &[("a.txt", b"v1\n")], Arc::new(PerViewProbe));
+        let mut reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "r");
+        let mut writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "w");
+        let r_ino = reader
+            .lookup_op(ROOT_INODE_ID, OsStr::new("a.txt"))
+            .unwrap()
+            .ino;
+        let w_ino = writer
+            .lookup_op(ROOT_INODE_ID, OsStr::new("a.txt"))
+            .unwrap()
+            .ino;
+
+        // A clean O_RDONLY open binds the ReadSet before any FUSE_READ and may use the page cache.
+        let (fh1, flags1) = reader
+            .open_existing(11, 1000, r_ino, open_flags::O_RDONLY)
+            .unwrap();
+        assert_eq!(flags1, open_flags::VFS_FOPEN_KEEP_CACHE);
+        assert_eq!(shared.engine.pending_readset_len(), 1);
+        reader.release_handle(11, 1000, fh1).unwrap();
+
+        // An unsealed cross-session writer forces FOPEN_DIRECT_IO and emits the concurrent
+        // `OpKind::Read` event at open time (warm page-cache hits never reach `read_handle`).
+        let (wfh, wflags) = writer
+            .open_existing(21, 1000, w_ino, open_flags::O_WRONLY)
+            .unwrap();
+        assert_eq!(wflags, open_flags::VFS_FOPEN_DIRECT_IO);
+        let (fh2, flags2) = reader
+            .open_existing(12, 1000, r_ino, open_flags::O_RDONLY)
+            .unwrap();
+        assert_eq!(flags2, open_flags::VFS_FOPEN_DIRECT_IO);
+        shared.flush_coalescer().unwrap();
+        let reads = shared
+            .engine
+            .with_journal_mut(false, |j| {
+                j.db()
+                    .query_history(&crate::version::HistoryFilter::default())
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.op == OpKind::Read)
+            .count();
+        assert_eq!(reads, 1, "concurrent-writer Read event must be emitted at open");
+        assert_eq!(reader.read_handle(fh2, 0, 16).unwrap(), b"v1\n");
+        reader.release_handle(12, 1000, fh2).unwrap();
+        writer.release_handle(21, 1000, wfh).unwrap();
+    }
+
+    #[test]
+    fn bypassed_and_git_object_rdonly_opens_keep_cache_while_writers_stay_direct_io() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower, shared) = shared_runtime_with_files(dir.path(), &[], Arc::new(PerViewProbe));
+        fs::create_dir_all(lower.join("target")).unwrap();
+        fs::create_dir_all(lower.join(".git/objects/ab")).unwrap();
+        fs::write(lower.join("target/app.o"), b"elf").unwrap();
+        fs::write(lower.join(".git/objects/ab/cdef"), b"blob").unwrap();
+        fs::write(lower.join("t.txt"), b"tracked").unwrap();
+        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+        let target = view.lookup_op(ROOT_INODE_ID, OsStr::new("target")).unwrap();
+        let obj_ino = view.lookup_op(target.ino, OsStr::new("app.o")).unwrap().ino;
+        let (fh, flags) = view.open_existing(1, 1000, obj_ino, open_flags::O_RDONLY).unwrap();
+        assert_eq!(flags, open_flags::VFS_FOPEN_KEEP_CACHE);
+        view.release_handle(1, 1000, fh).unwrap();
+
+        let git = view.lookup_op(ROOT_INODE_ID, OsStr::new(".git")).unwrap();
+        let objs = view.lookup_op(git.ino, OsStr::new("objects")).unwrap();
+        let ab = view.lookup_op(objs.ino, OsStr::new("ab")).unwrap();
+        let blob = view.lookup_op(ab.ino, OsStr::new("cdef")).unwrap();
+        let (fh, flags) = view.open_existing(1, 1000, blob.ino, open_flags::O_RDONLY).unwrap();
+        assert_eq!(flags, open_flags::VFS_FOPEN_KEEP_CACHE);
+        view.release_handle(1, 1000, fh).unwrap();
+
+        let t = view.lookup_op(ROOT_INODE_ID, OsStr::new("t.txt")).unwrap();
+        let (fh, flags) = view.open_existing(1, 1000, t.ino, open_flags::O_WRONLY).unwrap();
+        assert_eq!(flags, open_flags::VFS_FOPEN_DIRECT_IO);
+        view.release_handle(1, 1000, fh).unwrap();
+    }
+
+    #[test]
+    fn readdirplus_op_bumps_nlookup_only_for_accepted_real_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.path().join(name), name.as_bytes()).unwrap();
+        }
+        let mut core = ViewSessionCore::new(dir.path().to_path_buf());
+        let fh = core.opendir_op(ROOT_INODE_ID).unwrap();
+
+        let mut accepted: Vec<(OsString, u64)> = Vec::new();
+        let mut next = 0;
+        core.readdirplus_op(ROOT_INODE_ID, fh, 0, |off, name, attr| {
+            if accepted.len() == 4 {
+                return true; // buffer full: this entry must not be linked
+            }
+            assert_eq!(attr.kind == VfsEntryKind::Directory, name == "." || name == "..");
+            accepted.push((name.to_os_string(), attr.ino));
+            next = off;
+            false
+        })
+        .unwrap();
+        assert_eq!(accepted.len(), 4);
+        assert!(!core.nlookup.contains_key(&ROOT_INODE_ID), "'.'/'..' must not bump nlookup");
+        let real: Vec<u64> = accepted
+            .iter()
+            .filter(|(n, _)| n != "." && n != "..")
+            .map(|(_, ino)| *ino)
+            .collect();
+        assert_eq!(real.len(), 2);
+        for ino in &real {
+            assert_eq!(core.nlookup.get(ino), Some(&1));
+        }
+        assert_eq!(core.nlookup.len(), 2, "rejected entry must not bump nlookup");
+
+        let mut rest = Vec::new();
+        core.readdirplus_op(ROOT_INODE_ID, fh, next, |_, name, attr| {
+            rest.push((name.to_os_string(), attr.ino));
+            false
+        })
+        .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(core.nlookup.len(), 3);
+        assert!(core.nlookup.values().all(|&n| n == 1));
+        for (_, ino) in accepted.iter().chain(&rest).filter(|(n, _)| n != "." && n != "..") {
+            core.forget_op(*ino, 1);
+        }
+        assert!(core.nlookup.is_empty(), "FORGET must balance readdirplus lookups");
+        core.releasedir_op(fh);
+    }
+
+    #[test]
+    fn read_handle_into_reuses_caller_buffer_without_reallocation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(dir.path().join("blob.bin"), &payload).unwrap();
+        let mut core = ViewSessionCore::new(dir.path().to_path_buf());
+        let ino = core
+            .lookup_op(ROOT_INODE_ID, OsStr::new("blob.bin"))
+            .unwrap()
+            .ino;
+        let (fh, _) = core.open_existing(1, 1000, ino, open_flags::O_RDONLY).unwrap();
+        let mut buf = Vec::new();
+        let n = core.read_handle_into(fh, 0, 131_072, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &payload[..131_072]);
+        let ptr = buf.as_ptr();
+        let n = core.read_handle_into(fh, 131_072, 131_072, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &payload[131_072..262_144]);
+        assert_eq!(buf.as_ptr(), ptr, "steady-state reads must reuse the same allocation");
+        let n = core.read_handle_into(fh, 262_144, 131_072, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &payload[262_144..]);
+        assert_eq!(core.read_handle_into(fh, 400_000, 4096, &mut buf).unwrap(), 0);
+        core.release_handle(1, 1000, fh).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_hash_cache_reuses_verified_hash_and_detects_replaced_or_rewritten_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let v1 = vec![b'1'; 64 * 1024];
+        let (lower, shared) =
+            shared_runtime_with_files(dir.path(), &[("big.bin", &v1)], Arc::new(PerViewProbe));
+        let abs = lower.join("big.bin");
+        let rel = RelPath::new("big.bin").unwrap();
+        let s1 = capture_runtime_tracked_state(&abs, &rel, &shared).unwrap();
+        assert_eq!(s1.content_hash, Some(ContentHash::of(&v1)));
+        let hits = shared.tracked_hash_cache.hits();
+        let s1b = capture_runtime_tracked_state(&abs, &rel, &shared).unwrap();
+        assert_eq!(s1b, s1);
+        assert_eq!(shared.tracked_hash_cache.hits(), hits + 1, "unchanged file must hit");
+
+        // Same-size replacement via rename with the original mtime restored.
+        let old = fs::metadata(&abs).unwrap();
+        let v2 = vec![b'2'; 64 * 1024];
+        let tmp = lower.join("big.tmp");
+        fs::write(&tmp, &v2).unwrap();
+        let mtime = filetime_from(old.mtime(), old.mtime_nsec());
+        fs::File::options().write(true).open(&tmp).unwrap().set_modified(mtime).unwrap();
+        fs::rename(&tmp, &abs).unwrap();
+        let s2 = capture_runtime_tracked_state(&abs, &rel, &shared).unwrap();
+        assert_eq!(s2.content_hash, Some(ContentHash::of(&v2)));
+
+        // Same-size in-place rewrite with mtime restored (ctime still advances).
+        let v3 = vec![b'3'; 64 * 1024];
+        let before = fs::metadata(&abs).unwrap();
+        fs::write(&abs, &v3).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&abs)
+            .unwrap()
+            .set_modified(filetime_from(before.mtime(), before.mtime_nsec()))
+            .unwrap();
+        let s3 = capture_runtime_tracked_state(&abs, &rel, &shared).unwrap();
+        assert_eq!(s3.content_hash, Some(ContentHash::of(&v3)));
+    }
+
+    #[cfg(unix)]
+    fn filetime_from(secs: i64, nsec: i64) -> std::time::SystemTime {
+        UNIX_EPOCH + Duration::new(secs as u64, nsec as u32)
+    }
+
+    #[test]
+    fn cache_tier_classifies_volatile_stable_and_normal_paths() {
+        use super::super::backing::CacheTier;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (lower, shared) = shared_runtime_with_files(dir.path(), &[], Arc::new(PerViewProbe));
+        for rel in [
+            "src/main.rs",
+            ".git/HEAD",
+            ".git/index",
+            ".git/packed-refs",
+            ".git/FETCH_HEAD",
+            ".git/refs/heads/main",
+            ".git/objects/ab/cdef",
+            ".git/objects/pack/p.pack",
+            ".git/objects/info/packs.lock",
+            "notes.lock",
+            ".epochfsignore",
+            "target/debug/app",
+        ] {
+            let p = lower.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"x").unwrap();
+        }
+        let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+        let tier = |rel: &str| view.cache_tier(view.inodes.get_or_alloc(PathBuf::from(rel)));
+        assert_eq!(tier("src/main.rs"), CacheTier::Normal);
+        assert_eq!(tier("src"), CacheTier::Normal);
+        for volatile in [
+            ".git",
+            ".git/HEAD",
+            ".git/index",
+            ".git/packed-refs",
+            ".git/FETCH_HEAD",
+            ".git/refs/heads/main",
+            ".git/refs",
+            ".git/objects/info/packs.lock",
+            "notes.lock",
+            ".epochfsignore",
+        ] {
+            assert_eq!(tier(volatile), CacheTier::Volatile, "{volatile}");
+        }
+        for stable in [".git/objects/ab/cdef", ".git/objects/pack/p.pack", "target/debug/app"] {
+            assert_eq!(tier(stable), CacheTier::Stable, "{stable}");
+        }
+        assert_eq!(view.cache_tier(9_999_999), CacheTier::Volatile, "unknown inode");
+    }
+
+    #[test]
+    fn oversized_streaming_blob_uses_direct_io_while_normal_file_keeps_cache() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        fs::write(lower_dir.join("small.bin"), vec![b's'; 512]).unwrap();
+        fs::write(lower_dir.join("large.bin"), vec![b'l'; 2048]).unwrap();
+
+        let (journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, crate::cas::CasConfig::new(1024)).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id: BranchId::new("main"),
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(PerViewProbe),
+        )
+        .unwrap();
+        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+        let s_ino = view.lookup_op(ROOT_INODE_ID, OsStr::new("small.bin")).unwrap().ino;
+        let l_ino = view.lookup_op(ROOT_INODE_ID, OsStr::new("large.bin")).unwrap().ino;
+        let (s_fh, s_flags) = view.open_existing(1, 1000, s_ino, open_flags::O_RDONLY).unwrap();
+        let (l_fh, l_flags) = view.open_existing(1, 1000, l_ino, open_flags::O_RDONLY).unwrap();
+        assert_eq!(s_flags, open_flags::VFS_FOPEN_KEEP_CACHE);
+        assert_eq!(l_flags, open_flags::VFS_FOPEN_DIRECT_IO);
+        assert_eq!(shared.engine.pending_readset_len(), 2);
+        view.release_handle(1, 1000, s_fh).unwrap();
+        view.release_handle(1, 1000, l_fh).unwrap();
     }
 }

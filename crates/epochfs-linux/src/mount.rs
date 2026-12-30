@@ -38,6 +38,7 @@ use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 
 pub use crate::LinuxBackingIo;
 use crate::cache::LinuxFuseCacheInvalidator;
+pub use crate::fuse_fs::TtlPolicy;
 use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 
@@ -587,7 +588,7 @@ impl DaemonControlState {
     }
 
     fn wait_briefly_for_unmounted_exit(&self, target_view_id: Option<&str>) {
-        for _ in 0..25 {
+        for _ in 0..125 {
             let Some(mounted_set) = self.active_fuse_mountpoints_from_mountinfo() else {
                 break;
             };
@@ -917,8 +918,8 @@ impl DaemonControlState {
             let join_handle = std::thread::Builder::new()
                 .name(format!("epochfs-view-{resolved_view_id}"))
                 .spawn(move || {
-                    let _registration = registration;
                     let res = session.run();
+                    drop(registration);
                     drop(session);
                     #[cfg(test)]
                     record_test_secondary_exit(&exited_mnt);
@@ -1227,9 +1228,42 @@ pub fn run_mount_multiview_with_options(
     )
 }
 
-/// Enables branch-local metadata caching without changing the shared core configuration.
+/// Enables branch-local metadata caching with [`TtlPolicy::Fixed`] (`attr_ttl` for every reply).
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount_multiview_with_cache(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
+    cfg: InterceptConfig,
+    probe: Arc<dyn AttributionProbe>,
+    callbacks: MultiViewCallbacks,
+    conflict_mode: ConflictMode,
+    bypass_enabled: bool,
+    attr_ttl: Duration,
+) -> Result<()> {
+    run_mount_multiview_with_ttl_policy(
+        lower,
+        mnt,
+        ws_id,
+        ready_file,
+        journal,
+        cas,
+        cfg,
+        probe,
+        callbacks,
+        conflict_mode,
+        bypass_enabled,
+        attr_ttl,
+        TtlPolicy::Fixed,
+    )
+}
+
+/// Mounts the primary intercepted view with an explicit kernel cache [`TtlPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_mount_multiview_with_ttl_policy(
     lower: &Path,
     mnt: &Path,
     ws_id: &str,
@@ -1242,6 +1276,7 @@ pub fn run_mount_multiview_with_cache(
     conflict_mode: ConflictMode,
     bypass_enabled: bool,
     attr_ttl: Duration,
+    ttl_policy: TtlPolicy,
 ) -> Result<()> {
     validate_ws_id(ws_id)?;
     let branch_name = cfg.branch_id.as_str().to_string();
@@ -1305,8 +1340,8 @@ pub fn run_mount_multiview_with_cache(
         trust_level: primary_ident.trust_level,
     };
 
-    let cache = match LinuxFuseCacheInvalidator::start(attr_ttl) {
-        Ok(cache) => cache,
+    let cache = match LinuxFuseCacheInvalidator::start(attr_ttl, ttl_policy) {
+        Ok(cache) => Some(cache),
         Err(err) => {
             shared.shutdown();
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
@@ -1407,6 +1442,7 @@ pub fn run_mount_multiview_with_cache(
     }
 
     let run_res = session.run();
+    drop(_registration);
 
     sig_stop.store(true, Ordering::Release);
     let _ = sig_handle.join();

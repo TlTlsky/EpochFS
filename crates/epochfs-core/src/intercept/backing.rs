@@ -2,9 +2,11 @@
 //! filesystem helpers (`lower_dir` file/dir creation, `utimens`, `rename`, errno mapping, and
 //! content-addressed `FileState` capture).
 
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,6 +157,18 @@ pub mod open_flags {
 
     /// Direct-I/O open reply bit (`FOPEN_DIRECT_IO = 1 << 0`).
     pub const VFS_FOPEN_DIRECT_IO: u32 = 1;
+    pub const VFS_FOPEN_KEEP_CACHE: u32 = 1 << 1;
+}
+
+/// Path-based metadata caching tier used by adaptive FUSE TTL policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTier {
+    /// Volatile metadata (Git refs/HEAD/index, lockfiles, `.epochfsignore`, open-conflict dirs): `0 ms`.
+    Volatile,
+    /// Regular tracked files and directories: configured base TTL (default `1,000 ms`).
+    Normal,
+    /// Immutable Git objects and non-secret bypassed build outputs: extended TTL (`3,000 ms`).
+    Stable,
 }
 
 /// OS-neutral VFS directory entry / inode kind.
@@ -823,23 +837,44 @@ pub(crate) fn apply_path_setattr(
     apply_path_utimens(abs, atime, mtime)
 }
 
-pub(crate) fn read_up_to_at(
+/// Reads up to `size` bytes at `offset` into `buf`, resizing `buf` upward once without
+/// truncating or zeroing on subsequent calls, and returns the exact byte count read.
+pub(crate) fn read_up_to_at_into(
     file: &File,
     offset: u64,
     size: u32,
-) -> std::result::Result<Vec<u8>, VfsErrno> {
-    let mut buf = vec![0u8; size as usize];
+    buf: &mut Vec<u8>,
+) -> std::result::Result<usize, VfsErrno> {
+    let target = size as usize;
+    if buf.len() < target {
+        buf.resize(target, 0);
+    }
     let mut total = 0usize;
-    while total < buf.len() {
-        match file_read_at(file, &mut buf[total..], offset + total as u64) {
+    while total < target {
+        match file_read_at(file, &mut buf[total..target], offset + total as u64) {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(io_errno(&e)),
         }
     }
-    buf.truncate(total);
-    Ok(buf)
+    Ok(total)
+}
+
+/// Hints sequential readahead on the backing file descriptor for large read-only files.
+pub(crate) fn advise_sequential_read(file: &File, size: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if size >= 1024 * 1024 {
+            // SAFETY: valid open file descriptor; advisory hint only.
+            let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, size);
+    }
 }
 
 pub(crate) fn write_all_at(
@@ -934,6 +969,120 @@ pub(crate) fn execute_lower_rename(
     }
 }
 
+const TRACKED_HASH_CACHE_MAX: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStatStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    size: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStatStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.len(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+}
+
+/// Leaf-locked stat-stamp cache avoiding redundant full-file BLAKE3 re-hashing on unchanged files.
+#[derive(Debug, Default)]
+pub(crate) struct TrackedHashCache {
+    entries: Mutex<HashMap<PathBuf, (FileStatStamp, ContentHash)>>,
+    #[cfg(all(test, unix))]
+    hits: AtomicU64,
+}
+
+impl TrackedHashCache {
+    pub(crate) fn get(&self, abs: &Path, meta: &fs::Metadata) -> Option<ContentHash> {
+        let stamp = FileStatStamp::from_metadata(meta)?;
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let (cached_stamp, hash) = guard.get(abs)?;
+        if *cached_stamp == stamp {
+            #[cfg(all(test, unix))]
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(*hash)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&self, abs: &Path, meta: &fs::Metadata, hash: ContentHash) {
+        let Some(stamp) = FileStatStamp::from_metadata(meta) else {
+            return;
+        };
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= TRACKED_HASH_CACHE_MAX && !guard.contains_key(abs) {
+            guard.clear();
+        }
+        guard.insert(abs.to_path_buf(), (stamp, hash));
+    }
+
+    pub(crate) fn remove(&self, abs: &Path) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(abs);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+}
+
+fn hash_open_file_blake3(file: &File) -> io::Result<(ContentHash, u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; STAGE_COPY_BUF];
+    let mut offset = 0u64;
+    loop {
+        match file_read_at(file, &mut buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((ContentHash::from_bytes(*hasher.finalize().as_bytes()), offset))
+}
+
 /// Captures tracked [`FileState`] from `abs`, falling back to `engine.lookup_tree_hash` on `EACCES`.
 pub fn capture_tracked_state(
     abs: &Path,
@@ -942,23 +1091,47 @@ pub fn capture_tracked_state(
     engine: &EngineState,
     branch_id: &BranchId,
 ) -> io::Result<FileState> {
-    capture_state_inner(abs, Some(cas), Some((engine, branch_id, rel_path)))
+    capture_state_inner(abs, Some(cas), Some((engine, branch_id, rel_path)), None, None)
+}
+
+/// Captures tracked [`FileState`] using `hash_cache` and an optional already-open read descriptor.
+pub(crate) fn capture_tracked_state_cached(
+    abs: &Path,
+    rel_path: &RelPath,
+    cas: &CasStore,
+    engine: &EngineState,
+    branch_id: &BranchId,
+    hash_cache: &TrackedHashCache,
+    open_file: Option<&File>,
+) -> io::Result<FileState> {
+    capture_state_inner(
+        abs,
+        Some(cas),
+        Some((engine, branch_id, rel_path)),
+        Some(hash_cache),
+        open_file,
+    )
 }
 
 /// Captures [`FileState`] from `abs` with optional CAS content hashing.
 pub fn capture_state_from_path(abs: &Path, cas: Option<&CasStore>) -> io::Result<FileState> {
-    capture_state_inner(abs, cas, None)
+    capture_state_inner(abs, cas, None, None, None)
 }
 
 fn capture_state_inner(
     abs: &Path,
     cas: Option<&CasStore>,
     tree_lookup: Option<(&EngineState, &BranchId, &RelPath)>,
+    hash_cache: Option<&TrackedHashCache>,
+    open_file: Option<&File>,
 ) -> io::Result<FileState> {
-    let meta = match fs::symlink_metadata(abs) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileState::default()),
-        Err(e) => return Err(e),
+    let meta = match open_file {
+        Some(file) => file.metadata()?,
+        None => match fs::symlink_metadata(abs) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileState::default()),
+            Err(e) => return Err(e),
+        },
     };
     let mode = metadata_mode(&meta);
     let ft = meta.file_type();
@@ -992,30 +1165,54 @@ fn capture_state_inner(
                 (outcome.size, Some(outcome.hash))
             } else {
                 let pending_hash = tree_lookup
+                    .filter(|(engine, _, _)| !engine.coalesce_window().is_zero())
                     .and_then(|(engine, branch_id, rel_path)| {
                         engine.peek_pending_write_state(branch_id, rel_path)
                     })
                     .filter(|st| st.kind == Some(FileKind::File) && st.size == meta.len())
                     .and_then(|st| st.content_hash);
-                match fsutil::hash_path_blake3(abs) {
-                    Ok((hash, size)) => {
-                        if pending_hash == Some(hash)
-                            || size > cas.config().large_file_threshold
-                            || cas.contains(&hash)
-                        {
-                            (size, Some(hash))
-                        } else {
-                            let outcome = cas.put_file(abs).map_err(epoch_error_to_io)?;
-                            (outcome.size, Some(outcome.hash))
+                let can_use_hash_cache = open_file.is_some() || (mode & 0o400) != 0;
+                let cached = can_use_hash_cache
+                    .then(|| hash_cache.and_then(|cache| cache.get(abs, &meta)))
+                    .flatten()
+                    .filter(|hash| {
+                        pending_hash == Some(*hash)
+                            || meta.len() > cas.config().large_file_threshold
+                            || cas.contains(hash)
+                    });
+                if let Some(hash) = cached {
+                    (meta.len(), Some(hash))
+                } else {
+                    let hash_res = match open_file {
+                        Some(file) => hash_open_file_blake3(file).map_err(EpochError::Io),
+                        None => fsutil::hash_path_blake3(abs),
+                    };
+                    match hash_res {
+                        Ok((hash, size)) => {
+                            let final_state = if pending_hash == Some(hash)
+                                || size > cas.config().large_file_threshold
+                                || cas.contains(&hash)
+                            {
+                                (size, Some(hash))
+                            } else {
+                                let outcome = cas.put_file(abs).map_err(epoch_error_to_io)?;
+                                (outcome.size, Some(outcome.hash))
+                            };
+                            if let (Some(cache), Some(final_hash)) = (hash_cache, final_state.1)
+                                && final_state.0 == meta.len()
+                            {
+                                cache.insert(abs, &meta, final_hash);
+                            }
+                            final_state
                         }
+                        Err(EpochError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+                            let hash = tree_lookup.and_then(|(engine, branch_id, rel_path)| {
+                                engine.lookup_tree_hash(branch_id, rel_path, meta.len())
+                            });
+                            (meta.len(), hash)
+                        }
+                        Err(err) => return Err(epoch_error_to_io(err)),
                     }
-                    Err(EpochError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
-                        let hash = tree_lookup.and_then(|(engine, branch_id, rel_path)| {
-                            engine.lookup_tree_hash(branch_id, rel_path, meta.len())
-                        });
-                        (meta.len(), hash)
-                    }
-                    Err(err) => return Err(epoch_error_to_io(err)),
                 }
             }
         } else {
