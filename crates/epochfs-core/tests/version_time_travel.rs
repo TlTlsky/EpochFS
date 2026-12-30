@@ -711,7 +711,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         };
         let err = journal
             .commit_restore_with_prepare(&intent, |_db, _seq| {
-                Err(EpochError::Storage("simulated materializer failure".into()))
+                Err(EpochError::Storage("simulated materializer failure".into()).into())
             })
             .unwrap_err();
         assert!(matches!(err, EpochError::Storage(_)));

@@ -651,7 +651,7 @@ pub fn open_offline_branch_journal(state_dir: &Path, branch_id: &BranchId) -> Re
 /// Changes made there while nothing was mounted exist nowhere else. A restore would overwrite them
 /// for good, so they are committed to history first (and leftovers of a crash are rolled back),
 /// exactly as the next mount would have done.
-fn open_settled_branch_journal(
+pub fn open_settled_branch_journal(
     state_dir: &Path,
     branch_id: &BranchId,
     work_dir: &Path,

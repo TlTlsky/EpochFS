@@ -829,6 +829,8 @@ pub(super) fn crash_point() -> Result<()> {
 
 #[cfg(test)]
 pub(super) use tests::crash_point;
+#[cfg(all(test, unix))]
+pub(crate) use tests::crash_recovery_at;
 
 #[cfg(test)]
 mod tests {
@@ -844,6 +846,13 @@ mod tests {
     thread_local! {
         /// Remaining `crash_point` hits before one fails; 0 disables the hook.
         static CRASH_IN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Makes recovery on this thread fail at its `n`-th crash point; 0 disarms. Returns whether the
+    /// previously armed crash is still pending.
+    #[cfg(unix)]
+    pub(crate) fn crash_recovery_at(n: usize) -> bool {
+        CRASH_IN.replace(n) != 0
     }
 
     pub(in crate::wal_meta::recovery) fn crash_point() -> Result<()> {

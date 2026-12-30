@@ -42,7 +42,8 @@ use super::{
 
 const CLEAN_UNMOUNT_VERSION: u32 = 1;
 /// Actor of changes made to the lower directory while no daemon was there to attribute them.
-const OFFLINE_ACTOR: &str = "unknown:offline";
+pub(super) const OFFLINE_ACTOR: &str = "unknown:offline";
+pub(super) const OFFLINE_CHANGE_REASON: &str = "offline_change";
 const OFFLINE_PATHS_LISTED: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +319,7 @@ fn record_offline_changes(
         .retain(|w| !w.starts_with(LOWER_DRIFT_WARNING));
     report.warnings.push(summary);
     report.lower_sync.triggered = true;
-    report.lower_sync.reason = Some("offline_change".to_string());
+    report.lower_sync.reason = Some(OFFLINE_CHANGE_REASON.to_string());
     report.lower_sync.recovery_event_seq = receipt.seqs.last().copied();
     report.ok = report.errors.is_empty();
     Ok(())
@@ -363,7 +364,7 @@ fn offline_change_event(
         after_state: state(after),
         meta: EventMeta {
             coalesced_count: 1,
-            audit_reason: Some("offline_change".to_string()),
+            audit_reason: Some(OFFLINE_CHANGE_REASON.to_string()),
             ..EventMeta::default()
         },
     }

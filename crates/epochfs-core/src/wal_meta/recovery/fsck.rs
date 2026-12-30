@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cas::{CasConfig, CasStore};
 use crate::coalesce::PathRouter;
+use crate::concurrency::remove_resolved_sidecars;
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 use crate::runtime::validate_ws_id;
@@ -20,8 +21,8 @@ use crate::wal_meta::sqlite::MetaDb;
 
 use super::cas_refs::{CasPhaseResult, verify_cas_references, verify_cas_references_incremental};
 use super::lower_sync::{
-    LowerSyncReport, determine_sync_reason, plan_lower_sync, plan_lower_sync_with_watermark,
-    run_lower_sync_phase,
+    LowerSyncReport, crash_point, determine_sync_reason, plan_lower_sync,
+    plan_lower_sync_with_watermark, run_lower_sync_phase,
 };
 use super::quarantine::LostFoundRecorder;
 use super::temp_clean::{TempCleanReport, clean_temp_files};
@@ -30,7 +31,7 @@ use super::wal_phase::{
     inspect_wal_read_only_with_watermark, persist_fsck_watermark, read_fsck_watermark,
     replay_unreplayed_to_ephemeral, run_wal_recovery_phase,
 };
-use super::{mounted_marker_path, needs_sync_marker_path, regular_marker_exists};
+use super::{mounted_marker_path, needs_sync_marker_path, recovery_dir, regular_marker_exists};
 
 /// Start of the warning emitted when `work_dir` and `tree_entries` disagree.
 pub(super) const LOWER_DRIFT_WARNING: &str = "lower work tree differs from committed metadata";
@@ -242,11 +243,19 @@ pub fn recover_branch(
     }
 
     if repair && lower_sync_ok {
+        remove_resolved_sidecars(journal.db(), work_dir, branch_id)?;
+        crash_point()?;
         if needs_sync_exists {
             fsutil::remove_if_exists(&needs_sync_path)?;
+            crash_point()?;
         }
         if mounted_exists {
             fsutil::remove_if_exists(&mounted_path)?;
+        }
+        if needs_sync_exists || mounted_exists {
+            // A marker that came back after a power loss would revert later offline edits.
+            fsutil::fsync_dir(&recovery_dir(state_dir))?;
+            crash_point()?;
         }
     }
 
@@ -432,6 +441,9 @@ pub fn check_offline_read_only_with_options(
             .map_or(&[][..], |r| r.frames.as_slice());
         for &tx_id in &incomplete_txs {
             let info = inspect_incomplete_tx(frames_slice, tx_id);
+            if info.work_dir_untouched {
+                continue;
+            }
             if info.unknown_branch {
                 current_implicated = true;
                 if current_tx_id.is_none() {
