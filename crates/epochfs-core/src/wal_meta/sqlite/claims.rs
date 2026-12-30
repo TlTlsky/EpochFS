@@ -9,8 +9,8 @@ use rusqlite::{
 };
 
 use crate::model::{
-    ActorId, BranchId, ContentHash, EpochError, FileKind, OpKind, RelPath, Result, Seq, SessionId,
-    WorkspaceEvent,
+    ActorId, BranchId, ContentHash, EpochError, FileKind, FileState, OpKind, RelPath, Result, Seq,
+    SessionId, WorkspaceEvent,
 };
 use crate::readset::{
     COVERAGE_NOTE, ClaimDependency, ClaimFilter, ClaimKind, ClaimRecord, ClaimStatus,
@@ -19,7 +19,7 @@ use crate::readset::{
 };
 
 use super::events::{decode_row, max_seq_for_branch_conn};
-use super::history::last_writer_for_path_conn;
+use super::history::{get_branch_row_conn, last_writer_for_path_conn};
 use super::readset::list_readset_conn;
 use super::{MetaDb, from_i64, str_to_enum, table_columns_conn, table_exists_conn, to_i64};
 
@@ -86,13 +86,7 @@ impl MetaDb {
         let created_seq = max_seq_for_branch_conn(&tx, &req.branch_id)?.unwrap_or(0);
         let mut stale_reasons = Vec::new();
         for dep in &dependencies {
-            if let Some(reason) = check_dep_conn(
-                &tx,
-                &req.branch_id,
-                &dep.rel_path,
-                dep.bound_hash,
-                dep.bound_seq,
-            )? {
+            if let Some(reason) = check_dep_conn(&tx, &req.branch_id, dep, None)? {
                 stale_reasons.push(reason);
             }
         }
@@ -187,24 +181,14 @@ impl MetaDb {
             }
         }
 
+        let windows = load_claim_windows(&tx, &claims)?;
         let mut reports = Vec::with_capacity(claims.len());
         for claim in claims {
             let stored_status = claim.status;
             let (status, stale_reasons) = if stored_status == ClaimStatus::Stale {
                 (ClaimStatus::Stale, claim.stale_reasons)
             } else {
-                let mut reasons = Vec::new();
-                for dep in &claim.dependencies {
-                    if let Some(reason) = check_dep_conn(
-                        &tx,
-                        &claim.branch_id,
-                        &dep.rel_path,
-                        dep.bound_hash,
-                        dep.bound_seq,
-                    )? {
-                        reasons.push(reason);
-                    }
-                }
+                let reasons = check_claim_conn(&tx, &claim, windows.get(&claim.branch_id))?;
                 if reasons.is_empty() {
                     (ClaimStatus::Fresh, Vec::new())
                 } else {
@@ -248,6 +232,63 @@ impl MetaDb {
 
     pub(crate) fn list_claims_ro(&self, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {
         list_claims_conn(&self.conn, filter)
+    }
+
+    /// Returns the stale reasons of each claim without writing to `meta.db`, applying the same rule
+    /// as [`MetaDb::verify_claims_tx`]. Reasons already recorded are kept.
+    pub(crate) fn evaluate_claims_ro(
+        &self,
+        claims: &[ClaimRecord],
+    ) -> Result<Vec<Vec<StaleReason>>> {
+        let windows = load_claim_windows(&self.conn, claims)?;
+        claims
+            .iter()
+            .map(|c| {
+                if c.stale_reasons.is_empty() {
+                    check_claim_conn(&self.conn, c, windows.get(&c.branch_id))
+                } else {
+                    Ok(c.stale_reasons.clone())
+                }
+            })
+            .collect()
+    }
+
+    /// Checks dependencies bound on `source_branch` against `target_branch`.
+    ///
+    /// Each group pairs its dependencies with the sequence at which their binding was last
+    /// confirmed; the result holds the stale reasons of each group, in order.
+    pub(crate) fn check_bound_deps(
+        &self,
+        target_branch: &BranchId,
+        source_branch: &BranchId,
+        groups: &[(Seq, Vec<ClaimDependency>)],
+    ) -> Result<Vec<Vec<StaleReason>>> {
+        // Per-branch sequence maxima may predate the fork event; nothing before it can matter.
+        let floor = fork_event_seq_conn(&self.conn, source_branch)?;
+        let window = ChangeWindow::load(
+            &self.conn,
+            target_branch,
+            groups
+                .iter()
+                .map(|(seq, _)| *seq)
+                .min()
+                .unwrap_or(0)
+                .max(floor),
+            groups.iter().flat_map(|(_, deps)| deps),
+        )?;
+        groups
+            .iter()
+            .map(|(seq, deps)| {
+                let mut reasons = Vec::new();
+                for dep in deps {
+                    let scope = Some((&window, (*seq).max(floor)));
+                    if let Some(r) = check_dep_conn(&self.conn, target_branch, dep, scope)? {
+                        reasons.push(r);
+                    }
+                }
+                Ok(reasons)
+            })
+            .collect()
     }
 
     /// Lists all `(rel_path, bound_hash)` pairs recorded in `claim_deps`.
@@ -349,36 +390,294 @@ fn classify_tree_entry_row(
     }
 }
 
+/// Tree-changing events, in branch-lineage order, that touch a set of dependency paths.
+///
+/// Comparing content alone misses `A -> B -> A`, so verification also replays what happened to
+/// each path since its binding was last confirmed.
+struct ChangeWindow {
+    events: Vec<WorkspaceEvent>,
+}
+
+impl ChangeWindow {
+    /// Loads events after `since` visible from `branch`, including ancestors up to each fork point.
+    fn load<'a>(
+        conn: &Connection,
+        branch: &BranchId,
+        since: Seq,
+        deps: impl Iterator<Item = &'a ClaimDependency>,
+    ) -> Result<Self> {
+        let paths: HashSet<String> = deps.flat_map(|d| path_and_ancestors(&d.rel_path)).collect();
+        let mut events = Vec::new();
+        if paths.is_empty() {
+            return Ok(Self { events });
+        }
+
+        let mut segments = Vec::new();
+        let mut cur = branch.clone();
+        let mut upper = Seq::MAX >> 1;
+        while upper > since {
+            segments.push((cur.clone(), upper));
+            if cur.as_str() == "main" {
+                break;
+            }
+            let Some(rec) = get_branch_row_conn(conn, &cur)? else {
+                break;
+            };
+            let (Some(parent), Some(parent_seq)) = (rec.parent_branch, rec.parent_seq) else {
+                break;
+            };
+            upper = upper.min(parent_seq);
+            cur = parent;
+        }
+
+        // `+branch_id` makes SQLite walk the `seq` range instead of the whole branch index.
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta \
+             FROM events \
+             WHERE +branch_id = ?1 AND seq > ?2 AND seq <= ?3 \
+             AND op NOT IN ('Read', 'Checkpoint', 'Fork', 'Purge', 'BypassWrite', 'GitTransition', 'RecoverySync') \
+             ORDER BY seq ASC",
+        )?;
+        for (seg_branch, hi) in segments.iter().rev() {
+            let mut rows = stmt.query(params![
+                seg_branch.as_str(),
+                to_i64(since, "since")?,
+                to_i64(*hi, "upper_seq")?,
+            ])?;
+            while let Some(row) = rows.next()? {
+                // Decode the JSON columns only for events that can matter.
+                let touches = |idx: usize| -> Result<bool> {
+                    let raw: Option<String> = row.get(idx)?;
+                    Ok(raw.is_some_and(|p| paths.contains(&p)))
+                };
+                let op: String = row.get(11)?;
+                if op == "Restore" || touches(13)? || touches(14)? {
+                    events.push(decode_row(row)?);
+                }
+            }
+        }
+        Ok(Self { events })
+    }
+
+    /// Finds the first event after `since` that moved `path` away from `bound_hash`.
+    fn first_divergence(
+        &self,
+        path: &RelPath,
+        bound_hash: &ContentHash,
+        since: Seq,
+    ) -> Option<(&WorkspaceEvent, StaleCause)> {
+        first_divergence(self.events.iter(), path, bound_hash, since)
+    }
+}
+
+fn first_divergence<'e>(
+    events: impl Iterator<Item = &'e WorkspaceEvent>,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+    since: Seq,
+) -> Option<(&'e WorkspaceEvent, StaleCause)> {
+    events
+        .filter(|ev| ev.seq > since)
+        .find_map(|ev| divergence_cause(ev, path, bound_hash).map(|cause| (ev, cause)))
+}
+
+/// Returns why `ev` left `path` without the bound content, or `None` if the content survived it.
+///
+/// Events that never update the branch tree (bypass, Git and recovery markers) are ignored.
+fn divergence_cause(
+    ev: &WorkspaceEvent,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+) -> Option<StaleCause> {
+    let state_cause = |exists: bool, kind: FileKind, hash: Option<ContentHash>| {
+        if !exists {
+            Some(StaleCause::Deleted)
+        } else if kind != FileKind::File {
+            Some(StaleCause::NotAFile)
+        } else if hash != Some(*bound_hash) {
+            Some(StaleCause::Modified)
+        } else {
+            None
+        }
+    };
+    let file_state_cause = |st: &FileState| {
+        state_cause(
+            st.exists,
+            st.kind.unwrap_or(FileKind::File),
+            st.content_hash,
+        )
+    };
+    let on_path = ev.rel_path == *path;
+    let above_path = is_dir_ancestor(&ev.rel_path, path);
+
+    match ev.op {
+        OpKind::Create | OpKind::Write | OpKind::Truncate if on_path => {
+            file_state_cause(&ev.after_state)
+        }
+        OpKind::Mkdir | OpKind::Symlink if on_path => Some(StaleCause::NotAFile),
+        OpKind::Unlink if on_path => Some(StaleCause::Deleted),
+        OpKind::Rmdir if on_path || above_path => Some(StaleCause::Deleted),
+        OpKind::Rename => {
+            let on_dst = ev.dst_path.as_ref() == Some(path);
+            if ev.meta.audit_reason.as_deref() == Some("rename_exchange") {
+                let above_dst = ev
+                    .dst_path
+                    .as_ref()
+                    .is_some_and(|d| is_dir_ancestor(d, path));
+                if on_path {
+                    file_state_cause(&ev.before_state)
+                } else if on_dst {
+                    file_state_cause(&ev.after_state)
+                } else {
+                    (above_path || above_dst).then_some(StaleCause::Modified)
+                }
+            } else if on_dst {
+                file_state_cause(&ev.after_state)
+            } else {
+                (on_path || above_path).then_some(StaleCause::Deleted)
+            }
+        }
+        OpKind::Restore => {
+            let deltas = &ev.meta.restore.as_ref()?.deltas;
+            if let Some(delta) = deltas.iter().find(|d| d.rel_path == *path) {
+                return match &delta.after {
+                    Some(snap) => state_cause(true, snap.kind, snap.content_hash),
+                    None => Some(StaleCause::Deleted),
+                };
+            }
+            deltas
+                .iter()
+                .any(|d| {
+                    is_dir_ancestor(&d.rel_path, path)
+                        && d.after.as_ref().is_none_or(|s| s.kind != FileKind::Dir)
+                })
+                .then_some(StaleCause::Deleted)
+        }
+        _ => None,
+    }
+}
+
+fn fork_event_seq_conn(conn: &Connection, branch: &BranchId) -> Result<Seq> {
+    if branch.as_str() == "main" {
+        return Ok(0);
+    }
+    Ok(get_branch_row_conn(conn, branch)?.map_or(0, |rec| rec.fork_event_seq))
+}
+
+/// Loads one change window per branch, covering every still-fresh claim on it.
+fn load_claim_windows(
+    conn: &Connection,
+    claims: &[ClaimRecord],
+) -> Result<BTreeMap<BranchId, ChangeWindow>> {
+    let mut by_branch: BTreeMap<&BranchId, Vec<&ClaimRecord>> = BTreeMap::new();
+    for claim in claims.iter().filter(|c| c.status == ClaimStatus::Fresh) {
+        by_branch.entry(&claim.branch_id).or_default().push(claim);
+    }
+    let mut out = BTreeMap::new();
+    for (branch, fresh) in by_branch {
+        let since = fresh.iter().map(|c| c.created_seq).min().unwrap_or(0);
+        let window = ChangeWindow::load(
+            conn,
+            branch,
+            since.max(fork_event_seq_conn(conn, branch)?),
+            fresh.iter().flat_map(|c| &c.dependencies),
+        )?;
+        out.insert(branch.clone(), window);
+    }
+    Ok(out)
+}
+
+/// Checks every dependency of `claim` on its own branch; changes count from its creation.
+fn check_claim_conn(
+    conn: &Connection,
+    claim: &ClaimRecord,
+    window: Option<&ChangeWindow>,
+) -> Result<Vec<StaleReason>> {
+    let mut reasons = Vec::new();
+    for dep in &claim.dependencies {
+        let scope = window.map(|w| (w, claim.created_seq));
+        if let Some(reason) = check_dep_conn(conn, &claim.branch_id, dep, scope)? {
+            reasons.push(reason);
+        }
+    }
+    Ok(reasons)
+}
+
+/// The single freshness rule shared by claim and handoff verification.
+///
+/// A dependency is stale when the live tree no longer holds the bound content, or when `scope`
+/// (a change window and the sequence at which the binding was last confirmed) shows that the
+/// content changed in between and was changed back.
 fn check_dep_conn(
     conn: &Connection,
     branch_id: &BranchId,
-    rel_path: &RelPath,
-    bound_hash: ContentHash,
-    bound_seq: Seq,
+    dep: &ClaimDependency,
+    scope: Option<(&ChangeWindow, Seq)>,
 ) -> Result<Option<StaleReason>> {
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT kind, blake3 FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
-            params![branch_id.as_str(), rel_path.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+    let (rel_path, bound_hash) = (&dep.rel_path, dep.bound_hash);
+    let (te_kind, te_blake3) = tree_row_conn(conn, branch_id, rel_path)?;
+    if let Some((cause, current_hash)) = classify_tree_entry_row(te_kind, te_blake3, &bound_hash)? {
+        let culprit =
+            find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, dep.bound_seq)?;
+        return Ok(Some(build_stale_reason(
+            rel_path.clone(),
+            bound_hash,
+            current_hash,
+            cause,
+            culprit,
+        )));
+    }
+    Ok(scope
+        .and_then(|(window, since)| window.first_divergence(rel_path, &bound_hash, since))
+        .map(|(ev, cause)| reverted_reason(rel_path.clone(), bound_hash, cause, ev)))
+}
+
+fn reverted_reason(
+    path: RelPath,
+    bound_hash: ContentHash,
+    cause: StaleCause,
+    ev: &WorkspaceEvent,
+) -> StaleReason {
+    StaleReason {
+        content_reverted: true,
+        ..build_stale_reason(
+            path,
+            bound_hash,
+            Some(bound_hash),
+            cause,
+            Some(culprit_from_event(ev)),
         )
+    }
+}
+
+/// Points a stored reason at the live tree: what the file holds now, and whether that is the
+/// bound content again. Who changed it first, and how, stays as recorded.
+fn refresh_live_state(
+    conn: &Connection,
+    branch_id: &BranchId,
+    reason: &mut StaleReason,
+) -> Result<()> {
+    let (kind, blake3) = tree_row_conn(conn, branch_id, &reason.path)?;
+    let mismatch = classify_tree_entry_row(kind, blake3, &reason.bound_hash)?;
+    reason.content_reverted = mismatch.is_none();
+    reason.current_hash = mismatch.map_or(Some(reason.bound_hash), |(_, hash)| hash);
+    Ok(())
+}
+
+fn tree_row_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    rel_path: &RelPath,
+) -> Result<(Option<String>, Option<String>)> {
+    let row: Option<(String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT kind, blake3 FROM tree_entries WHERE branch_id = ?1 AND rel_path = ?2",
+        )?
+        .query_row(params![branch_id.as_str(), rel_path.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    let (te_kind, te_blake3) = match row {
-        Some((k, b)) => (Some(k), b),
-        None => (None, None),
-    };
-    let Some((cause, current_hash)) = classify_tree_entry_row(te_kind, te_blake3, &bound_hash)?
-    else {
-        return Ok(None);
-    };
-    let culprit = find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, bound_seq)?;
-    Ok(Some(build_stale_reason(
-        rel_path.clone(),
-        bound_hash,
-        current_hash,
-        cause,
-        culprit,
-    )))
+    Ok(row.map_or((None, None), |(kind, blake3)| (Some(kind), blake3)))
 }
 
 pub(super) fn mark_stale_claims_for_tx(
@@ -412,12 +711,23 @@ pub(super) fn mark_stale_claims_for_tx(
 
         let tx_max_seq = branch_events.iter().map(|e| e.seq).max().unwrap_or(0);
         let stale_seq_i64 = to_i64(tx_max_seq, "stale_seq")?;
+        // One batch may contain both halves of an `A -> B -> A` change.
+        let touched: HashSet<&str> = non_meta_events
+            .iter()
+            .flat_map(|ev| {
+                let deltas = ev.meta.restore.iter().flat_map(|rm| &rm.deltas);
+                std::iter::once(&ev.rel_path)
+                    .chain(&ev.dst_path)
+                    .chain(deltas.map(|d| &d.rel_path))
+            })
+            .map(RelPath::as_str)
+            .collect();
 
         let mut stale_by_claim: BTreeMap<i64, Vec<StaleReason>> = BTreeMap::new();
         {
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT c.claim_id, d.rel_path, d.bound_hash, te.kind, te.blake3 \
+                    "SELECT c.claim_id, d.rel_path, d.bound_hash, te.kind, te.blake3, c.created_seq \
                      FROM claims c \
                      JOIN claim_deps d ON c.claim_id = d.claim_id \
                      LEFT JOIN tree_entries te ON te.branch_id = d.branch_id AND te.rel_path = d.rel_path \
@@ -436,6 +746,25 @@ pub(super) fn mark_stale_claims_for_tx(
                 let Some((cause, current_hash)) =
                     classify_tree_entry_row(te_kind, te_blake3, &bound_hash)?
                 else {
+                    let path = RelPath::new(&rel_path_raw)?;
+                    if !path_and_ancestors(&path)
+                        .iter()
+                        .any(|p| touched.contains(p.as_str()))
+                    {
+                        continue;
+                    }
+                    let created_seq = from_i64(row.get(5)?, "created_seq")?;
+                    if let Some((ev, cause)) = first_divergence(
+                        non_meta_events.iter().copied(),
+                        &path,
+                        &bound_hash,
+                        created_seq,
+                    ) {
+                        stale_by_claim
+                            .entry(claim_id)
+                            .or_default()
+                            .push(reverted_reason(path, bound_hash, cause, ev));
+                    }
                     continue;
                 };
                 let path = RelPath::new(&rel_path_raw)?;
@@ -806,15 +1135,19 @@ fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<Claim
             Vec::new()
         };
 
-        let stale_reasons = match row.stale_reason {
+        let branch_id = BranchId::new(row.branch_id);
+        let mut stale_reasons = match row.stale_reason {
             Some(ref s) if !s.trim().is_empty() => serde_json::from_str::<Vec<StaleReason>>(s)?,
             _ => Vec::new(),
         };
+        for reason in &mut stale_reasons {
+            refresh_live_state(conn, &branch_id, reason)?;
+        }
 
         out.push(ClaimRecord {
             claim_id,
             display_id: format!("clm-{claim_id}"),
-            branch_id: BranchId::new(row.branch_id),
+            branch_id,
             session_id: SessionId::new(row.session_id),
             actor_id: (!row.actor_id.is_empty()).then(|| ActorId::new(row.actor_id)),
             kind: ClaimKind::from_str(&row.kind)?,

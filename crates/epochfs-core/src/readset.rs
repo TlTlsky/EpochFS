@@ -153,6 +153,9 @@ pub struct StaleReason {
     pub changed_by_tool: Option<String>,
     pub changed_at_seq: Option<Seq>,
     pub op: Option<OpKind>,
+    /// The live file holds the bound content again; the dependency stays stale regardless.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_reverted: bool,
 }
 
 /// Materialized derived claim stored in `meta.db` (`claims` + `claim_deps`).
@@ -433,6 +436,7 @@ pub fn register_claim(db: &mut MetaDb, mut req: RegisterClaim) -> Result<ClaimRe
         .transpose()?;
 
     crate::runtime::flush_live_engines_for_db(db)?;
+    require_branch(db, &req.branch_id)?;
     db.register_claim_tx(&req, normalized_paths.as_deref(), fsutil::now_unix_ns())
 }
 
@@ -476,30 +480,15 @@ pub fn evaluate_claims_read_only(db: &MetaDb, filter: &ClaimFilter) -> Result<Ve
         },
     )?;
 
+    let live = db.evaluate_claims_ro(&raw_claims)?;
     let mut out = Vec::with_capacity(raw_claims.len());
-    for mut claim in raw_claims {
-        if claim.status == ClaimStatus::Fresh || claim.stale_reasons.is_empty() {
-            let mut live_reasons = Vec::new();
-            for dep in &claim.dependencies {
-                if let Some(reason) = check_dep_against_db(
-                    db,
-                    &claim.branch_id,
-                    &dep.rel_path,
-                    dep.bound_hash,
-                    dep.bound_seq,
-                )? {
-                    live_reasons.push(reason);
-                }
+    for (mut claim, live_reasons) in raw_claims.into_iter().zip(live) {
+        if claim.stale_reasons.is_empty() && !live_reasons.is_empty() {
+            claim.status = ClaimStatus::Stale;
+            if claim.stale_seq.is_none() {
+                claim.stale_seq = live_reasons.iter().filter_map(|r| r.changed_at_seq).max();
             }
-            if !live_reasons.is_empty() {
-                claim.status = ClaimStatus::Stale;
-                if claim.stale_seq.is_none() {
-                    claim.stale_seq = live_reasons.iter().filter_map(|r| r.changed_at_seq).max();
-                }
-                if claim.stale_reasons.is_empty() {
-                    claim.stale_reasons = live_reasons;
-                }
-            }
+            claim.stale_reasons = live_reasons;
         }
 
         claim.summary = redact_str(&claim.summary);
@@ -537,6 +526,10 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
         ));
     }
     crate::runtime::flush_live_engines_for_db(db)?;
+    require_branch(db, &req.branch_id)?;
+    // Taken before the freshness checks so that a concurrent change cannot slip between them and
+    // the sequence from which verification replays history.
+    let exported_seq = db.max_seq_for_branch(&req.branch_id)?.unwrap_or(0);
     let checkpoint = if let Some(ref cp_name) = req.checkpoint {
         let cp = db
             .resolve_checkpoint_with_ancestors(&req.branch_id, cp_name)?
@@ -595,7 +588,6 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
         }
     }
 
-    let exported_seq = db.max_seq_for_branch(&req.branch_id)?.unwrap_or(0);
     let tree_root = db.compute_tree_root(&req.branch_id)?;
 
     let mut bundle = HandoffBundle {
@@ -633,7 +625,21 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
     Ok(bundle)
 }
 
+/// Fails with [`EpochError::NotFound`] unless `branch` exists in the workspace.
+pub fn require_branch(db: &MetaDb, branch: &BranchId) -> Result<()> {
+    if db.get_branch(branch)?.is_none() {
+        return Err(EpochError::NotFound(format!(
+            "branch '{branch}' does not exist"
+        )));
+    }
+    Ok(())
+}
+
 /// Verifies a [`HandoffBundle`] read-only against `db` without mutating `meta.db`.
+///
+/// Dependencies follow the same rule as [`verify_claims`]: a file changed after the binding was
+/// confirmed is stale even if its content was changed back. An unknown `branch_override` is an
+/// error; a bundle whose own branch is unknown here is rejected.
 pub fn verify_handoff(
     db: &MetaDb,
     bundle: &HandoffBundle,
@@ -647,6 +653,11 @@ pub fn verify_handoff(
         .unwrap_or_else(|| bundle.branch_id.clone());
 
     let mut reject_reasons = Vec::new();
+    if branch_override.is_some() {
+        require_branch(db, &effective_branch)?;
+    } else if db.get_branch(&effective_branch)?.is_none() {
+        reject_reasons.push(format!("branch '{effective_branch}' does not exist"));
+    }
 
     let format_ok = bundle.format == HANDOFF_FORMAT_V1;
     if !format_ok {
@@ -684,30 +695,45 @@ pub fn verify_handoff(
         None
     };
 
+    // A claim is confirmed at creation, a ReadSet entry at export.
+    let mut groups: Vec<(Seq, Vec<ClaimDependency>)> = bundle
+        .claims
+        .iter()
+        .map(|c| (c.created_seq, c.dependencies.clone()))
+        .collect();
+    let readset_deps = bundle.readset.iter().map(|item| ClaimDependency {
+        rel_path: item.rel_path.clone(),
+        bound_hash: item.content_hash,
+        bound_seq: item.first_seq,
+    });
+    groups.push((bundle.exported_seq, readset_deps.collect()));
+    let mut checked = db.check_bound_deps(&effective_branch, &bundle.branch_id, &groups)?;
+    let readset_changes = checked.pop().unwrap_or_default();
+    let stored_stale = if workspace_match && effective_branch == bundle.branch_id {
+        stored_stale_claims(db, bundle)?
+    } else {
+        BTreeMap::new()
+    };
+
     let mut covered_paths: BTreeSet<RelPath> = BTreeSet::new();
     let mut claim_reports = Vec::with_capacity(bundle.claims.len());
-    for claim in &bundle.claims {
-        let mut stale_reasons = Vec::new();
-        for dep in &claim.dependencies {
-            covered_paths.insert(dep.rel_path.clone());
-            if let Some(reason) = check_dep_against_db(
-                db,
-                &effective_branch,
-                &dep.rel_path,
-                dep.bound_hash,
-                dep.bound_seq,
-            )? {
-                stale_reasons.push(reason);
-            }
+    for (claim, mut stale_reasons) in bundle.claims.iter().zip(checked) {
+        covered_paths.extend(claim.dependencies.iter().map(|d| d.rel_path.clone()));
+        let stored = stored_stale.get(&claim.claim_id);
+        if stale_reasons.is_empty()
+            && let Some(reasons) = stored
+        {
+            stale_reasons.clone_from(reasons);
         }
 
-        let live_stale = !stale_reasons.is_empty();
+        let live_stale = stored.is_some() || !stale_reasons.is_empty();
         let bundled_stale = claim.status == ClaimStatus::Stale;
         if live_stale {
             reject_reasons.push(format!(
-                "claim {} has {} stale dependency(s)",
+                "claim {} has {} stale dependency(s){}",
                 claim.display_id,
-                stale_reasons.len()
+                stale_reasons.len(),
+                reverted_suffix(stale_reasons.iter().all(|r| r.content_reverted))
             ));
         } else if bundled_stale {
             stale_reasons.clone_from(&claim.stale_reasons);
@@ -738,22 +764,14 @@ pub fn verify_handoff(
         });
     }
 
-    let mut readset_changes = Vec::new();
-    for item in &bundle.readset {
-        covered_paths.insert(item.rel_path.clone());
-        if let Some(reason) = check_dep_against_db(
-            db,
-            &effective_branch,
-            &item.rel_path,
-            item.content_hash,
-            item.first_seq,
-        )? {
-            reject_reasons.push(format!(
-                "readset entry '{}' changed ({})",
-                item.rel_path, reason.reason
-            ));
-            readset_changes.push(reason);
-        }
+    covered_paths.extend(bundle.readset.iter().map(|item| item.rel_path.clone()));
+    for reason in &readset_changes {
+        reject_reasons.push(format!(
+            "readset entry '{}' changed ({}){}",
+            reason.path,
+            reason.reason,
+            reverted_suffix(reason.content_reverted)
+        ));
     }
 
     let verdict = if reject_reasons.is_empty() {
@@ -784,30 +802,40 @@ pub fn verify_handoff(
     })
 }
 
-fn check_dep_against_db(
+fn reverted_suffix(reverted: bool) -> &'static str {
+    if reverted {
+        "; content was changed back since"
+    } else {
+        ""
+    }
+}
+
+/// Returns the stored stale reasons of bundled claims this workspace already knows to be stale,
+/// so that handoff verification never contradicts the sticky claim status.
+fn stored_stale_claims(
     db: &MetaDb,
-    branch_id: &BranchId,
-    rel_path: &RelPath,
-    bound_hash: ContentHash,
-    bound_seq: Seq,
-) -> Result<Option<StaleReason>> {
-    let live = db.get_tree_entry(branch_id, rel_path)?;
-    let (cause, current_hash) = match live {
-        None => (StaleCause::Deleted, None),
-        Some(entry) if entry.kind != FileKind::File => (StaleCause::NotAFile, entry.content_hash),
-        Some(entry) if entry.content_hash != Some(bound_hash) => {
-            (StaleCause::Modified, entry.content_hash)
-        }
-        Some(_) => return Ok(None),
-    };
-    let culprit = db.find_culprit_for_dep(branch_id, rel_path, &bound_hash, bound_seq)?;
-    Ok(Some(build_stale_reason(
-        rel_path.clone(),
-        bound_hash,
-        current_hash,
-        cause,
-        culprit,
-    )))
+    bundle: &HandoffBundle,
+) -> Result<BTreeMap<u64, Vec<StaleReason>>> {
+    if bundle.claims.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let stored = db.list_claims_ro(&ClaimFilter {
+        branch_id: Some(bundle.branch_id.clone()),
+        session_id: None,
+        ids: bundle.claims.iter().map(|c| c.claim_id).collect(),
+        status: Some(ClaimStatus::Stale),
+    })?;
+    Ok(stored
+        .into_iter()
+        .filter(|s| {
+            bundle.claims.iter().any(|c| {
+                c.claim_id == s.claim_id
+                    && c.session_id == s.session_id
+                    && c.created_ns == s.created_ns
+            })
+        })
+        .map(|s| (s.claim_id, s.stale_reasons))
+        .collect())
 }
 
 pub(crate) fn build_stale_reason(
@@ -829,6 +857,7 @@ pub(crate) fn build_stale_reason(
             changed_by_tool: Some(c.tool_name),
             changed_at_seq: Some(c.seq),
             op: Some(c.op),
+            content_reverted: false,
         },
         None => StaleReason {
             path,
@@ -841,6 +870,7 @@ pub(crate) fn build_stale_reason(
             changed_by_tool: None,
             changed_at_seq: None,
             op: None,
+            content_reverted: false,
         },
     }
 }
