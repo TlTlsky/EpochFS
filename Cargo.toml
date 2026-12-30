@@ -33,6 +33,10 @@ thiserror = "2"
 anyhow = "1"
 tempfile = "3"
 
+# Tests hash files of more than 64 MiB; unoptimized, that alone takes minutes.
+[profile.dev.package.blake3]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

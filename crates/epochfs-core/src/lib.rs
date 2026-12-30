@@ -2,6 +2,7 @@
 
 pub mod attribution;
 pub mod cas;
+mod chunk;
 pub mod coalesce;
 pub mod concurrency;
 pub mod failpoint;

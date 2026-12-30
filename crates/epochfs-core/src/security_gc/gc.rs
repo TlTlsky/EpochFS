@@ -1,8 +1,8 @@
 //! Reference-counted CAS garbage collection (`epochfs gc`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
@@ -55,6 +55,12 @@ pub struct GcReport {
     pub deleted_bytes: u64,
     pub skipped_recent: usize,
     pub tombstoned: usize,
+    /// Deleted chunk manifests of large files.
+    #[serde(default)]
+    pub deleted_manifests: usize,
+    /// Chunk manifests that could not be read. If there are any, no object was deleted.
+    #[serde(default)]
+    pub unreadable_manifests: usize,
 }
 
 /// Executes reference-counted CAS garbage collection for the workspace at `state_dir`.
@@ -165,7 +171,10 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
     let mut deleted_objects = 0usize;
     let mut deleted_bytes = 0u64;
     let mut skipped_recent = 0usize;
-    let mut tombstoned = 0usize;
+    let mut tombstones: BTreeSet<ContentHash> = BTreeSet::new();
+    let mut dead_objects: Vec<PathBuf> = Vec::new();
+    let mut dead_manifests: Vec<PathBuf> = Vec::new();
+    let chunks = ChunkReachability::collect(cas, &live_hashes, now, opts.grace_secs)?;
 
     let cas_dir = cas.cas_dir();
     if fsutil::is_real_dir(cas_dir)? {
@@ -200,7 +209,6 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
                 continue;
             }
 
-            let mut shard_modified = false;
             for obj_entry in fs::read_dir(&shard_path)? {
                 let obj_entry = obj_entry?;
                 let obj_name = obj_entry.file_name();
@@ -212,12 +220,11 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
                 if obj_meta.file_type().is_symlink() || !obj_meta.is_file() {
                     continue;
                 }
+                let old_enough = is_older_than_grace(obj_meta.modified()?, now, opts.grace_secs);
                 if obj_str.ends_with(".tmp") {
-                    if is_older_than_grace(obj_meta.modified()?, now, opts.grace_secs)
-                        && !opts.dry_run
-                    {
+                    if old_enough && !opts.dry_run {
                         fsutil::remove_if_exists(&obj_path)?;
-                        shard_modified = true;
+                        fsutil::fsync_dir(&shard_path)?;
                     }
                     continue;
                 }
@@ -229,34 +236,46 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
                 };
 
                 objects_scanned += 1;
-                if live_hashes.contains(&hash) {
+                if live_hashes.contains(&hash) || chunks.live.contains(&hash) {
                     live_objects += 1;
                     continue;
                 }
-
-                let mtime = obj_meta.modified()?;
-                if !is_older_than_grace(mtime, now, opts.grace_secs) {
+                if !old_enough {
                     skipped_recent += 1;
+                    continue;
+                }
+                // Any object may be a chunk of the file whose manifest cannot be read.
+                if chunks.unreadable > 0 {
                     continue;
                 }
 
                 deleted_objects += 1;
                 deleted_bytes = deleted_bytes.saturating_add(obj_meta.len());
-                if let Some(&seq) = pruned_event_refs.get(&hash) {
-                    if !opts.dry_run {
-                        db.insert_tombstone(&hash, TombstoneReason::Gc, None, Some(seq), now_ns)?;
-                    }
-                    tombstoned += 1;
+                if pruned_event_refs.contains_key(&hash) {
+                    tombstones.insert(hash);
                 }
-                if !opts.dry_run {
-                    fsutil::remove_if_exists(&obj_path)?;
-                    shard_modified = true;
-                }
-            }
-            if shard_modified {
-                fsutil::fsync_dir(&shard_path)?;
+                dead_objects.push(obj_path);
             }
         }
+    }
+    for hash in &chunks.dead {
+        let path = cas.manifest_path(hash);
+        deleted_bytes = deleted_bytes.saturating_add(fs::symlink_metadata(&path)?.len());
+        if pruned_event_refs.contains_key(hash) && !cas.has_single(hash) {
+            tombstones.insert(*hash);
+        }
+        dead_manifests.push(path);
+    }
+
+    if !opts.dry_run {
+        for hash in &tombstones {
+            let seq = pruned_event_refs.get(hash).copied();
+            db.insert_tombstone(hash, TombstoneReason::Gc, None, seq, now_ns)?;
+        }
+        // S2-4: snapshot here, so that the tombstones cannot be lost after the objects are gone.
+        // Manifests go first: a manifest must never outlive its chunks.
+        remove_and_sync(&dead_manifests)?;
+        remove_and_sync(&dead_objects)?;
     }
 
     Ok(GcReport {
@@ -266,8 +285,61 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
         deleted_objects,
         deleted_bytes,
         skipped_recent,
-        tombstoned,
+        tombstoned: tombstones.len(),
+        deleted_manifests: dead_manifests.len(),
+        unreadable_manifests: chunks.unreadable,
     })
+}
+
+/// What the chunk manifests on disk keep alive.
+#[derive(Default)]
+struct ChunkReachability {
+    /// Chunks of every manifest that stays.
+    live: HashSet<ContentHash>,
+    /// Files whose manifest is unreferenced and past the grace period.
+    dead: Vec<ContentHash>,
+    unreadable: usize,
+}
+
+impl ChunkReachability {
+    fn collect(
+        cas: &CasStore,
+        live_hashes: &HashSet<ContentHash>,
+        now: SystemTime,
+        grace_secs: u64,
+    ) -> Result<Self> {
+        let mut out = Self::default();
+        for (hash, manifest) in cas.chunk_references()? {
+            let modified = fs::symlink_metadata(cas.manifest_path(&hash))?.modified()?;
+            let stays =
+                live_hashes.contains(&hash) || !is_older_than_grace(modified, now, grace_secs);
+            if !stays {
+                out.dead.push(hash);
+            }
+            match manifest {
+                Ok(m) if stays => out.live.extend(m.chunks()),
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("warning: gc keeps all unreferenced objects: {err}");
+                    out.unreadable += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Deletes `paths`, then makes the deletions durable.
+fn remove_and_sync(paths: &[PathBuf]) -> Result<()> {
+    let mut dirs: BTreeSet<&Path> = BTreeSet::new();
+    for path in paths {
+        fsutil::remove_if_exists(path)?;
+        dirs.extend(path.parent());
+    }
+    for dir in dirs {
+        fsutil::fsync_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// Returns the highest event `seq` outside the newest `keep_n` events, or `0` when all are kept.

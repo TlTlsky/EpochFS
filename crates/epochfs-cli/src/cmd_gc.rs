@@ -84,6 +84,22 @@ fn print_gc_report(report: &GcReport) {
         report.skipped_recent,
         report.tombstoned,
     );
+    if report.deleted_manifests > 0 {
+        localized!(
+            println,
+            "gc: deleted_manifests={}",
+            "垃圾回收：删除大文件块清单={}",
+            report.deleted_manifests,
+        );
+    }
+    if report.unreadable_manifests > 0 {
+        localized!(
+            println,
+            "warning: {} chunk manifest(s) cannot be read, so no object was deleted; run 'epochfs fsck --verify-content' for details",
+            "警告：{} 份大文件块清单无法读取，本次没有删除任何对象；请运行 epochfs fsck --verify-content 查看详情",
+            report.unreadable_manifests,
+        );
+    }
 }
 
 #[cfg(test)]
