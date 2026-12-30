@@ -1087,3 +1087,153 @@ fn table3_pos2_after_wal_commit_before_sqlite_replays_b_strictly_once_and_writes
     );
     assert_eq!(fsck_final["dangling_refs"], Value::from(0));
 }
+
+#[test]
+fn clean_unmount_remount_fast_path_and_sigkill_tamper_fallback_over_real_fuse() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping clean_unmount_remount_fast_path_and_sigkill_tamper_fallback_over_real_fuse: /dev/fuse or fusermount3 unavailable"
+        );
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let mut ws = TestWorkspace::new("clean-seal-fast-mount");
+    ws.init_git_and_epochfs(
+        "clean-seal-ws",
+        &[("a.txt", "seed-a\n"), ("sub/b.txt", "seed-b\n")],
+    );
+
+    // Reject `--passthrough --ttl-policy adaptive`.
+    let lower_str = ws.lower.to_str().unwrap().to_string();
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+    let bad_ttl = ws.run_output(&[
+        "mount",
+        "--passthrough",
+        "--ttl-policy",
+        "adaptive",
+        "--lower",
+        &lower_str,
+        "--mountpoint",
+        &mnt_str,
+    ]);
+    assert!(
+        !bad_ttl.status.success(),
+        "--passthrough --ttl-policy adaptive must be rejected"
+    );
+
+    // 1. First mount -> write -> checkpoint -> clean unmount.
+    let idx0 = ws.spawn_mount(50, None);
+    write_and_fsync(&ws.mnt.join("a.txt"), b"committed-v1\n").expect("write a.txt");
+    ws.run_ok(&["checkpoint", "create", "--mount", &mnt_str, "cp0", "--json"]);
+    ws.unmount_clean(idx0);
+
+    let status = ws.run_json(&["status", "--lower", &lower_str, "--json"]);
+    let state_dir = PathBuf::from(status["state_dir"].as_str().expect("state_dir"));
+    let seal_path = state_dir.join("recovery").join("main.clean_unmount.json");
+    let mounted_path = state_dir.join("recovery").join("main.mounted");
+    assert!(
+        seal_path.is_file(),
+        "clean unmount must create main.clean_unmount.json"
+    );
+    assert!(
+        !mounted_path.exists(),
+        "clean unmount must remove main.mounted"
+    );
+    let db_wal = state_dir.join("meta.db-wal");
+    assert!(
+        !db_wal.exists() || fs::metadata(&db_wal).map(|m| m.len()).unwrap_or(1) == 0,
+        "clean unmount should checkpoint/truncate meta.db-wal"
+    );
+
+    // 2. Remount cleanly -> must take incremental fast path and delete seal while mounted.
+    let idx1 = ws.spawn_mount(50, None);
+    assert!(
+        !seal_path.exists(),
+        "active mount must have removed main.clean_unmount.json"
+    );
+    assert!(
+        mounted_path.is_file(),
+        "active mount must have main.mounted"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.mnt.join("a.txt")).expect("read a.txt"),
+        "committed-v1\n"
+    );
+
+    // 3. SIGKILL during active mount, then tamper `lower_dir` (modify, delete, add unauthorized).
+    ws.kill_daemon_sigkill(idx1);
+    assert!(!seal_path.exists());
+    assert!(mounted_path.is_file());
+
+    let tampered_bytes = b"evil-lower-overwrite\n";
+    let evil_bytes = b"unauthorized-extra-file\n";
+    fs::write(ws.lower.join("a.txt"), tampered_bytes).expect("tamper a.txt");
+    fs::remove_file(ws.lower.join("sub/b.txt")).expect("delete sub/b.txt");
+    fs::write(ws.lower.join("evil.txt"), evil_bytes).expect("add evil.txt");
+
+    // 4. Direct remount (without running offline fsck first) MUST fall back to full OfflineRepair,
+    //    quarantine dirty files into lost+found, and 100% restore committed `lower_dir`!
+    let idx2 = ws.spawn_mount(50, None);
+    assert_eq!(
+        fs::read_to_string(ws.mnt.join("a.txt")).expect("read restored a.txt"),
+        "committed-v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.mnt.join("sub/b.txt")).expect("read restored sub/b.txt"),
+        "seed-b\n"
+    );
+    assert!(
+        !ws.mnt.join("evil.txt").exists(),
+        "unauthorized evil.txt must be removed on crash remount"
+    );
+    ws.unmount_clean(idx2);
+
+    // Check lost+found quarantined both tampered `a.txt` and unauthorized `evil.txt`.
+    let lf_root = state_dir.join("lost+found");
+    let lf_entries: Vec<PathBuf> = fs::read_dir(&lf_root)
+        .expect("read lost+found")
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        !lf_entries.is_empty(),
+        "crash remount must create a lost+found quarantine directory"
+    );
+    let mut found_tampered_a = false;
+    let mut found_evil = false;
+    for dir in lf_entries {
+        if fs::read(dir.join("lower/a.txt")).ok().as_deref() == Some(tampered_bytes) {
+            found_tampered_a = true;
+        }
+        if fs::read(dir.join("lower/evil.txt")).ok().as_deref() == Some(evil_bytes) {
+            found_evil = true;
+        }
+    }
+    assert!(
+        found_tampered_a,
+        "tampered a.txt must be quarantined in lost+found"
+    );
+    assert!(
+        found_evil,
+        "unauthorized evil.txt must be quarantined in lost+found"
+    );
+
+    // Clean unmount after recovered mount must re-create the clean seal.
+    assert!(
+        seal_path.is_file(),
+        "clean unmount after recovered mount must re-write main.clean_unmount.json"
+    );
+
+    // Verify fast remount stderr logs `incremental=true` on the next clean mount.
+    let idx3 = ws.spawn_mount(50, None);
+    let mnt_str2 = ws.mnt.to_str().unwrap().to_string();
+    ws.run_ok(&["unmount", "--mountpoint", &mnt_str2]);
+    let child = ws.children.remove(idx3);
+    let output = child.wait_with_output().expect("wait_with_output");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("incremental=true"),
+        "expected clean remount stderr to report incremental=true, got:\n{stderr}"
+    );
+}

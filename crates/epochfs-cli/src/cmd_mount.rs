@@ -15,7 +15,7 @@ use epochfs_core::model::ConflictMode;
 use epochfs_core::model::{BranchId, EpochError};
 #[cfg(target_os = "linux")]
 use epochfs_core::wal_meta::{
-    FsckMode, Journal, MetaDb, RecoveryOptions, clear_mounted, mark_mounted, recover_branch,
+    MetaDb, clear_mounted, mark_mounted, open_and_recover_branch_for_mount, record_clean_unmount,
 };
 #[cfg(target_os = "linux")]
 use epochfs_linux::fuse_fs::InterceptConfig;
@@ -55,6 +55,9 @@ pub struct MountArgs {
     /// Kernel attribute cache TTL in milliseconds (0 disables caching).
     #[arg(long, default_value_t = 0)]
     pub attr_ttl_ms: u64,
+    /// Kernel metadata TTL policy (`fixed` or `adaptive`).
+    #[arg(long, default_value = "fixed", value_parser = ["fixed", "adaptive"])]
+    pub ttl_policy: String,
     #[arg(long, default_value = "main")]
     pub branch: String,
     #[arg(long, requires = "session")]
@@ -106,6 +109,9 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
     if args.passthrough {
         if args.attr_ttl_ms != 0 {
             bail!("--passthrough requires --attr-ttl-ms 0");
+        }
+        if args.ttl_policy != "fixed" {
+            bail!("--passthrough requires --ttl-policy fixed");
         }
         if args.branch != "main" {
             bail!("--passthrough only supports the default 'main' branch");
@@ -211,29 +217,22 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         &args.branch,
     )?;
 
-    let (mut journal, report) = Journal::open_for_branch(&state_dir, &branch_id)?;
     let cas = CasStore::open(&state_dir, CasConfig::default())?;
     let router = PathRouter::load_with_bypass(&canon_branch_lower, bypass_enabled)?;
-    let recovery_report = recover_branch(
-        &mut journal,
-        &report,
+    let (mut journal, report, recovery_report) = open_and_recover_branch_for_mount(
         &state_dir,
         &canon_branch_lower,
         &branch_id,
         &cas,
         &router,
-        &RecoveryOptions {
-            mode: FsckMode::OfflineRepair,
-            verify_content: false,
-            incremental: false,
-        },
     )?;
     localized!(
         eprintln,
-        "epochfs: recovery branch={} ok={} aborted_txs={} cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} dangling_refs={} lower_reverted={} lower_quarantined={}",
-        "挂载前恢复：分支={} 成功={} 中止事务={} 清理临时 CAS 对象={} 隔离暂存文件={} 隔离替换文件={} 清理临时状态文件={} 悬空引用={} 还原路径={} 隔离路径={}",
+        "epochfs: recovery branch={} ok={} incremental={} aborted_txs={} cas_tmp_removed={} staging_quarantined={} promote_quarantined={} state_tmp_removed={} dangling_refs={} lower_reverted={} lower_quarantined={}",
+        "挂载前恢复：分支={} 成功={} 增量={} 中止事务={} 清理临时 CAS 对象={} 隔离暂存文件={} 隔离替换文件={} 清理临时状态文件={} 悬空引用={} 还原路径={} 隔离路径={}",
         recovery_report.branch,
         recovery_report.ok,
+        recovery_report.incremental_used,
         recovery_report.wal.aborted_txs,
         recovery_report.temp.cas_tmp_removed,
         recovery_report.temp.staging_quarantined,
@@ -253,7 +252,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
     }
     mark_mounted(&state_dir, &branch_id)?;
 
-    let seeded = if args.branch == "main" {
+    let seeded = if args.branch == "main" && !recovery_report.incremental_used {
         journal.ensure_baseline_seeded(&canon_branch_lower, &cas, &router, &branch_id)?
     } else {
         0
@@ -301,6 +300,16 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         Duration::from_millis(args.attr_ttl_ms),
     )?;
     clear_mounted(&state_dir, &branch_id)?;
+    let mount_started_clean_or_repaired = recovery_report.ok
+        && (recovery_report.lower_sync.triggered || recovery_report.lower_sync.drifted_paths == 0);
+    if mount_started_clean_or_repaired
+        && let Err(err) = record_clean_unmount(&state_dir, &canon_branch_lower, &branch_id)
+    {
+        eprintln!(
+            "epochfs: clean unmount seal skipped for branch '{}': {err}",
+            branch_id
+        );
+    }
     Ok(())
 }
 
