@@ -277,8 +277,6 @@ impl FromStr for Op {
 /// enabled together with the fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quirk {
-    /// E10: `open(O_RDONLY | O_TRUNC)` does not truncate.
-    ReadOnlyTruncate,
     /// Saving an existing writable file fails with EACCES when its directory is not writable.
     ReadOnlyDir,
     /// Listing a directory that is readable but not searchable fails with EACCES.
@@ -806,7 +804,6 @@ impl Isolation {
 /// `true` when `op` belongs to one of the [`Quirk`] classes.
 fn hits_quirk(op: &Op, oracle: &Side) -> bool {
     match op {
-        Op::ReadTrunc(_) => true,
         Op::Chmod(p, mode) => {
             mode & 0o700 != 0o700 && fs::metadata(oracle.abs(p)).is_ok_and(|m| m.is_dir())
         }
@@ -1261,12 +1258,11 @@ fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
             100 => {
                 let dir = dirs.first().cloned().unwrap_or_else(|| "a".to_owned());
                 match quirk {
-                    Some(Quirk::ReadOnlyTruncate) => Op::ReadTrunc(file),
                     Some(Quirk::ReadOnlyDir) => Op::Chmod(dir, 0o555),
                     Some(Quirk::UnsearchableDir) => Op::Chmod(dir, 0o644),
                     Some(Quirk::RenameAcrossBypassWhileOpen) => {
-                        let open = oracle.slots.iter().flatten();
-                        match open.filter(|h| h.writable && bypassed(&h.path)).last() {
+                        let mut open = oracle.slots.iter().flatten();
+                        match open.rfind(|h| h.writable && bypassed(&h.path)) {
                             Some(h) => Op::Rename(RenameHow::Plain, h.path.clone(), "c".to_owned()),
                             None => Op::Open(slot, OpenHow::CreateRw, "x.o".to_owned()),
                         }
@@ -1336,6 +1332,7 @@ fn generate(seed: u64, len: usize, quirk: Option<Quirk>) -> Case {
             }),
             93..=94 => Op::Settle,
             95 => Op::Remount,
+            96 => Op::ReadTrunc(file),
 
             _ => Op::Check,
         };
@@ -1489,12 +1486,6 @@ struct Failure {
 #[test]
 fn model_ops_match_ext4() {
     run_many(None);
-}
-
-#[test]
-#[ignore = "known defect E10"]
-fn model_ops_known_e10_read_only_open_with_truncate() {
-    run_many(Some(Quirk::ReadOnlyTruncate));
 }
 
 #[test]

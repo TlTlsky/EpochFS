@@ -113,6 +113,7 @@ import argparse
 import collections
 import concurrent.futures
 import ctypes
+import faulthandler
 import fcntl
 import json
 import os
@@ -449,6 +450,7 @@ class Worker:
         self.mnt = self.root / "mnt"
         self.log = self.root / "daemon.log"
         self.daemon = None
+        self.fuse_id = ""
         self.crashed = threading.Event()
         self.rpc_lock = threading.Lock()
         self.env = {
@@ -501,11 +503,27 @@ class Worker:
                 tail = self.log.read_text(errors="replace").strip().splitlines()[-3:]
                 raise Violation(kind, f"exit {code}: " + " / ".join(tail))
             time.sleep(0.003)
+        for line in pathlib.Path("/proc/self/mountinfo").read_text().splitlines():
+            if line.split()[4] == str(self.mnt):
+                self.fuse_id = line.split()[2].split(":")[1]
 
     def kill(self):
         if self.daemon and self.daemon.poll() is None:
             self.daemon.kill()
-            self.daemon.wait()
+            try:
+                self.daemon.wait(5)
+            except subprocess.TimeoutExpired:
+                # A thread blocked on the daemon's own mount keeps the process, and with it the
+                # workspace lock, alive. Find out what gets rid of it, then report.
+                self.detach()
+                try:
+                    self.daemon.wait(3)
+                    cure = "it exits after fusermount3 -uz"
+                except subprocess.TimeoutExpired:
+                    cure = "fusermount3 -uz does not help"
+                    self.ask_driver(f"abort {self.fuse_id}")
+                    self.daemon.wait()
+                raise Violation("daemon survives SIGKILL", f"still alive after 5 s; {cure}") from None
         self.detach()
 
     def detach(self):
@@ -615,7 +633,16 @@ class Worker:
     def check_tree(self, model, root, when):
         found = model.violations(self.tree(root))
         if found:
-            raise Violation(found[0][0], f"{when}: " + "; ".join(d for _, d in found[:6]))
+            where = self.quarantined(model)
+            raise Violation(found[0][0], f"{when}: " + "; ".join(d for _, d in found[:6]) + where)
+
+    def quarantined(self, model):
+        """Names expected contents that recovery moved aside: misplaced rather than destroyed."""
+        wanted = {v[1] for states in model.versions.values() for v in states if v and v[0] == "f"}
+        files = (p for p in (self.state / "lost+found").rglob("*") if p.is_file())
+        kept = [f"{p.relative_to(self.state)} ({short(data)})" for p in files
+                if (data := p.read_bytes()) and data in wanted]
+        return "; in quarantine: " + ", ".join(sorted(kept)) if kept else "; nothing in quarantine"
 
     def workload(self, model):
         timer = None
@@ -677,6 +704,10 @@ class Worker:
             time.sleep(int(self.case.header["recovery-crash-ms"]) / 1000)
             self.crash()
             self.kill()
+            # The daemon may have died while its fusermount3 child was still mounting.
+            for _ in range(10):
+                time.sleep(0.01)
+                self.detach()
             if self.args.mode == "powerloss":
                 self.ask_driver("restore power")
 
@@ -721,6 +752,8 @@ class Worker:
 
 def worker_main(args):
     os.umask(0o022)
+    trace = open(pathlib.Path(args.case_dir) / "worker.trace", "w")
+    faulthandler.register(signal.SIGUSR1, file=trace)
     worker = Worker(Case.parse(pathlib.Path(args.worker).read_text()), args)
     result = {"result": "ok"}
     try:
@@ -770,6 +803,12 @@ class Driver:
         finally:
             os.close(fd)
 
+    def abort_fuse(self, connection):
+        control = pathlib.Path("/sys/fs/fuse/connections")
+        if os.geteuid() == 0 and not any(control.iterdir()):
+            self.root_cmd("mount", "-t", "fusectl", "none", control)
+        (control / connection / "abort").write_text("1")
+
     def reattach(self, image, disk):
         for _ in range(100):
             if subprocess.run(["umount", str(disk)], capture_output=True).returncode == 0:
@@ -806,7 +845,13 @@ class Driver:
                  "--case-dir", root, "--bin", self.work / "epochfs", "--preload", self.preload],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd="/",
                 start_new_session=True, **as_user)
-            timer = threading.Timer(CASE_TIMEOUT, lambda: os.killpg(proc.pid, signal.SIGKILL))
+            stuck = []
+
+            def give_up():
+                stuck.append(self.describe_hang(proc, root))
+                os.killpg(proc.pid, signal.SIGKILL)
+
+            timer = threading.Timer(CASE_TIMEOUT, give_up)
             timer.start()
             try:
                 for line in proc.stdout:
@@ -815,13 +860,17 @@ class Driver:
                         if msg["result"] == "error":
                             raise RuntimeError(f"SETUP: {msg['detail']}\n{case}")
                         return None if msg["result"] == "ok" else (msg["kind"], msg["detail"])
-                    if msg["request"] == "cut power":
+                    if msg["request"].startswith("abort"):
+                        self.abort_fuse(msg["request"].split()[1])
+                    elif msg["request"] == "cut power":
                         self.cut_power(disk)
                     else:
                         self.reattach(image, disk)
                     proc.stdin.write("ok\n")
                     proc.stdin.flush()
-                return ("hang", f"no result within {CASE_TIMEOUT} s")
+                if not stuck:
+                    raise RuntimeError(f"SETUP: worker died without a result\n{case}")
+                return ("hang", f"no result within {CASE_TIMEOUT} s\n{stuck[0]}")
             finally:
                 timer.cancel()
         finally:
@@ -835,6 +884,23 @@ class Driver:
             if loop:
                 subprocess.run(["umount", "-l", str(disk)], capture_output=True)
             shutil.rmtree(root, ignore_errors=True)
+
+    @staticmethod
+    def describe_hang(proc, root):
+        """Where the worker is stuck, and what the kernel says about the daemon's threads."""
+        os.kill(proc.pid, signal.SIGUSR1)
+        time.sleep(0.5)
+        lines = (root / "worker.trace").read_text().splitlines()
+        for stat_file in pathlib.Path("/proc").glob("[0-9]*/stat"):
+            try:
+                if os.getpgid(int(stat_file.parent.name)) != proc.pid:
+                    continue
+                for task in (stat_file.parent / "task").iterdir():
+                    name = (task / "comm").read_text().strip()
+                    lines.append(f"  {name}: {(task / 'wchan').read_text()}")
+            except OSError:
+                continue
+        return "\n".join(lines)
 
     def shrink(self, case, mode, kind):
         """Removes operations while the same kind of violation still occurs."""
