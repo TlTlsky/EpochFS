@@ -1235,3 +1235,661 @@ fn m1_mcp_stdio_all_eight_tools_and_stale_claim_check() {
     drop(mcp);
     ws.unmount_clean(idx);
 }
+
+#[test]
+fn e01_partial_restore_all_four_cli_combos_and_two_controls() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping e01_partial_restore_all_four_cli_combos_and_two_controls: FUSE unavailable"
+        );
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let mut ws = GitSecWorkspace::new("e01");
+    fs::create_dir_all(ws.lower.join("d")).unwrap();
+    fs::write(ws.lower.join("d/f"), b"clean-f\n").unwrap();
+    ws.init_workspace("e01-ws");
+    let state_dir = ws.state_dir();
+    let state_str = state_dir.to_str().unwrap().to_string();
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+
+    let idx = ws.spawn_mount(40);
+    ws.run_ok(&[
+        "checkpoint",
+        "create",
+        "--mount",
+        &mnt_str,
+        "clean",
+        "--json",
+    ]);
+
+    // Replace directory `d` with regular file `d`, and create `x.txt` through the mount.
+    fs::remove_dir_all(ws.mnt.join("d")).unwrap();
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(ws.mnt.join("d"))
+            .unwrap();
+        f.write_all(b"d-file\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(ws.mnt.join("x.txt"))
+            .unwrap();
+        f.write_all(b"x-body\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    // Ensure coalesced writes flush to meta.db before testing offline/online restore.
+    ws.run_ok(&["history", "--mount", &mnt_str, "--limit", "10", "--json"]);
+
+    let assert_clean_state_and_fsck = |ws: &GitSecWorkspace, mounted: bool, label: &str| {
+        assert_eq!(
+            fs::read(ws.lower.join("x.txt")).unwrap(),
+            b"x-body\n",
+            "{label}: x.txt must NOT be deleted on failed restore"
+        );
+        assert!(
+            fs::symlink_metadata(ws.lower.join("d")).unwrap().is_file(),
+            "{label}: d must remain a regular file"
+        );
+        assert_eq!(
+            fs::read(ws.lower.join("d")).unwrap(),
+            b"d-file\n",
+            "{label}: d content must remain intact"
+        );
+        let fsck = if mounted {
+            ws.run_json(&[
+                "fsck",
+                "--mount",
+                &mnt_str,
+                "--check-only",
+                "--verify-content",
+                "--json",
+            ])
+        } else {
+            ws.run_json(&[
+                "fsck",
+                "--state-dir",
+                &state_str,
+                "--check-only",
+                "--verify-content",
+                "--json",
+            ])
+        };
+        assert_eq!(fsck["ok"], true, "{label} fsck: {fsck}");
+        assert_eq!(
+            fsck["warnings"].as_array().map(Vec::len),
+            Some(0),
+            "{label} fsck warnings: {fsck}"
+        );
+        assert_eq!(
+            fsck["lower_sync"]["drifted_paths"].as_u64(),
+            Some(0),
+            "{label} fsck drifted_paths: {fsck}"
+        );
+    };
+
+    // 1 & 2: Online FUSE restore (without and with --force) for `--paths d/f,x.txt`.
+    for (label, extra_force) in [("online-no-force", false), ("online-force", true)] {
+        let mut args = vec![
+            "restore",
+            "--mount",
+            &mnt_str,
+            "clean",
+            "--paths",
+            "d/f,x.txt",
+        ];
+        if extra_force {
+            args.push("--force");
+        }
+        let (_out, stderr) = ws.run_expect_code(&args, 1);
+        assert!(
+            stderr.contains("d"),
+            "{label}: expected error mentioning 'd', got: {stderr}"
+        );
+        assert_clean_state_and_fsck(&ws, true, label);
+    }
+
+    // Control 1 (online): `--paths d/f` fails cleanly with 0 drift.
+    let _ = ws.run_expect_code(
+        &["restore", "--mount", &mnt_str, "clean", "--paths", "d/f"],
+        1,
+    );
+    assert_clean_state_and_fsck(&ws, true, "control-online-d-f-only");
+
+    ws.unmount_clean(idx);
+
+    // 3 & 4: Offline `--state-dir` restore (without and with --force) for `--paths d/f,x.txt`.
+    for (label, extra_force) in [("offline-no-force", false), ("offline-force", true)] {
+        let mut args = vec![
+            "restore",
+            "--state-dir",
+            &state_str,
+            "clean",
+            "--paths",
+            "d/f,x.txt",
+        ];
+        if extra_force {
+            args.push("--force");
+        }
+        let (_out, stderr) = ws.run_expect_code(&args, 1);
+        assert!(
+            stderr.contains("d"),
+            "{label}: expected error mentioning 'd', got: {stderr}"
+        );
+        assert_clean_state_and_fsck(&ws, false, label);
+    }
+
+    // Control 2 (offline): `--paths d,x.txt` succeeds cleanly with 0 drift.
+    ws.run_ok(&[
+        "restore",
+        "--state-dir",
+        &state_str,
+        "clean",
+        "--paths",
+        "d,x.txt",
+        "--json",
+    ]);
+    assert!(fs::symlink_metadata(ws.lower.join("d")).unwrap().is_dir());
+    assert_eq!(fs::read(ws.lower.join("d/f")).unwrap(), b"clean-f\n");
+    assert!(!ws.lower.join("x.txt").exists());
+    let fsck_after = ws.run_json(&[
+        "fsck",
+        "--state-dir",
+        &state_str,
+        "--check-only",
+        "--verify-content",
+        "--json",
+    ]);
+    assert_eq!(fsck_after["ok"], true, "{fsck_after}");
+    assert_eq!(
+        fsck_after["warnings"].as_array().map(Vec::len),
+        Some(0),
+        "{fsck_after}"
+    );
+    assert_eq!(
+        fsck_after["lower_sync"]["drifted_paths"].as_u64(),
+        Some(0),
+        "{fsck_after}"
+    );
+}
+
+#[test]
+fn e06_e08_e09_handoff_aba_branch_priority_and_nonexistent_branch_cli_and_mcp() {
+    if !fuse_available() {
+        eprintln!(
+            "skipping e06_e08_e09_handoff_aba_branch_priority_and_nonexistent_branch_cli_and_mcp: FUSE unavailable"
+        );
+        return;
+    }
+    let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let mut ws = GitSecWorkspace::new("e0689");
+    fs::write(ws.lower.join("foo.txt"), b"payload-A\n").unwrap();
+    ws.init_workspace("e0689-ws");
+    let state_dir = ws.state_dir();
+    let state_str = state_dir.to_str().unwrap().to_string();
+    let mnt_str = ws.mnt.to_str().unwrap().to_string();
+
+    let idx_main = ws.spawn_mount(40);
+    ws.setup_standard_views();
+    ws.run_ok(&[
+        "checkpoint",
+        "create",
+        "--mount",
+        &mnt_str,
+        "cp-a",
+        "--json",
+    ]);
+
+    // Session agy-s1 reads foo.txt (`A`), registers clm-1, and exports old_bundle.json.
+    assert_eq!(fs::read(ws.view_a.join("foo.txt")).unwrap(), b"payload-A\n");
+    let clm1 = ws.run_json(&[
+        "claim",
+        "add",
+        "--mount",
+        &mnt_str,
+        "--session",
+        "agy-s1",
+        "--actor",
+        "agent:antigravity",
+        "--kind",
+        "TestResult",
+        "--summary",
+        "foo verified as A",
+        "--json",
+    ]);
+    assert_eq!(clm1["status"], "Fresh");
+    let clm1_id = clm1["display_id"].as_str().unwrap().to_string();
+
+    let old_bundle = ws.root.join("old_bundle.json");
+    let old_bundle_str = old_bundle.to_str().unwrap().to_string();
+    ws.run_ok(&[
+        "handoff",
+        "export",
+        "--mount",
+        &mnt_str,
+        "--session",
+        "agy-s1",
+        "--out",
+        &old_bundle_str,
+        "--json",
+    ]);
+
+    // Also keep a clean copy of a fresh bundle from `cp-a` on `main` for E08 tests later (after fork).
+    let feat_src_bundle = ws.root.join("main_fresh_bundle.json");
+    fs::copy(&old_bundle, &feat_src_bundle).unwrap();
+    let feat_src_bundle_str = feat_src_bundle.to_str().unwrap().to_string();
+
+    // Fork `feat` from `@cp:cp-a` BEFORE A->B->A happens on `main`, and fork `empty-feat` later for E09.
+    ws.run_ok(&[
+        "fork", "--mount", &mnt_str, "@cp:cp-a", "--name", "feat", "--json",
+    ]);
+
+    // agy-s2 performs two independent writes with fsync: A -> B -> A.
+    write_file(&ws.view_b.join("foo.txt"), b"payload-B\n");
+    // Flush write B cleanly as an independent event before writing A back.
+    let hist_b = ws.run_json(&[
+        "history", "--mount", &mnt_str, "--op", "Write", "--limit", "5", "--json",
+    ]);
+    assert!(!hist_b.as_array().unwrap().is_empty());
+
+    write_file(&ws.view_b.join("foo.txt"), b"payload-A\n");
+    let hist_after = ws.run_json(&[
+        "history", "--mount", &mnt_str, "--op", "Write", "--limit", "10", "--json",
+    ]);
+    assert!(
+        hist_after.as_array().unwrap().len() >= 2,
+        "expected 2 independent Write events for A->B->A: {hist_after}"
+    );
+
+    // --- E06: CLI claim verify AND handoff verify (--strict-tree & default) MUST both reject old_bundle ---
+    let (clm_ver, _) = ws.run_json_expect_code(
+        &["claim", "verify", "--mount", &mnt_str, &clm1_id, "--json"],
+        3,
+    );
+    assert_eq!(clm_ver["status"], "Stale");
+
+    for strict in [false, true] {
+        let mut args = vec![
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_str,
+            &old_bundle_str,
+            "--json",
+        ];
+        if strict {
+            args.push("--strict-tree");
+        }
+        let (hv, _) = ws.run_json_expect_code(&args, 3);
+        assert_eq!(
+            hv["verdict"], "Reject",
+            "E06 strict={strict} must reject old bundle after A->B->A: {hv}"
+        );
+        assert_eq!(hv["status"], "Stale");
+    }
+
+    // --- E06: MCP claim_check and handoff_verify MUST match ---
+    let mut mcp = ws.spawn_mcp("e0689-ws");
+    mcp.call(
+        "initialize",
+        Some(json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "e06-test", "version": "1" } })),
+    );
+    mcp.notify("notifications/initialized", None);
+
+    let mcp_clm = mcp.call_tool("claim_check", json!({ "claim_id": clm1_id }));
+    assert_eq!(mcp_clm["isError"], false);
+    assert_eq!(mcp_clm["structuredContent"]["status"], "Stale");
+    assert_eq!(mcp_clm["structuredContent"]["exit_code"], 3);
+
+    let mcp_old_hv = mcp.call_tool("handoff_verify", json!({ "bundle_path": old_bundle_str }));
+    assert_eq!(mcp_old_hv["isError"], false);
+    assert_eq!(
+        mcp_old_hv["structuredContent"]["verdict"], "Reject",
+        "E06 MCP handoff_verify must reject old bundle: {mcp_old_hv}"
+    );
+    assert_eq!(mcp_old_hv["structuredContent"]["status"], "Stale");
+    assert_eq!(mcp_old_hv["structuredContent"]["exit_code"], 3);
+
+    // Control for E06: re-read A, register new claim clm-2, export new_bundle -> Accept / 0 in CLI & MCP!
+    assert_eq!(fs::read(ws.view_a.join("foo.txt")).unwrap(), b"payload-A\n");
+    let clm2 = ws.run_json(&[
+        "claim",
+        "add",
+        "--mount",
+        &mnt_str,
+        "--session",
+        "agy-s1",
+        "--actor",
+        "agent:antigravity",
+        "--kind",
+        "TestResult",
+        "--summary",
+        "foo re-verified after A->B->A",
+        "--json",
+    ]);
+    assert_eq!(clm2["status"], "Fresh");
+    let new_bundle = ws.root.join("new_bundle.json");
+    let new_bundle_str = new_bundle.to_str().unwrap().to_string();
+    ws.run_ok(&[
+        "handoff",
+        "export",
+        "--mount",
+        &mnt_str,
+        "--session",
+        "agy-s1",
+        "--out",
+        &new_bundle_str,
+        "--json",
+    ]);
+    let (hv_new, _) = ws.run_json_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_str,
+            "--strict-tree",
+            &new_bundle_str,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(hv_new["verdict"], "Accept");
+    assert_eq!(hv_new["status"], "Fresh");
+
+    let mcp_new_hv = mcp.call_tool("handoff_verify", json!({ "bundle_path": new_bundle_str }));
+    assert_eq!(mcp_new_hv["isError"], false);
+    assert_eq!(mcp_new_hv["structuredContent"]["verdict"], "Accept");
+    assert_eq!(mcp_new_hv["structuredContent"]["exit_code"], 0);
+
+    // --- E09: Nonexistent misspelled branch `mian` rejected in CLI & MCP ---
+    let _ = ws.run_expect_code(
+        &[
+            "handoff",
+            "export",
+            "--mount",
+            &mnt_str,
+            "--branch",
+            "mian",
+            "--session",
+            "agy-s1",
+            "--json",
+        ],
+        1,
+    );
+    let _ = ws.run_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_str,
+            "--branch",
+            "mian",
+            "--strict-tree",
+            &new_bundle_str,
+            "--json",
+        ],
+        1,
+    );
+    let bad_exp_out = ws.root.join("bad_exp.json");
+    let mcp_bad_exp = mcp.call_tool(
+        "handoff_export",
+        json!({ "session": "agy-s1", "branch": "mian", "bundle_path": bad_exp_out.to_str().unwrap() }),
+    );
+    assert_eq!(mcp_bad_exp["isError"], true);
+    let mcp_bad_ver = mcp.call_tool(
+        "handoff_verify",
+        json!({ "branch": "mian", "bundle_path": new_bundle_str }),
+    );
+    assert_eq!(mcp_bad_ver["isError"], true);
+    drop(mcp);
+
+    // --- E08: Mount `feat` and modify `foo.txt` on `feat` -> `--mount feat_mnt` resolves `feat`, Reject / 3 ---
+    let mnt_feat = ws.root.join("mnt_feat");
+    let rf_feat = ws.root.join("ready_feat");
+    fs::create_dir_all(&mnt_feat).unwrap();
+    let mut feat_cmd = ws.cmd(&[
+        "mount",
+        "--state-dir",
+        &state_str,
+        "--branch",
+        "feat",
+        "--mountpoint",
+        mnt_feat.to_str().unwrap(),
+        "--ready-file",
+        rf_feat.to_str().unwrap(),
+        "--coalesce-ms",
+        "40",
+    ]);
+    feat_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut feat_child = feat_cmd.spawn().expect("spawn feat mount");
+    wait_for_ready_file(&rf_feat, &mut feat_child, Duration::from_secs(10));
+    let mnt_feat_str = mnt_feat.to_str().unwrap().to_string();
+
+    write_file(&mnt_feat.join("foo.txt"), b"FEAT-MODIFIED\n");
+    ws.run_ok(&[
+        "history",
+        "--mount",
+        &mnt_feat_str,
+        "--limit",
+        "5",
+        "--json",
+    ]);
+
+    // Wait: `feat_src_bundle` had `clm-1` (`main` @ seq before A->B->A) where `foo.txt == payload-A`.
+    // 1. Different-branch mount (`--mount mnt_feat` without `--branch`) MUST resolve to `feat`, Reject / 3, and emit cross-branch notice!
+    let (hv_feat, hv_feat_stderr) = ws.run_json_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_feat_str,
+            &feat_src_bundle_str,
+            "--json",
+        ],
+        3,
+    );
+    assert_eq!(
+        hv_feat["branch_id"], "feat",
+        "E08 --mount feat must verify against feat, got: {hv_feat}"
+    );
+    assert_eq!(hv_feat["verdict"], "Reject");
+    assert!(
+        hv_feat_stderr.contains("main") && hv_feat_stderr.contains("feat"),
+        "E08 expected cross-branch notice on stderr, got: {hv_feat_stderr}"
+    );
+
+    // 2. Explicit `--branch main` overrides `--mount mnt_feat` (wait: on `main` clm-1 is now Stale from E06, so use `new_bundle` exported from `main`!).
+    let (hv_override, _) = ws.run_json_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_feat_str,
+            "--branch",
+            "main",
+            &new_bundle_str,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(hv_override["branch_id"], "main");
+    assert_eq!(hv_override["verdict"], "Accept");
+
+    // 3. Same-branch mount (`--mount mnt_main` with `new_bundle` from `main`) -> Accept / 0 with no cross-branch notice.
+    let (hv_same, hv_same_stderr) = ws.run_json_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--mount",
+            &mnt_str,
+            &new_bundle_str,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(hv_same["branch_id"], "main");
+    assert_eq!(hv_same["verdict"], "Accept");
+    assert!(
+        !hv_same_stderr.contains("source branch"),
+        "unexpected cross-branch notice on same-branch verify: {hv_same_stderr}"
+    );
+
+    // 4. MCP with `--mount mnt_feat` resolves `feat`, Reject / 3!
+    let mut mcp_feat_child = ws
+        .cmd(&["mcp", "--mount", &mnt_feat_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn epochfs mcp --mount feat");
+    let mut mcp_feat = McpSession {
+        stdin: mcp_feat_child.stdin.take().unwrap(),
+        stdout: BufReader::new(mcp_feat_child.stdout.take().unwrap()),
+        child: mcp_feat_child,
+        next_id: 1,
+    };
+    mcp_feat.call(
+        "initialize",
+        Some(json!({ "protocolVersion": "2025-11-25", "capabilities": {} })),
+    );
+    mcp_feat.notify("notifications/initialized", None);
+    let mcp_feat_hv = mcp_feat.call_tool(
+        "handoff_verify",
+        json!({ "bundle_path": feat_src_bundle_str }),
+    );
+    assert_eq!(mcp_feat_hv["isError"], false);
+    assert_eq!(mcp_feat_hv["structuredContent"]["branch_id"], "feat");
+    assert_eq!(mcp_feat_hv["structuredContent"]["verdict"], "Reject");
+    assert_eq!(mcp_feat_hv["structuredContent"]["exit_code"], 3);
+    assert!(
+        mcp_feat_hv["structuredContent"]["notices"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|n| {
+                let s = n.as_str().unwrap_or("");
+                s.contains("main") && s.contains("feat")
+            })),
+        "expected cross-branch notice in MCP structuredContent.notices: {mcp_feat_hv}"
+    );
+
+    // Explicit branch override on MCP (`branch: "main"`) overrides `--mount mnt_feat`.
+    let mcp_feat_override = mcp_feat.call_tool(
+        "handoff_verify",
+        json!({ "bundle_path": new_bundle_str, "branch": "main" }),
+    );
+    assert_eq!(mcp_feat_override["isError"], false);
+    assert_eq!(mcp_feat_override["structuredContent"]["branch_id"], "main");
+    assert_eq!(mcp_feat_override["structuredContent"]["verdict"], "Accept");
+    assert_eq!(mcp_feat_override["structuredContent"]["exit_code"], 0);
+    drop(mcp_feat);
+
+    // Unmount `feat` and `main`.
+    let _ = ws.run_output(&["unmount", "--mountpoint", &mnt_feat_str]);
+    let _ = feat_child.wait();
+    run_fusermount_lazy_unmount(&mnt_feat);
+    ws.unmount_clean(idx_main);
+
+    // 5. Offline unmounted verify (`--state-dir`) falls back to bundle source branch (`main`), Accept / 0!
+    let (hv_offline, _) = ws.run_json_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--state-dir",
+            &state_str,
+            &new_bundle_str,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(hv_offline["branch_id"], "main");
+    assert_eq!(hv_offline["verdict"], "Accept");
+
+    // 6. CLI `--help` documents branch resolution priority.
+    let help_out = ws.run_ok(&["handoff", "verify", "--help"]);
+    assert!(
+        help_out.contains("--branch") && help_out.contains("--mount"),
+        "expected branch priority documented in `handoff verify --help`:\n{help_out}"
+    );
+
+    // 7. E09 control: real empty initialized workspace + empty forked branch succeed in CLI & MCP.
+    let empty_ws = GitSecWorkspace::new("e09-empty");
+    empty_ws.init_workspace("e09-empty-ws");
+    let empty_state = empty_ws.state_dir();
+    let empty_state_str = empty_state.to_str().unwrap().to_string();
+    empty_ws.run_ok(&[
+        "fork",
+        "--state-dir",
+        &empty_state_str,
+        "@head",
+        "--name",
+        "empty-fork",
+        "--json",
+    ]);
+    let empty_bundle = empty_ws.root.join("empty_bundle.json");
+    let empty_bundle_str = empty_bundle.to_str().unwrap().to_string();
+    empty_ws.run_ok(&[
+        "handoff",
+        "export",
+        "--state-dir",
+        &empty_state_str,
+        "--branch",
+        "empty-fork",
+        "--session",
+        "agy-empty",
+        "--out",
+        &empty_bundle_str,
+        "--json",
+    ]);
+    let (empty_hv, _) = empty_ws.run_json_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--state-dir",
+            &empty_state_str,
+            "--branch",
+            "empty-fork",
+            "--strict-tree",
+            &empty_bundle_str,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(empty_hv["verdict"], "Accept");
+    assert_eq!(empty_hv["branch_id"], "empty-fork");
+
+    // Nonexistent `mian` fails in CLI & MCP on this workspace too.
+    let _ = empty_ws.run_expect_code(
+        &[
+            "handoff",
+            "export",
+            "--state-dir",
+            &empty_state_str,
+            "--branch",
+            "mian",
+            "--session",
+            "agy-empty",
+        ],
+        1,
+    );
+    let _ = empty_ws.run_expect_code(
+        &[
+            "handoff",
+            "verify",
+            "--state-dir",
+            &empty_state_str,
+            "--branch",
+            "mian",
+            "--strict-tree",
+            &empty_bundle_str,
+        ],
+        1,
+    );
+}

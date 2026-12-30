@@ -105,15 +105,18 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
         live_hashes.insert(hash);
     }
 
-    let cutoff_seq = match opts.keep_events {
-        Some(keep_n) => {
-            let max_seq = match &opts.branch {
-                Some(b) => db.max_seq_for_branch(b)?.unwrap_or(0),
-                None => db.max_seq()?.unwrap_or(0),
-            };
-            Some(max_seq.saturating_sub(keep_n))
-        }
-        None => None,
+    enum KeepWindowFloor {
+        All,
+        Since(Seq),
+        None,
+    }
+    let keep_floor = match opts.keep_events {
+        None => KeepWindowFloor::All,
+        Some(0) => KeepWindowFloor::None,
+        Some(keep_n) => match db.nth_latest_event_seq(opts.branch.as_ref(), keep_n)? {
+            Some(min_seq) => KeepWindowFloor::Since(min_seq),
+            None => KeepWindowFloor::All,
+        },
     };
 
     let mut pruned_event_refs: BTreeMap<ContentHash, Seq> = BTreeMap::new();
@@ -125,13 +128,13 @@ fn run_gc_with_db(db: &MetaDb, cas: &CasStore, opts: &GcOptions) -> Result<GcRep
         }
         for ev in &batch {
             after_seq = ev.seq;
-            let is_pruned = match (cutoff_seq, &opts.branch) {
-                (Some(cutoff), Some(target_branch)) => {
-                    ev.branch_id == *target_branch && ev.seq <= cutoff
-                }
-                (Some(cutoff), None) => ev.seq <= cutoff,
-                (None, _) => false,
-            };
+            let in_target_scope = opts.branch.as_ref().is_none_or(|b| ev.branch_id == *b);
+            let is_pruned = in_target_scope
+                && match keep_floor {
+                    KeepWindowFloor::All => false,
+                    KeepWindowFloor::None => true,
+                    KeepWindowFloor::Since(min_seq) => ev.seq < min_seq,
+                };
             for hash in collect_event_cas_hashes(ev, threshold) {
                 if is_pruned {
                     pruned_event_refs

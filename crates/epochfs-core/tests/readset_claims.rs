@@ -3473,7 +3473,12 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     let reflog = view_b.lookup_op(logs_dir.ino, OsStr::new("HEAD")).unwrap();
     inv.inodes.lock().unwrap().clear();
     let (fh_git, _) = view_b
-        .open_existing(202, 1000, reflog.ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .open_existing(
+            202,
+            1000,
+            reflog.ino,
+            open_flags::O_WRONLY | open_flags::O_APPEND,
+        )
         .unwrap();
     view_b.write_handle(202, fh_git, 9, b"reflog-1\n").unwrap();
     view_b.release_handle(202, 1000, fh_git).unwrap();
@@ -3493,10 +3498,20 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     let item_b = view_b.lookup_op(sub_b.ino, OsStr::new("item.txt")).unwrap();
 
     let (fh_a, _) = view_a
-        .open_existing(101, 1000, item_a.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .open_existing(
+            101,
+            1000,
+            item_a.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
         .unwrap();
     let (fh_b, _) = view_b
-        .open_existing(202, 1000, item_b.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .open_existing(
+            202,
+            1000,
+            item_b.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
         .unwrap();
     view_a.write_handle(101, fh_a, 0, b"150\n").unwrap();
     view_a.release_handle(101, 1000, fh_a).unwrap();
@@ -3526,4 +3541,430 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     drop(view_a);
     drop(view_b);
     shared.shutdown();
+}
+
+#[test]
+fn e06_handoff_verify_rejects_old_bundle_after_a_b_a_revert_and_accepts_reregistered() {
+    let tmp = tempdir().unwrap();
+    let (mut db, _db_path) = open_test_db(tmp.path());
+
+    let branch = BranchId::new("main");
+    let session = SessionId::new("agy-s1");
+    seed_file(&mut db, 1, 1, "main", "foo.txt", b"content-A\n");
+    record_read(&db, "agy-s1", "main", "foo.txt", b"content-A\n", 1, 100);
+
+    // Export a readset-only bundle BEFORE claim registration too (covers readset-only check_dep_against_db).
+    let old_rs_only_bundle = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e06".to_string(),
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            checkpoint: None,
+        },
+    )
+    .unwrap();
+    assert!(old_rs_only_bundle.claims.is_empty());
+    assert_eq!(old_rs_only_bundle.readset.len(), 1);
+
+    let clm1 = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "verified content-A".to_string(),
+            paths: Some(vec![RelPath::new("foo.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(clm1.status, ClaimStatus::Fresh);
+
+    let old_bundle = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e06".to_string(),
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            checkpoint: None,
+        },
+    )
+    .unwrap();
+
+    // Two independent mutating writes: A -> B -> A.
+    let ev_b = make_event(
+        2,
+        2,
+        "agent:antigravity",
+        "agy-s2",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "foo.txt",
+        None,
+        file_state(b"content-A\n"),
+        file_state(b"content-B\n"),
+    );
+    let ev_a = make_event(
+        3,
+        3,
+        "agent:antigravity",
+        "agy-s2",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "foo.txt",
+        None,
+        file_state(b"content-B\n"),
+        file_state(b"content-A\n"),
+    );
+    db.insert_tx(2, &[ev_b]).unwrap();
+    db.insert_tx(3, &[ev_a]).unwrap();
+
+    // 1. Old bundle MUST be Rejected (`Stale`) even with `--strict-tree`-equivalent (tree root matches!).
+    let old_rep = verify_handoff(&db, &old_bundle, None, "ws-e06", true).unwrap();
+    assert_eq!(old_rep.verdict, HandoffVerdict::Reject, "{old_rep:?}");
+    assert_eq!(old_rep.status, ClaimStatus::Stale);
+    assert!(old_rep.tree_root_match);
+    assert_eq!(old_rep.claims[0].status, ClaimStatus::Stale);
+    assert_eq!(old_rep.claims[0].stored_status, ClaimStatus::Stale);
+
+    // 2. Readset-only old bundle MUST ALSO be Rejected due to intervening seq 2 > bound_seq 1.
+    let old_rs_rep = verify_handoff(&db, &old_rs_only_bundle, None, "ws-e06", false).unwrap();
+    assert_eq!(old_rs_rep.verdict, HandoffVerdict::Reject, "{old_rs_rep:?}");
+    assert_eq!(old_rs_rep.status, ClaimStatus::Stale);
+    assert_eq!(old_rs_rep.readset_changes.len(), 1);
+
+    // 3. Re-reading A, registering clm-2, and exporting new_bundle MUST Accept/Fresh.
+    record_read(&db, "agy-s1", "main", "foo.txt", b"content-A\n", 3, 200);
+    let clm2 = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "re-verified content-A".to_string(),
+            paths: Some(vec![RelPath::new("foo.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(clm2.status, ClaimStatus::Fresh);
+
+    let new_bundle = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e06".to_string(),
+            branch_id: branch,
+            session_id: session,
+            checkpoint: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(new_bundle.claims.len(), 1);
+    assert_eq!(new_bundle.claims[0].claim_id, clm2.claim_id);
+    assert_eq!(new_bundle.excluded_stale_claims, vec![clm1.claim_id]);
+
+    let new_rep = verify_handoff(&db, &new_bundle, None, "ws-e06", true).unwrap();
+    assert_eq!(new_rep.verdict, HandoffVerdict::Accept, "{new_rep:?}");
+    assert_eq!(new_rep.status, ClaimStatus::Fresh);
+}
+
+#[test]
+fn e09_export_and_verify_reject_missing_branch_and_allow_real_empty_branch() {
+    use epochfs_core::cas::{CasConfig, CasStore};
+    use epochfs_core::coalesce::PathRouter;
+    use epochfs_core::version::{ForkOptions, fork_branch};
+    use epochfs_core::wal_meta::Journal;
+    use epochfs_core::workspace::write_workspace_json;
+
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    write_workspace_json(&state, "ws-e09", &lower).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+
+    // Create a real empty forked branch `empty-feat`.
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "empty-feat".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    let mut db = MetaDb::open(state.join("meta.db")).unwrap();
+
+    // Misspelled nonexistent branch `mian` MUST error on BOTH export_handoff and verify_handoff.
+    let err_exp = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e09".to_string(),
+            branch_id: BranchId::new("mian"),
+            session_id: SessionId::new("s1"),
+            checkpoint: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_exp.to_string().contains("mian"),
+        "expected branch error for mian: {err_exp}"
+    );
+
+    // Real empty branch `empty-feat` MUST succeed for export and strict-tree verify.
+    let empty_bundle = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e09".to_string(),
+            branch_id: BranchId::new("empty-feat"),
+            session_id: SessionId::new("s1"),
+            checkpoint: None,
+        },
+    )
+    .unwrap();
+    let ok_empty = verify_handoff(&db, &empty_bundle, None, "ws-e09", true).unwrap();
+    assert_eq!(ok_empty.verdict, HandoffVerdict::Accept);
+
+    // Verifying any bundle against nonexistent `mian` MUST error.
+    let err_ver = verify_handoff(
+        &db,
+        &empty_bundle,
+        Some(&BranchId::new("mian")),
+        "ws-e09",
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        err_ver.to_string().contains("mian"),
+        "expected branch error for mian: {err_ver}"
+    );
+}
+
+#[test]
+fn e06_single_tx_a_b_a_and_ancestor_dir_chmod_restore() {
+    use epochfs_core::readset::evaluate_claims_read_only;
+
+    let tmp = tempdir().unwrap();
+    let (mut db, _) = open_test_db(tmp.path());
+    let branch = BranchId::new("main");
+    let session = SessionId::new("agy-s1");
+
+    // Seed foo.txt = A and d/sub.txt = keep under dir d (0o700).
+    seed_file(&mut db, 1, 1, "main", "foo.txt", b"A\n");
+    let ev_dir = make_event(
+        2,
+        2,
+        "agent:antigravity",
+        "agy-seed",
+        "mkdir",
+        OpKind::Mkdir,
+        "main",
+        "d",
+        None,
+        FileState::default(),
+        FileState {
+            exists: true,
+            kind: Some(FileKind::Dir),
+            size: 0,
+            mode: 0o700,
+            content_hash: None,
+        },
+    );
+    let ev_sub = make_event(
+        3,
+        2,
+        "agent:antigravity",
+        "agy-seed",
+        "write_file",
+        OpKind::Create,
+        "main",
+        "d/sub.txt",
+        None,
+        FileState::default(),
+        file_state(b"keep\n"),
+    );
+    db.insert_tx(2, &[ev_dir, ev_sub]).unwrap();
+
+    record_read(&db, "agy-s1", "main", "foo.txt", b"A\n", 1, 100);
+    record_read(&db, "agy-s1", "main", "d/sub.txt", b"keep\n", 3, 100);
+
+    let clm_foo = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "bound foo.txt=A".to_string(),
+            paths: Some(vec![RelPath::new("foo.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+    let clm_sub = register_claim(
+        &mut db,
+        RegisterClaim {
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            actor_id: Some(ActorId::new("agent:antigravity")),
+            kind: ClaimKind::Summary,
+            summary: "bound d/sub.txt=keep".to_string(),
+            paths: Some(vec![RelPath::new("d/sub.txt").unwrap()]),
+        },
+    )
+    .unwrap();
+
+    let bundle_foo = export_handoff(
+        &mut db,
+        HandoffExportRequest {
+            workspace_id: "ws-e06-batch".to_string(),
+            branch_id: branch.clone(),
+            session_id: session.clone(),
+            checkpoint: None,
+        },
+    )
+    .unwrap();
+
+    // Commit [Write(A->B), Write(B->A)] in ONE transaction AND an ancestor dir-chmod Restore on `d`.
+    let ev_b = make_event(
+        4,
+        3,
+        "agent:antigravity",
+        "agy-other",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "foo.txt",
+        None,
+        file_state(b"A\n"),
+        file_state(b"B\n"),
+    );
+    let ev_a = make_event(
+        5,
+        3,
+        "agent:antigravity",
+        "agy-other",
+        "write_file",
+        OpKind::Write,
+        "main",
+        "foo.txt",
+        None,
+        file_state(b"B\n"),
+        file_state(b"A\n"),
+    );
+    let mut ev_restore_dir = make_event(
+        6,
+        4,
+        "agent:antigravity",
+        "agy-other",
+        "restore",
+        OpKind::Restore,
+        "main",
+        "d",
+        None,
+        dir_state(),
+        dir_state(),
+    );
+    ev_restore_dir.meta.restore = Some(RestoreEventMeta {
+        target_rev: "@head".to_string(),
+        target_seq: 2,
+        paths: vec![RelPath::new("d").unwrap()],
+        restored_files: 0,
+        deleted_files: 0,
+        deltas: vec![TreeDeltaEntry {
+            rel_path: RelPath::new("d").unwrap(),
+            before: Some(TreeItemSnapshot {
+                kind: FileKind::Dir,
+                mode: 0o700,
+                size: 0,
+                content_hash: None,
+            }),
+            after: Some(TreeItemSnapshot {
+                kind: FileKind::Dir,
+                mode: 0o755,
+                size: 0,
+                content_hash: None,
+            }),
+        }],
+    });
+    db.insert_tx(3, &[ev_b, ev_a]).unwrap();
+    db.insert_tx(4, &[ev_restore_dir]).unwrap();
+
+    // `verify_claims`, `evaluate_claims_read_only`, and `verify_handoff` MUST agree:
+    // - `clm_foo` -> Stale (intervening write B@seq=4 inside single tx)
+    // - `clm_sub` -> Fresh (ancestor dir `d` stayed `FileKind::Dir` across Restore)
+    let ro = evaluate_claims_read_only(
+        &db,
+        &ClaimFilter {
+            branch_id: Some(branch.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ro_foo = ro.iter().find(|c| c.claim_id == clm_foo.claim_id).unwrap();
+    let ro_sub = ro.iter().find(|c| c.claim_id == clm_sub.claim_id).unwrap();
+    assert_eq!(ro_foo.status, ClaimStatus::Stale, "{ro_foo:?}");
+    assert_eq!(ro_sub.status, ClaimStatus::Fresh, "{ro_sub:?}");
+
+    let rep_handoff = verify_handoff(&db, &bundle_foo, None, "ws-e06-batch", true).unwrap();
+    assert_eq!(rep_handoff.verdict, HandoffVerdict::Reject);
+    let h_foo = rep_handoff
+        .claims
+        .iter()
+        .find(|c| c.claim_id == clm_foo.claim_id)
+        .unwrap();
+    let h_sub = rep_handoff
+        .claims
+        .iter()
+        .find(|c| c.claim_id == clm_sub.claim_id)
+        .unwrap();
+    assert_eq!(h_foo.status, ClaimStatus::Stale, "{h_foo:?}");
+    assert_eq!(h_sub.status, ClaimStatus::Fresh, "{h_sub:?}");
+
+    let ver_reports = verify_claims(
+        &mut db,
+        &ClaimFilter {
+            branch_id: Some(branch),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let v_foo = ver_reports
+        .iter()
+        .find(|c| c.claim_id == clm_foo.claim_id)
+        .unwrap();
+    let v_sub = ver_reports
+        .iter()
+        .find(|c| c.claim_id == clm_sub.claim_id)
+        .unwrap();
+    assert_eq!(v_foo.status, ClaimStatus::Stale, "{v_foo:?}");
+    assert_eq!(v_sub.status, ClaimStatus::Fresh, "{v_sub:?}");
+
+    let stored_foo = list_claims(
+        &db,
+        &ClaimFilter {
+            ids: vec![clm_foo.claim_id],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_foo[0].status, ClaimStatus::Stale);
 }

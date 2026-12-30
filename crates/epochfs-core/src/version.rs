@@ -23,7 +23,9 @@ use crate::model::{
 pub use crate::model::{BranchRecord, CheckpointRecord, RestoreReport};
 use crate::runtime::validate_ws_id;
 use crate::security_gc::redact::redact_str;
-use crate::staging::{PROMOTE_PREFIX, is_internal_promote_name, metadata_mode};
+use crate::staging::{
+    PROMOTE_PREFIX, PendingFileTime, apply_file_times, is_internal_promote_name, metadata_mode,
+};
 use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
 
 const FORK_TMP_PREFIX: &str = ".fork-tmp-";
@@ -1892,6 +1894,8 @@ pub struct RestoreOptions {
     pub evidence: Option<EvidenceSource>,
 }
 
+type RestoreMidOpHook<'a> = &'a mut dyn FnMut(&RelPath) -> Result<()>;
+
 /// Restores (or rolls back) `work_dir` on `branch_id` using an already-open [`Journal`].
 ///
 /// Performs pre-flight `.git/index.lock` / `.git/HEAD.lock` checks and full CAS object verification
@@ -1904,6 +1908,18 @@ pub fn restore_with_journal(
     router: &PathRouter,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport> {
+    restore_with_journal_inner(journal, work_dir, branch_id, cas, router, opts, None)
+}
+
+fn restore_with_journal_inner(
+    journal: &mut Journal,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+    opts: &RestoreOptions,
+    mid_op_hook: Option<RestoreMidOpHook<'_>>,
+) -> Result<RestoreReport> {
     let spec = RevisionSpec::parse(&opts.rev)?;
     if spec.target == RevisionTarget::Work {
         return Err(EpochError::InvalidArgument(
@@ -1915,6 +1931,10 @@ pub fn restore_with_journal(
 
     let (_, target_seq, target_all) = resolve_db_revision(journal.db(), branch_id, &spec)?;
     let current_all = journal.db().list_tree_entries(branch_id)?;
+    let all_current_by_path: BTreeMap<RelPath, TreeEntry> = current_all
+        .iter()
+        .map(|e| (e.rel_path.clone(), e.clone()))
+        .collect();
 
     let mut target_map: BTreeMap<RelPath, TreeEntry> = BTreeMap::new();
     for entry in &target_all {
@@ -1924,10 +1944,6 @@ pub fn restore_with_journal(
     }
     if !opts.paths.is_empty() {
         let all_target_by_path: BTreeMap<RelPath, TreeEntry> = target_all
-            .iter()
-            .map(|e| (e.rel_path.clone(), e.clone()))
-            .collect();
-        let all_current_by_path: BTreeMap<RelPath, TreeEntry> = current_all
             .iter()
             .map(|e| (e.rel_path.clone(), e.clone()))
             .collect();
@@ -1987,6 +2003,13 @@ pub fn restore_with_journal(
 
     let target_list: Vec<TreeEntry> = target_map.values().cloned().collect();
     verify_cas_for_entries(cas, &target_list)?;
+    preflight_restore_targets(
+        work_dir,
+        router,
+        &target_map,
+        &all_current_by_path,
+        &opts.paths,
+    )?;
 
     let mut deltas = Vec::new();
     let mut restored_files = 0u64;
@@ -2030,17 +2053,29 @@ pub fn restore_with_journal(
         paths: opts.paths.clone(),
     };
 
+    let mut rollback_guard = RestoreRollbackGuard::new(work_dir, cas, &all_current_by_path)?;
     let mut skipped_git = false;
     let mut skipped_bypass = false;
-    let receipt = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
-        let mat = materialize_tree(
+    let receipt_res = journal.commit_restore_with_prepare(&intent, |_db, audit_seq| {
+        let mat = materialize_tree_inner::<fn(&Path, &Path) -> io::Result<()>>(
             work_dir,
             cas,
             router,
             &target_list,
             &opts.paths,
             &tombstoned_paths,
-        )?;
+            true,
+            None,
+            Some(&mut rollback_guard),
+            mid_op_hook,
+        );
+        let mat = match mat {
+            Ok(m) => m,
+            Err(err) => {
+                rollback_guard.rollback();
+                return Err(err);
+            }
+        };
         skipped_git = mat.skipped_git;
         skipped_bypass = mat.skipped_bypass;
 
@@ -2094,7 +2129,17 @@ pub fn restore_with_journal(
                 ..EventMeta::default()
             },
         })
-    })?;
+    });
+    let receipt = match receipt_res {
+        Ok(r) => {
+            rollback_guard.disarm();
+            r
+        }
+        Err(err) => {
+            rollback_guard.rollback();
+            return Err(err);
+        }
+    };
 
     Ok(RestoreReport {
         branch_id: branch_id.clone(),
@@ -2198,17 +2243,11 @@ pub fn fork_branch(
         )));
     }
 
-    let (parent_branch, parent_seq, mut entries) =
+    let (parent_branch, parent_seq, entries) =
         resolve_db_revision(journal.db(), current_branch, &spec)?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
     let tombstones = journal.db().tombstoned_hash_set()?;
-    entries.retain(|entry| {
-        !(matches!(entry.kind, FileKind::File | FileKind::Symlink)
-            && entry
-                .content_hash
-                .is_some_and(|h| !cas.contains(&h) && tombstones.contains(&h)))
-    });
-    verify_cas_for_entries(&cas, &entries)?;
+    verify_cas_for_entries_inner(&cas, &entries, Some((&tombstones, &opts.source_rev)))?;
 
     let (cow_source_branch, cow_source_dir) = if parent_branch.as_str() == "main"
         && current_branch.as_str() != "main"
@@ -2322,6 +2361,14 @@ fn check_git_locks(work_dir: &Path) -> Result<()> {
 }
 
 fn verify_cas_for_entries(cas: &CasStore, entries: &[TreeEntry]) -> Result<()> {
+    verify_cas_for_entries_inner(cas, entries, None)
+}
+
+fn verify_cas_for_entries_inner(
+    cas: &CasStore,
+    entries: &[TreeEntry],
+    fork_ctx: Option<(&HashSet<ContentHash>, &str)>,
+) -> Result<()> {
     for entry in entries {
         if matches!(entry.kind, FileKind::File | FileKind::Symlink) {
             let hash = entry.content_hash.ok_or_else(|| {
@@ -2335,6 +2382,20 @@ fn verify_cas_for_entries(cas: &CasStore, entries: &[TreeEntry]) -> Result<()> {
                     entry.rel_path
                 ))
             })?;
+            if let Some((tombstones, source_rev)) = fork_ctx
+                && !cas.contains(&hash)
+            {
+                if tombstones.contains(&hash) {
+                    return Err(EpochError::NotFound(format!(
+                        "cannot fork from '{source_rev}': CAS blob for '{}' ({hash}) was reclaimed by GC/purge (refusing incomplete branch)",
+                        entry.rel_path
+                    )));
+                }
+                return Err(EpochError::NotFound(format!(
+                    "cannot fork from '{source_rev}': missing CAS blob for '{}' ({hash})",
+                    entry.rel_path
+                )));
+            }
             if !cas.verify(&hash)? {
                 return Err(EpochError::Storage(format!(
                     "CAS object integrity verification failed for '{}' ({hash})",
@@ -2346,24 +2407,113 @@ fn verify_cas_for_entries(cas: &CasStore, entries: &[TreeEntry]) -> Result<()> {
     Ok(())
 }
 
-fn materialize_tree(
+fn preflight_restore_targets(
     work_dir: &Path,
-    cas: &CasStore,
     router: &PathRouter,
-    target_entries: &[TreeEntry],
+    target_map: &BTreeMap<RelPath, TreeEntry>,
+    current_by_path: &BTreeMap<RelPath, TreeEntry>,
     paths_filter: &[RelPath],
-    skip_paths: &HashSet<RelPath>,
-) -> Result<MaterializeOutcome> {
-    materialize_tree_inner::<fn(&Path, &Path) -> io::Result<()>>(
-        work_dir,
-        cas,
-        router,
-        target_entries,
-        paths_filter,
-        skip_paths,
-        true,
-        None,
-    )
+) -> Result<()> {
+    for (rel_path, entry) in target_map {
+        match router.route(rel_path) {
+            PathRoute::GitProtected | PathRoute::Bypassed { .. } => continue,
+            PathRoute::Tracked => {}
+        }
+
+        let mut all_ancestors_exist_as_dirs = true;
+        for anc in ancestor_rel_paths(rel_path) {
+            let abs_anc = work_dir.join(anc.as_str());
+            let anc_selected = paths_filter.is_empty() || matches_path_filter(&anc, paths_filter);
+            if let Some(anc_target) = target_map.get(&anc)
+                && anc_target.kind != FileKind::Dir
+            {
+                return Err(EpochError::Conflict(format!(
+                    "expected directory at '{}': target ancestor '{}' is {:?}",
+                    abs_anc.display(),
+                    anc,
+                    anc_target.kind
+                )));
+            }
+            let can_replace_anc = target_map.contains_key(&anc) && anc_selected;
+            if !can_replace_anc
+                && let Some(cur_anc) = current_by_path.get(&anc)
+                && cur_anc.kind != FileKind::Dir
+            {
+                return Err(EpochError::Conflict(format!(
+                    "expected directory at '{}': ancestor '{}' is currently {:?} (include '{}' in --paths or restore the full tree)",
+                    abs_anc.display(),
+                    anc,
+                    cur_anc.kind,
+                    anc
+                )));
+            }
+            if all_ancestors_exist_as_dirs {
+                match fs::symlink_metadata(&abs_anc) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                    Ok(_) => {
+                        if !can_replace_anc {
+                            return Err(EpochError::Conflict(format!(
+                                "expected directory at '{}': ancestor '{}' exists on disk as a non-directory (include '{}' in --paths or restore the full tree)",
+                                abs_anc.display(),
+                                anc,
+                                anc
+                            )));
+                        }
+                        all_ancestors_exist_as_dirs = false;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        all_ancestors_exist_as_dirs = false;
+                    }
+                    Err(e) => return Err(EpochError::Io(e)),
+                }
+            }
+        }
+
+        if entry.kind != FileKind::Dir && all_ancestors_exist_as_dirs {
+            let abs = work_dir.join(rel_path.as_str());
+            match fs::symlink_metadata(&abs) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    if dir_contains_protected_entry(&abs, rel_path.as_str(), router)? {
+                        return Err(EpochError::Conflict(format!(
+                            "cannot replace directory '{}' with {:?}: contains protected or ignored entries",
+                            rel_path, entry.kind
+                        )));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(EpochError::Io(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dir_contains_protected_entry(dir: &Path, rel_prefix: &str, router: &PathRouter) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            return Ok(true);
+        };
+        if is_internal_promote_name(name) {
+            continue;
+        }
+        let rel_str = format!("{rel_prefix}/{name}");
+        let rel_path = RelPath::new(&rel_str)?;
+        match router.route(&rel_path) {
+            PathRoute::GitProtected | PathRoute::Bypassed { .. } => return Ok(true),
+            PathRoute::Tracked => {}
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && dir_contains_protected_entry(&entry.path(), &rel_str, router)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn materialize_tree_for_recovery(
@@ -2381,6 +2531,8 @@ pub(crate) fn materialize_tree_for_recovery(
         &[],
         skip_paths,
         false,
+        None,
+        None,
         None,
     )
 }
@@ -2445,8 +2597,416 @@ where
         &HashSet::new(),
         false,
         Some(&cow),
+        None,
+        None,
     )?;
     Ok(())
+}
+
+enum RestoreUndoOp {
+    RemoveCreatedFileOrSymlink(PathBuf),
+    RemoveCreatedDir(PathBuf),
+    RestoreFile {
+        path: PathBuf,
+        backup: Option<PathBuf>,
+        mode: u32,
+        atime: PendingFileTime,
+        mtime: PendingFileTime,
+    },
+    RestoreSymlink {
+        path: PathBuf,
+        target: Vec<u8>,
+    },
+    RestoreDir {
+        path: PathBuf,
+        mode: u32,
+        atime: PendingFileTime,
+        mtime: PendingFileTime,
+    },
+    RestoreModeAndTimes {
+        path: PathBuf,
+        is_dir: bool,
+        mode: u32,
+        atime: PendingFileTime,
+        mtime: PendingFileTime,
+    },
+}
+
+struct BackupTempDir {
+    path: PathBuf,
+}
+
+impl BackupTempDir {
+    fn new() -> Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let seq = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("epochfs-restore-rb.{}.{seq}", std::process::id()));
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(EpochError::Io(e)),
+            }
+        }
+        Err(EpochError::Storage(
+            "failed to allocate unique restore rollback backup directory".into(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for BackupTempDir {
+    fn drop(&mut self) {
+        let _ = fsutil::make_dir_writable_recursive(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct RestoreRollbackGuard<'a> {
+    work_dir: &'a Path,
+    cas: &'a CasStore,
+    current_by_path: &'a BTreeMap<RelPath, TreeEntry>,
+    backup_dir: Option<BackupTempDir>,
+    next_id: u64,
+    undo_ops: Vec<RestoreUndoOp>,
+    armed: bool,
+}
+
+impl<'a> RestoreRollbackGuard<'a> {
+    fn new(
+        work_dir: &'a Path,
+        cas: &'a CasStore,
+        current_by_path: &'a BTreeMap<RelPath, TreeEntry>,
+    ) -> Result<Self> {
+        Ok(Self {
+            work_dir,
+            cas,
+            current_by_path,
+            backup_dir: None,
+            next_id: 1,
+            undo_ops: Vec::new(),
+            armed: true,
+        })
+    }
+
+    fn ensure_backup_dir(&mut self) -> Result<&Path> {
+        if self.backup_dir.is_none() {
+            self.backup_dir = Some(BackupTempDir::new()?);
+        }
+        Ok(self.backup_dir.as_ref().expect("initialized").path())
+    }
+
+    fn extract_times(meta: &fs::Metadata) -> (PendingFileTime, PendingFileTime) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (
+                PendingFileTime::Exact {
+                    secs: meta.atime(),
+                    nsecs: meta.atime_nsec(),
+                },
+                PendingFileTime::Exact {
+                    secs: meta.mtime(),
+                    nsecs: meta.mtime_nsec(),
+                },
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            (
+                meta.accessed()
+                    .map(PendingFileTime::from_system_time)
+                    .unwrap_or(PendingFileTime::Omit),
+                meta.modified()
+                    .map(PendingFileTime::from_system_time)
+                    .unwrap_or(PendingFileTime::Omit),
+            )
+        }
+    }
+
+    fn backup_before_replace(&mut self, path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.undo_ops
+                    .push(RestoreUndoOp::RemoveCreatedFileOrSymlink(
+                        path.to_path_buf(),
+                    ));
+                Ok(())
+            }
+            Err(e) => Err(EpochError::Io(e)),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(path)?.into_os_string().into_encoded_bytes();
+                    self.undo_ops.push(RestoreUndoOp::RestoreSymlink {
+                        path: path.to_path_buf(),
+                        target,
+                    });
+                    return Ok(());
+                }
+                if !meta.is_file() {
+                    return Err(EpochError::Storage(format!(
+                        "unexpected non-regular entry at '{}'",
+                        path.display()
+                    )));
+                }
+                let mode = metadata_mode(&meta) & 0o7777;
+                let (atime, mtime) = Self::extract_times(&meta);
+                let backup = if meta.len() > 0 {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let bdir = self.ensure_backup_dir()?;
+                    let bpath = bdir.join(format!("b.{id}"));
+                    let mut opts = OpenOptions::new();
+                    opts.read(true);
+                    fsutil::open_nofollow(&mut opts);
+                    let mut src = match opts.open(path) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                            let cas_backup = path
+                                .strip_prefix(self.work_dir)
+                                .ok()
+                                .and_then(|rel| rel.to_str())
+                                .and_then(|s| RelPath::new(s).ok())
+                                .and_then(|rel| self.current_by_path.get(&rel))
+                                .filter(|cur| cur.kind == FileKind::File && cur.size == meta.len())
+                                .and_then(|cur| cur.content_hash)
+                                .and_then(|h| self.cas.open_object(&h).ok());
+                            if let Some(cas_file) = cas_backup {
+                                cas_file
+                            } else if fsutil::metadata_nlink(&meta) > 1 {
+                                // Never chmod a shared hardlink inode on permission error.
+                                return Err(EpochError::Io(e));
+                            } else {
+                                fsutil::set_path_mode(path, mode | 0o400)?;
+                                let opened = opts.open(path);
+                                let _ = fsutil::set_path_mode(path, mode);
+                                opened?
+                            }
+                        }
+                        Err(e) => return Err(EpochError::Io(e)),
+                    };
+                    let mut dst = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&bpath)?;
+                    if let Err(err) = io::copy(&mut src, &mut dst) {
+                        drop(dst);
+                        let _ = fsutil::remove_if_exists(&bpath);
+                        return Err(EpochError::Io(err));
+                    }
+                    Some(bpath)
+                } else {
+                    None
+                };
+                self.undo_ops.push(RestoreUndoOp::RestoreFile {
+                    path: path.to_path_buf(),
+                    backup,
+                    mode,
+                    atime,
+                    mtime,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn record_created_dir(&mut self, path: &Path) {
+        self.undo_ops
+            .push(RestoreUndoOp::RemoveCreatedDir(path.to_path_buf()));
+    }
+
+    fn snapshot_dir_for_remove(path: &Path) -> Result<RestoreUndoOp> {
+        let meta = fs::symlink_metadata(path)?;
+        let mode = metadata_mode(&meta) & 0o7777;
+        let (atime, mtime) = Self::extract_times(&meta);
+        Ok(RestoreUndoOp::RestoreDir {
+            path: path.to_path_buf(),
+            mode,
+            atime,
+            mtime,
+        })
+    }
+
+    fn record_removed_dir_op(&mut self, op: RestoreUndoOp) {
+        self.undo_ops.push(op);
+    }
+
+    fn record_mode_change(&mut self, path: &Path, meta: &fs::Metadata) {
+        let mode = metadata_mode(meta) & 0o7777;
+        let (atime, mtime) = Self::extract_times(meta);
+        self.undo_ops.push(RestoreUndoOp::RestoreModeAndTimes {
+            path: path.to_path_buf(),
+            is_dir: meta.is_dir(),
+            mode,
+            atime,
+            mtime,
+        });
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.undo_ops.clear();
+        self.backup_dir.take();
+    }
+
+    fn rollback(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let ops = std::mem::take(&mut self.undo_ops);
+        for op in ops.into_iter().rev() {
+            Self::apply_undo_op(op);
+        }
+        self.backup_dir.take();
+    }
+
+    fn apply_undo_op(op: RestoreUndoOp) {
+        match op {
+            RestoreUndoOp::RemoveCreatedFileOrSymlink(path) => {
+                let parent = path.parent().unwrap_or_else(|| Path::new("."));
+                let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent).ok();
+                clear_non_unix_readonly(&path);
+                let _ = fs::remove_file(&path);
+            }
+            RestoreUndoOp::RemoveCreatedDir(path) => {
+                let parent = path.parent().unwrap_or_else(|| Path::new("."));
+                let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent).ok();
+                let _ = fs::remove_dir(&path);
+            }
+            RestoreUndoOp::RestoreDir {
+                path,
+                mode,
+                atime,
+                mtime,
+            } => {
+                let parent = path.parent().unwrap_or_else(|| Path::new("."));
+                let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent).ok();
+                if fs::create_dir(&path).is_ok() {
+                    let _ = apply_dir_mode_and_times(&path, mode, atime, mtime);
+                }
+            }
+            RestoreUndoOp::RestoreFile {
+                path,
+                backup,
+                mode,
+                atime,
+                mtime,
+            } => {
+                let parent = path.parent().unwrap_or_else(|| Path::new("."));
+                let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent).ok();
+                let seq_id = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = parent.join(format!(
+                    "{PROMOTE_PREFIX}rb.{}.{seq_id}",
+                    std::process::id()
+                ));
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                fsutil::open_nofollow(&mut opts);
+                if let Ok(mut tmp_file) = opts.open(&tmp_path) {
+                    let copy_ok = match backup {
+                        Some(ref bpath) => match fs::File::open(bpath) {
+                            Ok(mut src) => io::copy(&mut src, &mut tmp_file).is_ok(),
+                            Err(_) => false,
+                        },
+                        None => true,
+                    };
+                    if copy_ok {
+                        let _ = tmp_file.sync_all();
+                        let _ = apply_file_times(&tmp_file, atime, mtime);
+                        let _ = fsutil::set_file_mode(&tmp_file, mode);
+                        drop(tmp_file);
+                        clear_non_unix_readonly(&path);
+                        if fs::rename(&tmp_path, &path).is_ok() {
+                            let _ = fsutil::fsync_dir(parent);
+                            return;
+                        }
+                    } else {
+                        drop(tmp_file);
+                    }
+                    let _ = fsutil::remove_if_exists(&tmp_path);
+                }
+            }
+            RestoreUndoOp::RestoreSymlink { path, target } => {
+                let parent = path.parent().unwrap_or_else(|| Path::new("."));
+                let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent).ok();
+                clear_non_unix_readonly(&path);
+                let _ = fs::remove_file(&path);
+                let _ = promote_symlink(parent, &path, &target);
+            }
+            RestoreUndoOp::RestoreModeAndTimes {
+                path,
+                is_dir,
+                mode,
+                atime,
+                mtime,
+            } => {
+                if is_dir {
+                    let _ = apply_dir_mode_and_times(&path, mode, atime, mtime);
+                } else {
+                    let mut opts = OpenOptions::new();
+                    opts.read(true);
+                    fsutil::open_nofollow(&mut opts);
+                    if let Ok(f) = opts.open(&path) {
+                        let _ = apply_file_times(&f, atime, mtime);
+                    }
+                    let _ = fsutil::set_path_mode(&path, mode);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RestoreRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.rollback();
+        }
+    }
+}
+
+fn clear_non_unix_readonly(path: &Path) {
+    #[cfg(not(unix))]
+    let _ = fsutil::clear_non_unix_readonly_path(path);
+    #[cfg(unix)]
+    let _ = path;
+}
+
+fn apply_dir_mode_and_times(
+    dir: &Path,
+    mode: u32,
+    atime: PendingFileTime,
+    mtime: PendingFileTime,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(dir_fd) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)
+        {
+            let _ = apply_file_times(&dir_fd, atime, mtime);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (atime, mtime);
+    fsutil::set_path_mode(dir, mode).map_err(crate::staging::epoch_error_to_io)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2459,6 +3019,8 @@ fn materialize_tree_inner<F>(
     skip_paths: &HashSet<RelPath>,
     allow_failpoint: bool,
     cow_source: Option<&CowHardlinkSource<'_, F>>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
+    mut mid_op_hook: Option<RestoreMidOpHook<'_>>,
 ) -> Result<MaterializeOutcome>
 where
     F: Fn(&Path, &Path) -> io::Result<()>,
@@ -2494,6 +3056,7 @@ where
         &mut dirs_to_restore,
         &mut outcome,
         &mut removed_count,
+        rollback.as_deref_mut(),
     )?;
 
     // 2. Ensure parent directories and target directories exist top-down.
@@ -2506,7 +3069,12 @@ where
 
     for dir_entry in &target_dirs {
         let abs = work_dir.join(dir_entry.rel_path.as_str());
-        ensure_target_dir(&abs, dir_entry.mode, &mut dirs_to_restore)?;
+        ensure_target_dir(
+            &abs,
+            dir_entry.mode,
+            &mut dirs_to_restore,
+            rollback.as_deref_mut(),
+        )?;
     }
 
     // Also ensure ancestor directories for all target Files/Symlinks (e.g. subset restore).
@@ -2515,9 +3083,18 @@ where
             for anc in ancestor_rel_paths(&entry.rel_path) {
                 let abs_anc = work_dir.join(anc.as_str());
                 if let Some(dir_entry) = target_map.get(&anc) {
-                    ensure_target_dir(&abs_anc, dir_entry.mode, &mut dirs_to_restore)?;
+                    ensure_target_dir(
+                        &abs_anc,
+                        dir_entry.mode,
+                        &mut dirs_to_restore,
+                        rollback.as_deref_mut(),
+                    )?;
                 } else {
-                    ensure_writable_ancestor_dir(&abs_anc, &mut dirs_to_restore)?;
+                    ensure_writable_ancestor_dir(
+                        &abs_anc,
+                        &mut dirs_to_restore,
+                        rollback.as_deref_mut(),
+                    )?;
                 }
             }
         }
@@ -2572,13 +3149,20 @@ where
 
     // 3. Materialize Files and Symlinks atomically via hardlink CoW or temp file/symlink + fsync + rename.
     for entry in target_map.values() {
+        if let Some(hook) = mid_op_hook.as_deref_mut() {
+            hook(&entry.rel_path)?;
+        }
         let mut mutated = false;
         match entry.kind {
             FileKind::Dir => {}
             FileKind::File => {
                 let abs = work_dir.join(entry.rel_path.as_str());
                 let parent = abs.parent().unwrap_or(work_dir);
-                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore)?;
+                ensure_dir_writable_temporarily(
+                    parent,
+                    &mut dirs_to_restore,
+                    rollback.as_deref_mut(),
+                )?;
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
@@ -2606,10 +3190,38 @@ where
                     if let Ok(meta) = fs::symlink_metadata(&abs)
                         && metadata_mode(&meta) != (entry.mode & 0o7777)
                     {
+                        if let Some(rb) = rollback.as_deref_mut() {
+                            rb.record_mode_change(&abs, &meta);
+                        }
+                        let detached = if fsutil::metadata_nlink(&meta) > 1 {
+                            fsutil::break_hardlink_if_shared_with_fallback(
+                                &abs,
+                                Some(&|| {
+                                    cas.open_object(&hash)
+                                        .map_err(crate::staging::epoch_error_to_io)
+                                }),
+                            )?
+                        } else {
+                            false
+                        };
+                        if detached {
+                            let mut ro_opts = OpenOptions::new();
+                            ro_opts.read(true);
+                            fsutil::open_nofollow(&mut ro_opts);
+                            match ro_opts.open(&abs) {
+                                Ok(f) => f.sync_all()?,
+                                Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+                                Err(e) => return Err(EpochError::Io(e)),
+                            }
+                            hardlinked_parent_dirs.insert(parent.to_path_buf());
+                        }
                         fsutil::set_path_mode(&abs, entry.mode)?;
                         mutated = true;
                     }
                 } else {
+                    if let Some(rb) = rollback.as_deref_mut() {
+                        rb.backup_before_replace(&abs)?;
+                    }
                     promote_cas_file_copy(cas, &hash, parent, &abs, entry.mode)?;
                     mutated = true;
                 }
@@ -2617,12 +3229,19 @@ where
             FileKind::Symlink => {
                 let abs = work_dir.join(entry.rel_path.as_str());
                 let parent = abs.parent().unwrap_or(work_dir);
-                ensure_dir_writable_temporarily(parent, &mut dirs_to_restore)?;
+                ensure_dir_writable_temporarily(
+                    parent,
+                    &mut dirs_to_restore,
+                    rollback.as_deref_mut(),
+                )?;
                 let hash = entry.content_hash.ok_or_else(|| {
                     EpochError::Storage(format!("missing content_hash for '{}'", entry.rel_path))
                 })?;
                 let target_bytes = cas.get(&hash)?;
                 if !symlink_matches_target(&abs, &target_bytes)? {
+                    if let Some(rb) = rollback.as_deref_mut() {
+                        rb.backup_before_replace(&abs)?;
+                    }
                     promote_symlink(parent, &abs, &target_bytes)?;
                     mutated = true;
                 }
@@ -2652,7 +3271,11 @@ where
         if let Ok(meta) = fs::symlink_metadata(&dir_path)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
+            && (metadata_mode(&meta) & 0o7777) != (mode & 0o7777)
         {
+            if let Some(rb) = rollback.as_deref_mut() {
+                rb.record_mode_change(&dir_path, &meta);
+            }
             fsutil::set_path_mode(&dir_path, mode)?;
         }
     }
@@ -2672,6 +3295,7 @@ fn clean_work_dir_recursive(
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
     outcome: &mut MaterializeOutcome,
     removed_count: &mut usize,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<bool> {
     let mut kept_any_child = false;
     let mut entries = Vec::new();
@@ -2734,16 +3358,29 @@ fn clean_work_dir_recursive(
                 dirs_to_restore,
                 outcome,
                 removed_count,
+                rollback.as_deref_mut(),
             )?;
             let expected_dir = target_map
                 .get(&rel_path)
                 .is_some_and(|e| e.kind == FileKind::Dir);
             if in_filter && !expected_dir && !child_kept {
-                ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
-                ensure_dir_writable_temporarily(&abs_path, dirs_to_restore)?;
+                ensure_dir_writable_temporarily(dir, dirs_to_restore, rollback.as_deref_mut())?;
+                let dir_undo = if rollback.is_some() {
+                    Some(RestoreRollbackGuard::snapshot_dir_for_remove(&abs_path)?)
+                } else {
+                    None
+                };
+                ensure_dir_writable_temporarily(
+                    &abs_path,
+                    dirs_to_restore,
+                    rollback.as_deref_mut(),
+                )?;
                 match fs::remove_dir(&abs_path) {
                     Ok(()) => {
                         dirs_to_restore.remove(&abs_path);
+                        if let (Some(rb), Some(op)) = (rollback.as_deref_mut(), dir_undo) {
+                            rb.record_removed_dir_op(op);
+                        }
                     }
                     Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
                         kept_any_child = true;
@@ -2767,7 +3404,11 @@ fn clean_work_dir_recursive(
                 .get(&rel_path)
                 .is_some_and(|e| e.kind == disk_kind);
             if !matches_kind {
-                ensure_dir_writable_temporarily(dir, dirs_to_restore)?;
+                ensure_dir_writable_temporarily(dir, dirs_to_restore, rollback.as_deref_mut())?;
+                if let Some(rb) = rollback.as_deref_mut() {
+                    rb.backup_before_replace(&abs_path)?;
+                }
+                clear_non_unix_readonly(&abs_path);
                 fs::remove_file(&abs_path)?;
                 *removed_count += 1;
             } else {
@@ -2812,25 +3453,39 @@ fn ensure_target_dir(
     abs: &Path,
     target_mode: u32,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<()> {
     if let Some(parent) = abs.parent() {
-        ensure_dir_writable_temporarily(parent, dirs_to_restore)?;
+        ensure_dir_writable_temporarily(parent, dirs_to_restore, rollback.as_deref_mut())?;
     }
     match fs::symlink_metadata(abs) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
+                if let Some(rb) = rollback.as_deref_mut() {
+                    rb.backup_before_replace(abs)?;
+                }
+                clear_non_unix_readonly(abs);
                 fs::remove_file(abs)?;
                 fs::create_dir(abs)?;
+                if let Some(rb) = rollback.as_deref_mut() {
+                    rb.record_created_dir(abs);
+                }
                 fsutil::set_path_mode(abs, target_mode | 0o700)?;
             } else {
                 let cur = metadata_mode(&meta);
                 if (cur & 0o700) != 0o700 {
+                    if let Some(rb) = rollback.as_deref_mut() {
+                        rb.record_mode_change(abs, &meta);
+                    }
                     fsutil::set_path_mode(abs, cur | 0o700)?;
                 }
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             fs::create_dir(abs)?;
+            if let Some(rb) = rollback {
+                rb.record_created_dir(abs);
+            }
             fsutil::set_path_mode(abs, target_mode | 0o700)?;
         }
         Err(e) => return Err(EpochError::Io(e)),
@@ -2842,6 +3497,7 @@ fn ensure_target_dir(
 fn ensure_writable_ancestor_dir(
     abs: &Path,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    mut rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<()> {
     match fs::symlink_metadata(abs) {
         Ok(meta) => {
@@ -2851,13 +3507,16 @@ fn ensure_writable_ancestor_dir(
                     abs.display()
                 )));
             }
-            ensure_dir_writable_temporarily(abs, dirs_to_restore)?;
+            ensure_dir_writable_temporarily(abs, dirs_to_restore, rollback)?;
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if let Some(parent) = abs.parent() {
-                ensure_dir_writable_temporarily(parent, dirs_to_restore)?;
+                ensure_dir_writable_temporarily(parent, dirs_to_restore, rollback.as_deref_mut())?;
             }
             fs::create_dir(abs)?;
+            if let Some(rb) = rollback {
+                rb.record_created_dir(abs);
+            }
             fsutil::set_path_mode(abs, 0o755)?;
         }
         Err(e) => return Err(EpochError::Io(e)),
@@ -2868,6 +3527,7 @@ fn ensure_writable_ancestor_dir(
 fn ensure_dir_writable_temporarily(
     dir: &Path,
     dirs_to_restore: &mut BTreeMap<PathBuf, u32>,
+    rollback: Option<&mut RestoreRollbackGuard<'_>>,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -2878,6 +3538,9 @@ fn ensure_dir_writable_temporarily(
     }
     let cur = metadata_mode(&meta);
     if (cur & 0o700) != 0o700 {
+        if let Some(rb) = rollback {
+            rb.record_mode_change(dir, &meta);
+        }
         dirs_to_restore.entry(dir.to_path_buf()).or_insert(cur);
         fsutil::set_path_mode(dir, cur | 0o700)?;
     }
@@ -2893,8 +3556,11 @@ fn file_matches_target(abs: &Path, entry: &TreeEntry, expected_hash: &ContentHas
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
         return Ok(false);
     }
-    let (actual_hash, _) = fsutil::hash_path_blake3(abs)?;
-    Ok(actual_hash == *expected_hash)
+    match fsutil::hash_path_blake3(abs) {
+        Ok((actual_hash, _)) => Ok(actual_hash == *expected_hash),
+        Err(EpochError::Io(ref e)) if e.kind() == ErrorKind::PermissionDenied => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn symlink_matches_target(abs: &Path, expected_bytes: &[u8]) -> Result<bool> {
@@ -2993,13 +3659,13 @@ where
                 let tmp_path =
                     dst_parent.join(format!("{PROMOTE_PREFIX}{}.{seq_id}", std::process::id()));
                 if (cow.hard_link_fn)(&src_file, &tmp_path).is_err() {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fsutil::remove_if_exists(&tmp_path);
                     return false;
                 }
                 match fs::rename(&tmp_path, dst_abs) {
                     Ok(()) => true,
                     Err(_) => {
-                        let _ = fs::remove_file(&tmp_path);
+                        let _ = fsutil::remove_if_exists(&tmp_path);
                         false
                     }
                 }
@@ -3025,7 +3691,7 @@ where
         if verified {
             true
         } else {
-            let _ = fs::remove_file(dst_abs);
+            let _ = fsutil::remove_if_exists(dst_abs);
             false
         }
     }
@@ -3098,12 +3764,13 @@ fn promote_cas_file_copy(
         tmp_file.sync_all()?;
         fsutil::set_file_mode(&tmp_file, mode & 0o7777)?;
         drop(tmp_file);
+        clear_non_unix_readonly(dst);
         fs::rename(&tmp_path, dst)?;
         fsutil::fsync_dir(parent)?;
         Ok(())
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fsutil::remove_if_exists(&tmp_path);
     }
     res
 }
@@ -3565,5 +4232,215 @@ mod tests {
             "modifying forked child branch file must not pollute parent branch"
         );
         assert_eq!(fs::read(&child_file).unwrap(), b"child-mutated\n");
+    }
+
+    #[test]
+    fn e01_mid_restore_failure_rolls_back_disk_and_aborts_cleanly() {
+        use super::*;
+        use crate::wal_meta::{FsckMode, RecoveryOptions, recover_branch, scan};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(lower_dir.join("ro_dir")).unwrap();
+        fs::write(lower_dir.join("a.txt"), b"v1-a\n").unwrap();
+        fs::write(lower_dir.join("ro_dir/keep.txt"), b"keep-v1\n").unwrap();
+        fsutil::set_path_mode(&lower_dir.join("a.txt"), 0o644).unwrap();
+        fsutil::set_path_mode(&lower_dir.join("ro_dir"), 0o555).unwrap();
+
+        let main = BranchId::new("main");
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        {
+            let (mut journal, _) = Journal::open(&state_dir).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower_dir, &cas, &router, &main)
+                .unwrap();
+            create_checkpoint_with_journal(
+                &mut journal,
+                &main,
+                &CheckpointOptions {
+                    name: "clean".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // Mutate a.txt (mode + content), mutate ro_dir/keep.txt, and create extra x.txt.
+            let out_a2 = cas.put_bytes(b"v2-a\n").unwrap();
+            let out_k2 = cas.put_bytes(b"keep-v2\n").unwrap();
+            let out_x = cas.put_bytes(b"x-extra\n").unwrap();
+            fs::write(lower_dir.join("a.txt"), b"v2-a\n").unwrap();
+            fsutil::set_path_mode(&lower_dir.join("a.txt"), 0o755).unwrap();
+            fsutil::set_path_mode(&lower_dir.join("ro_dir"), 0o755).unwrap();
+            fs::write(lower_dir.join("ro_dir/keep.txt"), b"keep-v2\n").unwrap();
+            fsutil::set_path_mode(&lower_dir.join("ro_dir"), 0o555).unwrap();
+            fs::write(lower_dir.join("x.txt"), b"x-extra\n").unwrap();
+
+            let mk = |op: OpKind, rel: &str, before: FileState, after: FileState| WorkspaceEvent {
+                seq: 0,
+                tx_id: 0,
+                timestamp_ns: 1_700_000_000_000_000_000,
+                actor_id: ActorId::new("user:test"),
+                session_id: SessionId::new("sess-1"),
+                tool: default_tool("test"),
+                trust_level: TrustLevel::L3,
+                evidence: EvidenceSource::MountView,
+                op,
+                branch_id: main.clone(),
+                rel_path: RelPath::new(rel).unwrap(),
+                dst_path: None,
+                inode_id: InodeId(10),
+                before_state: before,
+                after_state: after,
+                meta: EventMeta {
+                    coalesced_count: 1,
+                    ..EventMeta::default()
+                },
+            };
+
+            journal
+                .commit(vec![
+                    mk(
+                        OpKind::Write,
+                        "a.txt",
+                        FileState {
+                            exists: true,
+                            kind: Some(FileKind::File),
+                            size: 5,
+                            mode: 0o644,
+                            content_hash: Some(ContentHash::of(b"v1-a\n")),
+                        },
+                        FileState {
+                            exists: true,
+                            kind: Some(FileKind::File),
+                            size: out_a2.size,
+                            mode: 0o755,
+                            content_hash: Some(out_a2.hash),
+                        },
+                    ),
+                    mk(
+                        OpKind::Write,
+                        "ro_dir/keep.txt",
+                        FileState {
+                            exists: true,
+                            kind: Some(FileKind::File),
+                            size: 8,
+                            mode: 0o644,
+                            content_hash: Some(ContentHash::of(b"keep-v1\n")),
+                        },
+                        FileState {
+                            exists: true,
+                            kind: Some(FileKind::File),
+                            size: out_k2.size,
+                            mode: 0o644,
+                            content_hash: Some(out_k2.hash),
+                        },
+                    ),
+                    mk(
+                        OpKind::Create,
+                        "x.txt",
+                        FileState::default(),
+                        FileState {
+                            exists: true,
+                            kind: Some(FileKind::File),
+                            size: out_x.size,
+                            mode: 0o644,
+                            content_hash: Some(out_x.hash),
+                        },
+                    ),
+                ])
+                .unwrap();
+        }
+
+        // Simulate mid-restore failure AFTER x.txt is pruned and a.txt is overwritten,
+        // right when reaching ro_dir/keep.txt.
+        let mut hook = |rel: &RelPath| -> Result<()> {
+            if rel.as_str() == "ro_dir/keep.txt" {
+                return Err(EpochError::Io(io::Error::other(
+                    "simulated mid-restore disk failure",
+                )));
+            }
+            Ok(())
+        };
+
+        let err = {
+            let (mut journal, _) = Journal::open(&state_dir).unwrap();
+            restore_with_journal_inner(
+                &mut journal,
+                &lower_dir,
+                &main,
+                &cas,
+                &router,
+                &RestoreOptions {
+                    rev: "clean".into(),
+                    ..Default::default()
+                },
+                Some(&mut hook),
+            )
+            .unwrap_err()
+        };
+        assert!(matches!(err, EpochError::Io(_)), "unexpected err: {err:?}");
+
+        // Disk MUST be rolled back 100% to pre-restore state (`x.txt` restored, `a.txt` v2 0o755, `ro_dir` 0o555).
+        assert_eq!(fs::read(lower_dir.join("x.txt")).unwrap(), b"x-extra\n");
+        assert_eq!(fs::read(lower_dir.join("a.txt")).unwrap(), b"v2-a\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(lower_dir.join("a.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::symlink_metadata(lower_dir.join("ro_dir"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+        }
+        assert_eq!(
+            fs::read(lower_dir.join("ro_dir/keep.txt")).unwrap(),
+            b"keep-v2\n"
+        );
+
+        let wal_scan = scan(state_dir.join("wal/wal.log")).unwrap();
+        assert!(wal_scan.incomplete_txs.is_empty());
+        assert_eq!(
+            wal_scan
+                .frames
+                .iter()
+                .filter(|f| f.kind == crate::wal_meta::FrameKind::Abort)
+                .count(),
+            1
+        );
+
+        let (mut journal, open_rep) = Journal::open(&state_dir).unwrap();
+        let fsck = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state_dir,
+            &lower_dir,
+            &main,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineCheck,
+                verify_content: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fsck.ok, "errors: {:?}", fsck.errors);
+        assert!(fsck.warnings.is_empty(), "warnings: {:?}", fsck.warnings);
+        assert_eq!(fsck.lower_sync.drifted_paths, 0);
+
+        fsutil::set_path_mode(&lower_dir.join("ro_dir"), 0o755).unwrap();
     }
 }

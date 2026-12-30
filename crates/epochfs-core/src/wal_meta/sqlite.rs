@@ -21,7 +21,7 @@ use crate::model::{
     ActorId, BranchId, BranchRecord, CheckpointRecord, ConflictKeepStrategy, ConflictRecord,
     ConflictStatus, ConflictStatusFilter, ContentHash, EpochError, EventMeta, FileKind, FileState,
     InFlightHandleInfo, InodeId, OpKind, ReadSetEntry, RelPath, Result, Seq, SessionId,
-    ToolContext, TreeItemSnapshot, TrustLevel, TxId, WorkspaceEvent,
+    ToolContext, TreeDeltaEntry, TreeItemSnapshot, TrustLevel, TxId, WorkspaceEvent,
 };
 use crate::readset::{
     COVERAGE_NOTE, ClaimDependency, ClaimFilter, ClaimKind, ClaimRecord, ClaimStatus,
@@ -573,6 +573,37 @@ impl MetaDb {
         max_seq_for_branch_conn(&self.conn, branch_id)
     }
 
+    /// Returns the `seq` of the `nth` newest event (`nth >= 1`, `ORDER BY seq DESC`), scoped to
+    /// `branch_id` if `Some`, or across all branches if `None`. Returns `None` when `nth == 0` or
+    /// fewer than `nth` events exist in that scope.
+    pub fn nth_latest_event_seq(
+        &self,
+        branch_id: Option<&BranchId>,
+        nth: u64,
+    ) -> Result<Option<Seq>> {
+        let Some(offset_u64) = nth.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Ok(offset_i64) = i64::try_from(offset_u64) else {
+            return Ok(None);
+        };
+        let raw: Option<i64> = match branch_id {
+            Some(branch) => self
+                .conn
+                .prepare_cached(
+                    "SELECT seq FROM events WHERE branch_id = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2",
+                )?
+                .query_row(params![branch.as_str(), offset_i64], |r| r.get(0))
+                .optional()?,
+            None => self
+                .conn
+                .prepare_cached("SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1")?
+                .query_row(params![offset_i64], |r| r.get(0))
+                .optional()?,
+        };
+        raw.map(|v| from_i64(v, "seq")).transpose()
+    }
+
     /// Fetches a checkpoint by `(branch_id, name)`.
     pub fn get_checkpoint(
         &self,
@@ -848,6 +879,18 @@ impl MetaDb {
         find_culprit_for_dep_conn(&self.conn, branch_id, path, bound_hash, bound_seq)
     }
 
+    /// Finds the earliest mutating event on `branch_id` with `seq > since_seq` that diverged
+    /// `path` away from `(FileKind::File, bound_hash)` (even if a later write reverted bytes back).
+    pub fn find_intervening_mutation_for_dep(
+        &self,
+        branch_id: &BranchId,
+        path: &RelPath,
+        bound_hash: &ContentHash,
+        since_seq: Seq,
+    ) -> Result<Option<(StaleCause, CulpritInfo)>> {
+        find_intervening_mutation_conn(&self.conn, branch_id, path, bound_hash, since_seq)
+    }
+
     pub(crate) fn register_claim_tx(
         &mut self,
         req: &RegisterClaim,
@@ -905,6 +948,7 @@ impl MetaDb {
                 &dep.rel_path,
                 dep.bound_hash,
                 dep.bound_seq,
+                None,
             )? {
                 stale_reasons.push(reason);
             }
@@ -1014,6 +1058,7 @@ impl MetaDb {
                         &dep.rel_path,
                         dep.bound_hash,
                         dep.bound_seq,
+                        Some(dep.bound_seq.max(claim.created_seq)),
                     )? {
                         reasons.push(reason);
                     }
@@ -2902,6 +2947,7 @@ fn check_dep_conn(
     rel_path: &RelPath,
     bound_hash: ContentHash,
     bound_seq: Seq,
+    intervening_since: Option<Seq>,
 ) -> Result<Option<StaleReason>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -2914,18 +2960,39 @@ fn check_dep_conn(
         Some((k, b)) => (Some(k), b),
         None => (None, None),
     };
-    let Some((cause, current_hash)) = classify_tree_entry_row(te_kind, te_blake3, &bound_hash)?
-    else {
-        return Ok(None);
-    };
-    let culprit = find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, bound_seq)?;
-    Ok(Some(build_stale_reason(
-        rel_path.clone(),
-        bound_hash,
-        current_hash,
-        cause,
-        culprit,
-    )))
+    match classify_tree_entry_row(te_kind, te_blake3, &bound_hash)? {
+        None => {
+            if let Some(since_seq) = intervening_since
+                && let Some((intervening_cause, culprit)) = find_intervening_mutation_conn(
+                    conn,
+                    branch_id,
+                    rel_path,
+                    &bound_hash,
+                    since_seq,
+                )?
+            {
+                return Ok(Some(build_stale_reason(
+                    rel_path.clone(),
+                    bound_hash,
+                    Some(bound_hash),
+                    intervening_cause,
+                    Some(culprit),
+                )));
+            }
+            Ok(None)
+        }
+        Some((cause, current_hash)) => {
+            let culprit =
+                find_culprit_for_dep_conn(conn, branch_id, rel_path, &bound_hash, bound_seq)?;
+            Ok(Some(build_stale_reason(
+                rel_path.clone(),
+                bound_hash,
+                current_hash,
+                cause,
+                culprit,
+            )))
+        }
+    }
 }
 
 fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> Result<()> {
@@ -3017,21 +3084,20 @@ fn mark_stale_claims_for_tx(tx: &Transaction<'_>, events: &[WorkspaceEvent]) -> 
     Ok(())
 }
 
-fn find_culprit_for_dep_conn(
+fn query_dep_candidate_events(
     conn: &Connection,
     branch_id: &BranchId,
     path: &RelPath,
-    bound_hash: &ContentHash,
-    bound_seq: Seq,
-) -> Result<Option<CulpritInfo>> {
+    since_seq: Seq,
+) -> Result<Vec<WorkspaceEvent>> {
     let candidates = path_and_ancestors(path);
     if candidates.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let mut args: Vec<Value> = vec![
         Value::Text(branch_id.as_str().to_owned()),
-        Value::Integer(to_i64(bound_seq, "bound_seq")?),
+        Value::Integer(to_i64(since_seq, "since_seq")?),
     ];
     let mut placeholders = Vec::with_capacity(candidates.len());
     for c in &candidates {
@@ -3042,18 +3108,27 @@ fn find_culprit_for_dep_conn(
     let sql = format!(
         "SELECT seq, tx_id, timestamp_ns, actor_id, session_id, tool_name, pid, ppid, exe_basename, trust_level, evidence, op, branch_id, rel_path, dst_path, inode_id, before_state, after_state, meta \
          FROM events \
-         WHERE branch_id = ?1 AND seq > ?2 AND op NOT IN ('Read', 'Checkpoint', 'Fork') \
+         WHERE branch_id = ?1 AND seq > ?2 AND op NOT IN ('Read', 'Checkpoint', 'Fork', 'Purge') \
          AND (rel_path IN ({in_list}) OR dst_path IN ({in_list}) OR op = 'Restore') \
          ORDER BY seq ASC"
     );
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter()), |r| Ok(decode_row(r)))?;
+    rows.map(|r| r?).collect()
+}
 
+fn find_culprit_for_dep_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+    bound_seq: Seq,
+) -> Result<Option<CulpritInfo>> {
+    let events = query_dep_candidate_events(conn, branch_id, path, bound_seq)?;
     let mut candidate: Option<WorkspaceEvent> = None;
-    for row in rows {
-        let ev = row??;
-        apply_event_to_culprit_state(&ev, path, bound_hash, &mut candidate);
+    for ev in &events {
+        apply_event_to_culprit_state(ev, path, bound_hash, &mut candidate);
     }
 
     if let Some(ev) = candidate {
@@ -3077,6 +3152,138 @@ fn find_culprit_for_dep_conn(
     }
 
     Ok(None)
+}
+
+fn find_intervening_mutation_conn(
+    conn: &Connection,
+    branch_id: &BranchId,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+    since_seq: Seq,
+) -> Result<Option<(StaleCause, CulpritInfo)>> {
+    let events = query_dep_candidate_events(conn, branch_id, path, since_seq)?;
+    for ev in &events {
+        if let Some(cause) = event_diverges_dep_from_bound(ev, path, bound_hash) {
+            return Ok(Some((cause, culprit_from_event(ev))));
+        }
+    }
+    Ok(None)
+}
+
+fn state_diverges_from_bound(
+    exists: bool,
+    kind: FileKind,
+    content_hash: Option<ContentHash>,
+    bound_hash: &ContentHash,
+) -> Option<StaleCause> {
+    if !exists {
+        Some(StaleCause::Deleted)
+    } else if kind != FileKind::File {
+        Some(StaleCause::NotAFile)
+    } else if content_hash != Some(*bound_hash) {
+        Some(StaleCause::Modified)
+    } else {
+        None
+    }
+}
+
+fn event_diverges_dep_from_bound(
+    ev: &WorkspaceEvent,
+    path: &RelPath,
+    bound_hash: &ContentHash,
+) -> Option<StaleCause> {
+    match ev.op {
+        OpKind::Create
+        | OpKind::Write
+        | OpKind::Truncate
+        | OpKind::Chmod
+        | OpKind::Mkdir
+        | OpKind::Symlink => {
+            if !ev.after_state.exists {
+                return None;
+            }
+            let default_kind = match ev.op {
+                OpKind::Mkdir => FileKind::Dir,
+                OpKind::Symlink => FileKind::Symlink,
+                _ => FileKind::File,
+            };
+            let kind = ev.after_state.kind.unwrap_or(default_kind);
+            if ev.rel_path == *path {
+                return state_diverges_from_bound(
+                    ev.after_state.exists,
+                    kind,
+                    ev.after_state.content_hash,
+                    bound_hash,
+                );
+            }
+            if is_dir_ancestor(&ev.rel_path, path) && kind != FileKind::Dir {
+                return Some(StaleCause::NotAFile);
+            }
+            None
+        }
+        OpKind::Unlink => (ev.rel_path == *path).then_some(StaleCause::Deleted),
+        OpKind::Rmdir => (ev.rel_path == *path || is_dir_ancestor(&ev.rel_path, path))
+            .then_some(StaleCause::Deleted),
+        OpKind::Rename => {
+            let is_exchange = ev.meta.audit_reason.as_deref() == Some("rename_exchange");
+            if is_exchange {
+                if ev.rel_path == *path {
+                    return state_diverges_from_bound(
+                        ev.before_state.exists,
+                        ev.before_state.kind.unwrap_or(FileKind::File),
+                        ev.before_state.content_hash,
+                        bound_hash,
+                    );
+                }
+                if ev.dst_path.as_ref() == Some(path) {
+                    return state_diverges_from_bound(
+                        ev.after_state.exists,
+                        ev.after_state.kind.unwrap_or(FileKind::File),
+                        ev.after_state.content_hash,
+                        bound_hash,
+                    );
+                }
+            } else {
+                if ev.dst_path.as_ref() == Some(path) {
+                    return state_diverges_from_bound(
+                        ev.after_state.exists,
+                        ev.after_state.kind.unwrap_or(FileKind::File),
+                        ev.after_state.content_hash,
+                        bound_hash,
+                    );
+                }
+                if ev.rel_path == *path {
+                    return Some(StaleCause::Deleted);
+                }
+            }
+            (is_dir_ancestor(&ev.rel_path, path)
+                || ev
+                    .dst_path
+                    .as_ref()
+                    .is_some_and(|d| is_dir_ancestor(d, path)))
+            .then_some(StaleCause::Modified)
+        }
+        OpKind::Restore => {
+            let rm = ev.meta.restore.as_ref()?;
+            if let Some(delta) = rm.deltas.iter().find(|d| d.rel_path == *path) {
+                return match &delta.after {
+                    None => Some(StaleCause::Deleted),
+                    Some(snap) => {
+                        state_diverges_from_bound(true, snap.kind, snap.content_hash, bound_hash)
+                    }
+                };
+            }
+            rm.deltas
+                .iter()
+                .any(|d| restore_delta_affects_ancestor(d, path))
+                .then_some(StaleCause::Modified)
+        }
+        OpKind::BypassWrite | OpKind::GitTransition | OpKind::RecoverySync => {
+            (ev.rel_path == *path || is_dir_ancestor(&ev.rel_path, path))
+                .then_some(StaleCause::Modified)
+        }
+        OpKind::Read | OpKind::Checkpoint | OpKind::Fork | OpKind::Purge => None,
+    }
 }
 
 fn apply_event_to_culprit_state(
@@ -3194,7 +3401,10 @@ fn apply_event_to_culprit_state(
                             }
                         }
                     }
-                } else if rm.deltas.iter().any(|d| is_dir_ancestor(&d.rel_path, path))
+                } else if rm
+                    .deltas
+                    .iter()
+                    .any(|d| restore_delta_affects_ancestor(d, path))
                     && candidate.is_none()
                 {
                     *candidate = Some(ev.clone());
@@ -3209,6 +3419,14 @@ fn apply_event_to_culprit_state(
         }
         OpKind::Read | OpKind::Checkpoint | OpKind::Fork | OpKind::Purge => {}
     }
+}
+
+fn restore_delta_affects_ancestor(delta: &TreeDeltaEntry, path: &RelPath) -> bool {
+    is_dir_ancestor(&delta.rel_path, path)
+        && delta
+            .after
+            .as_ref()
+            .is_none_or(|snap| snap.kind != FileKind::Dir)
 }
 
 fn list_claims_conn(conn: &Connection, filter: &ClaimFilter) -> Result<Vec<ClaimRecord>> {

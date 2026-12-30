@@ -1039,3 +1039,298 @@ fn purge_secret_wipes_entire_state_dir_and_integrates_with_fsck_restore_diff_his
     assert_eq!(fs::read(lower.join("readme.md")).unwrap(), b"# hello\n");
     assert!(!lower.join("creds/secret.txt").exists());
 }
+
+#[test]
+fn e04_keep_events_uses_actual_branch_event_count_across_interleaved_branches() {
+    let run_scenario = |interleave_side: bool, keep_events: u64| {
+        let tmp = tempdir().unwrap();
+        let lower = tmp.path().join("lower");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&lower).unwrap();
+        write_workspace_json(&state, "gc-e04", &lower).unwrap();
+
+        let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+        let main = BranchId::new("main");
+        let side = BranchId::new("side");
+
+        let h_a;
+        let h_b;
+        let h_c;
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            let router = PathRouter::load(&lower).unwrap();
+            journal
+                .ensure_baseline_seeded(&lower, &cas, &router, &main)
+                .unwrap();
+        }
+
+        // Fork `side` before `f.txt` is created on `main` so `side` does NOT hold `h_a` in tree_entries.
+        fork_branch(
+            &state,
+            &lower,
+            &main,
+            &ForkOptions {
+                new_branch: "side".into(),
+                source_rev: "@head".into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            h_a = commit_create(&mut journal, &cas, &lower, "main", "f.txt", b"payload-A");
+            h_b = commit_write(
+                &mut journal,
+                &cas,
+                &lower,
+                "main",
+                "f.txt",
+                h_a,
+                9,
+                b"payload-B",
+                None,
+            );
+        }
+
+        let h_side = if interleave_side {
+            let side_dir = state.join("forks").join("side");
+            let (mut journal, _) = Journal::open_for_branch(&state, &side).unwrap();
+            Some(commit_create(
+                &mut journal,
+                &cas,
+                &side_dir,
+                "side",
+                "side.txt",
+                b"side-interleaved-write",
+            ))
+        } else {
+            None
+        };
+
+        {
+            let (mut journal, _) = Journal::open(&state).unwrap();
+            h_c = commit_write(
+                &mut journal,
+                &cas,
+                &lower,
+                "main",
+                "f.txt",
+                h_b,
+                9,
+                b"payload-C",
+                None,
+            );
+        }
+
+        let rep = run_gc(
+            &state,
+            &GcOptions {
+                branch: Some(main.clone()),
+                dry_run: false,
+                grace_secs: 0,
+                keep_events: Some(keep_events),
+            },
+        )
+        .unwrap();
+
+        (tmp, cas, h_a, h_b, h_c, h_side, rep)
+    };
+
+    // Paired test: `main` last 2 writes are A->B and B->C (`keep_events=2`).
+    // Both without and with an interleaved write on `side`, `h_a` (before_state of A->B) MUST stay alive!
+    for interleave in [false, true] {
+        let (_tmp, cas, h_a, h_b, h_c, h_side, rep) = run_scenario(interleave, 2);
+        assert!(
+            cas.contains(&h_a),
+            "interleave={interleave}: h_a must be protected by last 2 events on main"
+        );
+        assert!(cas.contains(&h_b));
+        assert!(cas.contains(&h_c));
+        if let Some(hs) = h_side {
+            assert!(cas.contains(&hs));
+        }
+        assert_eq!(rep.deleted_objects, 0, "interleave={interleave}");
+    }
+
+    // `keep_events=1` on interleaved `main`: protects B->C (`h_b`, `h_c`), collects `h_a`.
+    {
+        let (_tmp, cas, h_a, h_b, h_c, h_side, rep) = run_scenario(true, 1);
+        assert!(!cas.contains(&h_a));
+        assert!(cas.contains(&h_b));
+        assert!(cas.contains(&h_c));
+        assert!(cas.contains(&h_side.unwrap()));
+        assert_eq!(rep.deleted_objects, 1);
+        assert_eq!(rep.tombstoned, 1);
+    }
+
+    // `keep_events=0` on `main`: protects only active tree_entries (`h_c` and `h_side`), collects `h_a` and `h_b`.
+    {
+        let (_tmp, cas, h_a, h_b, h_c, h_side, rep) = run_scenario(true, 0);
+        assert!(!cas.contains(&h_a));
+        assert!(!cas.contains(&h_b));
+        assert!(cas.contains(&h_c));
+        assert!(cas.contains(&h_side.unwrap()));
+        assert_eq!(rep.deleted_objects, 2);
+        assert_eq!(rep.tombstoned, 2);
+    }
+
+    // `keep_events=100` (`N > history_len`): protects everything.
+    {
+        let (_tmp, cas, h_a, h_b, h_c, h_side, rep) = run_scenario(true, 100);
+        assert!(cas.contains(&h_a));
+        assert!(cas.contains(&h_b));
+        assert!(cas.contains(&h_c));
+        assert!(cas.contains(&h_side.unwrap()));
+        assert_eq!(rep.deleted_objects, 0);
+    }
+}
+
+#[test]
+fn e05_fork_from_gc_reclaimed_revision_fails_cleanly_with_zero_drift() {
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    write_workspace_json(&state, "fork-e05", &lower).unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let main = BranchId::new("main");
+    let h1;
+    let h2;
+    let seq1;
+    let seq2;
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        h1 = commit_create(&mut journal, &cas, &lower, "main", "f.txt", b"content-A");
+        seq1 = journal.db().max_seq_for_branch(&main).unwrap().unwrap();
+        h2 = commit_write(
+            &mut journal,
+            &cas,
+            &lower,
+            "main",
+            "f.txt",
+            h1,
+            9,
+            b"content-B",
+            None,
+        );
+        seq2 = journal.db().max_seq_for_branch(&main).unwrap().unwrap();
+        let _h3 = commit_write(
+            &mut journal,
+            &cas,
+            &lower,
+            "main",
+            "f.txt",
+            h2,
+            9,
+            b"content-C",
+            None,
+        );
+    }
+
+    // Reclaim older history with keep_events=1 -> seq1 (`content-A`) is GC'd while seq2 (`content-B`) remains alive.
+    let rep = run_gc(
+        &state,
+        &GcOptions {
+            branch: None,
+            dry_run: false,
+            grace_secs: 0,
+            keep_events: Some(1),
+        },
+    )
+    .unwrap();
+    assert!(!cas.contains(&h1));
+    assert!(cas.contains(&h2));
+    assert_eq!(rep.deleted_objects, 1);
+
+    let event_count_before = MetaDb::open_read_only(state.join("meta.db"))
+        .unwrap()
+        .event_count()
+        .unwrap();
+
+    // 1. Forking from GC'd @seq:1 MUST fail with an explicit error and leave 0 residual dirs/DB rows/drift.
+    let err = fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "fork-gc".into(),
+            source_rev: format!("@seq:{seq1}"),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("f.txt") || err.to_string().contains("CAS"),
+        "expected descriptive missing-blob error, got: {err}"
+    );
+    assert!(
+        !state.join("forks").exists(),
+        "forks dir must not be created on failed preflight"
+    );
+    let ro = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+    assert!(ro.get_branch(&BranchId::new("fork-gc")).unwrap().is_none());
+    assert_eq!(ro.event_count().unwrap(), event_count_before);
+    drop(ro);
+
+    // 2. Forking from alive @seq:2 MUST succeed and read `content-B`.
+    let alive_rec = fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "fork-alive".into(),
+            source_rev: format!("@seq:{seq2}"),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(alive_rec.branch_id.as_str(), "fork-alive");
+    let alive_dir = state.join("forks").join("fork-alive");
+    assert_eq!(fs::read(alive_dir.join("f.txt")).unwrap(), b"content-B");
+
+    // 3. Offline fsck on both `main` and `fork-alive` reports 0 warnings and 0 drifted_paths.
+    let router = PathRouter::load(&lower).unwrap();
+    for (b, work) in [(main, lower), (BranchId::new("fork-alive"), alive_dir)] {
+        let (mut journal, open_rep) = Journal::open(&state).unwrap();
+        let fsck = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state,
+            &work,
+            &b,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineCheck,
+                verify_content: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fsck.ok, "branch {b} errors: {:?}", fsck.errors);
+        assert!(
+            fsck.warnings.is_empty(),
+            "branch {b} warnings: {:?}",
+            fsck.warnings
+        );
+        assert_eq!(fsck.lower_sync.drifted_paths, 0, "branch {b} drift");
+    }
+}

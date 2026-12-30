@@ -97,12 +97,14 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result
         set_file_mode(&f, eff_mode)?;
         f.sync_all()?;
         drop(f);
+        #[cfg(not(unix))]
+        clear_non_unix_readonly_path(path)?;
         fs::rename(&tmp, path)?;
         fsync_dir(parent)?;
         Ok(())
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_if_exists(&tmp);
     }
     res
 }
@@ -291,7 +293,57 @@ fn fsync_existing_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sets permissions on an open [`File`] on Unix; no-op on non-Unix.
+/// Returns whether a Unix permission mode represents a read-only file on non-Unix platforms
+/// (no write bits set for owner, group, or others).
+#[cfg_attr(unix, allow(dead_code))]
+#[must_use]
+pub(crate) const fn non_unix_readonly_from_mode(mode: u32) -> bool {
+    (mode & 0o222) == 0
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_non_unix_readonly_file(file: &File, mode: u32) -> Result<()> {
+    let mut perms = file.metadata()?.permissions();
+    let target_ro = non_unix_readonly_from_mode(mode);
+    if perms.readonly() != target_ro {
+        perms.set_readonly(target_ro);
+        file.set_permissions(perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_non_unix_readonly_path(path: &Path, mode: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    let target_ro = non_unix_readonly_from_mode(mode);
+    if perms.readonly() != target_ro {
+        perms.set_readonly(target_ro);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+#[allow(clippy::permissions_set_readonly_false)]
+pub(crate) fn clear_non_unix_readonly_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.permissions().readonly() => {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(EpochError::Io(err)),
+    }
+    Ok(())
+}
+
+/// Sets permissions on an open [`File`] (`chmod` on Unix; `readonly` bit on non-Unix).
 pub(crate) fn set_file_mode(file: &File, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -299,11 +351,13 @@ pub(crate) fn set_file_mode(file: &File, mode: u32) -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (file, mode);
+    {
+        apply_non_unix_readonly_file(file, mode)?;
+    }
     Ok(())
 }
 
-/// Sets permissions on a path on Unix; no-op on non-Unix.
+/// Sets permissions on a path (`chmod` on Unix; `readonly` bit on non-Unix).
 pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -311,7 +365,9 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        apply_non_unix_readonly_path(path, mode)?;
+    }
     Ok(())
 }
 
@@ -346,6 +402,8 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(EpochError::Io(err)),
     }
+    #[cfg(not(unix))]
+    clear_non_unix_readonly_path(path)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -354,7 +412,12 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
 }
 
 /// Best-effort grants owner `rwx` (`0o700`) recursively across non-symlink directories under `dir`.
+/// On non-Unix targets, also clears `readonly` on regular files so cleanup `remove_dir_all` succeeds.
 pub(crate) fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
+    make_dir_writable_recursive_impl(dir, cfg!(not(unix)))
+}
+
+fn make_dir_writable_recursive_impl(dir: &Path, clear_file_readonly: bool) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
@@ -365,8 +428,15 @@ pub(crate) fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(dir)? {
         let p = entry?.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
-            let _ = make_dir_writable_recursive(&p);
+        let child_meta = fs::symlink_metadata(&p)?;
+        if child_meta.file_type().is_symlink() {
+            continue;
+        }
+        if child_meta.is_dir() {
+            let _ = make_dir_writable_recursive_impl(&p, clear_file_readonly);
+        } else if clear_file_readonly {
+            #[cfg(any(not(unix), test))]
+            let _ = clear_non_unix_readonly_path(&p);
         }
     }
     Ok(())
@@ -524,15 +594,17 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
         if let Some(mut reader) = src_file {
             io::copy(&mut reader, &mut tmp_file)?;
         }
-        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
         crate::staging::apply_file_times(&tmp_file, orig_atime, orig_mtime)?;
+        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
         drop(tmp_file);
+        #[cfg(not(unix))]
+        clear_non_unix_readonly_path(path).map_err(crate::staging::epoch_error_to_io)?;
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
 
     if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_if_exists(&tmp_path);
     }
     res.map(|()| true)
 }
@@ -663,5 +735,116 @@ mod tests {
         assert_eq!(meta_b.mtime(), 1_700_234_567);
         assert_eq!(meta_b.mtime_nsec(), 123_456_789);
         assert_eq!(fs::read(&b).unwrap(), b"shared-payload\n");
+    }
+
+    #[test]
+    fn w1_non_unix_readonly_from_mode_and_permission_roundtrip() {
+        assert!(non_unix_readonly_from_mode(0o444));
+        assert!(non_unix_readonly_from_mode(0o400));
+        assert!(non_unix_readonly_from_mode(0o555));
+        assert!(non_unix_readonly_from_mode(0o000));
+        assert!(!non_unix_readonly_from_mode(0o644));
+        assert!(!non_unix_readonly_from_mode(0o600));
+        assert!(!non_unix_readonly_from_mode(0o755));
+        assert!(!non_unix_readonly_from_mode(0o200));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_path = dir.path().join("ro.txt");
+        fs::write(&file_path, b"payload").unwrap();
+
+        // Set readonly via open File handle (`0o444`), then clear (`0o644`).
+        {
+            let f = OpenOptions::new().read(true).open(&file_path).unwrap();
+            apply_non_unix_readonly_file(&f, 0o444).unwrap();
+        }
+        assert!(
+            fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        {
+            let f = OpenOptions::new().read(true).open(&file_path).unwrap();
+            apply_non_unix_readonly_file(&f, 0o644).unwrap();
+        }
+        assert!(
+            !fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        // Set readonly via path (`0o444`), clear via helper, and overwrite/remove.
+        apply_non_unix_readonly_path(&file_path, 0o444).unwrap();
+        assert!(
+            fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        clear_non_unix_readonly_path(&file_path).unwrap();
+        assert!(
+            !fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+    }
+
+    #[test]
+    fn w1_make_dir_writable_and_atomic_write_cleanup_clear_readonly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nested_dir = tmp.path().join("ro_dir/sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("readonly.txt");
+        fs::write(&nested_file, b"keep").unwrap();
+        apply_non_unix_readonly_path(&nested_file, 0o444).unwrap();
+        assert!(
+            fs::symlink_metadata(&nested_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("readonly.txt", nested_dir.join("link")).unwrap();
+            set_path_mode(&nested_dir, 0o555).unwrap();
+            set_path_mode(&tmp.path().join("ro_dir"), 0o555).unwrap();
+
+            // Unix path keeps existing file permission bits untouched (protects CoW hardlinks).
+            make_dir_writable_recursive(tmp.path()).unwrap();
+            assert!(
+                fs::symlink_metadata(&nested_file)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+        }
+
+        // Non-Unix mode clears readonly on files recursively (skipping symlinks) so cleanup succeeds.
+        make_dir_writable_recursive_impl(tmp.path(), true).unwrap();
+        assert!(
+            !fs::symlink_metadata(&nested_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        // Error cleanup in write_private_file_atomic removes temporary file cleanly when rename fails.
+        let target_dir = tmp.path().join("existing_dir");
+        fs::create_dir(&target_dir).unwrap();
+        assert!(write_private_file_atomic(&target_dir, b"payload", 0o444).is_err());
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".existing_dir.tmp.")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }
