@@ -74,42 +74,51 @@ impl WorkspaceLocks {
         let snapshot = SnapshotLock::try_acquire(state_dir)?.ok_or_else(|| {
             EpochError::Conflict("another process is working on the log of this workspace".into())
         })?;
-        let locks_dir = state_dir.join("locks");
-        let mut names: Vec<String> = Vec::new();
-        let db_path = state_dir.join("meta.db");
-        // Missing if going back to the backup was interrupted: [`settle_all`] finishes that first.
-        if fsutil::is_regular_file(&db_path)? {
-            for b in MetaDb::open_read_only(&db_path)?.list_branches()? {
-                names.push(b.branch_id.as_str().to_owned());
-            }
-        }
-        if fsutil::is_real_dir(&locks_dir)? {
-            for entry in fs::read_dir(&locks_dir)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "lock")
-                    && let Some(name) = path.file_stem().and_then(|s| s.to_str())
-                {
-                    names.push(name.to_owned());
-                }
-            }
-        }
-        names.retain(|n| n != "main");
-        names.sort_unstable();
-        names.dedup();
-        let mut branches = vec![acquire_state_lock(&state_dir.join("lock"), state_dir)?];
-        for name in names {
-            fsutil::ensure_private_dir(&locks_dir, DIR_MODE)?;
-            branches.push(acquire_state_lock(
-                &locks_dir.join(format!("{name}.lock")),
-                &locks_dir,
-            )?);
-        }
         Ok(Self {
             snapshot,
-            _branches: branches,
+            _branches: lock_branches_except(state_dir, None)?,
             _commit: acquire_commit_lock(state_dir)?,
         })
     }
+}
+
+/// Takes the locks of all branches but `own`, whose lock the caller holds. Fails if one is in use.
+pub(crate) fn lock_branches_except(state_dir: &Path, own: Option<&BranchId>) -> Result<Vec<File>> {
+    let locks_dir = state_dir.join("locks");
+    let mut names: Vec<String> = Vec::new();
+    let db_path = state_dir.join("meta.db");
+    // Missing if going back to the backup was interrupted: [`settle_all`] finishes that first.
+    if fsutil::is_regular_file(&db_path)? {
+        for b in MetaDb::open_read_only(&db_path)?.list_branches()? {
+            names.push(b.branch_id.as_str().to_owned());
+        }
+    }
+    if fsutil::is_real_dir(&locks_dir)? {
+        for entry in fs::read_dir(&locks_dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "lock")
+                && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    let is_own = |name: &str| own.is_some_and(|b| b.as_str() == name);
+    names.retain(|n| n != "main" && !is_own(n));
+    names.sort_unstable();
+    names.dedup();
+    let mut locks = Vec::new();
+    if !is_own("main") {
+        locks.push(acquire_state_lock(&state_dir.join("lock"), state_dir)?);
+    }
+    for name in names {
+        fsutil::ensure_private_dir(&locks_dir, DIR_MODE)?;
+        locks.push(acquire_state_lock(
+            &locks_dir.join(format!("{name}.lock")),
+            &locks_dir,
+        )?);
+    }
+    Ok(locks)
 }
 
 /// [`settle`] for a command that then works on `meta.db`, which must not create an empty one.

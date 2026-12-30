@@ -12,7 +12,7 @@ use crate::concurrency::remove_resolved_sidecars;
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, Result, Seq};
 use crate::runtime::validate_ws_id;
-use crate::security_gc::purge::resume_purge;
+use crate::security_gc::purge::resume_purge_in_recovery;
 use crate::wal_meta::frame::TailState;
 use crate::wal_meta::journal::{Journal, JournalOpenReport, try_acquire_commit_read_lock};
 use crate::wal_meta::repair::detect_wal_damage;
@@ -202,7 +202,7 @@ fn recover(
         return verify_online(state_dir, work_dir, branch_id, opts);
     }
     if opts.mode == FsckMode::OfflineRepair {
-        resume_purge(journal, state_dir, cas)?;
+        resume_purge_in_recovery(journal, state_dir, branch_id, cas)?;
     }
 
     let start = Instant::now();

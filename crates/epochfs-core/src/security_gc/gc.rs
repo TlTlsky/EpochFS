@@ -19,6 +19,7 @@ use crate::wal_meta::{
     collect_event_cas_hashes, v2_backup_references,
 };
 
+use super::exclusion::ObjectDeletion;
 use super::purge::resume_purge;
 
 const DEFAULT_GRACE_SECS: u64 = 300;
@@ -94,6 +95,7 @@ pub fn run_gc(state_dir: &Path, opts: &GcOptions) -> Result<GcReport> {
             ));
         }
         let (mut journal, _open_report) = Journal::open(state_dir)?;
+        let _exclusive = ObjectDeletion::acquire(state_dir, &BranchId::new("main"))?;
         let cas = CasStore::open(state_dir, CasConfig::default())?;
         resume_purge(&mut journal, state_dir, &cas)?;
         let mut plan = plan_gc(journal.db(), &cas, opts)?;

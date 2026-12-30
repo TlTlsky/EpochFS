@@ -22,6 +22,8 @@ use crate::wal_meta::{
     note_purged_in_v2_backup,
 };
 
+use super::exclusion::ObjectDeletion;
+
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const HISTORY_PAGE_SIZE: usize = 1000;
 const WIPE_FILE_MODE: u32 = 0o600;
@@ -103,6 +105,7 @@ pub fn run_purge(state_dir: &Path, lower_dir: &Path, opts: &PurgeOptions) -> Res
     }
 
     let (mut journal, _open_report) = Journal::open(state_dir)?;
+    let _exclusive = ObjectDeletion::acquire(state_dir, &BranchId::new("main"))?;
     let cas = CasStore::open(state_dir, CasConfig::default())?;
     resume_purge(&mut journal, state_dir, &cas)?;
     let plan = build_purge_plan(journal.db(), state_dir, lower_dir, &cas, &opts.path)?;
@@ -203,6 +206,29 @@ pub fn resume_purge(journal: &mut Journal, state_dir: &Path, cas: &CasStore) -> 
         );
     }
     Ok(())
+}
+
+/// [`resume_purge`] for the recovery of `branch_id`. Leaves the purge for later while another branch is
+/// in use, which could store the same content again.
+pub(crate) fn resume_purge_in_recovery(
+    journal: &mut Journal,
+    state_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+) -> Result<()> {
+    if journal.format() != FormatVersion::V3 || !has_pending_purge(state_dir)? {
+        return Ok(());
+    }
+    match ObjectDeletion::try_acquire(state_dir, branch_id) {
+        Ok(_exclusive) => resume_purge(journal, state_dir, cas),
+        Err(EpochError::Conflict(_)) => {
+            eprintln!(
+                "epochfs: warning: an interrupted purge is still unfinished, because another branch is in use; run `epochfs gc` once all branches are unmounted"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Every step can be repeated. The tombstones must be in a snapshot before the first deletion, or a

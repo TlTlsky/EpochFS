@@ -14,6 +14,7 @@ use crate::model::{
     WorkspaceEvent,
 };
 use crate::runtime::validate_ws_id;
+use crate::security_gc::exclusion::ObjectUse;
 use crate::security_gc::redact::redact_str;
 use crate::wal_meta::Journal;
 
@@ -107,6 +108,7 @@ pub(super) fn fork_with_report(
 
     let start = Instant::now();
     crate::runtime::flush_live_engines_for_state_dir(state_dir)?;
+    let _in_use = ObjectUse::acquire(state_dir)?;
     let (mut journal, _) = Journal::open_shared_writer(state_dir)?;
     let new_branch_id = BranchId::new(&opts.new_branch);
     if journal.db().get_branch(&new_branch_id)?.is_some() {
