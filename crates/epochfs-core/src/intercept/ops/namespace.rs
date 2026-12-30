@@ -374,6 +374,23 @@ impl ViewSessionCore {
         name: &OsStr,
         is_dir: bool,
     ) -> std::result::Result<(), VfsErrno> {
+        self.remove_entry_op_as(caller_pid, caller_uid, parent, name, is_dir, None)
+    }
+
+    /// Like [`Self::remove_entry_op`], but attributes the removal to `identity` when `Some`
+    /// instead of probing `caller_pid` against this view.
+    ///
+    /// For platforms that defer a delete past the request (Windows delete-pending), where the
+    /// thread performing the removal is not the requester and the requester may have exited.
+    pub fn remove_entry_op_as(
+        &mut self,
+        caller_pid: u32,
+        caller_uid: u32,
+        parent: u64,
+        name: &OsStr,
+        is_dir: bool,
+        identity: Option<&AttributedIdentity>,
+    ) -> std::result::Result<(), VfsErrno> {
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let Some(shared) = barrier else {
             let (rel, abs) = self.resolve_child(parent, name)?;
@@ -447,12 +464,17 @@ impl ViewSessionCore {
                         && let Some(is_rebase_dir_removal) =
                             classify_relevant_git_removal(&rel_path, is_dir)
                     {
-                        ctx.observe_git_change(
-                            caller_pid,
-                            caller_uid,
-                            None,
-                            is_rebase_dir_removal,
-                        )?;
+                        match identity {
+                            Some(ident) => {
+                                shared.observe_git_change(ident.clone(), is_rebase_dir_removal)?;
+                            }
+                            None => ctx.observe_git_change(
+                                caller_pid,
+                                caller_uid,
+                                None,
+                                is_rebase_dir_removal,
+                            )?,
+                        }
                     }
                     Ok(())
                 }
@@ -467,13 +489,25 @@ impl ViewSessionCore {
                         inval.push_inode(Some(&self.view_id), removed_ino);
                     }
                     if let Some(ctx) = self.intercept.as_ref() {
-                        ctx.record_bypass_write(
-                            group_prefix,
-                            caller_pid,
-                            caller_uid,
-                            None,
-                            &matched_rule,
-                        )?;
+                        match identity {
+                            Some(ident) => shared
+                                .engine
+                                .record_bypass_event(
+                                    shared.branch_id.clone(),
+                                    group_prefix,
+                                    ident.clone(),
+                                    now_unix_ns(),
+                                    &matched_rule,
+                                )
+                                .map_err(|_| errno::EIO)?,
+                            None => ctx.record_bypass_write(
+                                group_prefix,
+                                caller_pid,
+                                caller_uid,
+                                None,
+                                &matched_rule,
+                            )?,
+                        }
                     }
                     Ok(())
                 }
@@ -493,11 +527,12 @@ impl ViewSessionCore {
                     if removed_ino != ROOT_INODE_ID {
                         inval.push_inode(Some(&self.view_id), removed_ino);
                     }
-                    let ident = self
-                        .intercept
-                        .as_ref()
-                        .expect("intercept checked")
-                        .resolve_caller(caller_pid, caller_uid);
+                    let ident = identity.cloned().unwrap_or_else(|| {
+                        self.intercept
+                            .as_ref()
+                            .expect("intercept checked")
+                            .resolve_caller(caller_pid, caller_uid)
+                    });
                     if !is_dir && removed_ino != 0 {
                         self.mark_unlinked_handles(removed_ino);
                         shared.active_handles.mark_ino_unlinked(removed_ino);
