@@ -447,9 +447,9 @@ fn handle_tools_list(params: Option<&Value>) -> Result<Value, RpcError> {
                 ("checkpoint", Str("Optional checkpoint name to record in the handoff bundle.")),
                 ("branch", Str(BRANCH_DESC)),
             ], &["bundle_path"]),
-            tool_entry("handoff_verify", "Verify an exported cross-agent handoff bundle against the current workspace state.", READ_ONLY, &[
+            tool_entry("handoff_verify", "Verify an exported cross-agent handoff bundle against the target workspace branch (branch resolution priority: explicit branch > active mounted branch > bundle source branch when offline/unmounted).", READ_ONLY, &[
                 ("bundle_path", Str("Path to the exported handoff bundle JSON file.")),
-                ("branch", Str(BRANCH_DESC)),
+                ("branch", Str("Optional target workspace branch override (priority: explicit branch > active mounted branch > bundle source branch when offline/unmounted).")),
             ], &["bundle_path"]),
             tool_entry("conflicts_list", "List recorded concurrent write-write conflicts in the workspace.", READ_ONLY, &[
                 ("branch", Str(BRANCH_DESC)),
@@ -1078,14 +1078,30 @@ fn run_epochfs_command(
     })
 }
 
-fn merge_exit_code(parsed: Value, exit_code: i32) -> Value {
-    match parsed {
+fn merge_exit_code_and_notices(parsed: Value, exit_code: i32, stderr: &str) -> Value {
+    let mut obj = match parsed {
         Value::Object(mut map) => {
             map.insert("exit_code".to_string(), json!(exit_code));
-            Value::Object(map)
+            map
         }
-        other => json!({ "data": other, "exit_code": exit_code }),
+        other => {
+            let mut map = Map::new();
+            map.insert("data".to_string(), other);
+            map.insert("exit_code".to_string(), json!(exit_code));
+            map
+        }
+    };
+    if !stderr.is_empty() {
+        let notices: Vec<&str> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !notices.is_empty() {
+            obj.insert("notices".to_string(), json!(notices));
+        }
     }
+    Value::Object(obj)
 }
 
 fn build_tool_response(
@@ -1132,7 +1148,7 @@ fn format_tool_result(
         match serde_json::from_str::<Value>(stdout) {
             Ok(parsed) => build_tool_response(
                 stdout,
-                merge_exit_code(parsed, out.exit_code),
+                merge_exit_code_and_notices(parsed, out.exit_code, stderr),
                 false,
                 include_structured,
             ),
@@ -1156,7 +1172,7 @@ fn format_tool_result(
         };
         let structured = serde_json::from_str::<Value>(stdout).map_or_else(
             |_| json!({ "error": msg, "exit_code": out.exit_code, "stderr": stderr }),
-            |parsed| merge_exit_code(parsed, out.exit_code),
+            |parsed| merge_exit_code_and_notices(parsed, out.exit_code, ""),
         );
         build_tool_response(msg, structured, true, include_structured)
     }

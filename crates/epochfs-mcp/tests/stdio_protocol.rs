@@ -74,6 +74,9 @@ if [[ "$cmd" == "claim" && "$sub" == "verify" ]]; then
 fi
 
 if [[ "$cmd" == "handoff" && "$sub" == "verify" ]]; then
+  if [[ -n "${STUB_HANDOFF_NOTICE:-}" ]]; then
+    echo "${STUB_HANDOFF_NOTICE}" >&2
+  fi
   echo '{"verdict":"Reject","status":"Stale","integrity_ok":true,"reject_reasons":["src/lib.rs changed"]}'
   exit 3
 fi
@@ -965,5 +968,56 @@ fn dash_leading_paths_are_bound_via_glued_path_literal() {
             "ARGV: [history] [--workspace] [demo] [--path] [  ] [--limit] [5] [--json]",
             "ARGV: [conflicts] [list] [--workspace] [demo] [--path] [  ] [--json]",
         ]
+    );
+}
+
+#[test]
+fn handoff_verify_schema_documents_branch_priority_and_forwards_stderr_notices() {
+    let dir = TempDir::new("e08_mcp_schema");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+
+    let (responses, _) = run_mcp_subprocess(
+        &stub_bin,
+        &argv_log,
+        &[],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        ],
+    );
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    let hv = tools
+        .iter()
+        .find(|t| t["name"] == "handoff_verify")
+        .expect("handoff_verify tool");
+    let desc = hv["description"].as_str().unwrap();
+    let branch_desc = hv["inputSchema"]["properties"]["branch"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        desc.contains("branch") && (desc.contains("mount") || branch_desc.contains("mount")),
+        "handoff_verify description/branch schema must document branch > mount > bundle priority:\ndesc={desc}\nbranch={branch_desc}"
+    );
+
+    let (notice_resps, _) = run_mcp_subprocess(
+        &stub_bin,
+        &argv_log,
+        &[(
+            "STUB_HANDOFF_NOTICE",
+            "note: cross-branch verification: bundle source branch 'main' verified against target branch 'feat'",
+        )],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"handoff_verify","arguments":{"bundle_path":"/tmp/h.json"}}}"#,
+        ],
+    );
+    assert_eq!(notice_resps[1]["result"]["isError"], false);
+    assert_eq!(
+        notice_resps[1]["result"]["structuredContent"]["exit_code"],
+        3
+    );
+    assert_eq!(
+        notice_resps[1]["result"]["structuredContent"]["notices"][0],
+        "note: cross-branch verification: bundle source branch 'main' verified against target branch 'feat'"
     );
 }

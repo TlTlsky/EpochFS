@@ -4085,3 +4085,534 @@ fn fork_break_link_cow_succeeds_inside_readonly_parent_dir() {
     )
     .unwrap();
 }
+
+#[test]
+fn e01_partial_restore_ancestor_conflict_and_controls_preserve_disk_and_db() {
+    use epochfs_core::wal_meta::{FsckMode, RecoveryOptions, recover_branch};
+
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(lower.join("d")).unwrap();
+    fs::write(lower.join("d/f"), b"clean-f\n").unwrap();
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+    }
+    create_checkpoint(
+        &state,
+        &main,
+        &CheckpointOptions {
+            name: "clean".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Replace dir `d` with a regular file `d`, and create `x.txt`.
+    fs::remove_dir_all(lower.join("d")).unwrap();
+    fs::write(lower.join("d"), b"d-as-file\n").unwrap();
+    fs::write(lower.join("x.txt"), b"x-created\n").unwrap();
+    let h_d_file = cas.put_bytes(b"d-as-file\n").unwrap().hash;
+    let h_x = cas.put_bytes(b"x-created\n").unwrap().hash;
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Unlink,
+                    "main",
+                    "d/f",
+                    None,
+                    file_state(b"clean-f\n", 0o644),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Rmdir,
+                    "main",
+                    "d",
+                    None,
+                    dir_state(0o755),
+                    FileState::default(),
+                ),
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "d",
+                    None,
+                    FileState::default(),
+                    file_state(b"d-as-file\n", 0o644),
+                ),
+                make_event(
+                    OpKind::Create,
+                    "main",
+                    "x.txt",
+                    None,
+                    FileState::default(),
+                    file_state(b"x-created\n", 0o644),
+                ),
+            ])
+            .unwrap();
+        let _ = (h_d_file, h_x);
+    }
+
+    let wal_len_before = fs::metadata(state.join("wal/wal.log")).unwrap().len();
+
+    // Failure case: `--paths d/f,x.txt` (both without and with `--force`) must abort preflight
+    // with ZERO disk deletions (`x.txt` kept, `d` remains a regular file) and ZERO WAL writes.
+    for force in [false, true] {
+        let err = restore_workspace(
+            &state,
+            &lower,
+            &main,
+            &RestoreOptions {
+                rev: "clean".into(),
+                paths: vec![RelPath::new("d/f").unwrap(), RelPath::new("x.txt").unwrap()],
+                force,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, EpochError::Conflict(_)),
+            "expected Conflict error, got {err:?}"
+        );
+        assert_eq!(
+            fs::metadata(state.join("wal/wal.log")).unwrap().len(),
+            wal_len_before,
+            "preflight failure must not write WAL frames (force={force})"
+        );
+        assert_eq!(fs::read(lower.join("x.txt")).unwrap(), b"x-created\n");
+        assert!(fs::symlink_metadata(lower.join("d")).unwrap().is_file());
+        assert_eq!(fs::read(lower.join("d")).unwrap(), b"d-as-file\n");
+
+        let (mut journal, open_rep) = Journal::open(&state).unwrap();
+        let fsck = recover_branch(
+            &mut journal,
+            &open_rep,
+            &state,
+            &lower,
+            &main,
+            &cas,
+            &router,
+            &RecoveryOptions {
+                mode: FsckMode::OfflineCheck,
+                verify_content: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fsck.ok, "fsck errors: {:?}", fsck.errors);
+        assert!(
+            fsck.warnings.is_empty(),
+            "fsck warnings: {:?}",
+            fsck.warnings
+        );
+        assert_eq!(fsck.lower_sync.drifted_paths, 0);
+    }
+
+    // Control 1: `--paths d/f` alone fails cleanly with 0 drift.
+    let err_single = restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "clean".into(),
+            paths: vec![RelPath::new("d/f").unwrap()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err_single, EpochError::Conflict(_)));
+    assert_eq!(fs::read(lower.join("x.txt")).unwrap(), b"x-created\n");
+    assert!(fs::symlink_metadata(lower.join("d")).unwrap().is_file());
+
+    // Control 2: `--paths d,x.txt` succeeds cleanly, restoring `d/f` and deleting `x.txt` with 0 drift.
+    restore_workspace(
+        &state,
+        &lower,
+        &main,
+        &RestoreOptions {
+            rev: "clean".into(),
+            paths: vec![RelPath::new("d").unwrap(), RelPath::new("x.txt").unwrap()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fs::symlink_metadata(lower.join("d")).unwrap().is_dir());
+    assert_eq!(fs::read(lower.join("d/f")).unwrap(), b"clean-f\n");
+    assert!(!lower.join("x.txt").exists());
+    let (mut journal, open_rep) = Journal::open(&state).unwrap();
+    let fsck_ok = recover_branch(
+        &mut journal,
+        &open_rep,
+        &state,
+        &lower,
+        &main,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fsck_ok.ok);
+    assert!(fsck_ok.warnings.is_empty());
+    assert_eq!(fsck_ok.lower_sync.drifted_paths, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn e03_same_content_restore_breaks_shared_hardlink_and_preserves_parent_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+    fs::write(lower.join("script.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::write(lower.join("solo.sh"), b"#!/bin/sh\necho solo\n").unwrap();
+    set_mode(&lower.join("script.sh"), 0o644);
+    set_mode(&lower.join("solo.sh"), 0o644);
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main,
+            &CheckpointOptions {
+                name: "cp0644".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        set_mode(&lower.join("script.sh"), 0o755);
+        set_mode(&lower.join("solo.sh"), 0o755);
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "script.sh",
+                    None,
+                    file_state(b"#!/bin/sh\necho hi\n", 0o644),
+                    file_state(b"#!/bin/sh\necho hi\n", 0o755),
+                ),
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "solo.sh",
+                    None,
+                    file_state(b"#!/bin/sh\necho solo\n", 0o644),
+                    file_state(b"#!/bin/sh\necho solo\n", 0o755),
+                ),
+            ])
+            .unwrap();
+    }
+
+    // Fork child from @head: script.sh and solo.sh start hardlinked (`nlink == 2`, `0o755`).
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "child".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    let child_id = BranchId::new("child");
+    let child_dir = branch_work_dir(&state, &lower, &child_id);
+
+    // Break hardlink on `solo.sh` beforehand to serve as the `nlink == 1` control.
+    assert!(epochfs_core::version::branch_work_dir(&state, &lower, &child_id) == child_dir);
+    let solo_child = child_dir.join("solo.sh");
+    // Overwrite solo.sh with same bytes via rename to give it a private `nlink == 1` inode.
+    {
+        let tmp_solo = child_dir.join(".tmp_solo");
+        fs::write(&tmp_solo, b"#!/bin/sh\necho solo\n").unwrap();
+        set_mode(&tmp_solo, 0o755);
+        fs::rename(&tmp_solo, &solo_child).unwrap();
+    }
+
+    let parent_script_meta_before = fs::symlink_metadata(lower.join("script.sh")).unwrap();
+    let child_script_meta_before = fs::symlink_metadata(child_dir.join("script.sh")).unwrap();
+    assert_eq!(
+        parent_script_meta_before.ino(),
+        child_script_meta_before.ino()
+    );
+    assert_eq!(parent_script_meta_before.nlink(), 2);
+
+    let solo_meta_before = fs::symlink_metadata(&solo_child).unwrap();
+    assert_eq!(solo_meta_before.nlink(), 1);
+
+    // Restore child to `cp0644` (same content, mode 0o755 -> 0o644).
+    restore_workspace(
+        &state,
+        &child_dir,
+        &child_id,
+        &RestoreOptions {
+            rev: "cp0644".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Parent (`main`) disk and DB MUST stay `0o755` on its original inode!
+    let parent_script_meta_after = fs::symlink_metadata(lower.join("script.sh")).unwrap();
+    let child_script_meta_after = fs::symlink_metadata(child_dir.join("script.sh")).unwrap();
+    assert_eq!(
+        parent_script_meta_after.ino(),
+        parent_script_meta_before.ino()
+    );
+    assert_ne!(
+        parent_script_meta_after.ino(),
+        child_script_meta_after.ino(),
+        "restoring mode on shared hardlink must CoW-break inode"
+    );
+    assert_eq!(parent_script_meta_after.nlink(), 1);
+    assert_eq!(child_script_meta_after.nlink(), 1);
+    assert_eq!(parent_script_meta_after.permissions().mode() & 0o777, 0o755);
+    assert_eq!(child_script_meta_after.permissions().mode() & 0o777, 0o644);
+
+    // `nlink == 1` control (`solo.sh`) updates mode to `0o644` in place on the same inode.
+    let solo_meta_after = fs::symlink_metadata(&solo_child).unwrap();
+    assert_eq!(solo_meta_after.ino(), solo_meta_before.ino());
+    assert_eq!(solo_meta_after.nlink(), 1);
+    assert_eq!(solo_meta_after.permissions().mode() & 0o777, 0o644);
+
+    let ro = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+    assert_eq!(
+        ro.get_tree_entry(&main, &RelPath::new("script.sh").unwrap())
+            .unwrap()
+            .unwrap()
+            .mode
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        ro.get_tree_entry(&child_id, &RelPath::new("script.sh").unwrap())
+            .unwrap()
+            .unwrap()
+            .mode
+            & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn w1_restore_and_fork_roundtrip_0444_0644_same_and_different_content() {
+    use epochfs_core::wal_meta::{FsckMode, RecoveryOptions, recover_branch};
+
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    let v1 = b"ro-v1-bytes\n";
+    let v2 = b"rw-v2-bytes\n";
+    fs::write(lower.join("ro_same.txt"), v1).unwrap();
+    fs::write(lower.join("rw_diff.txt"), v1).unwrap();
+    set_mode(&lower.join("ro_same.txt"), 0o444);
+    set_mode(&lower.join("rw_diff.txt"), 0o444);
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main,
+            &CheckpointOptions {
+                name: "cp-ro".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        set_mode(&lower.join("ro_same.txt"), 0o644);
+        set_mode(&lower.join("rw_diff.txt"), 0o644);
+        fs::write(lower.join("rw_diff.txt"), v2).unwrap();
+        cas.put_bytes(v2).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "ro_same.txt",
+                    None,
+                    file_state(v1, 0o444),
+                    file_state(v1, 0o644),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "rw_diff.txt",
+                    None,
+                    file_state(v1, 0o444),
+                    file_state(v2, 0o644),
+                ),
+            ])
+            .unwrap();
+    }
+
+    // Fork from @head (`0o644`) and from `@cp:cp-ro` (`0o444`), verify disk modes & DB.
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "child-rw".into(),
+            source_rev: "@head".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+    fork_branch(
+        &state,
+        &lower,
+        &main,
+        &ForkOptions {
+            new_branch: "child-ro".into(),
+            source_rev: "@cp:cp-ro".into(),
+            actor_id: None,
+            session_id: None,
+            tool: None,
+            trust_level: None,
+            evidence: None,
+        },
+    )
+    .unwrap();
+
+    let child_rw = BranchId::new("child-rw");
+    let child_rw_dir = branch_work_dir(&state, &lower, &child_rw);
+    let child_ro = BranchId::new("child-ro");
+    let child_ro_dir = branch_work_dir(&state, &lower, &child_ro);
+
+    assert!(
+        fs::symlink_metadata(child_ro_dir.join("ro_same.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert!(
+        fs::symlink_metadata(child_ro_dir.join("rw_diff.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert!(
+        !fs::symlink_metadata(child_rw_dir.join("ro_same.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+
+    // Restore `child-rw` (`0o644` -> `0o444` across both same-content and diff-content).
+    restore_workspace(
+        &state,
+        &child_rw_dir,
+        &child_rw,
+        &RestoreOptions {
+            rev: "@cp:cp-ro".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        fs::symlink_metadata(child_rw_dir.join("ro_same.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert!(
+        fs::symlink_metadata(child_rw_dir.join("rw_diff.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert_eq!(fs::read(child_rw_dir.join("rw_diff.txt")).unwrap(), v1);
+    // Parent `main` stays `0o644` and `v2`.
+    assert!(
+        !fs::symlink_metadata(lower.join("ro_same.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert_eq!(fs::read(lower.join("rw_diff.txt")).unwrap(), v2);
+
+    // Restore `child-ro` (`0o444` -> `0o644` across both same-content and diff-content).
+    restore_workspace(
+        &state,
+        &child_ro_dir,
+        &child_ro,
+        &RestoreOptions {
+            rev: "main@head".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !fs::symlink_metadata(child_ro_dir.join("ro_same.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert!(
+        !fs::symlink_metadata(child_ro_dir.join("rw_diff.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert_eq!(fs::read(child_ro_dir.join("rw_diff.txt")).unwrap(), v2);
+
+    let (mut journal, open_rep) = Journal::open(&state).unwrap();
+    let fsck = recover_branch(
+        &mut journal,
+        &open_rep,
+        &state,
+        &child_rw_dir,
+        &child_rw,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fsck.ok, "errors: {:?}", fsck.errors);
+    assert_eq!(fsck.lower_sync.drifted_paths, 0);
+}

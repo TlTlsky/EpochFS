@@ -486,7 +486,7 @@ pub fn evaluate_claims_read_only(db: &MetaDb, filter: &ClaimFilter) -> Result<Ve
                     &claim.branch_id,
                     &dep.rel_path,
                     dep.bound_hash,
-                    dep.bound_seq,
+                    dep.bound_seq.max(claim.created_seq),
                 )? {
                     live_reasons.push(reason);
                 }
@@ -537,6 +537,12 @@ pub fn export_handoff(db: &mut MetaDb, req: HandoffExportRequest) -> Result<Hand
         ));
     }
     crate::runtime::flush_live_engines_for_db(db)?;
+    if db.get_branch(&req.branch_id)?.is_none() {
+        return Err(EpochError::NotFound(format!(
+            "branch '{}' not found",
+            req.branch_id
+        )));
+    }
     let checkpoint = if let Some(ref cp_name) = req.checkpoint {
         let cp = db
             .resolve_checkpoint_with_ancestors(&req.branch_id, cp_name)?
@@ -645,6 +651,12 @@ pub fn verify_handoff(
     let effective_branch = branch_override
         .cloned()
         .unwrap_or_else(|| bundle.branch_id.clone());
+    if db.get_branch(&effective_branch)?.is_none() {
+        return Err(EpochError::NotFound(format!(
+            "branch '{}' not found",
+            effective_branch
+        )));
+    }
 
     let mut reject_reasons = Vec::new();
 
@@ -695,11 +707,34 @@ pub fn verify_handoff(
                 &effective_branch,
                 &dep.rel_path,
                 dep.bound_hash,
-                dep.bound_seq,
+                dep.bound_seq.max(claim.created_seq),
             )? {
                 stale_reasons.push(reason);
             }
         }
+
+        let matching_stored = if workspace_match && effective_branch == claim.branch_id {
+            list_claims(
+                db,
+                &ClaimFilter {
+                    branch_id: Some(effective_branch.clone()),
+                    session_id: Some(claim.session_id.clone()),
+                    ids: vec![claim.claim_id],
+                    status: None,
+                },
+            )?
+            .into_iter()
+            .find(|stored| {
+                stored.kind == claim.kind
+                    && stored.created_seq == claim.created_seq
+                    && stored.dependencies == claim.dependencies
+                    && redact_str(&stored.summary) == claim.summary
+            })
+        } else {
+            None
+        };
+        let stored_status = matching_stored.as_ref().map_or(claim.status, |s| s.status);
+        let db_persisted_stale = stored_status == ClaimStatus::Stale;
 
         let live_stale = !stale_reasons.is_empty();
         let bundled_stale = claim.status == ClaimStatus::Stale;
@@ -709,6 +744,22 @@ pub fn verify_handoff(
                 claim.display_id,
                 stale_reasons.len()
             ));
+        } else if db_persisted_stale {
+            if let Some(ref stored) = matching_stored {
+                stale_reasons.clone_from(&stored.stale_reasons);
+                for reason in &mut stale_reasons {
+                    if let Some(ref mut by) = reason.changed_by {
+                        *by = redact_str(by);
+                    }
+                    if let Some(ref mut tool) = reason.changed_by_tool {
+                        *tool = redact_str(tool);
+                    }
+                }
+            }
+            reject_reasons.push(format!(
+                "claim {} is persisted as Stale in workspace metadata",
+                claim.display_id
+            ));
         } else if bundled_stale {
             stale_reasons.clone_from(&claim.stale_reasons);
             reject_reasons.push(format!(
@@ -717,7 +768,7 @@ pub fn verify_handoff(
             ));
         }
 
-        let status = if live_stale || bundled_stale {
+        let status = if live_stale || bundled_stale || db_persisted_stale {
             ClaimStatus::Stale
         } else {
             ClaimStatus::Fresh
@@ -731,7 +782,7 @@ pub fn verify_handoff(
             session_id: claim.session_id.clone(),
             branch_id: claim.branch_id.clone(),
             status,
-            stored_status: claim.status,
+            stored_status,
             covered_dependencies_count: claim.dependencies.len(),
             stale_reasons,
             coverage_note: COVERAGE_NOTE.to_string(),
@@ -746,7 +797,7 @@ pub fn verify_handoff(
             &effective_branch,
             &item.rel_path,
             item.content_hash,
-            item.first_seq,
+            item.first_seq.max(bundle.exported_seq),
         )? {
             reject_reasons.push(format!(
                 "readset entry '{}' changed ({})",
@@ -798,7 +849,20 @@ fn check_dep_against_db(
         Some(entry) if entry.content_hash != Some(bound_hash) => {
             (StaleCause::Modified, entry.content_hash)
         }
-        Some(_) => return Ok(None),
+        Some(entry) => {
+            if let Some((intervening_cause, culprit)) =
+                db.find_intervening_mutation_for_dep(branch_id, rel_path, &bound_hash, bound_seq)?
+            {
+                return Ok(Some(build_stale_reason(
+                    rel_path.clone(),
+                    bound_hash,
+                    entry.content_hash,
+                    intervening_cause,
+                    Some(culprit),
+                )));
+            }
+            return Ok(None);
+        }
     };
     let culprit = db.find_culprit_for_dep(branch_id, rel_path, &bound_hash, bound_seq)?;
     Ok(Some(build_stale_reason(

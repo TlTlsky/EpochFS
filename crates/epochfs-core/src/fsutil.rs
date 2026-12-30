@@ -97,6 +97,8 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result
         set_file_mode(&f, eff_mode)?;
         f.sync_all()?;
         drop(f);
+        #[cfg(not(unix))]
+        clear_non_unix_readonly_path(path)?;
         fs::rename(&tmp, path)?;
         fsync_dir(parent)?;
         Ok(())
@@ -291,7 +293,57 @@ fn fsync_existing_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sets permissions on an open [`File`] on Unix; no-op on non-Unix.
+/// Returns whether a Unix permission mode represents a read-only file on non-Unix platforms
+/// (no write bits set for owner, group, or others).
+#[cfg_attr(unix, allow(dead_code))]
+#[must_use]
+pub(crate) const fn non_unix_readonly_from_mode(mode: u32) -> bool {
+    (mode & 0o222) == 0
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_non_unix_readonly_file(file: &File, mode: u32) -> Result<()> {
+    let mut perms = file.metadata()?.permissions();
+    let target_ro = non_unix_readonly_from_mode(mode);
+    if perms.readonly() != target_ro {
+        perms.set_readonly(target_ro);
+        file.set_permissions(perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_non_unix_readonly_path(path: &Path, mode: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    let target_ro = non_unix_readonly_from_mode(mode);
+    if perms.readonly() != target_ro {
+        perms.set_readonly(target_ro);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+#[allow(clippy::permissions_set_readonly_false)]
+pub(crate) fn clear_non_unix_readonly_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.permissions().readonly() => {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(EpochError::Io(err)),
+    }
+    Ok(())
+}
+
+/// Sets permissions on an open [`File`] (`chmod` on Unix; `readonly` bit on non-Unix).
 pub(crate) fn set_file_mode(file: &File, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -299,11 +351,13 @@ pub(crate) fn set_file_mode(file: &File, mode: u32) -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (file, mode);
+    {
+        apply_non_unix_readonly_file(file, mode)?;
+    }
     Ok(())
 }
 
-/// Sets permissions on a path on Unix; no-op on non-Unix.
+/// Sets permissions on a path (`chmod` on Unix; `readonly` bit on non-Unix).
 pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -311,7 +365,9 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        apply_non_unix_readonly_path(path, mode)?;
+    }
     Ok(())
 }
 
@@ -346,6 +402,8 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(EpochError::Io(err)),
     }
+    #[cfg(not(unix))]
+    clear_non_unix_readonly_path(path)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -663,5 +721,60 @@ mod tests {
         assert_eq!(meta_b.mtime(), 1_700_234_567);
         assert_eq!(meta_b.mtime_nsec(), 123_456_789);
         assert_eq!(fs::read(&b).unwrap(), b"shared-payload\n");
+    }
+
+    #[test]
+    fn w1_non_unix_readonly_from_mode_and_permission_roundtrip() {
+        assert!(non_unix_readonly_from_mode(0o444));
+        assert!(non_unix_readonly_from_mode(0o400));
+        assert!(non_unix_readonly_from_mode(0o555));
+        assert!(non_unix_readonly_from_mode(0o000));
+        assert!(!non_unix_readonly_from_mode(0o644));
+        assert!(!non_unix_readonly_from_mode(0o600));
+        assert!(!non_unix_readonly_from_mode(0o755));
+        assert!(!non_unix_readonly_from_mode(0o200));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_path = dir.path().join("ro.txt");
+        fs::write(&file_path, b"payload").unwrap();
+
+        // Set readonly via open File handle (`0o444`), then clear (`0o644`).
+        {
+            let f = OpenOptions::new().read(true).open(&file_path).unwrap();
+            apply_non_unix_readonly_file(&f, 0o444).unwrap();
+        }
+        assert!(
+            fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        {
+            let f = OpenOptions::new().read(true).open(&file_path).unwrap();
+            apply_non_unix_readonly_file(&f, 0o644).unwrap();
+        }
+        assert!(
+            !fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        // Set readonly via path (`0o444`), clear via helper, and overwrite/remove.
+        apply_non_unix_readonly_path(&file_path, 0o444).unwrap();
+        assert!(
+            fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        clear_non_unix_readonly_path(&file_path).unwrap();
+        assert!(
+            !fs::symlink_metadata(&file_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
     }
 }

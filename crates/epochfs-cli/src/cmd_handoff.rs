@@ -35,10 +35,14 @@ pub enum HandoffCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Verify a handoff bundle against the current workspace state
+    /// Verify a handoff bundle against the current workspace state.
+    ///
+    /// Target branch resolution priority: explicit `--branch` > active mounted branch via
+    /// `--mount`/CWD > bundle source branch (when offline/unmounted).
     Verify {
         #[command(flatten)]
         locator: WorkspaceLocator,
+        /// Target branch override (priority: --branch > active --mount branch > bundle source branch)
         #[arg(long)]
         branch: Option<String>,
         #[arg(value_name = "BUNDLE")]
@@ -157,17 +161,18 @@ fn run_handoff_verify(
             Some(BranchId::new(b))
         }
         None => {
-            if validate_ws_name(bundle.branch_id.as_str()).is_ok() {
-                try_flush_branch_daemon(&ws.state_dir, bundle.branch_id.as_str())?;
-            }
             if let Some(ref mnt) = ws.mount
                 && let Some(mounted) = detect_mounted_branch(&ws.state_dir, mnt)
-                && mounted != bundle.branch_id.as_str()
                 && validate_ws_name(&mounted).is_ok()
             {
                 try_flush_branch_daemon(&ws.state_dir, &mounted)?;
+                Some(BranchId::new(mounted))
+            } else {
+                if validate_ws_name(bundle.branch_id.as_str()).is_ok() {
+                    try_flush_branch_daemon(&ws.state_dir, bundle.branch_id.as_str())?;
+                }
+                None
             }
-            None
         }
     };
 
@@ -179,6 +184,21 @@ fn run_handoff_verify(
         &ws.meta.ws_id,
         strict_tree,
     )?;
+
+    if report.branch_id != bundle.branch_id {
+        let notice = localized!(
+            format,
+            "note: cross-branch verification: bundle source branch '{}' verified against target branch '{}'",
+            "提示：跨分支核验：交接包来源分支“{}”正在按目标分支“{}”进行核验",
+            bundle.branch_id,
+            report.branch_id
+        );
+        if json_out {
+            eprintln!("{notice}");
+        } else {
+            println!("{notice}");
+        }
+    }
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
