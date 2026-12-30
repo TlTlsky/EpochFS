@@ -46,6 +46,7 @@ pub use handles::{
     ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, HandleTable, OpenHandle,
     SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
 };
+pub use ops::DetachedWritableHandle;
 
 /// Configuration for write-intercepted EpochFS VFS sessions.
 #[derive(Debug, Clone)]
@@ -673,15 +674,16 @@ impl SharedInterceptRuntime {
         self.has_conflict_dirs.store(non_empty, Ordering::Release);
     }
 
+    pub(crate) fn has_any_open_conflicts(&self) -> bool {
+        self.has_conflict_dirs.load(Ordering::Acquire)
+    }
+
     pub(crate) fn has_open_conflict_in_dir(&self, rel: &Path) -> bool {
         if !self.has_conflict_dirs.load(Ordering::Acquire) {
             return false;
         }
         let guard = self.conflict_dirs.read().unwrap_or_else(|e| e.into_inner());
-        guard.contains(rel)
-            || rel
-                .parent()
-                .is_some_and(|parent| guard.contains(parent))
+        guard.contains(rel) || rel.parent().is_some_and(|parent| guard.contains(parent))
     }
 
     /// Resolves caller attribution for `(view_id, pid, uid)`, falling back safely on probe errors.

@@ -1742,3 +1742,301 @@ fn test16_same_session_independent_handles_keep_fsynced_positional_writes() {
         );
     }
 }
+
+#[test]
+fn test_e10_open_rdonly_trunc_aligns_with_linux_ext4_across_cache_policies() {
+    use epochfs_core::model::{ActorId, ConflictMode, SessionId};
+    use epochfs_core::readset::{ClaimStatus, readset_status};
+    use epochfs_linux::mount::{
+        DaemonRequest, DaemonResponse, TtlPolicy, build_multiview_probe,
+        run_mount_multiview_with_ttl_policy, send_daemon_request, unmount,
+    };
+    use std::time::Instant;
+
+    if !fuse_available() {
+        eprintln!("skipping test_e10_open_rdonly_trunc: FUSE unavailable");
+        return;
+    }
+
+    let raw_open = |p: &Path, flags: i32| -> io::Result<File> {
+        let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path, non-creating open flags.
+        let fd = unsafe { libc::open(c.as_ptr(), flags) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: fresh owned fd returned by libc::open.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    };
+
+    let configs = [
+        ("ttl0_c0", 0u64, 0u64, TtlPolicy::Fixed),
+        ("ttl1000_c200", 1000u64, 200u64, TtlPolicy::Fixed),
+        ("adaptive_c200", 0u64, 200u64, TtlPolicy::Adaptive),
+    ];
+
+    for (tag, ttl_ms, coalesce_ms, policy) in configs {
+        let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let lower = root.path().join("lower");
+        let mnt = root.path().join("mnt");
+        let state_dir = root.path().join("state");
+        let runtime_dir = root.path().join("runtime");
+        let ready = root.path().join("ready");
+        for d in [&lower, &mnt, &state_dir, &runtime_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::create_dir_all(lower.join("target")).unwrap();
+        fs::write(lower.join("doc.txt"), b"abc").unwrap();
+        fs::write(lower.join("ro.txt"), b"abc").unwrap();
+        fs::set_permissions(lower.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(lower.join("ctrl.txt"), b"abc").unwrap();
+        fs::write(lower.join("target/byp.bin"), b"abc").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &BranchId::new("main"))
+            .unwrap();
+
+        let (probe, callbacks) = build_multiview_probe(&mnt, Some(runtime_dir), None).unwrap();
+        let (lower_bg, mnt_bg, state_bg, ready_bg) =
+            (lower.clone(), mnt.clone(), state_dir.clone(), ready.clone());
+        let daemon = thread::spawn(move || {
+            run_mount_multiview_with_ttl_policy(
+                &lower_bg,
+                &mnt_bg,
+                "e10-ws",
+                Some(&ready_bg),
+                journal,
+                cas,
+                InterceptConfig {
+                    state_dir: state_bg,
+                    branch_id: BranchId::new("main"),
+                    coalesce_window: Duration::from_millis(coalesce_ms),
+                },
+                probe,
+                callbacks,
+                ConflictMode::Sidecar,
+                true,
+                Duration::from_millis(ttl_ms),
+                policy,
+            )
+        });
+        struct MountGuard {
+            mnt: std::path::PathBuf,
+            daemon: Option<thread::JoinHandle<epochfs_core::model::Result<()>>>,
+        }
+        impl MountGuard {
+            fn stop(mut self) {
+                if let Some(d) = self.daemon.take() {
+                    unmount(&self.mnt).unwrap();
+                    d.join().unwrap().unwrap();
+                }
+            }
+        }
+        impl Drop for MountGuard {
+            fn drop(&mut self) {
+                if let Some(d) = self.daemon.take() {
+                    let _ = unmount(&self.mnt);
+                    let _ = d.join();
+                }
+            }
+        }
+        let guard = MountGuard {
+            mnt: mnt.clone(),
+            daemon: Some(daemon),
+        };
+        let start = Instant::now();
+        while !ready.exists() {
+            assert!(
+                !guard.daemon.as_ref().unwrap().is_finished(),
+                "{tag}: daemon exited early"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{tag}: mount timeout"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let create_view = |id: &str| {
+            let resp = send_daemon_request(
+                &state_dir,
+                &DaemonRequest::CreateView {
+                    view_id: Some(id.to_string()),
+                    mountpoint: root.path().join(format!("mnt_{id}")),
+                    actor_id: ActorId::new(format!("agent:{id}")),
+                    session_id: SessionId::new(format!("{id}-s")),
+                },
+            )
+            .unwrap();
+            match resp {
+                DaemonResponse::ViewCreated { view } => view.mountpoint,
+                other => panic!("{tag}: CreateView failed: {other:?}"),
+            }
+        };
+        let view_a = create_view("va");
+        let view_b = create_view("vb");
+
+        // Warm attr & page cache on both views and bind ReadSet on view_b.
+        assert_eq!(fs::read(view_a.join("doc.txt")).unwrap(), b"abc", "{tag}");
+        assert_eq!(fs::read(view_b.join("doc.txt")).unwrap(), b"abc", "{tag}");
+        assert_eq!(
+            fs::read(view_b.join("target/byp.bin")).unwrap(),
+            b"abc",
+            "{tag}"
+        );
+
+        // 1. Tracked `O_RDONLY | O_TRUNC` on `"abc"`.
+        let mut f = raw_open(&view_a.join("doc.txt"), libc::O_RDONLY | libc::O_TRUNC)
+            .unwrap_or_else(|e| panic!("{tag}: O_RDONLY|O_TRUNC failed: {e}"));
+        let mut read_back = Vec::new();
+        f.read_to_end(&mut read_back).unwrap();
+        assert_eq!(
+            read_back, b"",
+            "{tag}: fd read must be empty after O_RDONLY|O_TRUNC"
+        );
+        let write_err = f
+            .write_all(b"nope")
+            .expect_err("write to O_RDONLY|O_TRUNC fd must fail with EBADF");
+        assert_eq!(write_err.raw_os_error(), Some(libc::EBADF), "{tag}");
+        assert_eq!(
+            f.metadata().unwrap().len(),
+            0,
+            "{tag}: fstat len during mount"
+        );
+        assert_eq!(
+            fs::metadata(view_a.join("doc.txt")).unwrap().len(),
+            0,
+            "{tag}: same-view stat len during mount"
+        );
+        assert_eq!(
+            fs::metadata(lower.join("doc.txt")).unwrap().len(),
+            0,
+            "{tag}: lower disk len during mount"
+        );
+        // Before view_b re-reads `doc.txt`, its earlier ReadSet for `"abc"` must already be Stale!
+        let flushed = send_daemon_request(&state_dir, &DaemonRequest::FlushReadSets).unwrap();
+        assert!(matches!(flushed, DaemonResponse::Flushed));
+        {
+            let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+            let rs = readset_status(
+                &db,
+                Some(&SessionId::new("vb-s")),
+                &BranchId::new("main"),
+                false,
+            )
+            .unwrap();
+            let stale_abc = rs
+                .iter()
+                .find(|e| {
+                    e.rel_path.as_str() == "doc.txt" && e.content_hash == ContentHash::of(b"abc")
+                })
+                .unwrap_or_else(|| panic!("{tag}: missing view_b ReadSet for abc: {rs:?}"));
+            assert_eq!(stale_abc.status, ClaimStatus::Stale, "{tag}");
+        }
+
+        // Cross-view must immediately see truncated empty content (page cache & attr invalidated),
+        // and re-reading rebinds view_b's ReadSet to Fresh empty content.
+        assert_eq!(
+            fs::read(view_b.join("doc.txt")).unwrap(),
+            b"",
+            "{tag}: cross-view read stale after O_RDONLY|O_TRUNC"
+        );
+        assert_eq!(
+            fs::metadata(view_b.join("doc.txt")).unwrap().len(),
+            0,
+            "{tag}: cross-view stat stale after O_RDONLY|O_TRUNC"
+        );
+        drop(f);
+        let flushed = send_daemon_request(&state_dir, &DaemonRequest::FlushReadSets).unwrap();
+        assert!(matches!(flushed, DaemonResponse::Flushed));
+        {
+            let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+            let rs = readset_status(
+                &db,
+                Some(&SessionId::new("vb-s")),
+                &BranchId::new("main"),
+                false,
+            )
+            .unwrap();
+            let fresh_empty = rs
+                .iter()
+                .find(|e| {
+                    e.rel_path.as_str() == "doc.txt" && e.content_hash == ContentHash::of(b"")
+                })
+                .unwrap_or_else(|| panic!("{tag}: missing view_b ReadSet for empty: {rs:?}"));
+            assert_eq!(fresh_empty.status, ClaimStatus::Fresh, "{tag}");
+        }
+
+        // 2. Read-only `0444` file -> `EACCES`, retains `"abc"`.
+        let ro_err = raw_open(&view_a.join("ro.txt"), libc::O_RDONLY | libc::O_TRUNC)
+            .expect_err("0444 O_RDONLY|O_TRUNC must fail with EACCES");
+        assert_eq!(ro_err.raw_os_error(), Some(libc::EACCES), "{tag}");
+        assert_eq!(fs::read(view_a.join("ro.txt")).unwrap(), b"abc", "{tag}");
+
+        // 3. Bypassed file `O_RDONLY | O_TRUNC` -> truncates, RO fd, cross-view invalidated.
+        let mut bf = raw_open(
+            &view_a.join("target/byp.bin"),
+            libc::O_RDONLY | libc::O_TRUNC,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: bypassed O_RDONLY|O_TRUNC failed: {e}"));
+        let mut b_buf = Vec::new();
+        bf.read_to_end(&mut b_buf).unwrap();
+        assert_eq!(b_buf, b"", "{tag}: bypassed read");
+        assert_eq!(
+            bf.write_all(b"x").unwrap_err().raw_os_error(),
+            Some(libc::EBADF),
+            "{tag}: bypassed write"
+        );
+        assert_eq!(
+            fs::read(view_b.join("target/byp.bin")).unwrap(),
+            b"",
+            "{tag}"
+        );
+        drop(bf);
+
+        // 4. Control: `O_RDWR | O_TRUNC`.
+        let mut cf = raw_open(&view_a.join("ctrl.txt"), libc::O_RDWR | libc::O_TRUNC).unwrap();
+        let mut c_buf = Vec::new();
+        cf.read_to_end(&mut c_buf).unwrap();
+        assert_eq!(c_buf, b"", "{tag}: O_RDWR|O_TRUNC control read");
+        cf.write_all(b"z").unwrap();
+        drop(cf);
+        assert_eq!(fs::read(view_b.join("ctrl.txt")).unwrap(), b"z", "{tag}");
+
+        guard.stop();
+
+        // After unmount: disk state & `OpKind::Truncate` history verification.
+        assert_eq!(
+            fs::metadata(lower.join("doc.txt")).unwrap().len(),
+            0,
+            "{tag}"
+        );
+        assert_eq!(fs::read(lower.join("ro.txt")).unwrap(), b"abc", "{tag}");
+        assert_eq!(fs::read(lower.join("ctrl.txt")).unwrap(), b"z", "{tag}");
+        assert_eq!(
+            fs::metadata(lower.join("target/byp.bin")).unwrap().len(),
+            0,
+            "{tag}"
+        );
+
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                path: Some(RelPath::new("doc.txt").unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let trunc_ev = events
+            .iter()
+            .find(|e| e.op == OpKind::Truncate)
+            .unwrap_or_else(|| panic!("{tag}: missing OpKind::Truncate event: {events:?}"));
+        assert_eq!(trunc_ev.before_state.size, 3, "{tag}");
+        assert_eq!(trunc_ev.after_state.size, 0, "{tag}");
+        assert_eq!(trunc_ev.actor_id.as_str(), "agent:va", "{tag}");
+        assert_eq!(trunc_ev.session_id.as_str(), "va-s", "{tag}");
+    }
+}

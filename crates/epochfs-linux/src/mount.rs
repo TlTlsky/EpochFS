@@ -39,7 +39,9 @@ use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 pub use crate::LinuxBackingIo;
 use crate::cache::LinuxFuseCacheInvalidator;
 pub use crate::fuse_fs::TtlPolicy;
-use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
+use crate::fuse_fs::{
+    EpochFuseFs, InterceptConfig, PooledEpochFuseFs, SharedInterceptRuntime, mount_options,
+};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 
 const DAEMON_SOCK_NAME: &str = "daemon.sock";
@@ -48,6 +50,77 @@ const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_DAEMON_FRAME_BYTES: u64 = 64 * 1024;
 const UNIX_PATH_DIRECT_MAX: usize = 96;
+
+/// Environment variable selecting opt-in bounded FUSE dispatch worker threads per view.
+pub const ENV_FUSE_WORKERS: &str = "EPOCHFS_FUSE_WORKERS";
+
+/// Upper bound on FUSE dispatch workers per view to prevent unbounded thread spawning.
+pub const MAX_FUSE_WORKERS: usize = 32;
+
+/// Parses an optional `EPOCHFS_FUSE_WORKERS` value into a bounded worker count in `[1, MAX_FUSE_WORKERS]`.
+/// Defaults to `1` (single-threaded inline `session.run()`).
+#[must_use]
+pub fn parse_fuse_workers_env(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(1, |n| n.clamp(1, MAX_FUSE_WORKERS))
+}
+
+/// Resolves the active FUSE worker count from [`ENV_FUSE_WORKERS`] (defaulting to `1`).
+#[must_use]
+pub fn resolve_fuse_workers_from_env() -> usize {
+    parse_fuse_workers_env(std::env::var(ENV_FUSE_WORKERS).ok().as_deref())
+}
+
+/// Configuration for mounted EpochFS Linux FUSE views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountConfig {
+    pub conflict_mode: ConflictMode,
+    pub bypass_enabled: bool,
+    pub attr_ttl: Duration,
+    pub ttl_policy: TtlPolicy,
+    /// Bounded FUSE dispatch worker count per view (`1` = default single-threaded inline
+    /// `session.run()` preserving maximum sequential cold-read speed; `> 1` enables bounded
+    /// concurrent offload).
+    pub fuse_workers: usize,
+}
+
+impl Default for MountConfig {
+    fn default() -> Self {
+        Self {
+            conflict_mode: ConflictMode::Sidecar,
+            bypass_enabled: true,
+            attr_ttl: Duration::ZERO,
+            ttl_policy: TtlPolicy::Fixed,
+            fuse_workers: 1,
+        }
+    }
+}
+
+impl MountConfig {
+    /// Builds a [`MountConfig`] reading `fuse_workers` from [`ENV_FUSE_WORKERS`] (default `1`).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            fuse_workers: resolve_fuse_workers_from_env(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns a copy with `fuse_workers` clamped to `[1, MAX_FUSE_WORKERS]`.
+    #[must_use]
+    pub fn with_fuse_workers(mut self, workers: usize) -> Self {
+        self.fuse_workers = workers.clamp(1, MAX_FUSE_WORKERS);
+        self
+    }
+
+    /// Returns a copy with the requested `attr_ttl` and [`TtlPolicy`].
+    #[must_use]
+    pub fn with_cache(mut self, attr_ttl: Duration, ttl_policy: TtlPolicy) -> Self {
+        self.attr_ttl = attr_ttl;
+        self.ttl_policy = ttl_policy;
+        self
+    }
+}
 
 /// Lifecycle hooks invoked when secondary views are registered or unregistered.
 pub struct MultiViewCallbacks {
@@ -567,8 +640,54 @@ struct ManagedView {
     session: Option<SecondaryViewSession>,
 }
 
+enum MountSession {
+    Single(Box<Session<EpochFuseFs>>),
+    Pooled(Session<PooledEpochFuseFs>),
+}
+
+impl MountSession {
+    fn new(fs: EpochFuseFs, mnt: &Path, ws_id: &str, fuse_workers: usize) -> io::Result<Self> {
+        let opts = mount_options(ws_id);
+        if fuse_workers <= 1 {
+            Ok(Self::Single(Box::new(Session::new(fs, mnt, &opts)?)))
+        } else {
+            let pooled = PooledEpochFuseFs::new(fs, fuse_workers)?;
+            Ok(Self::Pooled(Session::new(pooled, mnt, &opts)?))
+        }
+    }
+
+    fn notifier(&self) -> fuser::Notifier {
+        match self {
+            Self::Single(s) => s.notifier(),
+            Self::Pooled(s) => s.notifier(),
+        }
+    }
+
+    fn unmount(&mut self) {
+        match self {
+            Self::Single(s) => s.unmount(),
+            Self::Pooled(s) => s.unmount(),
+        }
+    }
+
+    fn unmount_callable(&mut self) -> SessionUnmounter {
+        match self {
+            Self::Single(s) => s.unmount_callable(),
+            Self::Pooled(s) => s.unmount_callable(),
+        }
+    }
+
+    fn run(&mut self) -> io::Result<()> {
+        match self {
+            Self::Single(s) => s.run(),
+            Self::Pooled(s) => s.run(),
+        }
+    }
+}
+
 struct DaemonControlState {
     cache: Option<Arc<LinuxFuseCacheInvalidator>>,
+    fuse_workers: usize,
     ws_id: String,
     canon_lower: PathBuf,
     state_dir: PathBuf,
@@ -899,15 +1018,16 @@ impl DaemonControlState {
             let fs_view =
                 EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id)
                     .with_cache(self.cache.clone());
-            let mut session = Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
-                .map_err(|e| {
-                (self.callbacks.on_unregister_view)(&resolved_view_id);
-                format!(
-                    "failed to mount view '{}' at '{}': {e}",
-                    resolved_view_id,
-                    canon_view_mnt.display()
-                )
-            })?;
+            let mut session =
+                MountSession::new(fs_view, &canon_view_mnt, &self.ws_id, self.fuse_workers)
+                    .map_err(|e| {
+                        (self.callbacks.on_unregister_view)(&resolved_view_id);
+                        format!(
+                            "failed to mount view '{}' at '{}': {e}",
+                            resolved_view_id,
+                            canon_view_mnt.display()
+                        )
+                    })?;
             let registration = self
                 .cache
                 .as_ref()
@@ -1262,8 +1382,47 @@ pub fn run_mount_multiview_with_cache(
 }
 
 /// Mounts the primary intercepted view with an explicit kernel cache [`TtlPolicy`].
+/// Uses single-threaded `session.run()` by default unless `EPOCHFS_FUSE_WORKERS > 1` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount_multiview_with_ttl_policy(
+    lower: &Path,
+    mnt: &Path,
+    ws_id: &str,
+    ready_file: Option<&Path>,
+    journal: Journal,
+    cas: CasStore,
+    cfg: InterceptConfig,
+    probe: Arc<dyn AttributionProbe>,
+    callbacks: MultiViewCallbacks,
+    conflict_mode: ConflictMode,
+    bypass_enabled: bool,
+    attr_ttl: Duration,
+    ttl_policy: TtlPolicy,
+) -> Result<()> {
+    run_mount_multiview_with_config(
+        lower,
+        mnt,
+        ws_id,
+        ready_file,
+        journal,
+        cas,
+        cfg,
+        probe,
+        callbacks,
+        MountConfig {
+            conflict_mode,
+            bypass_enabled,
+            attr_ttl,
+            ttl_policy,
+            fuse_workers: resolve_fuse_workers_from_env(),
+        },
+    )
+}
+
+/// Mounts the primary intercepted view with an explicit [`MountConfig`] (including opt-in
+/// bounded FUSE worker count `fuse_workers`, defaulting to single-threaded `1`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_mount_multiview_with_config(
     lower: &Path,
     mnt: &Path,
     ws_id: &str,
@@ -1273,11 +1432,13 @@ pub fn run_mount_multiview_with_ttl_policy(
     mut cfg: InterceptConfig,
     probe: Arc<dyn AttributionProbe>,
     callbacks: MultiViewCallbacks,
-    conflict_mode: ConflictMode,
-    bypass_enabled: bool,
-    attr_ttl: Duration,
-    ttl_policy: TtlPolicy,
+    mount_cfg: MountConfig,
 ) -> Result<()> {
+    let conflict_mode = mount_cfg.conflict_mode;
+    let bypass_enabled = mount_cfg.bypass_enabled;
+    let attr_ttl = mount_cfg.attr_ttl;
+    let ttl_policy = mount_cfg.ttl_policy;
+    let fuse_workers = mount_cfg.fuse_workers.clamp(1, MAX_FUSE_WORKERS);
     validate_ws_id(ws_id)?;
     let branch_name = cfg.branch_id.as_str().to_string();
     validate_ws_id(&branch_name)?;
@@ -1355,7 +1516,7 @@ pub fn run_mount_multiview_with_ttl_policy(
     }
     let primary_fs =
         EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary").with_cache(cache.clone());
-    let mut session = match Session::new(primary_fs, &canon_mnt, &mount_options(ws_id)) {
+    let mut session = match MountSession::new(primary_fs, &canon_mnt, ws_id, fuse_workers) {
         Ok(s) => s,
         Err(e) => {
             shared.shutdown();
@@ -1390,6 +1551,7 @@ pub fn run_mount_multiview_with_ttl_policy(
 
     let daemon_state = Arc::new(DaemonControlState {
         cache,
+        fuse_workers,
         ws_id: ws_id.to_string(),
         canon_lower,
         state_dir: state_dir.clone(),
@@ -2728,6 +2890,7 @@ mod tests {
 
         let control = DaemonControlState {
             cache: None,
+            fuse_workers: 1,
             ws_id: "ws-ctrl".to_string(),
             canon_lower,
             state_dir: canon_state,
@@ -3181,6 +3344,7 @@ mod tests {
 
         let control = DaemonControlState {
             cache: None,
+            fuse_workers: 1,
             ws_id: "ws-fork-ctrl".to_string(),
             canon_lower: fork_lower,
             state_dir: state_dir.clone(),
@@ -3293,13 +3457,13 @@ mod tests {
 
     #[test]
     fn flush_readsets_daemon_request_does_not_flush_pending_write_coalescer() {
-        use std::ffi::OsStr;
         use crate::fuse_fs::DefaultProcProbe;
         use epochfs_core::cas::CasConfig;
         use epochfs_core::coalesce::PathRouter;
         use epochfs_core::intercept::{ViewSessionCore, open_flags};
         use epochfs_core::model::BranchId;
         use epochfs_core::runtime::ROOT_INODE_ID;
+        use std::ffi::OsStr;
         use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
@@ -3332,7 +3496,9 @@ mod tests {
         )
         .unwrap();
         let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
-        let attr = view.lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt")).unwrap();
+        let attr = view
+            .lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt"))
+            .unwrap();
         let uid = nix::unistd::Uid::current().as_raw();
         let pid = std::process::id();
 
@@ -3344,13 +3510,19 @@ mod tests {
         view.release_handle(pid, uid, fh_r).unwrap();
 
         let (fh_w, _) = view
-            .open_existing(pid, uid, attr.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .open_existing(
+                pid,
+                uid,
+                attr.ino,
+                open_flags::O_WRONLY | open_flags::O_TRUNC,
+            )
             .unwrap();
         view.write_handle(pid, fh_w, 0, b"v1\n").unwrap();
         view.release_handle(pid, uid, fh_w).unwrap();
 
         let control = DaemonControlState {
             cache: None,
+            fuse_workers: 1,
             ws_id: "ws-flush-rs".to_string(),
             canon_lower,
             state_dir: canon_state.clone(),
@@ -3365,9 +3537,12 @@ mod tests {
             DaemonResponse::Flushed
         );
 
-        let db = epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
+        let db =
+            epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
         assert_eq!(
-            db.list_readset(None, Some(&BranchId::new("main"))).unwrap().len(),
+            db.list_readset(None, Some(&BranchId::new("main")))
+                .unwrap()
+                .len(),
             1,
             "FlushReadSets must persist pending ReadSet entries"
         );

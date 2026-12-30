@@ -20,7 +20,8 @@ use crate::staging::system_time_from_unix;
 use crate::staging::{
     PROMOTE_PREFIX, PendingFileTime, PromoteTmpGuard, STAGE_COPY_BUF, apply_file_times,
     epoch_error_to_io, file_read_at, file_write_at, metadata_mode, open_new_nofollow,
-    open_readonly_nofollow, set_file_permissions_io,
+    open_readonly_nofollow, remove_file_clearing_readonly, replace_file_atomic,
+    set_file_permissions_io,
 };
 
 static BACKING_PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -245,41 +246,96 @@ fn io_error_kind_errno(kind: io::ErrorKind) -> VfsErrno {
     }
 }
 
+fn is_readonly_sync_permission_denied(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+    }
+    #[cfg(not(windows))]
+    {
+        err.kind() == io::ErrorKind::PermissionDenied
+    }
+}
+
+/// Platform-independent retry helper wired to `#[cfg(not(unix))]` [`sync_file_compat`].
+///
+/// Only attempts writable-reopen fallback when `is_readonly_handle` is `true` AND the initial
+/// sync failed with `PermissionDenied` (`ERROR_ACCESS_DENIED = 5` on Windows). Immediately
+/// propagates any non-permission initial sync error, any sync error on a writable handle,
+/// writable-reopen failures when `sync_required` is `true` (or non-permission reopen errors),
+/// and any second-sync failure.
+#[allow(dead_code)]
+pub(crate) fn sync_with_readonly_fallback<H, FSyncInitial, FReopenWritable, FSyncReopened>(
+    is_readonly_handle: bool,
+    sync_required: bool,
+    has_reopen_path: bool,
+    sync_initial: FSyncInitial,
+    reopen_writable: FReopenWritable,
+    sync_reopened: FSyncReopened,
+) -> io::Result<()>
+where
+    FSyncInitial: FnOnce() -> io::Result<()>,
+    FReopenWritable: FnOnce() -> io::Result<H>,
+    FSyncReopened: FnOnce(&H) -> io::Result<()>,
+{
+    match sync_initial() {
+        Ok(()) => Ok(()),
+        Err(initial_err) => {
+            if !is_readonly_handle || !is_readonly_sync_permission_denied(&initial_err) {
+                return Err(initial_err);
+            }
+            if !has_reopen_path {
+                return if sync_required {
+                    Err(initial_err)
+                } else {
+                    Ok(())
+                };
+            }
+            match reopen_writable() {
+                Ok(rw_handle) => sync_reopened(&rw_handle),
+                Err(reopen_err) => {
+                    if sync_required || !is_readonly_sync_permission_denied(&reopen_err) {
+                        Err(reopen_err)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Flushes file data/metadata to disk, transparently handling read-only handles on Windows
 /// where Win32 `FlushFileBuffers` requires `GENERIC_WRITE` (`ERROR_ACCESS_DENIED`).
 pub(crate) fn sync_file_compat(
     file: &File,
     abs: Option<&Path>,
     datasync: bool,
+    is_readonly: bool,
+    sync_required: bool,
 ) -> io::Result<()> {
-    let res = if datasync {
-        file.sync_data()
-    } else {
-        file.sync_all()
+    let sync_fd = |f: &File| {
+        if datasync {
+            f.sync_data()
+        } else {
+            f.sync_all()
+        }
     };
     #[cfg(unix)]
     {
-        let _ = abs;
-        res
+        let _ = (abs, is_readonly, sync_required);
+        sync_fd(file)
     }
     #[cfg(not(unix))]
     {
-        match res {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                if let Some(path) = abs
-                    && let Ok(rw) = OpenOptions::new().write(true).open(path)
-                {
-                    let _ = if datasync {
-                        rw.sync_data()
-                    } else {
-                        rw.sync_all()
-                    };
-                }
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+        sync_with_readonly_fallback(
+            is_readonly,
+            sync_required,
+            abs.is_some(),
+            || sync_fd(file),
+            || OpenOptions::new().write(true).open(abs.expect("checked")),
+            |rw| sync_fd(rw),
+        )
     }
 }
 
@@ -410,6 +466,7 @@ impl BackingIo for LocalBackingIo {
         };
 
         let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
@@ -417,14 +474,16 @@ impl BackingIo for LocalBackingIo {
         tmp_file.sync_all()?;
         drop(tmp_file);
 
-        fs::rename(&tmp_path, path)?;
+        replace_file_atomic(&tmp_path, path)?;
         guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(path, target_mode)?;
         fsutil::fsync_dir(parent)?;
         Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        fs::rename(from, to).map_err(EpochError::Io)
+        replace_file_atomic(from, to).map_err(EpochError::Io)
     }
 
     fn promote_staged(&self, staged: &Path, target: &Path) -> Result<()> {
@@ -440,6 +499,7 @@ impl BackingIo for LocalBackingIo {
         };
 
         let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
@@ -461,8 +521,10 @@ impl BackingIo for LocalBackingIo {
         drop(tmp_file);
         drop(src);
 
-        fs::rename(&tmp_path, target)?;
+        replace_file_atomic(&tmp_path, target)?;
         guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(target, target_mode)?;
         fsutil::fsync_dir(parent)?;
         Ok(())
     }
@@ -475,7 +537,7 @@ impl BackingIo for LocalBackingIo {
             #[cfg(not(unix))]
             return Err(EpochError::Io(io::Error::from(io::ErrorKind::IsADirectory)));
         }
-        fs::remove_file(path).map_err(EpochError::Io)
+        remove_file_clearing_readonly(path).map_err(EpochError::Io)
     }
 
     fn mkdir_all(&self, path: &Path, mode: u32) -> Result<()> {
@@ -493,7 +555,9 @@ impl BackingIo for LocalBackingIo {
                     #[cfg(unix)]
                     return Err(EpochError::Io(io::Error::from_raw_os_error(errno::EEXIST)));
                     #[cfg(not(unix))]
-                    return Err(EpochError::Io(io::Error::from(io::ErrorKind::AlreadyExists)));
+                    return Err(EpochError::Io(io::Error::from(
+                        io::ErrorKind::AlreadyExists,
+                    )));
                 }
                 Ok(())
             }
@@ -610,21 +674,21 @@ pub(crate) fn create_exclusive_with_mode(
         Ok(m) => m,
         Err(e) => {
             drop(f);
-            let _ = fs::remove_file(abs);
+            let _ = remove_file_clearing_readonly(abs);
             return Err(e);
         }
     };
     if metadata_mode(&meta) != eff_mode {
         if let Err(e) = set_file_permissions_io(&f, eff_mode) {
             drop(f);
-            let _ = fs::remove_file(abs);
+            let _ = remove_file_clearing_readonly(abs);
             return Err(e);
         }
         meta = match f.metadata() {
             Ok(m) => m,
             Err(e) => {
                 drop(f);
-                let _ = fs::remove_file(abs);
+                let _ = remove_file_clearing_readonly(abs);
                 return Err(e);
             }
         };
@@ -705,7 +769,7 @@ pub(crate) fn remove_lower_entry(
     } else if let Some(b) = backing {
         b.remove_file(abs).map_err(|e| epoch_err_errno(&e))
     } else {
-        fs::remove_file(abs).map_err(|e| io_errno(&e))
+        remove_file_clearing_readonly(abs).map_err(|e| io_errno(&e))
     }
 }
 
@@ -868,7 +932,8 @@ pub(crate) fn advise_sequential_read(file: &File, size: u64) {
         use std::os::unix::io::AsRawFd;
         if size >= 1024 * 1024 {
             // SAFETY: valid open file descriptor; advisory hint only.
-            let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+            let _ =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -932,7 +997,7 @@ pub(crate) fn execute_lower_rename(
             b.rename(old_abs, new_abs)
                 .map_err(|e| epoch_err_errno(&e))?;
         } else {
-            fs::rename(old_abs, new_abs).map_err(|e| io_errno(&e))?;
+            replace_file_atomic(old_abs, new_abs).map_err(|e| io_errno(&e))?;
         }
         return Ok(false);
     }
@@ -1320,7 +1385,10 @@ mod tests {
             assert_eq!(io_errno(&io::Error::from_raw_os_error(5)), errno::EACCES);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(32)), errno::EACCES);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(33)), errno::EACCES);
-            assert_eq!(io_errno(&io::Error::from_raw_os_error(145)), errno::ENOTEMPTY);
+            assert_eq!(
+                io_errno(&io::Error::from_raw_os_error(145)),
+                errno::ENOTEMPTY
+            );
             assert_eq!(io_errno(&io::Error::from_raw_os_error(183)), errno::EEXIST);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(267)), errno::ENOTDIR);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(1314)), errno::EPERM);
@@ -1432,5 +1500,206 @@ mod tests {
         assert!(backing.remove_file(&nested_dir).is_err());
         backing.remove_file(&file_b).unwrap();
         assert!(!backing.metadata(&file_b).unwrap().exists);
+    }
+
+    #[test]
+    fn sync_with_readonly_fallback_propagates_writable_reopen_and_second_sync_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Initial sync succeeds: never reopens or runs second sync.
+        let reopen_calls = AtomicUsize::new(0);
+        let second_calls = AtomicUsize::new(0);
+        sync_with_readonly_fallback(
+            true,
+            true,
+            true,
+            || Ok(()),
+            || -> io::Result<()> {
+                reopen_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |()| {
+                second_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reopen_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Writable handle failing with PermissionDenied (or Win32 ERROR_ACCESS_DENIED=5)
+        // must propagate immediately without attempting readonly fallback.
+        let reopen_calls = AtomicUsize::new(0);
+        let err = sync_with_readonly_fallback(
+            false,
+            true,
+            true,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            || -> io::Result<()> {
+                reopen_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |()| Ok(()),
+        )
+        .expect_err("writable handle sync failure must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(reopen_calls.load(Ordering::Relaxed), 0);
+
+        // 3. Read-only handle failing with non-permission I/O error must propagate immediately.
+        let reopen_calls = AtomicUsize::new(0);
+        let err = sync_with_readonly_fallback(
+            true,
+            true,
+            true,
+            || Err(io::Error::other("disk i/o error")),
+            || -> io::Result<()> {
+                reopen_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |()| Ok(()),
+        )
+        .expect_err("non-permission sync failure must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(reopen_calls.load(Ordering::Relaxed), 0);
+
+        // 4. Read-only handle failing with PermissionDenied or raw Win32 ERROR_ACCESS_DENIED (5):
+        // succeeds when writable reopen + second sync both succeed.
+        let reopen_calls = AtomicUsize::new(0);
+        let second_calls = AtomicUsize::new(0);
+        sync_with_readonly_fallback(
+            true,
+            true,
+            true,
+            || {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            },
+            || -> io::Result<u32> {
+                reopen_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(42)
+            },
+            |h| {
+                assert_eq!(*h, 42);
+                second_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reopen_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+
+        // Also match explicit Win32 ERROR_ACCESS_DENIED raw code (5) on non-Unix.
+        let second_calls = AtomicUsize::new(0);
+        sync_with_readonly_fallback(
+            true,
+            true,
+            true,
+            || {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "win32 code 5",
+                ))
+            },
+            || -> io::Result<()> { Ok(()) },
+            |()| {
+                second_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+
+        // Also verify Unix raw errno 5 (`EIO`) is NOT misclassified as permission denied.
+        #[cfg(unix)]
+        {
+            let err = sync_with_readonly_fallback(
+                true,
+                true,
+                true,
+                || Err(io::Error::from_raw_os_error(libc::EIO)),
+                || -> io::Result<()> { unreachable!("Unix EIO must not trigger reopen fallback") },
+                |()| Ok(()),
+            )
+            .expect_err("Unix EIO must propagate immediately");
+            assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        }
+
+        // 5. Read-only handle with sync_required=true: writable reopen failure MUST propagate!
+        let err = sync_with_readonly_fallback(
+            true,
+            true,
+            true,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro handle")),
+            || -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "reopen denied",
+                ))
+            },
+            |()| Ok(()),
+        )
+        .expect_err("reopen failure when sync_required=true must not be swallowed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("reopen denied"));
+
+        // 6. Read-only handle with sync_required=true and no reopen path MUST propagate!
+        let err = sync_with_readonly_fallback(
+            true,
+            true,
+            false,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "no path")),
+            || -> io::Result<()> { unreachable!("reopen must not run when has_reopen_path=false") },
+            |()| Ok(()),
+        )
+        .expect_err("missing reopen path when sync_required=true must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 7. Read-only handle where reopen succeeds, second sync fails MUST ALWAYS propagate
+        // (both when sync_required=true and sync_required=false)!
+        for sync_required in [true, false] {
+            let err = sync_with_readonly_fallback(
+                true,
+                sync_required,
+                true,
+                || Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro handle")),
+                || -> io::Result<()> { Ok(()) },
+                |()| Err(io::Error::other("second sync disk full")),
+            )
+            .expect_err("second sync failure must never be swallowed");
+            assert!(err.to_string().contains("second sync disk full"));
+        }
+
+        // 8. Best-effort sync (sync_required=false): ignores PermissionDenied on reopen (or no path)
+        // for read-only handle, but still propagates non-permission reopen errors (e.g. EIO/NotFound).
+        sync_with_readonly_fallback(
+            true,
+            false,
+            true,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro handle")),
+            || -> io::Result<()> { Err(io::Error::new(io::ErrorKind::PermissionDenied, "0444")) },
+            |()| Ok(()),
+        )
+        .unwrap();
+        sync_with_readonly_fallback(
+            true,
+            false,
+            false,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro handle")),
+            || -> io::Result<()> { unreachable!() },
+            |()| Ok(()),
+        )
+        .unwrap();
+        let err = sync_with_readonly_fallback(
+            true,
+            false,
+            true,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro handle")),
+            || -> io::Result<()> { Err(io::Error::other("hardware error on reopen")) },
+            |()| Ok(()),
+        )
+        .expect_err("non-permission reopen error must propagate even when sync_required=false");
+        assert!(err.to_string().contains("hardware error on reopen"));
     }
 }

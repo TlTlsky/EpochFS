@@ -4,8 +4,9 @@
 //! then promotes bytes atomically to `lower_dir` via `<lower_parent>/.epochfs-promote.<pid>.<seq>`
 //! so `<fh>.stage`, `lower_path`, and CAS remain three distinct inodes.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -146,13 +147,14 @@ struct DeferredCasInner {
     pending_path: PathBuf,
     expected_hash: ContentHash,
     expected_size: u64,
+    verified_hash: bool,
     solidified: AtomicBool,
 }
 
 impl Drop for DeferredCasInner {
     fn drop(&mut self) {
         if !self.solidified.load(Ordering::Acquire) && !self.pending_path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.pending_path);
+            let _ = remove_file_clearing_readonly(&self.pending_path);
         }
     }
 }
@@ -175,14 +177,31 @@ impl DeferredCasBlob {
         expected_hash: ContentHash,
         expected_size: u64,
     ) -> Self {
+        Self::from_existing_inner(pending_path, expected_hash, expected_size, false)
+    }
+
+    fn from_existing_inner(
+        pending_path: PathBuf,
+        expected_hash: ContentHash,
+        expected_size: u64,
+        verified_hash: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(DeferredCasInner {
                 pending_path,
                 expected_hash,
                 expected_size,
+                verified_hash,
                 solidified: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Returns `true` when `expected_hash` was computed directly from an exclusive locked
+    /// [`StagedFile`] snapshot whose `.pending` hardlink is private under `<state_dir>/staging/deferred/`.
+    #[must_use]
+    pub(crate) fn is_verified_hash(&self) -> bool {
+        self.inner.verified_hash
     }
 
     /// Returns the `<state_dir>/staging/deferred/<branch>/<safe_key>.pending` file path.
@@ -366,34 +385,19 @@ impl StagingManager {
                 staged.shared_with_deferred = true;
             }
             Err(_) => {
-                let mut dst = open_new_nofollow(&pending_path, false, true, 0o600)?;
-                let mut buf = [0u8; STAGE_COPY_BUF];
-                let mut offset = 0u64;
-                loop {
-                    match file_read_at(&staged.file, &mut buf, offset) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if let Err(werr) = dst.write_all(&buf[..n]) {
-                                drop(dst);
-                                let _ = fs::remove_file(&pending_path);
-                                return Err(werr);
-                            }
-                            offset += n as u64;
-                        }
-                        Err(rerr) if rerr.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(rerr) => {
-                            drop(dst);
-                            let _ = fs::remove_file(&pending_path);
-                            return Err(rerr);
-                        }
-                    }
+                let dst = open_new_nofollow(&pending_path, false, true, 0o600)?;
+                if let Err(err) = copy_file_range_or_fallback(&staged.file, 0, &dst, 0, None) {
+                    drop(dst);
+                    let _ = remove_file_clearing_readonly(&pending_path);
+                    return Err(err);
                 }
             }
         }
-        Ok(DeferredCasBlob::from_existing(
+        Ok(DeferredCasBlob::from_existing_inner(
             pending_path,
             expected_hash,
             expected_size,
+            true,
         ))
     }
 
@@ -417,6 +421,7 @@ impl StagingManager {
             append_mode,
             mode: mode & 0o7777,
             shared_with_deferred: false,
+            seq_hasher: Some(SequentialBlake3State::new()),
         })
     }
 
@@ -431,37 +436,25 @@ impl StagingManager {
         let mode = metadata_mode(&meta);
         let path = self.stage_path(fh);
         let _ = fsutil::remove_if_exists(&path);
-        let mut stage_file = open_new_nofollow(&path, true, true, 0o600)?;
+        let stage_file = open_new_nofollow(&path, true, true, 0o600)?;
 
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut offset = 0u64;
-        loop {
-            match file_read_at(lower_file, &mut buf, offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = stage_file.write_all(&buf[..n]) {
-                        drop(stage_file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    drop(stage_file);
-                    let _ = fs::remove_file(&path);
-                    return Err(err);
-                }
+        let copied = match copy_file_range_or_fallback(lower_file, 0, &stage_file, 0, None) {
+            Ok(n) => n,
+            Err(err) => {
+                drop(stage_file);
+                let _ = remove_file_clearing_readonly(&path);
+                return Err(err);
             }
-        }
+        };
 
         Ok(StagedFile {
             path,
             file: stage_file,
-            staged_len: offset,
+            staged_len: copied,
             append_mode,
             mode,
             shared_with_deferred: false,
+            seq_hasher: (copied == 0).then(SequentialBlake3State::new),
         })
     }
 
@@ -477,56 +470,43 @@ impl StagingManager {
         let stage_id = self.alloc_fh();
         let path = self.stage_path(stage_id);
         let _ = fsutil::remove_if_exists(&path);
-        let mut stage_file = open_new_nofollow(&path, true, true, 0o600)?;
+        let stage_file = open_new_nofollow(&path, true, true, 0o600)?;
 
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut base_len = 0u64;
-        if let Some(bf) = base_file {
-            loop {
-                match file_read_at(bf, &mut buf, base_len) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(err) = stage_file.write_all(&buf[..n]) {
-                            drop(stage_file);
-                            let _ = fs::remove_file(&path);
-                            return Err(err);
-                        }
-                        base_len += n as u64;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        drop(stage_file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        let old_len = old_staged.len();
-        let mut delta_pos = delta_offset.min(old_len);
-        let mut total_len = base_len;
-        while delta_pos < old_len {
-            let want = ((old_len - delta_pos) as usize).min(STAGE_COPY_BUF);
-            match file_read_at(&old_staged.file, &mut buf[..want], delta_pos) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = stage_file.write_all(&buf[..n]) {
-                        drop(stage_file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                    delta_pos += n as u64;
-                    total_len += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+        let base_len = if let Some(bf) = base_file {
+            match copy_file_range_or_fallback(bf, 0, &stage_file, 0, None) {
+                Ok(n) => n,
                 Err(err) => {
                     drop(stage_file);
-                    let _ = fs::remove_file(&path);
+                    let _ = remove_file_clearing_readonly(&path);
                     return Err(err);
                 }
             }
-        }
+        } else {
+            0
+        };
+
+        let old_len = old_staged.len();
+        let delta_pos = delta_offset.min(old_len);
+        let delta_len = old_len.saturating_sub(delta_pos);
+        let delta_copied = if delta_len > 0 {
+            match copy_file_range_or_fallback(
+                &old_staged.file,
+                delta_pos,
+                &stage_file,
+                base_len,
+                Some(delta_len),
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    drop(stage_file);
+                    let _ = remove_file_clearing_readonly(&path);
+                    return Err(err);
+                }
+            }
+        } else {
+            0
+        };
+        let total_len = base_len + delta_copied;
 
         Ok((
             StagedFile {
@@ -536,6 +516,7 @@ impl StagingManager {
                 append_mode: true,
                 mode: mode & 0o7777,
                 shared_with_deferred: false,
+                seq_hasher: None,
             },
             base_len,
         ))
@@ -624,27 +605,17 @@ impl StagingManager {
             path: Some(tmp_path.clone()),
         };
 
-        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, initial_mode)?;
+        let tmp_file = open_new_nofollow(&tmp_path, false, true, initial_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != initial_mode {
             set_file_permissions_io(&tmp_file, initial_mode)?;
         }
 
-        let mut offset = 0u64;
-        if let Some(ref src_file) = src {
-            let mut buf = [0u8; STAGE_COPY_BUF];
-            while offset < copy_len {
-                let want = ((copy_len - offset) as usize).min(STAGE_COPY_BUF);
-                match file_read_at(src_file, &mut buf[..want], offset) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        tmp_file.write_all(&buf[..n])?;
-                        offset += n as u64;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
-                }
-            }
-        }
+        let offset = if let Some(ref src_file) = src {
+            copy_file_range_or_fallback(src_file, 0, &tmp_file, 0, Some(copy_len))?
+        } else {
+            0
+        };
         if new_len > offset {
             tmp_file.set_len(new_len)?;
         }
@@ -656,6 +627,7 @@ impl StagingManager {
         } else {
             None
         };
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
             if cas.is_some() && fsync {
@@ -665,13 +637,38 @@ impl StagingManager {
         drop(tmp_file);
         drop(src);
 
-        fs::rename(&tmp_path, target_path)?;
+        replace_file_atomic(&tmp_path, target_path)?;
         tmp_guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(target_path, target_mode).map_err(epoch_error_to_io)?;
 
         if fsync {
             fsutil::fsync_dir(parent).map_err(epoch_error_to_io)?;
         }
         Ok(outcome)
+    }
+}
+
+/// Incremental BLAKE3 state valid strictly for contiguous writes starting at offset `0`.
+struct SequentialBlake3State {
+    hasher: blake3::Hasher,
+    hashed_len: u64,
+}
+
+impl SequentialBlake3State {
+    fn new() -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+            hashed_len: 0,
+        }
+    }
+}
+
+impl fmt::Debug for SequentialBlake3State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SequentialBlake3State")
+            .field("hashed_len", &self.hashed_len)
+            .finish()
     }
 }
 
@@ -684,6 +681,7 @@ pub struct StagedFile {
     append_mode: bool,
     mode: u32,
     shared_with_deferred: bool,
+    seq_hasher: Option<SequentialBlake3State>,
 }
 
 impl StagedFile {
@@ -703,39 +701,26 @@ impl StagedFile {
             .and_then(|s| s.to_str())
             .unwrap_or("fh.stage");
         let tmp_cow = parent.join(format!(".cow-{cow_id}-{stem}"));
-        let mut new_file = open_new_nofollow(&tmp_cow, true, true, 0o600)?;
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut offset = 0u64;
-        while offset < self.staged_len {
-            let want = ((self.staged_len - offset) as usize).min(STAGE_COPY_BUF);
-            match file_read_at(&self.file, &mut buf[..want], offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = new_file.write_all(&buf[..n]) {
-                        drop(new_file);
-                        let _ = fs::remove_file(&tmp_cow);
-                        return Err(err);
-                    }
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+        let new_file = open_new_nofollow(&tmp_cow, true, true, 0o600)?;
+        let offset =
+            match copy_file_range_or_fallback(&self.file, 0, &new_file, 0, Some(self.staged_len)) {
+                Ok(n) => n,
                 Err(err) => {
                     drop(new_file);
-                    let _ = fs::remove_file(&tmp_cow);
+                    let _ = remove_file_clearing_readonly(&tmp_cow);
                     return Err(err);
                 }
-            }
-        }
+            };
         if offset < self.staged_len
             && let Err(err) = new_file.set_len(self.staged_len)
         {
             drop(new_file);
-            let _ = fs::remove_file(&tmp_cow);
+            let _ = remove_file_clearing_readonly(&tmp_cow);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_cow, &self.path) {
+        if let Err(err) = replace_file_atomic(&tmp_cow, &self.path) {
             drop(new_file);
-            let _ = fs::remove_file(&tmp_cow);
+            let _ = remove_file_clearing_readonly(&tmp_cow);
             return Err(err);
         }
         self.file = new_file;
@@ -802,6 +787,9 @@ impl StagedFile {
     /// Writes `data` at `offset` (or at `staged_len` when `append_mode` is `true`).
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
         self.ensure_exclusive()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
         let write_offset = if self.append_mode {
             self.staged_len
         } else {
@@ -811,6 +799,13 @@ impl StagedFile {
         while written < data.len() {
             match file_write_at(&self.file, &data[written..], write_offset + written as u64) {
                 Ok(0) => {
+                    if written > 0 {
+                        let partial_end = write_offset + written as u64;
+                        if partial_end > self.staged_len {
+                            self.staged_len = partial_end;
+                        }
+                        self.seq_hasher = None;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "short write to staging file",
@@ -818,12 +813,29 @@ impl StagedFile {
                 }
                 Ok(n) => written += n,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if written > 0 {
+                        let partial_end = write_offset + written as u64;
+                        if partial_end > self.staged_len {
+                            self.staged_len = partial_end;
+                        }
+                        self.seq_hasher = None;
+                    }
+                    return Err(err);
+                }
             }
         }
         let end = write_offset + written as u64;
         if end > self.staged_len {
             self.staged_len = end;
+        }
+        if let Some(ref mut state) = self.seq_hasher {
+            if write_offset == state.hashed_len {
+                state.hasher.update(&data[..written]);
+                state.hashed_len += written as u64;
+            } else {
+                self.seq_hasher = None;
+            }
         }
         Ok(written)
     }
@@ -833,6 +845,11 @@ impl StagedFile {
         self.ensure_exclusive()?;
         self.file.set_len(new_len)?;
         self.staged_len = new_len;
+        if new_len == 0 {
+            self.seq_hasher = Some(SequentialBlake3State::new());
+        } else {
+            self.seq_hasher = None;
+        }
         Ok(())
     }
 
@@ -845,9 +862,28 @@ impl StagedFile {
         }
     }
 
-    /// Stores the staged payload into `cas` via `put_file`, returning the [`PutOutcome`].
+    /// Returns the verified `(ContentHash, staged_len)` when all bytes `[0..staged_len]` were
+    /// written sequentially from offset `0`.
+    #[must_use]
+    pub fn sequential_blake3_hint(&self) -> Option<(ContentHash, u64)> {
+        let state = self.seq_hasher.as_ref()?;
+        if state.hashed_len != self.staged_len {
+            return None;
+        }
+        Some((
+            ContentHash::from_bytes(*state.hasher.finalize().as_bytes()),
+            self.staged_len,
+        ))
+    }
+
+    /// Stores the staged payload into `cas`, passing the verified streaming BLAKE3 hint when
+    /// available so Linux `copy_file_range` skips post-copy full-file re-reads.
     pub fn store_in_cas(&self, cas: &CasStore) -> Result<PutOutcome> {
-        cas.put_file(&self.path)
+        if let Some((hash, size)) = self.sequential_blake3_hint() {
+            cas.put_file_with_verified_hash(&self.path, hash, size)
+        } else {
+            cas.put_file(&self.path)
+        }
     }
 
     /// Atomically promotes `<fh>.stage` over `lower_path` via
@@ -891,24 +927,13 @@ impl StagedFile {
             path: Some(tmp_path.clone()),
         };
 
-        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        let tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
 
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut offset = 0u64;
-        loop {
-            match file_read_at(&self.file, &mut buf, offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    tmp_file.write_all(&buf[..n])?;
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
+        copy_file_range_or_fallback(&self.file, 0, &tmp_file, 0, None)?;
 
         let at = atime.into();
         let mt = mtime.into();
@@ -919,8 +944,10 @@ impl StagedFile {
         }
         drop(tmp_file);
 
-        fs::rename(&tmp_path, lower_path)?;
+        replace_file_atomic(&tmp_path, lower_path)?;
         tmp_guard.path = None;
+        #[cfg(not(unix))]
+        fsutil::set_path_mode(lower_path, target_mode).map_err(epoch_error_to_io)?;
 
         if fsync && let Err(err) = mgr.sync_parent_dir(lower_parent) {
             return Ok(PromoteOutcome::ParentDirSyncFailed(err));
@@ -934,6 +961,8 @@ impl StagedFile {
         if path.as_os_str().is_empty() {
             return Ok(());
         }
+        #[cfg(not(unix))]
+        let _ = set_regular_readonly_non_unix(&path, false);
         fsutil::remove_if_exists(&path).map_err(epoch_error_to_io)
     }
 }
@@ -941,7 +970,7 @@ impl StagedFile {
 impl Drop for StagedFile {
     fn drop(&mut self) {
         if !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
+            let _ = remove_file_clearing_readonly(&self.path);
         }
     }
 }
@@ -953,7 +982,7 @@ pub(crate) struct PromoteTmpGuard {
 impl Drop for PromoteTmpGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            let _ = remove_file_clearing_readonly(&path);
         }
     }
 }
@@ -978,6 +1007,113 @@ pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
 
 pub(crate) fn set_file_permissions_io(file: &File, mode: u32) -> io::Result<()> {
     fsutil::set_file_mode(file, mode & 0o7777).map_err(epoch_error_to_io)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn remove_file_clearing_readonly_with<FIsReadonly, FClearReadonly, FRemove>(
+    mut is_regular_readonly: FIsReadonly,
+    mut clear_readonly: FClearReadonly,
+    mut remove: FRemove,
+) -> io::Result<()>
+where
+    FIsReadonly: FnMut() -> io::Result<bool>,
+    FClearReadonly: FnMut() -> io::Result<()>,
+    FRemove: FnMut() -> io::Result<()>,
+{
+    match remove() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            if matches!(is_regular_readonly(), Ok(true)) {
+                let _ = clear_readonly();
+                remove()
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn replace_file_atomic_with<FIsReadonly, FSetReadonly, FRename>(
+    mut dst_is_regular_readonly: FIsReadonly,
+    mut set_dst_readonly: FSetReadonly,
+    mut rename: FRename,
+) -> io::Result<()>
+where
+    FIsReadonly: FnMut() -> io::Result<bool>,
+    FSetReadonly: FnMut(bool) -> io::Result<()>,
+    FRename: FnMut() -> io::Result<()>,
+{
+    match rename() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            if matches!(dst_is_regular_readonly(), Ok(true)) {
+                let _ = set_dst_readonly(false);
+                match rename() {
+                    Ok(()) => Ok(()),
+                    Err(retry_err) => {
+                        let _ = set_dst_readonly(true);
+                        Err(retry_err)
+                    }
+                }
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn is_regular_readonly_non_unix(path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(!meta.file_type().is_symlink() && meta.is_file() && meta.permissions().readonly())
+}
+
+#[cfg(not(unix))]
+fn set_regular_readonly_non_unix(path: &Path, readonly: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    perms.set_readonly(readonly);
+    fs::set_permissions(path, perms)
+}
+
+/// Removes `path`, transparently clearing Windows `FILE_ATTRIBUTE_READONLY` on regular files
+/// when `DeleteFileW` fails with `PermissionDenied`.
+pub(crate) fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(path)
+    }
+    #[cfg(not(unix))]
+    {
+        remove_file_clearing_readonly_with(
+            || is_regular_readonly_non_unix(path),
+            || set_regular_readonly_non_unix(path, false),
+            || fs::remove_file(path),
+        )
+    }
+}
+
+/// Atomically renames `from` over `to`, clearing Windows `FILE_ATTRIBUTE_READONLY` on an existing
+/// regular `to` if `MoveFileExW` fails with `PermissionDenied` (and restoring it on retry failure).
+pub(crate) fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::rename(from, to)
+    }
+    #[cfg(not(unix))]
+    {
+        replace_file_atomic_with(
+            || is_regular_readonly_non_unix(to),
+            |ro| set_regular_readonly_non_unix(to, ro),
+            || fs::rename(from, to),
+        )
+    }
 }
 
 pub(crate) fn open_new_nofollow(
@@ -1029,11 +1165,131 @@ pub(crate) fn file_write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<
     }
     #[cfg(not(unix))]
     {
-        use std::io::{Seek, SeekFrom};
+        use std::io::{Seek, SeekFrom, Write};
         let mut clone = file.try_clone()?;
         clone.seek(SeekFrom::Start(offset))?;
         clone.write(buf)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static STAGE_COPY_RANGE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn is_copy_file_range_fallback_errno(raw: i32) -> bool {
+    matches!(
+        raw,
+        libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM | libc::EBADF
+    )
+}
+
+/// Copies up to `max_len` bytes (or until EOF when `None`) from `(src, src_offset)` to
+/// `(dst, dst_offset)`, preferring Linux `libc::copy_file_range` with seamless 64 KiB
+/// `STAGE_COPY_BUF` `pread`/`pwrite` fallback on `EXDEV | ENOSYS | EINVAL | EOPNOTSUPP | EPERM | EBADF`.
+/// Never alters the seek position of `src` or `dst`.
+fn copy_file_range_or_fallback(
+    src: &File,
+    src_offset: u64,
+    dst: &File,
+    dst_offset: u64,
+    max_len: Option<u64>,
+) -> io::Result<u64> {
+    copy_file_range_or_fallback_with_hook(src, src_offset, dst, dst_offset, max_len, None)
+}
+
+fn copy_file_range_or_fallback_with_hook(
+    src: &File,
+    src_offset: u64,
+    dst: &File,
+    dst_offset: u64,
+    max_len: Option<u64>,
+    #[allow(unused_variables)] injected_cfr_errno: Option<i32>,
+) -> io::Result<u64> {
+    let mut copied = 0u64;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const CFR_CHUNK: u64 = 16 * 1024 * 1024;
+        loop {
+            let chunk = match max_len {
+                Some(limit) if copied >= limit => return Ok(copied),
+                Some(limit) => (limit - copied).min(CFR_CHUNK) as usize,
+                None => CFR_CHUNK as usize,
+            };
+            if let Some(raw) = injected_cfr_errno {
+                if is_copy_file_range_fallback_errno(raw) {
+                    break;
+                }
+                return Err(io::Error::from_raw_os_error(raw));
+            }
+            let Ok(mut off_in) = i64::try_from(src_offset.saturating_add(copied)) else {
+                break;
+            };
+            let Ok(mut off_out) = i64::try_from(dst_offset.saturating_add(copied)) else {
+                break;
+            };
+            // SAFETY: `src` and `dst` are valid open descriptors; `off_in`/`off_out` are valid pointers.
+            let n = unsafe {
+                libc::copy_file_range(
+                    src.as_raw_fd(),
+                    &mut off_in,
+                    dst.as_raw_fd(),
+                    &mut off_out,
+                    chunk,
+                    0,
+                )
+            };
+            if n == 0 {
+                return Ok(copied);
+            }
+            if n > 0 {
+                copied += n as u64;
+                #[cfg(test)]
+                STAGE_COPY_RANGE_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(raw) if is_copy_file_range_fallback_errno(raw) => break,
+                _ => return Err(err),
+            }
+        }
+    }
+
+    let mut buf = [0u8; STAGE_COPY_BUF];
+    loop {
+        let want = match max_len {
+            Some(limit) if copied >= limit => break,
+            Some(limit) => ((limit - copied) as usize).min(STAGE_COPY_BUF),
+            None => STAGE_COPY_BUF,
+        };
+        match file_read_at(src, &mut buf[..want], src_offset + copied) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut written = 0usize;
+                while written < n {
+                    match file_write_at(dst, &buf[written..n], dst_offset + copied + written as u64)
+                    {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "short write during staging copy fallback",
+                            ));
+                        }
+                        Ok(w) => written += w,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                copied += n as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(copied)
 }
 
 pub(crate) fn apply_file_times(
@@ -1376,5 +1632,319 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 2 + 8 * 64);
+    }
+
+    #[test]
+    fn sequential_blake3_state_tracks_contiguous_writes_and_invalidates_nonsequential_mutations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let mgr = StagingManager::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+
+        // 1. Contiguous sequential append from offset 0 across multiple chunks + intermediate flush check.
+        let mut st = mgr.create_empty(100, false, 0o644).unwrap();
+        assert_eq!(st.sequential_blake3_hint(), Some((ContentHash::of(b""), 0)));
+        let chunk1: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let chunk2: Vec<u8> = (0..150_000u32).map(|i| ((i * 7) % 239) as u8).collect();
+        st.write_at(0, &chunk1).unwrap();
+        assert_eq!(
+            st.sequential_blake3_hint(),
+            Some((ContentHash::of(&chunk1), chunk1.len() as u64))
+        );
+        st.write_at(chunk1.len() as u64, &chunk2).unwrap();
+        let mut full = chunk1.clone();
+        full.extend_from_slice(&chunk2);
+        let expected_full = ContentHash::of(&full);
+        assert_eq!(
+            st.sequential_blake3_hint(),
+            Some((expected_full, full.len() as u64))
+        );
+        let out1 = st.store_in_cas(&cas).unwrap();
+        assert_eq!(out1.hash, expected_full);
+        assert_eq!(out1.size, full.len() as u64);
+        assert!(!out1.deduped);
+        assert!(cas.verify(&out1.hash).unwrap());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            cas.post_copy_reread_count(),
+            0,
+            "sequential StagedFile must skip CAS post-copy re-read"
+        );
+        // Second store with identical content hits CAS dedup!
+        let out2 = st.store_in_cas(&cas).unwrap();
+        assert!(out2.deduped);
+        assert_eq!(out2.hash, expected_full);
+
+        // 2. Random backward overwrite invalidates streaming hasher immediately; CAS still gets exact hash!
+        st.write_at(128, b"OVERWRITE").unwrap();
+        assert_eq!(st.sequential_blake3_hint(), None);
+        full[128..137].copy_from_slice(b"OVERWRITE");
+        let out_ow = st.store_in_cas(&cas).unwrap();
+        assert_eq!(out_ow.hash, ContentHash::of(&full));
+        assert!(cas.verify(&out_ow.hash).unwrap());
+
+        // 3. truncate(0) resets to fresh 0-byte hasher; sequential writes resume cleanly!
+        st.set_len(0).unwrap();
+        assert_eq!(st.sequential_blake3_hint(), Some((ContentHash::of(b""), 0)));
+        st.write_at(0, b"hello").unwrap();
+        st.write_at(5, b"-world").unwrap();
+        assert_eq!(
+            st.sequential_blake3_hint(),
+            Some((ContentHash::of(b"hello-world"), 11))
+        );
+
+        // 4. Sparse hole (offset > hashed_len) invalidates streaming hasher immediately!
+        st.write_at(16, b"tail").unwrap();
+        assert_eq!(st.sequential_blake3_hint(), None);
+        let expected_sparse = b"hello-world\0\0\0\0\0tail";
+        let out_sp = st.store_in_cas(&cas).unwrap();
+        assert_eq!(out_sp.hash, ContentHash::of(expected_sparse));
+        assert_eq!(out_sp.size, expected_sparse.len() as u64);
+
+        // 5. Partial non-zero truncate (both shrink & extend) invalidates streaming hasher!
+        st.set_len(0).unwrap();
+        st.write_at(0, b"abcdefghij").unwrap();
+        assert!(st.sequential_blake3_hint().is_some());
+        st.set_len(4).unwrap();
+        assert_eq!(st.sequential_blake3_hint(), None);
+        assert_eq!(
+            st.store_in_cas(&cas).unwrap().hash,
+            ContentHash::of(b"abcd")
+        );
+        st.set_len(0).unwrap();
+        st.write_at(0, b"ab").unwrap();
+        assert!(st.sequential_blake3_hint().is_some());
+        st.set_len(6).unwrap();
+        assert_eq!(st.sequential_blake3_hint(), None);
+        assert_eq!(
+            st.store_in_cas(&cas).unwrap().hash,
+            ContentHash::of(b"ab\0\0\0\0")
+        );
+
+        // 6. Unhashed rebase invalidates streaming hasher and still hashes accurately!
+        let base_path = dir.path().join("base.bin");
+        fs::write(&base_path, b"BASE-").unwrap();
+        let base_file = File::open(&base_path).unwrap();
+        let mut app_st = mgr.create_empty(101, true, 0o644).unwrap();
+        app_st.write_at(0, b"DELTA").unwrap();
+        let (rebased, base_len) = mgr
+            .rebase_append_stage(Some(&base_file), &app_st, 0, 0o644)
+            .unwrap();
+        assert_eq!(base_len, 5);
+        assert_eq!(rebased.sequential_blake3_hint(), None);
+        assert_eq!(
+            rebased.store_in_cas(&cas).unwrap().hash,
+            ContentHash::of(b"BASE-DELTA")
+        );
+    }
+
+    #[test]
+    fn copy_file_range_staging_paths_keep_distinct_inodes_and_fallback_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&lower_dir).unwrap();
+        let mgr = StagingManager::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+
+        let seed: Vec<u8> = (0..300_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let lower_path = lower_dir.join("big.bin");
+        fs::write(&lower_path, &seed).unwrap();
+        let lower_file = File::open(&lower_path).unwrap();
+
+        // 1. materialize_from_file + promote_to_lower_outcome + CAS -> 3 distinct inodes, 0400 CAS.
+        let mut st = mgr.materialize_from_file(201, &lower_file, true).unwrap();
+        assert_eq!(st.sequential_blake3_hint(), None);
+        st.write_at(0, b"-APPENDED").unwrap();
+        let mut expected = seed.clone();
+        expected.extend_from_slice(b"-APPENDED");
+        let cas_out = st.store_in_cas(&cas).unwrap();
+        assert_eq!(cas_out.hash, ContentHash::of(&expected));
+        st.promote_to_lower(
+            &mgr,
+            &lower_path,
+            Some(0o640),
+            true,
+            PendingFileTime::Omit,
+            PendingFileTime::Omit,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&lower_path).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let s_ino = fs::metadata(st.path()).unwrap().ino();
+            let l_ino = fs::metadata(&lower_path).unwrap().ino();
+            let c_meta = fs::metadata(cas.object_path(&cas_out.hash)).unwrap();
+            assert_ne!(s_ino, l_ino);
+            assert_ne!(s_ino, c_meta.ino());
+            assert_ne!(l_ino, c_meta.ino());
+            assert_eq!(c_meta.permissions().mode() & 0o777, 0o400);
+        }
+
+        // 2. rebase_append_stage copies >256 KiB cleanly.
+        let base_file = File::open(&lower_path).unwrap();
+        let mut delta_st = mgr.create_empty(202, true, 0o644).unwrap();
+        let delta = vec![0x5Au8; 100_000];
+        delta_st.write_at(0, &delta).unwrap();
+        let (rebased, base_len) = mgr
+            .rebase_append_stage(Some(&base_file), &delta_st, 0, 0o644)
+            .unwrap();
+        assert_eq!(base_len, expected.len() as u64);
+        assert_eq!(rebased.len(), (expected.len() + delta.len()) as u64);
+        let mut rebased_expected = expected.clone();
+        rebased_expected.extend_from_slice(&delta);
+        assert_eq!(
+            rebased.store_in_cas(&cas).unwrap().hash,
+            ContentHash::of(&rebased_expected)
+        );
+
+        // 3. atomic_truncate_with_cas (shrink then extend) copies cleanly.
+        let trunc_out = mgr
+            .atomic_truncate_with_cas(&lower_path, 150_000, 0o640, true, &cas, Some(&cas_out.hash))
+            .unwrap();
+        assert_eq!(trunc_out.size, 150_000);
+        assert_eq!(trunc_out.hash, ContentHash::of(&expected[..150_000]));
+        assert_eq!(fs::read(&lower_path).unwrap(), &expected[..150_000]);
+
+        let ext_out = mgr
+            .atomic_truncate_with_cas(
+                &lower_path,
+                150_032,
+                0o640,
+                true,
+                &cas,
+                Some(&trunc_out.hash),
+            )
+            .unwrap();
+        assert_eq!(ext_out.size, 150_032);
+        let mut ext_expected = expected[..150_000].to_vec();
+        ext_expected.extend_from_slice(&[0u8; 32]);
+        assert_eq!(ext_out.hash, ContentHash::of(&ext_expected));
+
+        // 4. On Linux, verify copy_file_range was actively used AND all 6 fallback errnos seamlessly fall back.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                STAGE_COPY_RANGE_BYTES.load(Ordering::Relaxed) >= 300_000,
+                "staging operations must exercise Linux copy_file_range"
+            );
+            let src_f = File::open(&lower_path).unwrap();
+            for raw in [
+                libc::EXDEV,
+                libc::ENOSYS,
+                libc::EINVAL,
+                libc::EOPNOTSUPP,
+                libc::EPERM,
+                libc::EBADF,
+            ] {
+                let dst_path = dir.path().join(format!("fb_{raw}.bin"));
+                let dst_f = open_new_nofollow(&dst_path, true, true, 0o600).unwrap();
+                let n = copy_file_range_or_fallback_with_hook(
+                    &src_f,
+                    1024,
+                    &dst_f,
+                    0,
+                    Some(100_000),
+                    Some(raw),
+                )
+                .unwrap();
+                assert_eq!(n, 100_000);
+                assert_eq!(fs::read(&dst_path).unwrap(), &ext_expected[1024..101_024]);
+            }
+        }
+    }
+
+    #[test]
+    fn non_unix_readonly_remove_and_atomic_replace_clear_readonly_and_restore_on_error() {
+        use std::cell::Cell;
+
+        // 1. Removing a FILE_ATTRIBUTE_READONLY regular file clears readonly and retries DeleteFileW.
+        let readonly = Cell::new(true);
+        let removed = Cell::new(false);
+        remove_file_clearing_readonly_with(
+            || Ok(readonly.get()),
+            || {
+                readonly.set(false);
+                Ok(())
+            },
+            || {
+                if readonly.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "DeleteFileW denied on readonly",
+                    ));
+                }
+                removed.set(true);
+                Ok(())
+            },
+        )
+        .expect("readonly regular file must be removed after clearing readonly");
+        assert!(!readonly.get());
+        assert!(removed.get());
+
+        // 2. Non-readonly PermissionDenied (e.g. dir ACL or symlink) propagates without clearing.
+        let clear_called = Cell::new(false);
+        let err = remove_file_clearing_readonly_with(
+            || Ok(false),
+            || {
+                clear_called.set(true);
+                Ok(())
+            },
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "acl")),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!clear_called.get());
+
+        // 3. Atomic replace over an existing FILE_ATTRIBUTE_READONLY dst clears readonly and succeeds.
+        let dst_readonly = Cell::new(true);
+        let renamed = Cell::new(false);
+        replace_file_atomic_with(
+            || Ok(dst_readonly.get()),
+            |ro| {
+                dst_readonly.set(ro);
+                Ok(())
+            },
+            || {
+                if dst_readonly.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "MoveFileExW denied on readonly dst",
+                    ));
+                }
+                renamed.set(true);
+                Ok(())
+            },
+        )
+        .expect("atomic replace over readonly dst must clear readonly and retry");
+        assert!(!dst_readonly.get());
+        assert!(renamed.get());
+
+        // 4. If retry rename still fails (e.g. file locked), dst readonly is restored.
+        let dst_readonly = Cell::new(true);
+        let attempts = Cell::new(0usize);
+        let err = replace_file_atomic_with(
+            || Ok(dst_readonly.get()),
+            |ro| {
+                dst_readonly.set(ro);
+                Ok(())
+            },
+            || {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sharing violation",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts.get(), 2);
+        assert!(
+            dst_readonly.get(),
+            "failed rename retry must restore dst readonly bit"
+        );
     }
 }

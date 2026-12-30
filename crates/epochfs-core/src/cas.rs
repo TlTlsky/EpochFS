@@ -98,6 +98,8 @@ pub struct CasStore {
     /// 256-bit mask of `00..ff` shard directories linked via `put_file_deferred_shard_sync`
     /// awaiting batched `fsync_dir` prior to the next group-commit WAL `fsync`.
     dirty_shards: std::sync::Arc<[AtomicU64; 4]>,
+    #[cfg(test)]
+    post_copy_rereads: std::sync::Arc<AtomicU64>,
 }
 
 impl CasStore {
@@ -115,6 +117,8 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            #[cfg(test)]
+            post_copy_rereads: std::sync::Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -128,6 +132,8 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            #[cfg(test)]
+            post_copy_rereads: std::sync::Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -184,7 +190,33 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
     ) -> Result<PutOutcome> {
-        self.put_file_with_hint_inner(path, known_hash, true)
+        self.put_file_with_hint_inner(path, known_hash, true, false)
+    }
+
+    /// Like [`Self::put_file_with_hint`], for a caller-verified `(hash, expected_size)` (e.g.
+    /// from [`crate::staging::StagedFile::sequential_blake3_hint`]) so Linux `copy_file_range`
+    /// can skip the post-copy `seek(0)` full-file re-read when exact copied length matches.
+    pub fn put_file_with_verified_hash(
+        &self,
+        path: &Path,
+        hash: ContentHash,
+        expected_size: u64,
+    ) -> Result<PutOutcome> {
+        self.put_file_with_hint_inner(path, Some((hash, expected_size)), true, true)
+    }
+
+    pub(crate) fn put_file_with_verified_hash_deferred_shard_sync(
+        &self,
+        path: &Path,
+        hash: ContentHash,
+        expected_size: u64,
+    ) -> Result<PutOutcome> {
+        self.put_file_with_hint_inner(path, Some((hash, expected_size)), false, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn post_copy_reread_count(&self) -> u64 {
+        self.post_copy_rereads.load(Ordering::Relaxed)
     }
 
     /// Stores `path` into `cas/` with immediate `0400` file-data `sync_all()`, deferring the
@@ -195,7 +227,7 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
     ) -> Result<PutOutcome> {
-        self.put_file_with_hint_inner(path, known_hash, false)
+        self.put_file_with_hint_inner(path, known_hash, false, false)
     }
 
     /// `fsync`s all shard directories dirtied via [`Self::put_file_deferred_shard_sync`].
@@ -244,6 +276,7 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
         sync_shard_now: bool,
+        verified_hint: bool,
     ) -> Result<PutOutcome> {
         let Some((hash, size)) = known_hash else {
             return self.put_file_inner(path, sync_shard_now);
@@ -259,10 +292,15 @@ impl CasStore {
         }
         #[cfg(target_os = "linux")]
         if size > SMALL_FILE_MAX as u64
-            && let Some(out) = self.put_file_copy_range(path, sync_shard_now)?
+            && let Some(out) = self.put_file_copy_range(
+                path,
+                sync_shard_now,
+                verified_hint.then_some((hash, size)),
+            )?
         {
             return Ok(out);
         }
+        let _ = verified_hint;
         self.put_file_inner(path, sync_shard_now)
     }
 
@@ -334,6 +372,7 @@ impl CasStore {
         &self,
         path: &Path,
         sync_shard_now: bool,
+        verified_hint: Option<(ContentHash, u64)>,
     ) -> Result<Option<PutOutcome>> {
         use std::os::fd::AsRawFd;
 
@@ -366,7 +405,12 @@ impl CasStore {
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(
-                        libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM,
+                        libc::EXDEV
+                        | libc::ENOSYS
+                        | libc::EINVAL
+                        | libc::EOPNOTSUPP
+                        | libc::EPERM
+                        | libc::EBADF,
                     ) => {
                         drop(tmp_file);
                         guard.remove_now()?;
@@ -382,8 +426,17 @@ impl CasStore {
                 return Ok(None);
             }
         }
-        tmp_file.seek(SeekFrom::Start(0))?;
-        let (hash, size) = hash_reader_from(&mut tmp_file, blake3::Hasher::new(), 0)?;
+        let (hash, size) = match verified_hint {
+            Some((expected_hash, expected_size)) if copied == expected_size => {
+                (expected_hash, copied)
+            }
+            _ => {
+                #[cfg(test)]
+                self.post_copy_rereads.fetch_add(1, Ordering::Relaxed);
+                tmp_file.seek(SeekFrom::Start(0))?;
+                hash_reader_from(&mut tmp_file, blake3::Hasher::new(), 0)?
+            }
+        };
         let deduped = self.finalize_tmp_file_opts(tmp_file, guard, &hash, sync_shard_now)?;
         Ok(Some(PutOutcome::stored(hash, size, deduped)))
     }
@@ -433,7 +486,7 @@ impl CasStore {
             let path = entry.path();
             let is_part = path.extension().and_then(|e| e.to_str()) == Some("part");
             if is_part && entry.file_type()?.is_file() {
-                match fs::remove_file(&path) {
+                match crate::staging::remove_file_clearing_readonly(&path) {
                     Ok(()) => removed += 1,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(EpochError::Io(err)),
@@ -471,6 +524,7 @@ impl CasStore {
         sync_shard_now: bool,
     ) -> Result<bool> {
         failpoint::hit(failpoint::CAS_TMP_PARTIAL);
+        #[cfg(unix)]
         fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
@@ -530,58 +584,105 @@ impl CasStore {
         }
         #[cfg(not(unix))]
         {
-            match fs::hard_link(tmp_path, &obj_path) {
-                Ok(()) => {
-                    if sync_shard_now {
+            let tmp_path = tmp_path.to_path_buf();
+            commit_cas_tmp_non_unix(
+                || fs::hard_link(&tmp_path, &obj_path),
+                || fs::rename(&tmp_path, &obj_path),
+                || fsutil::is_regular_file(&obj_path),
+                |action| match action {
+                    NonUnixTmpFinish::Remove => guard.remove_now(),
+                    NonUnixTmpFinish::Disarm => {
+                        guard.disarm();
+                        Ok(())
+                    }
+                },
+                || fsutil::set_path_mode(&obj_path, OBJECT_FILE_MODE),
+                |deduped| {
+                    if deduped {
+                        if sync_shard_now {
+                            self.sync_shard_if_dirty(hash)?;
+                        }
+                    } else if sync_shard_now {
                         fsutil::fsync_dir(shard_dir)?;
                     } else {
                         self.mark_shard_dirty(hash);
                     }
-                    guard.remove_now()?;
-                    Ok(false)
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if fsutil::is_regular_file(&obj_path)? {
-                        if sync_shard_now {
-                            self.sync_shard_if_dirty(hash)?;
-                        }
-                        guard.remove_now()?;
-                        Ok(true)
-                    } else {
-                        Err(EpochError::Storage(format!(
-                            "CAS object path is not a regular file: {}",
-                            obj_path.display()
-                        )))
-                    }
-                }
-                // Fallback to atomic rename only on filesystems without hardlink support (e.g. FAT/exFAT).
-                Err(err)
-                    if err.kind() == io::ErrorKind::Unsupported
-                        || matches!(err.raw_os_error(), Some(1 | 50)) =>
-                {
-                    match fs::rename(tmp_path, &obj_path) {
-                        Ok(()) => {
-                            guard.disarm();
-                            if sync_shard_now {
-                                fsutil::fsync_dir(shard_dir)?;
-                            } else {
-                                self.mark_shard_dirty(hash);
-                            }
-                            Ok(false)
-                        }
-                        Err(_) if fsutil::is_regular_file(&obj_path)? => {
-                            if sync_shard_now {
-                                self.sync_shard_if_dirty(hash)?;
-                            }
-                            guard.remove_now()?;
-                            Ok(true)
-                        }
-                        Err(rerr) => Err(EpochError::Io(rerr)),
-                    }
-                }
-                Err(err) => Err(EpochError::Io(err)),
+                    Ok(())
+                },
+                &obj_path,
+            )
+        }
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonUnixTmpFinish {
+    Remove,
+    Disarm,
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn commit_cas_tmp_non_unix<FLink, FRename, FIsReg, FFinishTmp, FSetReadonly, FSyncShard>(
+    mut hard_link: FLink,
+    mut rename: FRename,
+    mut is_obj_regular: FIsReg,
+    mut finish_tmp: FFinishTmp,
+    mut set_obj_readonly: FSetReadonly,
+    mut sync_or_mark_shard: FSyncShard,
+    obj_path: &Path,
+) -> Result<bool>
+where
+    FLink: FnMut() -> io::Result<()>,
+    FRename: FnMut() -> io::Result<()>,
+    FIsReg: FnMut() -> Result<bool>,
+    FFinishTmp: FnMut(NonUnixTmpFinish) -> Result<()>,
+    FSetReadonly: FnMut() -> Result<()>,
+    FSyncShard: FnMut(bool) -> Result<()>,
+{
+    // On Windows NTFS, hardlinks share FILE_ATTRIBUTE_READONLY across all links and DeleteFileW
+    // fails with ERROR_ACCESS_DENIED on readonly files. Unlink/rename the writable `.part` file
+    // FIRST, then mark `obj_path` immutable (`OBJECT_FILE_MODE`).
+    match hard_link() {
+        Ok(()) => {
+            finish_tmp(NonUnixTmpFinish::Remove)?;
+            set_obj_readonly()?;
+            sync_or_mark_shard(false)?;
+            Ok(false)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if is_obj_regular()? {
+                sync_or_mark_shard(true)?;
+                finish_tmp(NonUnixTmpFinish::Remove)?;
+                Ok(true)
+            } else {
+                Err(EpochError::Storage(format!(
+                    "CAS object path is not a regular file: {}",
+                    obj_path.display()
+                )))
             }
         }
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                || matches!(err.raw_os_error(), Some(1 | 50)) =>
+        {
+            match rename() {
+                Ok(()) => {
+                    finish_tmp(NonUnixTmpFinish::Disarm)?;
+                    set_obj_readonly()?;
+                    sync_or_mark_shard(false)?;
+                    Ok(false)
+                }
+                Err(_) if is_obj_regular()? => {
+                    sync_or_mark_shard(true)?;
+                    finish_tmp(NonUnixTmpFinish::Remove)?;
+                    Ok(true)
+                }
+                Err(rerr) => Err(EpochError::Io(rerr)),
+            }
+        }
+        Err(err) => Err(EpochError::Io(err)),
     }
 }
 
@@ -667,7 +768,7 @@ impl TempPartGuard {
 
     fn remove_now(&mut self) -> Result<()> {
         if let Some(path) = self.path.take() {
-            match fs::remove_file(path) {
+            match crate::staging::remove_file_clearing_readonly(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(EpochError::Io(err)),
@@ -680,7 +781,7 @@ impl TempPartGuard {
 impl Drop for TempPartGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            let _ = crate::staging::remove_file_clearing_readonly(&path);
         }
     }
 }
@@ -963,6 +1064,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn put_file_with_verified_hash_skips_post_copy_reread_and_checks_size_mismatch() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempdir().unwrap();
+        let store = CasStore::open(tmp.path().join("state"), CasConfig::default()).unwrap();
+        let src = tmp.path().join("seq_300k.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| ((i * 31) % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let hash = ContentHash::of(&data);
+        let size = data.len() as u64;
+
+        let out = store.put_file_with_verified_hash(&src, hash, size).unwrap();
+        assert_eq!(
+            (out.hash, out.size, out.stored, out.deduped),
+            (hash, size, true, false)
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            store.post_copy_reread_count(),
+            0,
+            "verified hash must skip post-copy_file_range full-file seek(0) re-read"
+        );
+        let obj = store.object_path(&hash);
+        let obj_meta = fs::metadata(&obj).unwrap();
+        assert_ne!(obj_meta.ino(), fs::metadata(&src).unwrap().ino());
+        assert_eq!(obj_meta.permissions().mode() & 0o777, 0o400);
+        assert!(store.verify(&hash).unwrap());
+        assert_eq!(count_tmp_entries(&store), 0);
+
+        // Second put with verified hash deduplicates in O(1).
+        let dedup = store.put_file_with_verified_hash(&src, hash, size).unwrap();
+        assert!(dedup.deduped);
+        assert!(dedup.stored);
+
+        // Size mismatch safety net: if copied length != expected_size, re-hashes safely and never mislabels.
+        let src2 = tmp.path().join("mismatch.bin");
+        let data2: Vec<u8> = (0..200_000u32).map(|i| ((i * 17) % 241) as u8).collect();
+        fs::write(&src2, &data2).unwrap();
+        let bogus_hash = ContentHash::of(b"wrong");
+        let safe_out = store
+            .put_file_with_verified_hash(&src2, bogus_hash, data2.len() as u64 + 7)
+            .unwrap();
+        assert_eq!(safe_out.hash, ContentHash::of(&data2));
+        assert_eq!(safe_out.size, data2.len() as u64);
+        assert!(!store.contains(&bogus_hash));
+        assert!(store.verify(&safe_out.hash).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn put_file_rejects_symlink_to_outside_file() {
         use std::os::unix::fs::symlink;
 
@@ -1027,5 +1178,152 @@ mod tests {
             store.put_bytes(payload),
             Err(EpochError::Storage(_))
         ));
+    }
+
+    #[test]
+    fn non_unix_cas_commit_removes_tmp_before_setting_readonly_and_handles_dedup_and_rename_fallback()
+     {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct NtfsSim {
+            tmp_present: bool,
+            tmp_readonly: bool,
+            obj_present: bool,
+            obj_readonly: bool,
+            shared_inode: bool,
+            disarmed: bool,
+            shard_synced: usize,
+        }
+
+        // 1. Hardlink fresh object: NTFS hardlinks share FILE_ATTRIBUTE_READONLY across both links,
+        //    and DeleteFileW fails with PermissionDenied if the target link is readonly.
+        let sim = RefCell::new(NtfsSim {
+            tmp_present: true,
+            ..Default::default()
+        });
+        let deduped = commit_cas_tmp_non_unix(
+            || {
+                let mut s = sim.borrow_mut();
+                s.obj_present = true;
+                s.shared_inode = true;
+                Ok(())
+            },
+            || unreachable!("hard_link succeeded"),
+            || Ok(sim.borrow().obj_present),
+            |action| {
+                let mut s = sim.borrow_mut();
+                match action {
+                    NonUnixTmpFinish::Remove => {
+                        if s.tmp_readonly {
+                            return Err(EpochError::Io(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "DeleteFileW denied on FILE_ATTRIBUTE_READONLY .part",
+                            )));
+                        }
+                        s.tmp_present = false;
+                        s.shared_inode = false;
+                        Ok(())
+                    }
+                    NonUnixTmpFinish::Disarm => {
+                        s.disarmed = true;
+                        Ok(())
+                    }
+                }
+            },
+            || {
+                let mut s = sim.borrow_mut();
+                s.obj_readonly = true;
+                if s.shared_inode {
+                    s.tmp_readonly = true;
+                }
+                Ok(())
+            },
+            |_| {
+                sim.borrow_mut().shard_synced += 1;
+                Ok(())
+            },
+            Path::new("cas/ab/obj"),
+        )
+        .expect("hardlink commit must unlink tmp before setting FILE_ATTRIBUTE_READONLY");
+        assert!(!deduped);
+        let s = sim.borrow();
+        assert!(!s.tmp_present);
+        assert!(s.obj_present);
+        assert!(s.obj_readonly, "committed CAS object must be readonly");
+        assert_eq!(s.shard_synced, 1);
+
+        // 2. Hardlink AlreadyExists dedup: tmp is deleted while obj stays readonly.
+        let sim = RefCell::new(NtfsSim {
+            tmp_present: true,
+            obj_present: true,
+            obj_readonly: true,
+            ..Default::default()
+        });
+        let deduped = commit_cas_tmp_non_unix(
+            || Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists")),
+            || unreachable!("AlreadyExists must not rename"),
+            || Ok(sim.borrow().obj_present),
+            |action| {
+                assert_eq!(action, NonUnixTmpFinish::Remove);
+                let mut s = sim.borrow_mut();
+                if s.tmp_readonly {
+                    return Err(EpochError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "DeleteFileW denied",
+                    )));
+                }
+                s.tmp_present = false;
+                Ok(())
+            },
+            || unreachable!("existing CAS object already readonly"),
+            |is_dedup| {
+                assert!(is_dedup);
+                sim.borrow_mut().shard_synced += 1;
+                Ok(())
+            },
+            Path::new("cas/ab/obj"),
+        )
+        .unwrap();
+        assert!(deduped);
+        assert!(!sim.borrow().tmp_present);
+        assert!(sim.borrow().obj_readonly);
+
+        // 3. FAT/exFAT rename fallback: disarms tmp and applies OBJECT_FILE_MODE to obj_path.
+        let sim = RefCell::new(NtfsSim {
+            tmp_present: true,
+            ..Default::default()
+        });
+        let deduped = commit_cas_tmp_non_unix(
+            || Err(io::Error::new(io::ErrorKind::Unsupported, "no hardlinks")),
+            || {
+                let mut s = sim.borrow_mut();
+                s.tmp_present = false;
+                s.obj_present = true;
+                Ok(())
+            },
+            || Ok(sim.borrow().obj_present),
+            |action| {
+                assert_eq!(action, NonUnixTmpFinish::Disarm);
+                sim.borrow_mut().disarmed = true;
+                Ok(())
+            },
+            || {
+                sim.borrow_mut().obj_readonly = true;
+                Ok(())
+            },
+            |_| {
+                sim.borrow_mut().shard_synced += 1;
+                Ok(())
+            },
+            Path::new("cas/ab/obj"),
+        )
+        .unwrap();
+        assert!(!deduped);
+        let s = sim.borrow();
+        assert!(s.disarmed);
+        assert!(!s.tmp_present);
+        assert!(s.obj_present);
+        assert!(s.obj_readonly, "rename fallback must set obj_path readonly");
     }
 }

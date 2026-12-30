@@ -1,7 +1,7 @@
 //! OS-neutral VFS open-handle state machine, `nlookup`/inode pin accounting, and per-view
 //! [`ViewSessionCore`] state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
@@ -388,6 +388,8 @@ pub(crate) enum HandleEntry {
 pub struct HandleTable {
     pub(crate) entries: HashMap<u64, HandleEntry>,
     pub(crate) checked_out: Option<(u64, OpenHandle)>,
+    pub(crate) readonly_fhs: HashSet<u64>,
+    pub(crate) streaming_readahead_fhs: HashSet<u64>,
 }
 
 impl HandleTable {
@@ -460,6 +462,24 @@ impl HandleTable {
 
     pub(crate) fn get_entry(&self, fh: u64) -> Option<&HandleEntry> {
         self.entries.get(&fh)
+    }
+
+    pub(crate) fn mark_readonly(&mut self, fh: u64, is_readonly: bool) {
+        if is_readonly {
+            self.readonly_fhs.insert(fh);
+        } else {
+            self.readonly_fhs.remove(&fh);
+        }
+    }
+
+    pub(crate) fn is_readonly(&self, fh: u64) -> bool {
+        if self.readonly_fhs.contains(&fh) {
+            return true;
+        }
+        matches!(
+            self.entries.get(&fh),
+            Some(HandleEntry::Local(h)) if matches!(h.kind, HandleKind::TrackedReadOnly { .. })
+        )
     }
 
     pub(crate) fn get_entry_mut(&mut self, fh: u64) -> Option<&mut HandleEntry> {
@@ -834,6 +854,8 @@ impl ViewSessionCore {
     /// unregistering any `TrackedWritable` entry from [`ActiveHandleRegistry`].
     pub fn remove_handle(&mut self, fh: u64) -> Option<OpenHandle> {
         self.handles.check_in();
+        self.handles.readonly_fhs.remove(&fh);
+        self.handles.streaming_readahead_fhs.remove(&fh);
         let removed = self.handles.entries.remove(&fh)?;
         match removed {
             HandleEntry::SharedWritable { ino, slot, .. } => {
@@ -857,6 +879,8 @@ impl ViewSessionCore {
     /// Releases all open handles, `nlookup` pins, and cached directory handles held by this view.
     pub fn release_all_view_pins(&mut self) {
         self.handles.check_in();
+        self.handles.readonly_fhs.clear();
+        self.handles.streaming_readahead_fhs.clear();
         for (fh, entry) in self.handles.entries.drain() {
             match entry {
                 HandleEntry::SharedWritable { ino, .. } => {
