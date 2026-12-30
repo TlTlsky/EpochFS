@@ -1254,8 +1254,8 @@ fn capture_state_inner(
                     .filter(|st| st.kind == Some(FileKind::File) && st.size == meta.len())
                     .and_then(|st| st.content_hash);
                 let can_use_hash_cache = open_file.is_some() || (mode & 0o400) != 0;
-                // TrackedHashCache only records hashes already verified in `cas/` (or pending /
-                // > large_file_threshold), and workspace GC cannot run while `state.lock` is held.
+                // TrackedHashCache only records hashes already verified in `cas/` (or pending, or
+                // of a size that is not stored), and workspace GC cannot run while `state.lock` is held.
                 let cached = can_use_hash_cache
                     .then(|| hash_cache.and_then(|cache| cache.get(abs, &meta)))
                     .flatten();
@@ -1274,7 +1274,7 @@ fn capture_state_inner(
                         Ok((hash, size, head)) => {
                             inline_head = head;
                             let final_state = if pending_hash == Some(hash)
-                                || size > cas.config().large_file_threshold
+                                || !cas.stores_size(size).map_err(epoch_error_to_io)?
                                 || cas.contains(&hash)
                             {
                                 (size, Some(hash))

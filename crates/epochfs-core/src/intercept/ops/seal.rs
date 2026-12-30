@@ -940,10 +940,14 @@ fn seal_live_tracked_route(
         !fsync_requested && !tw.explicit_fsynced && conflict_meta.is_none() && !was_moved;
 
     let (after_hash, after_size, deferred_cas) = if can_defer_cas {
-        let deferred = if curr_size == 0 || curr_size > shared.cas.config().large_file_threshold {
-            if curr_size == 0 {
-                shared.cas.put_bytes(b"").map_err(|e| commit_errno(&e))?;
-            }
+        let deferred = if curr_size == 0 {
+            shared.cas.put_bytes(b"").map_err(|e| commit_errno(&e))?;
+            None
+        } else if !shared
+            .cas
+            .stores_size(curr_size)
+            .map_err(|e| commit_errno(&e))?
+        {
             None
         } else {
             let st = tw.staged.as_mut().ok_or(errno::EIO)?;
