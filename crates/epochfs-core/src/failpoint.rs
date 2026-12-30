@@ -65,9 +65,9 @@ pub const MIGRATE_BACKED_UP: &str = "migrate_backed_up";
 pub const MIGRATE_LOG_READY: &str = "migrate_log_ready";
 /// v3 migration: `schema_version` is 3, old log untouched.
 pub const MIGRATE_COMMITTED: &str = "migrate_committed";
-/// v3 migration: marker written over the start of the old log.
+/// v3 migration: marker appended to the old log.
 pub const MIGRATE_LOG_MARKED: &str = "migrate_log_marked";
-/// v3 migration: old log cut to the marker.
+/// v3 migration: about to swap the old log for the placeholder directory.
 pub const MIGRATE_LOG_RETIRED: &str = "migrate_log_retired";
 /// v3 migration: placeholder directory in place.
 pub const MIGRATE_PLACEHOLDER: &str = "migrate_placeholder";

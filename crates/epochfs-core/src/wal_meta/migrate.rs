@@ -43,8 +43,8 @@ const UPGRADED_DB: &str = "snapshot-db.tmp-v3";
 const NEW_LOG: &str = "wal.log.rebuild";
 const PLACEHOLDER: &str = "wal.log.placeholder";
 const NEW_DB: &str = "meta.db.rebuild";
-/// Overwrites the start of the old `wal.log`. A v2 program that still has the file open finds neither
-/// the length nor the frames it knows and refuses to write.
+/// Appended to the old `wal.log`. A v2 program that still has the file open takes it for a damaged
+/// frame and refuses to write.
 const POISON: &[u8; 64] = b"EpochFS format 3: this log is retired, see wal/v3. Do not edit.\n";
 const MAX_LISTED: usize = 20;
 
@@ -297,8 +297,8 @@ fn free_space(_dir: &Path) -> Option<u64> {
     None
 }
 
-/// Copies `meta.db` and `wal.log`. A copy and never a hard link or rename: the original file is
-/// overwritten later.
+/// Copies `meta.db` and `wal.log`. A copy and never a hard link or rename: the original file
+/// gets [`POISON`] later.
 fn back_up_v2(state_dir: &Path, db: &MetaDb) -> Result<V2Backup> {
     let rec_dir = state_dir.join("recovery");
     fsutil::ensure_private_dir(&rec_dir, DIR_MODE)?;
@@ -456,14 +456,12 @@ fn activate(state_dir: &Path, mut manifest: Manifest) -> Result<LogLayout> {
 enum OldLog {
     /// As it was when the backup was made.
     Intact,
-    /// Our marker is (partly) at the start, the rest is as it was.
-    HalfRetired,
-    /// Only our marker is left.
-    Retired,
+    /// Our marker follows, possibly cut short by a crash.
+    Marked,
     /// Replaced by the placeholder directory, or gone.
     Replaced,
     /// An old program appended to it.
-    Extended { head_overwritten: bool },
+    Extended,
 }
 
 fn old_log(state_dir: &Path, manifest: &Manifest) -> Result<OldLog> {
@@ -472,37 +470,27 @@ fn old_log(state_dir: &Path, manifest: &Manifest) -> Result<OldLog> {
         return Ok(OldLog::Replaced);
     }
     let backup = backup_of(manifest)?;
+    let old_len = backup.wal_log.len;
     let mut now = File::open(&path)?;
-    let len = now.metadata()?.len();
-    let mut head = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(POISON.len())];
-    now.read_exact(&mut head)?;
-    if head == POISON && len == POISON.len() as u64 {
-        return Ok(OldLog::Retired);
-    }
-    if len == backup.wal_log.len && FileDigest::of(&path)? == backup.wal_log {
-        return Ok(OldLog::Intact);
-    }
-    // Compare everything but the start, which a crash may have left half overwritten.
     let mut old = File::open(state_dir.join(&backup.dir).join("wal.log"))?;
-    let skip = POISON.len() as u64;
-    let same_rest = len >= backup.wal_log.len && {
-        old.seek(SeekFrom::Start(skip))?;
-        now.seek(SeekFrom::Start(skip))?;
-        same_bytes(&mut old, &mut now, backup.wal_log.len.saturating_sub(skip))?
-    };
-    if !same_rest {
+    let len = now.metadata()?.len();
+    if len < old_len || !same_bytes(&mut old, &mut now, old_len)? {
         return Err(EpochError::Storage(
             "wal/wal.log changed in an unexpected way during a migration; nothing was changed, the state before is in recovery/v2-backup"
                 .into(),
         ));
     }
-    if len == backup.wal_log.len.max(POISON.len() as u64) {
-        return Ok(OldLog::HalfRetired);
+    if len == old_len {
+        return Ok(OldLog::Intact);
     }
-    let mut old_head = vec![0u8; head.len()];
-    old.seek(SeekFrom::Start(0))?;
-    let head_overwritten = old.read_exact(&mut old_head).is_err() || old_head != head;
-    Ok(OldLog::Extended { head_overwritten })
+    let mut tail = Vec::new();
+    now.take(POISON.len() as u64).read_to_end(&mut tail)?;
+    // After a power cut the file may have its new length but not all of its new content.
+    let ours = tail.iter().zip(POISON).all(|(a, b)| a == b || *a == 0);
+    if ours && len - old_len <= POISON.len() as u64 {
+        return Ok(OldLog::Marked);
+    }
+    Ok(OldLog::Extended)
 }
 
 fn same_bytes(a: &mut File, b: &mut File, mut len: u64) -> Result<bool> {
@@ -530,28 +518,17 @@ fn backup_of(manifest: &Manifest) -> Result<&V2Backup> {
 fn finish_to_v3(state_dir: &Path, manifest: Manifest) -> Result<LogLayout> {
     let path = v2_log_path(state_dir);
     match old_log(state_dir, &manifest)? {
-        OldLog::Intact | OldLog::HalfRetired => {
-            // The same file, not a new one: a v2 `fork` that waits for `commit.lock` has it open. It
-            // must keep its length until the marker is in, so that a crash in between leaves something
-            // that `old_log` can tell from an old program's write.
+        OldLog::Intact | OldLog::Marked => {
+            // A v2 `fork` that waits for `commit.lock` has this file open, and goes on if we are killed.
+            // What it finds after the end it knows is no frame, so it refuses. Changing what it has
+            // already read, or making the file shorter, would go unnoticed and it would commit.
             let mut file = OpenOptions::new().write(true).open(&path)?;
+            file.seek(SeekFrom::Start(backup_of(&manifest)?.wal_log.len))?;
             file.write_all(POISON)?;
             file.sync_all()?;
             failpoint::hit(failpoint::MIGRATE_LOG_MARKED);
-            file.set_len(POISON.len() as u64)?;
-            file.sync_all()?;
         }
-        OldLog::Extended { head_overwritten } => {
-            if head_overwritten {
-                let backup = backup_of(&manifest)?;
-                let mut head = Vec::new();
-                File::open(state_dir.join(&backup.dir).join("wal.log"))?
-                    .take(POISON.len() as u64)
-                    .read_to_end(&mut head)?;
-                let mut file = OpenOptions::new().write(true).open(&path)?;
-                file.write_all(&head)?;
-                file.sync_all()?;
-            }
+        OldLog::Extended => {
             MetaDb::open(state_dir.join("meta.db"))?.downgrade_schema_to_v2()?;
             fsutil::fsync_dir(state_dir)?;
             remove_v3_log(state_dir)?;
@@ -560,9 +537,8 @@ fn finish_to_v3(state_dir: &Path, manifest: Manifest) -> Result<LogLayout> {
             );
             return Ok(LogLayout::V2);
         }
-        OldLog::Retired | OldLog::Replaced => {}
+        OldLog::Replaced => {}
     }
-    failpoint::hit(failpoint::MIGRATE_LOG_RETIRED);
     install_placeholder(state_dir)?;
     failpoint::hit(failpoint::MIGRATE_PLACEHOLDER);
     activate(state_dir, manifest)
@@ -576,6 +552,7 @@ fn install_placeholder(state_dir: &Path) -> Result<()> {
         let dir = state_dir.join("wal").join(PLACEHOLDER);
         remove_any(&dir)?;
         fsutil::ensure_private_dir(&dir, DIR_MODE)?;
+        failpoint::hit(failpoint::MIGRATE_LOG_RETIRED);
         replace_path(&dir, &log)?;
     }
     remove_log_leftovers(state_dir)
