@@ -470,6 +470,7 @@ impl DraftEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EntryKind {
     Write,
+    Unlink,
     Bypass,
 }
 
@@ -555,6 +556,25 @@ impl WriteCoalescer {
             }];
         }
 
+        // Never fold across a buffered Unlink on the same path: flush the prior incarnation first.
+        let has_prior_unlink = self.entries.iter().any(|e| {
+            e.kind == EntryKind::Unlink
+                && e.event.branch_id == draft.branch_id
+                && e.event.rel_path == draft.rel_path
+        });
+        if has_prior_unlink {
+            let branch_id = draft.branch_id.clone();
+            let rel_path = draft.rel_path.clone();
+            let prior = self.flush_exact_path_commits(&branch_id, &rel_path);
+            self.push_entry(
+                EntryKind::Write,
+                now,
+                draft.into_workspace_event(),
+                deferred_cas,
+            );
+            return prior;
+        }
+
         if let Some(idx) = self.entries.iter().position(|e| {
             e.kind == EntryKind::Write
                 && e.event.branch_id == draft.branch_id
@@ -629,6 +649,51 @@ impl WriteCoalescer {
             deferred_cas,
         );
         Vec::new()
+    }
+
+    /// Buffers an [`OpKind::Unlink`] behind an uncommitted [`OpKind::Create`] of the same
+    /// `(branch_id, rel_path, actor_id, session_id)` within the coalesce window (`window > 0`),
+    /// returning `None` if buffered or `Some(draft)` when the file was already committed (or has
+    /// a different session) and must be flushed & committed synchronously.
+    pub fn try_buffer_ephemeral_unlink(&mut self, draft: DraftEvent, now: Instant) -> Option<DraftEvent> {
+        if self.window.is_zero() {
+            return Some(draft);
+        }
+        let can_buffer = self.entries.iter().any(|e| {
+            e.kind == EntryKind::Write
+                && e.event.op == OpKind::Create
+                && e.event.branch_id == draft.branch_id
+                && e.event.rel_path == draft.rel_path
+                && e.event.actor_id == draft.actor_id
+                && e.event.session_id == draft.session_id
+        }) && !self.entries.iter().any(|e| {
+            e.kind == EntryKind::Unlink
+                && e.event.branch_id == draft.branch_id
+                && e.event.rel_path == draft.rel_path
+        });
+        if !can_buffer {
+            return Some(draft);
+        }
+        let mut ev = draft.into_workspace_event();
+        ev.meta.coalesced_count = ev.meta.coalesced_count.max(1);
+        let mut dl = now + self.window;
+        for entry in &mut self.entries {
+            if entry.kind == EntryKind::Write
+                && entry.event.branch_id == ev.branch_id
+                && entry.event.rel_path == ev.rel_path
+            {
+                dl = dl.min(entry.deadline);
+                entry.deadline = dl;
+            }
+        }
+        self.entries.push(BufferedEntry {
+            kind: EntryKind::Unlink,
+            first_seen: now,
+            deadline: dl,
+            event: ev,
+            deferred_cas: None,
+        });
+        None
     }
 
     /// Aggregates a bypassed write under `(branch_id, group_prefix, actor_id, session_id)`.
@@ -715,8 +780,8 @@ impl WriteCoalescer {
             .collect()
     }
 
-    /// Flushes a buffered write (including any deferred CAS snapshot) on `(branch_id, rel_path)`
-    /// when accessed by another actor or session.
+    /// Flushes buffered tracked mutations (including any deferred CAS snapshot) on
+    /// `(branch_id, rel_path)` when accessed by another actor or session.
     pub fn on_external_access_commits(
         &mut self,
         branch_id: &BranchId,
@@ -724,29 +789,26 @@ impl WriteCoalescer {
         actor_id: &ActorId,
         session_id: &SessionId,
     ) -> Vec<CoalescedCommit> {
-        if let Some(idx) = self.entries.iter().position(|e| {
-            e.kind == EntryKind::Write
+        let cross_actor = self.entries.iter().any(|e| {
+            matches!(e.kind, EntryKind::Write | EntryKind::Unlink)
                 && &e.event.branch_id == branch_id
                 && &e.event.rel_path == rel_path
                 && (&e.event.actor_id != actor_id || &e.event.session_id != session_id)
-        }) {
-            let entry = self.entries.remove(idx);
-            return vec![CoalescedCommit {
-                event: entry.event,
-                deferred_cas: entry.deferred_cas,
-            }];
+        });
+        if cross_actor {
+            return self.flush_exact_path_commits(branch_id, rel_path);
         }
         Vec::new()
     }
 
-    /// Drains any buffered tracked write matching exact `(branch_id, rel_path)`.
+    /// Drains any buffered tracked write/unlink entries matching exact `(branch_id, rel_path)`.
     pub fn flush_exact_path_commits(
         &mut self,
         branch_id: &BranchId,
         rel_path: &RelPath,
     ) -> Vec<CoalescedCommit> {
         self.drain_matching_commits(|e| {
-            e.kind == EntryKind::Write
+            matches!(e.kind, EntryKind::Write | EntryKind::Unlink)
                 && &e.event.branch_id == branch_id
                 && &e.event.rel_path == rel_path
         })
@@ -823,11 +885,11 @@ impl WriteCoalescer {
         self.entries.iter().map(|e| e.deadline).min()
     }
 
-    /// Returns `true` if a tracked write event is currently buffered for `(branch_id, rel_path)`.
+    /// Returns `true` if a tracked write or unlink event is currently buffered for `(branch_id, rel_path)`.
     #[must_use]
     pub fn has_pending_write(&self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
         self.entries.iter().any(|e| {
-            e.kind == EntryKind::Write
+            matches!(e.kind, EntryKind::Write | EntryKind::Unlink)
                 && e.event.branch_id == *branch_id
                 && e.event.rel_path == *rel_path
         })
@@ -840,11 +902,12 @@ impl WriteCoalescer {
             e.kind == EntryKind::Write
                 && e.event.branch_id == *branch_id
                 && e.event.rel_path == *rel_path
-                && e.deferred_cas.is_some()
+                && e.deferred_cas.as_ref().is_some_and(|b| !b.is_solidified())
         })
     }
 
-    /// Peeks the latest buffered `after_state` for a tracked write on `(branch_id, rel_path)`.
+    /// Peeks the latest buffered `after_state` for a tracked write on `(branch_id, rel_path)`
+    /// (returning `None` if the latest buffered op on that path is an `Unlink`).
     #[must_use]
     pub fn peek_pending_write_state(
         &self,
@@ -853,11 +916,13 @@ impl WriteCoalescer {
     ) -> Option<&FileState> {
         self.entries
             .iter()
+            .rev()
             .find(|e| {
-                e.kind == EntryKind::Write
+                matches!(e.kind, EntryKind::Write | EntryKind::Unlink)
                     && e.event.branch_id == *branch_id
                     && e.event.rel_path == *rel_path
             })
+            .filter(|e| e.kind == EntryKind::Write)
             .map(|e| &e.event.after_state)
     }
 

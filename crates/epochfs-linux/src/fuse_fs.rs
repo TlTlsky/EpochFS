@@ -71,6 +71,27 @@ impl AttributionProbe for DefaultProcProbe {
     }
 }
 
+const PREFETCH_MIN_CHUNK_BYTES: u32 = 256 * 1024;
+/// Linux `include/uapi/linux/fuse.h` `FOPEN_NOFLUSH` (`1 << 5`, Linux >= 6.0; ignored on older kernels).
+const FUSE_FOPEN_NOFLUSH: u32 = 1 << 5;
+
+#[derive(Debug, Default)]
+struct ReadPrefetch {
+    fh: u64,
+    offset: i64,
+    req_size: u32,
+    read_gen: u64,
+    len: usize,
+    buf: Vec<u8>,
+}
+
+impl ReadPrefetch {
+    fn clear(&mut self) {
+        self.fh = 0;
+        self.len = 0;
+    }
+}
+
 /// FUSE filesystem adapter backed by `lower_dir` (pass-through via `new`, write-intercepted via
 /// `with_interception` or `with_shared_runtime`).
 #[derive(Debug)]
@@ -88,6 +109,9 @@ pub struct EpochFuseFs {
     cached_content_hash: HashMap<u64, ContentHash>,
     /// Reusable read buffer eliminating per-`FUSE_READ` `mmap`/zero-fill/`munmap` overhead.
     read_buf: Vec<u8>,
+    /// Single-slot sequential prefetch buffer overlapping next-chunk `lower_dir` `pread` with
+    /// user-space `/dev/fuse` copy on large streaming reads (`>= 256 KiB`).
+    prefetch: ReadPrefetch,
 }
 
 impl EpochFuseFs {
@@ -102,6 +126,7 @@ impl EpochFuseFs {
             page_cached_inodes: HashSet::new(),
             cached_content_hash: HashMap::new(),
             read_buf: Vec::new(),
+            prefetch: ReadPrefetch::default(),
             core: ViewSessionCore::new(lower_dir),
         }
     }
@@ -120,6 +145,7 @@ impl EpochFuseFs {
             page_cached_inodes: HashSet::new(),
             cached_content_hash: HashMap::new(),
             read_buf: Vec::new(),
+            prefetch: ReadPrefetch::default(),
             core: ViewSessionCore::with_shared_runtime(shared, view_id),
         }
     }
@@ -454,6 +480,9 @@ impl Filesystem for EpochFuseFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        if size.is_some() {
+            self.prefetch.clear();
+        }
         let spec = SetattrSpec {
             mode,
             uid,
@@ -492,6 +521,7 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.prefetch.clear();
         match self
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, false)
@@ -557,7 +587,11 @@ impl Filesystem for EpochFuseFs {
         match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
             Ok((fh, mut reply_flags)) => {
                 if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 {
+                    self.prefetch.clear();
                     self.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
+                } else {
+                    // Read-only handles carry zero flush state; skip synchronous FUSE_FLUSH on close.
+                    reply_flags |= FUSE_FOPEN_NOFLUSH;
                 }
                 if self.cache.is_none() {
                     // Mounts without a cache Notifier cannot push page invalidations; drop
@@ -624,6 +658,42 @@ impl Filesystem for EpochFuseFs {
         _: Option<u64>,
         reply: ReplyData,
     ) {
+        let cur_gen = self.core.readset_generation();
+        if fh != 0
+            && self.prefetch.fh == fh
+            && self.prefetch.offset == offset
+            && self.prefetch.req_size == size
+            && self.prefetch.read_gen == cur_gen
+        {
+            let n = self.prefetch.len;
+            if !self.direct_io_fhs.contains(&fh) {
+                self.page_cached_inodes.insert(ino);
+                if let Some(h) = self.core.handle_content_hash(fh) {
+                    self.cached_content_hash.insert(ino, h);
+                }
+            }
+            reply.data(&self.prefetch.buf[..n]);
+            if size >= PREFETCH_MIN_CHUNK_BYTES && n == size as usize {
+                let next_off = offset.saturating_add(n as i64);
+                let post_gen = self.core.readset_generation();
+                if let Ok(pn) =
+                    self.core
+                        .read_handle_into(fh, next_off, size, &mut self.prefetch.buf)
+                {
+                    self.prefetch.fh = fh;
+                    self.prefetch.offset = next_off;
+                    self.prefetch.req_size = size;
+                    self.prefetch.read_gen = post_gen;
+                    self.prefetch.len = pn;
+                } else {
+                    self.prefetch.clear();
+                }
+            } else {
+                self.prefetch.clear();
+            }
+            return;
+        }
+
         match self
             .core
             .read_handle_into(fh, offset, size, &mut self.read_buf)
@@ -636,6 +706,22 @@ impl Filesystem for EpochFuseFs {
                     }
                 }
                 reply.data(&self.read_buf[..n]);
+                if size >= PREFETCH_MIN_CHUNK_BYTES && n == size as usize && offset >= 0 {
+                    let next_off = offset.saturating_add(n as i64);
+                    let post_gen = self.core.readset_generation();
+                    if let Ok(pn) =
+                        self.core
+                            .read_handle_into(fh, next_off, size, &mut self.prefetch.buf)
+                    {
+                        self.prefetch.fh = fh;
+                        self.prefetch.offset = next_off;
+                        self.prefetch.req_size = size;
+                        self.prefetch.read_gen = post_gen;
+                        self.prefetch.len = pn;
+                    } else {
+                        self.prefetch.clear();
+                    }
+                }
             }
             Err(err) => reply.error(err),
         }
@@ -653,6 +739,7 @@ impl Filesystem for EpochFuseFs {
         _: Option<u64>,
         reply: ReplyWrite,
     ) {
+        self.prefetch.clear();
         match self.core.write_handle(req.pid(), fh, offset, data) {
             Ok(written) => {
                 self.mark_writer_dirty(fh);
@@ -666,6 +753,7 @@ impl Filesystem for EpochFuseFs {
         match self.core.flush_handle(req.pid(), req.uid(), fh) {
             Ok(()) => {
                 if let Some(ino) = self.clear_writer_dirty(fh) {
+                    self.prefetch.clear();
                     self.evict_self_page_cache(ino);
                 }
                 reply.ok();
@@ -684,6 +772,9 @@ impl Filesystem for EpochFuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if self.prefetch.fh == fh {
+            self.prefetch.clear();
+        }
         self.direct_io_fhs.remove(&fh);
         let dirty_ino = self
             .untrack_writer(fh)

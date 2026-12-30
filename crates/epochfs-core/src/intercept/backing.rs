@@ -1065,22 +1065,37 @@ impl TrackedHashCache {
     }
 }
 
-fn hash_open_file_blake3(file: &File) -> io::Result<(ContentHash, u64)> {
+const INLINE_HEAD_MAX_BYTES: u64 = 64 * 1024;
+type HashedFileHead = (ContentHash, u64, Option<Box<[u8]>>);
+
+fn hash_open_file_blake3(file: &File, retain_inline: bool) -> io::Result<HashedFileHead> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; STAGE_COPY_BUF];
     let mut offset = 0u64;
+    let mut inline = retain_inline.then(Vec::new);
     loop {
         match file_read_at(file, &mut buf, offset) {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 offset += n as u64;
+                if let Some(ref mut acc) = inline {
+                    if offset <= INLINE_HEAD_MAX_BYTES {
+                        acc.extend_from_slice(&buf[..n]);
+                    } else {
+                        inline = None;
+                    }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok((ContentHash::from_bytes(*hasher.finalize().as_bytes()), offset))
+    Ok((
+        ContentHash::from_bytes(*hasher.finalize().as_bytes()),
+        offset,
+        inline.map(Vec::into_boxed_slice),
+    ))
 }
 
 /// Captures tracked [`FileState`] from `abs`, falling back to `engine.lookup_tree_hash` on `EACCES`.
@@ -1091,7 +1106,15 @@ pub fn capture_tracked_state(
     engine: &EngineState,
     branch_id: &BranchId,
 ) -> io::Result<FileState> {
-    capture_state_inner(abs, Some(cas), Some((engine, branch_id, rel_path)), None, None)
+    Ok(capture_state_inner(
+        abs,
+        Some(cas),
+        Some((engine, branch_id, rel_path)),
+        None,
+        None,
+        false,
+    )?
+    .0)
 }
 
 /// Captures tracked [`FileState`] using `hash_cache` and an optional already-open read descriptor.
@@ -1104,18 +1127,40 @@ pub(crate) fn capture_tracked_state_cached(
     hash_cache: &TrackedHashCache,
     open_file: Option<&File>,
 ) -> io::Result<FileState> {
-    capture_state_inner(
+    Ok(capture_state_inner(
         abs,
         Some(cas),
         Some((engine, branch_id, rel_path)),
         Some(hash_cache),
         open_file,
+        false,
+    )?
+    .0)
+}
+
+/// Captures tracked [`FileState`] and optionally retains inline bytes (`<= 64 KiB`) when hashing `open_file`.
+pub(crate) fn capture_tracked_state_with_head(
+    abs: &Path,
+    rel_path: &RelPath,
+    cas: &CasStore,
+    engine: &EngineState,
+    branch_id: &BranchId,
+    hash_cache: &TrackedHashCache,
+    open_file: &File,
+) -> io::Result<(FileState, Option<Box<[u8]>>)> {
+    capture_state_inner(
+        abs,
+        Some(cas),
+        Some((engine, branch_id, rel_path)),
+        Some(hash_cache),
+        Some(open_file),
+        true,
     )
 }
 
 /// Captures [`FileState`] from `abs` with optional CAS content hashing.
 pub fn capture_state_from_path(abs: &Path, cas: Option<&CasStore>) -> io::Result<FileState> {
-    capture_state_inner(abs, cas, None, None, None)
+    Ok(capture_state_inner(abs, cas, None, None, None, false)?.0)
 }
 
 fn capture_state_inner(
@@ -1124,12 +1169,15 @@ fn capture_state_inner(
     tree_lookup: Option<(&EngineState, &BranchId, &RelPath)>,
     hash_cache: Option<&TrackedHashCache>,
     open_file: Option<&File>,
-) -> io::Result<FileState> {
+    retain_inline: bool,
+) -> io::Result<(FileState, Option<Box<[u8]>>)> {
     let meta = match open_file {
         Some(file) => file.metadata()?,
         None => match fs::symlink_metadata(abs) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileState::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok((FileState::default(), None));
+            }
             Err(e) => return Err(e),
         },
     };
@@ -1143,25 +1191,35 @@ fn capture_state_inner(
         } else {
             ContentHash::of(bytes)
         };
-        Ok(FileState {
-            exists: true,
-            kind: Some(FileKind::Symlink),
-            size: bytes.len() as u64,
-            mode,
-            content_hash: Some(content_hash),
-        })
+        Ok((
+            FileState {
+                exists: true,
+                kind: Some(FileKind::Symlink),
+                size: bytes.len() as u64,
+                mode,
+                content_hash: Some(content_hash),
+            },
+            None,
+        ))
     } else if ft.is_dir() {
-        Ok(FileState {
-            exists: true,
-            kind: Some(FileKind::Dir),
-            size: 0,
-            mode,
-            content_hash: None,
-        })
+        Ok((
+            FileState {
+                exists: true,
+                kind: Some(FileKind::Dir),
+                size: 0,
+                mode,
+                content_hash: None,
+            },
+            None,
+        ))
     } else if ft.is_file() {
+        let mut inline_head: Option<Box<[u8]>> = None;
         let (size, content_hash) = if let Some(cas) = cas {
             if meta.len() == 0 {
                 let outcome = cas.put_bytes(b"").map_err(epoch_error_to_io)?;
+                if retain_inline {
+                    inline_head = Some(Box::from([]));
+                }
                 (outcome.size, Some(outcome.hash))
             } else {
                 let pending_hash = tree_lookup
@@ -1184,11 +1242,16 @@ fn capture_state_inner(
                     (meta.len(), Some(hash))
                 } else {
                     let hash_res = match open_file {
-                        Some(file) => hash_open_file_blake3(file).map_err(EpochError::Io),
-                        None => fsutil::hash_path_blake3(abs),
+                        Some(file) => hash_open_file_blake3(
+                            file,
+                            retain_inline && meta.len() <= INLINE_HEAD_MAX_BYTES,
+                        )
+                        .map_err(EpochError::Io),
+                        None => fsutil::hash_path_blake3(abs).map(|(h, s)| (h, s, None)),
                     };
                     match hash_res {
-                        Ok((hash, size)) => {
+                        Ok((hash, size, head)) => {
+                            inline_head = head;
                             let final_state = if pending_hash == Some(hash)
                                 || size > cas.config().large_file_threshold
                                 || cas.contains(&hash)
@@ -1218,21 +1281,27 @@ fn capture_state_inner(
         } else {
             (meta.len(), None)
         };
-        Ok(FileState {
-            exists: true,
-            kind: Some(FileKind::File),
-            size,
-            mode,
-            content_hash,
-        })
+        Ok((
+            FileState {
+                exists: true,
+                kind: Some(FileKind::File),
+                size,
+                mode,
+                content_hash,
+            },
+            inline_head,
+        ))
     } else {
-        Ok(FileState {
-            exists: true,
-            kind: None,
-            size: meta.len(),
-            mode,
-            content_hash: None,
-        })
+        Ok((
+            FileState {
+                exists: true,
+                kind: None,
+                size: meta.len(),
+                mode,
+                content_hash: None,
+            },
+            None,
+        ))
     }
 }
 

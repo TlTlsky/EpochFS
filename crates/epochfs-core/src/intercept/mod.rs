@@ -703,6 +703,18 @@ impl SharedInterceptRuntime {
         self.engine.submit_write(draft).map_err(|_| errno::EIO)
     }
 
+    /// Submits an [`OpKind::Unlink`] draft (buffering same-session ephemeral `Create..Unlink` bursts
+    /// when `allow_ephemeral_buffer` is true, otherwise flushing & committing synchronously).
+    pub fn submit_unlink_errno(
+        &self,
+        draft: DraftEvent,
+        allow_ephemeral_buffer: bool,
+    ) -> std::result::Result<(), VfsErrno> {
+        self.engine
+            .submit_unlink(draft, allow_ephemeral_buffer)
+            .map_err(|_| errno::EIO)
+    }
+
     /// Submits a write draft to the coalescer with `absorb_create_unit`, mapping errors to `EIO`.
     pub fn submit_write_with_create_flag_errno(
         &self,

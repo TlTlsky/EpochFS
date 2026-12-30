@@ -95,6 +95,9 @@ pub struct CasStore {
     cas_dir: PathBuf,
     tmp_dir: PathBuf,
     cfg: CasConfig,
+    /// 256-bit mask of `00..ff` shard directories linked via `put_file_deferred_shard_sync`
+    /// awaiting batched `fsync_dir` prior to the next group-commit WAL `fsync`.
+    dirty_shards: std::sync::Arc<[AtomicU64; 4]>,
 }
 
 impl CasStore {
@@ -111,6 +114,7 @@ impl CasStore {
             cas_dir,
             tmp_dir,
             cfg,
+            dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         })
     }
 
@@ -123,6 +127,7 @@ impl CasStore {
             cas_dir,
             tmp_dir,
             cfg,
+            dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 
@@ -228,8 +233,53 @@ impl CasStore {
         path: &Path,
         known_hash: Option<(ContentHash, u64)>,
     ) -> Result<PutOutcome> {
+        self.put_file_with_hint_inner(path, known_hash, true)
+    }
+
+    /// Stores `path` into `cas/` with immediate `0400` file-data `sync_all()`, deferring the
+    /// shard directory `fsync_dir` to [`Self::sync_dirty_shards`] right before the group-commit
+    /// leader writes/syncs `wal.log`.
+    pub(crate) fn put_file_deferred_shard_sync(
+        &self,
+        path: &Path,
+        known_hash: Option<(ContentHash, u64)>,
+    ) -> Result<PutOutcome> {
+        self.put_file_with_hint_inner(path, known_hash, false)
+    }
+
+    /// `fsync`s all shard directories dirtied via [`Self::put_file_deferred_shard_sync`].
+    /// Re-marks any shard whose `fsync_dir` fails so no pending directory sync is ever lost.
+    pub(crate) fn sync_dirty_shards(&self) -> Result<()> {
+        for (word_idx, slot) in self.dirty_shards.iter().enumerate() {
+            let mut bits = slot.swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let mask = 1u64 << bit;
+                bits &= !mask;
+                let shard_byte = (word_idx * 64 + bit) as u8;
+                let shard_dir = self.cas_dir.join(format!("{shard_byte:02x}"));
+                if let Err(err) = fsutil::fsync_dir(&shard_dir) {
+                    slot.fetch_or(mask | bits, Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_shard_dirty(&self, hash: &ContentHash) {
+        let shard = hash.as_bytes()[0] as usize;
+        self.dirty_shards[shard / 64].fetch_or(1u64 << (shard % 64), Ordering::Release);
+    }
+
+    fn put_file_with_hint_inner(
+        &self,
+        path: &Path,
+        known_hash: Option<(ContentHash, u64)>,
+        sync_shard_now: bool,
+    ) -> Result<PutOutcome> {
         let Some((hash, size)) = known_hash else {
-            return self.put_file(path);
+            return self.put_file_inner(path, sync_shard_now);
         };
         if size > self.cfg.large_file_threshold {
             return Ok(PutOutcome::skipped(hash, size));
@@ -239,18 +289,79 @@ impl CasStore {
         }
         #[cfg(target_os = "linux")]
         if size > SMALL_FILE_MAX as u64
-            && let Some(out) = self.put_file_copy_range(path)?
+            && let Some(out) = self.put_file_copy_range(path, sync_shard_now)?
         {
             return Ok(out);
         }
-        self.put_file(path)
+        self.put_file_inner(path, sync_shard_now)
+    }
+
+    fn put_file_inner(&self, path: &Path, sync_shard_now: bool) -> Result<PutOutcome> {
+        let mut src = open_regular_source(path)?;
+        let len = src.metadata()?.len();
+        if len <= SMALL_FILE_MAX as u64 {
+            let mut data = Vec::with_capacity(len as usize);
+            (&mut src)
+                .take(SMALL_FILE_MAX as u64 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() <= SMALL_FILE_MAX {
+                return self.put_bytes_inner(&data, sync_shard_now);
+            }
+            src.seek(SeekFrom::Start(0))?;
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        if len > self.cfg.large_file_threshold {
+            let (hash, size) = hash_reader_from(&mut src, hasher, 0)?;
+            return Ok(PutOutcome::skipped(hash, size));
+        }
+
+        let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
+        let mut guard = TempPartGuard::new(tmp_path);
+        let (within_threshold, copied) = stream_copy_and_hash(
+            &mut src,
+            &mut tmp_file,
+            &mut hasher,
+            self.cfg.large_file_threshold,
+        )?;
+        if !within_threshold {
+            drop(tmp_file);
+            guard.remove_now()?;
+            let (hash, full_size) = hash_reader_from(&mut src, hasher, copied)?;
+            return Ok(PutOutcome::skipped(hash, full_size));
+        }
+
+        let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+        let deduped = self.finalize_tmp_file_opts(tmp_file, guard, &hash, sync_shard_now)?;
+        Ok(PutOutcome::stored(hash, copied, deduped))
+    }
+
+    fn put_bytes_inner(&self, data: &[u8], sync_shard_now: bool) -> Result<PutOutcome> {
+        let size = data.len() as u64;
+        let hash = ContentHash::of(data);
+        if size > self.cfg.large_file_threshold {
+            return Ok(PutOutcome::skipped(hash, size));
+        }
+        if fsutil::is_regular_file(&self.object_path(&hash))? {
+            return Ok(PutOutcome::stored(hash, size, true));
+        }
+
+        let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
+        let guard = TempPartGuard::new(tmp_path);
+        tmp_file.write_all(data)?;
+        let deduped = self.finalize_tmp_file_opts(tmp_file, guard, &hash, sync_shard_now)?;
+        Ok(PutOutcome::stored(hash, size, deduped))
     }
 
     /// Copies `path` into `cas/tmp/*.part` with `copy_file_range`, then hashes the copy in one pass.
     /// Returns `Ok(None)` (temp removed) when the kernel/filesystem cannot copy or the file outgrew
     /// the threshold, so the caller falls back to the streaming path.
     #[cfg(target_os = "linux")]
-    fn put_file_copy_range(&self, path: &Path) -> Result<Option<PutOutcome>> {
+    fn put_file_copy_range(
+        &self,
+        path: &Path,
+        sync_shard_now: bool,
+    ) -> Result<Option<PutOutcome>> {
         use std::os::fd::AsRawFd;
 
         let src = open_regular_source(path)?;
@@ -300,7 +411,7 @@ impl CasStore {
         }
         tmp_file.seek(SeekFrom::Start(0))?;
         let (hash, size) = hash_reader_from(&mut tmp_file, blake3::Hasher::new(), 0)?;
-        let deduped = self.finalize_tmp_file(tmp_file, guard, &hash)?;
+        let deduped = self.finalize_tmp_file_opts(tmp_file, guard, &hash, sync_shard_now)?;
         Ok(Some(PutOutcome::stored(hash, size, deduped)))
     }
 
@@ -382,17 +493,32 @@ impl CasStore {
     fn finalize_tmp_file(
         &self,
         tmp_file: File,
+        guard: TempPartGuard,
+        hash: &ContentHash,
+    ) -> Result<bool> {
+        self.finalize_tmp_file_opts(tmp_file, guard, hash, true)
+    }
+
+    fn finalize_tmp_file_opts(
+        &self,
+        tmp_file: File,
         mut guard: TempPartGuard,
         hash: &ContentHash,
+        sync_shard_now: bool,
     ) -> Result<bool> {
         failpoint::hit(failpoint::CAS_TMP_PARTIAL);
         fsutil::set_file_mode(&tmp_file, OBJECT_FILE_MODE)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
-        self.commit_tmp_object(&mut guard, hash)
+        self.commit_tmp_object(&mut guard, hash, sync_shard_now)
     }
 
-    fn commit_tmp_object(&self, guard: &mut TempPartGuard, hash: &ContentHash) -> Result<bool> {
+    fn commit_tmp_object(
+        &self,
+        guard: &mut TempPartGuard,
+        hash: &ContentHash,
+        sync_shard_now: bool,
+    ) -> Result<bool> {
         let obj_path = self.object_path(hash);
         let shard_dir = obj_path
             .parent()
@@ -410,7 +536,11 @@ impl CasStore {
         {
             match fs::hard_link(tmp_path, &obj_path) {
                 Ok(()) => {
-                    fsutil::fsync_dir(shard_dir)?;
+                    if sync_shard_now {
+                        fsutil::fsync_dir(shard_dir)?;
+                    } else {
+                        self.mark_shard_dirty(hash);
+                    }
                     guard.remove_now()?;
                     Ok(false)
                 }
@@ -432,7 +562,11 @@ impl CasStore {
         {
             match fs::hard_link(tmp_path, &obj_path) {
                 Ok(()) => {
-                    fsutil::fsync_dir(shard_dir)?;
+                    if sync_shard_now {
+                        fsutil::fsync_dir(shard_dir)?;
+                    } else {
+                        self.mark_shard_dirty(hash);
+                    }
                     guard.remove_now()?;
                     Ok(false)
                 }
@@ -455,7 +589,11 @@ impl CasStore {
                     match fs::rename(tmp_path, &obj_path) {
                         Ok(()) => {
                             guard.disarm();
-                            fsutil::fsync_dir(shard_dir)?;
+                            if sync_shard_now {
+                                fsutil::fsync_dir(shard_dir)?;
+                            } else {
+                                self.mark_shard_dirty(hash);
+                            }
                             Ok(false)
                         }
                         Err(_) if fsutil::is_regular_file(&obj_path)? => {
@@ -465,7 +603,7 @@ impl CasStore {
                         Err(rerr) => Err(EpochError::Io(rerr)),
                     }
                 }
-                Err(err) => Err(EpochError::Io(err)),
+                Err(err) => Err(EpochError::Io(rerr)),
             }
         }
     }

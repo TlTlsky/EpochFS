@@ -221,6 +221,7 @@ pub enum HandleKind {
         open_identity: AttributedIdentity,
         active_cross_writers: Vec<InFlightHandleInfo>,
         recorded_read_gen: AtomicU64,
+        inline_bytes: Option<Box<[u8]>>,
     },
     TrackedWritable(Box<TrackedWritableState>),
 }

@@ -694,14 +694,14 @@ fn prepare_ticket(cas: Option<&CasStore>, batches: Vec<Vec<CoalescedCommit>>) ->
     Ok(out)
 }
 
-/// [`DeferredCasBlob::solidify`] using the close-time `(hash, size)` hint, so already-stored
-/// content dedups without reading `.pending` and new content copies in a single pass.
+/// [`DeferredCasBlob::solidify`] using the close-time `(hash, size)` hint and deferred shard-dir
+/// `fsync` (flushed in batch by `CasStore::sync_dirty_shards` prior to the group-commit WAL sync).
 fn solidify_deferred(cas: &CasStore, blob: &DeferredCasBlob) -> Result<()> {
     if blob.is_solidified() || blob.expected_size() == 0 {
         return blob.solidify(cas).map(drop);
     }
     let (hash, size) = (blob.expected_hash(), blob.expected_size());
-    let out = cas.put_file_with_hint(blob.pending_path(), Some((hash, size)))?;
+    let out = cas.put_file_deferred_shard_sync(blob.pending_path(), Some((hash, size)))?;
     if out.hash != hash || out.size != size {
         return Err(EpochError::Storage(format!(
             "deferred CAS snapshot '{}' drifted: expected ({hash}, {size}B), got ({}, {}B)",
@@ -736,10 +736,15 @@ fn plain_commits(events: Vec<WorkspaceEvent>) -> Vec<CoalescedCommit> {
         .collect()
 }
 
+fn coalescer_txs(commits: Vec<CoalescedCommit>) -> Vec<Vec<CoalescedCommit>> {
+    commits.into_iter().map(|c| vec![c]).collect()
+}
+
 /// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`],
 /// [`PendingReadSetBuffer`], [`KernelCacheInvalidator`], and [`Journal`] commits.
 pub struct EngineState {
     coalesce_window: Duration,
+    cas: Option<CasStore>,
     /// Lock order: `inner` -> `pending_readsets` -> `journal` -> `wal/commit.lock`. Group-commit
     /// leaders take `journal` without `inner` and never acquire `inner` while holding `journal`.
     inner: Mutex<EngineInner>,
@@ -789,6 +794,7 @@ impl EngineState {
         };
         let engine = Arc::new(Self {
             coalesce_window,
+            cas: cas.clone(),
             inner: Mutex::new(EngineInner {
                 cas,
                 coalescer: WriteCoalescer::new(coalesce_window),
@@ -956,7 +962,7 @@ impl EngineState {
                 }
             }
             let expired_prepared = if failed.is_none() && !expired.is_empty() {
-                Some(prepare_ticket(cas.as_ref(), vec![expired]))
+                Some(prepare_ticket(cas.as_ref(), coalescer_txs(expired)))
             } else {
                 None
             };
@@ -1022,6 +1028,9 @@ impl EngineState {
     ) -> std::result::Result<(), String> {
         if batches.is_empty() {
             return Ok(());
+        }
+        if let Some(ref cas) = self.cas {
+            cas.sync_dirty_shards().map_err(|e| e.to_string())?;
         }
         let branches: Vec<BranchId> = batches
             .iter()
@@ -1294,7 +1303,39 @@ impl EngineState {
         if immediate.is_empty() {
             return Ok(());
         }
-        self.run_pipeline(guard, vec![immediate])
+        self.run_pipeline(guard, coalescer_txs(immediate))
+    }
+
+    /// Commits a tracked [`OpKind::Unlink`] event: if `allow_ephemeral_buffer` is true and the path
+    /// still has an uncommitted [`OpKind::Create`] from the same `(actor_id, session_id)` inside the
+    /// coalesce window, buffers `[Create, Unlink]` for batched background commit; otherwise flushes
+    /// any pending writes on `rel_path` and commits `Unlink` synchronously in one group commit.
+    pub fn submit_unlink(&self, draft: DraftEvent, allow_ephemeral_buffer: bool) -> Result<()> {
+        let mut guard = self.lock_inner_raw();
+        let _held = HeldEngineGuard::enter(self);
+        guard.check_healthy()?;
+        let draft = if allow_ephemeral_buffer {
+            match guard
+                .coalescer
+                .try_buffer_ephemeral_unlink(draft, Instant::now())
+            {
+                None => {
+                    self.cv.notify_one();
+                    return Ok(());
+                }
+                Some(d) => d,
+            }
+        } else {
+            draft
+        };
+        let branch_id = draft.branch_id.clone();
+        let rel_path = draft.rel_path.clone();
+        let flushed = guard
+            .coalescer
+            .flush_path_or_prefix_commits(&branch_id, &rel_path);
+        let mut txs = coalescer_txs(flushed);
+        txs.push(plain_commits(vec![draft.into_workspace_event()]));
+        self.run_pipeline(guard, txs)
     }
 
     /// Submits a bypassed write event under `(branch_id, group_prefix)` with resolved `ident`.
@@ -1325,7 +1366,7 @@ impl EngineState {
         if immediate.is_empty() {
             return Ok(());
         }
-        self.run_pipeline(guard, vec![plain_commits(immediate)])
+        self.run_pipeline(guard, coalescer_txs(plain_commits(immediate)))
     }
 
     /// Flushes any buffered coalescer drafts and commits an immediate [`OpKind::GitTransition`]
@@ -1334,13 +1375,13 @@ impl EngineState {
         let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
-        let mut commits = guard.coalescer.drain_all_commits();
-        commits.push(CoalescedCommit {
+        let mut txs = coalescer_txs(guard.coalescer.drain_all_commits());
+        txs.push(vec![CoalescedCommit {
             event,
             deferred_cas: None,
-        });
+        }]);
         self.cv.notify_one();
-        self.run_pipeline(guard, vec![commits])
+        self.run_pipeline(guard, txs)
     }
 
     /// Returns `true` if the write coalescer currently buffers (or has in flight) a tracked write
@@ -1390,7 +1431,7 @@ impl EngineState {
         if !did_flush && !guard.gc.has_in_flight_path(branch_id, rel_path) {
             return Ok(false);
         }
-        self.run_pipeline(guard, vec![flushed])?;
+        self.run_pipeline(guard, coalescer_txs(flushed))?;
         Ok(did_flush)
     }
 
@@ -1411,7 +1452,7 @@ impl EngineState {
         if flushed.is_empty() && !guard.gc.has_in_flight_path(branch_id, rel_path) {
             return Ok(());
         }
-        self.run_pipeline(guard, vec![flushed])
+        self.run_pipeline(guard, coalescer_txs(flushed))
     }
 
     /// Flushes and commits all buffered events on `branch_id` matching `prefix` or `prefix/...`.
@@ -1440,7 +1481,11 @@ impl EngineState {
         {
             return Ok(());
         }
-        self.run_pipeline(guard, vec![flushed, plain_commits(events)])
+        let mut txs = coalescer_txs(flushed);
+        if !events.is_empty() {
+            txs.push(plain_commits(events));
+        }
+        self.run_pipeline(guard, txs)
     }
 
     /// Drains and commits all currently buffered coalescer events and pending ReadSet entries
@@ -1450,7 +1495,7 @@ impl EngineState {
         let _held = HeldEngineGuard::enter(self);
         guard.check_healthy()?;
         let remaining = guard.coalescer.drain_all_commits();
-        self.run_pipeline(guard, vec![remaining])?;
+        self.run_pipeline(guard, coalescer_txs(remaining))?;
         let mut guard = self.lock_inner();
         guard.check_healthy()?;
         self.flush_pending_readsets_locked(&mut guard)
@@ -1498,7 +1543,7 @@ impl EngineState {
             if flush_coalescer {
                 let remaining = guard.coalescer.drain_all_commits();
                 if !remaining.is_empty() {
-                    self.run_pipeline(guard, vec![remaining])?;
+                    self.run_pipeline(guard, coalescer_txs(remaining))?;
                     continue;
                 }
             }
@@ -1529,7 +1574,9 @@ impl EngineState {
     }
 
     /// Queries the indexed `ContentHash` of `(branch_id, rel_path)` when its recorded size matches
-    /// `expected_size`, flushing pending coalescer writes for that path first if necessary.
+    /// `expected_size`, flushing any pending coalescer writes for that path first so same-size
+    /// buffered overwrites on unreadable (`0o200`/`0o000`) files never return a stale tree hash
+    /// or leave their base blob unsolidified in `cas/`.
     #[must_use]
     pub fn lookup_tree_hash(
         &self,
@@ -1539,29 +1586,27 @@ impl EngineState {
     ) -> Option<ContentHash> {
         let mut guard = self.lock_inner();
         let _held = HeldEngineGuard::enter(self);
-        let lookup = || {
-            self.lock_journal()
-                .db()
-                .get_tree_entry(branch_id, rel_path)
-                .ok()
-                .flatten()
-                .filter(|entry| entry.size == expected_size)
-                .map(|entry| entry.content_hash)
-        };
-        if let Some(hash) = lookup() {
-            return hash;
-        }
         let flushed = guard
             .coalescer
             .flush_path_or_prefix_commits(branch_id, rel_path);
-        if !flushed.is_empty()
-            && guard.check_healthy().is_ok()
-            && self.run_pipeline(guard, vec![flushed]).is_ok()
-            && let Some(hash) = lookup()
-        {
-            return hash;
+        if !flushed.is_empty() {
+            if guard.check_healthy().is_err()
+                || self.run_pipeline(guard, coalescer_txs(flushed)).is_err()
+            {
+                return None;
+            }
+            guard = self.lock_inner();
         }
-        None
+        let result = self
+            .lock_journal()
+            .db()
+            .get_tree_entry(branch_id, rel_path)
+            .ok()
+            .flatten()
+            .filter(|entry| entry.size == expected_size)
+            .and_then(|entry| entry.content_hash);
+        drop(guard);
+        result
     }
 
     /// Signals the background flusher to exit, drains all remaining buffered events and ReadSet
@@ -1573,7 +1618,7 @@ impl EngineState {
         let remaining = guard.coalescer.drain_all_commits();
         let _ = guard
             .check_healthy()
-            .and_then(|()| self.run_pipeline(guard, vec![remaining]));
+            .and_then(|()| self.run_pipeline(guard, coalescer_txs(remaining)));
         let mut guard = self.lock_inner();
         let _ = self.flush_pending_readsets_locked(&mut guard);
         self.cv.notify_all();
@@ -1624,7 +1669,7 @@ fn flusher_loop(engine: Arc<EngineState>) {
                 if deadline <= now {
                     let expired = guard.coalescer.drain_expired_commits(now);
                     if !expired.is_empty() && guard.check_healthy().is_ok() {
-                        let _ = engine.run_pipeline(guard, vec![expired]);
+                        let _ = engine.run_pipeline(guard, coalescer_txs(expired));
                         guard = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
                     }
                     if readset_dl.is_some_and(|dl| dl <= now) {
