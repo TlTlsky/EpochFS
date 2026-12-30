@@ -974,9 +974,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bin",
+        "--epochfs-bin",
+        dest="bin",
         type=Path,
         default=None,
-        help="Explicit path to epochfs binary (defaults to target/release/epochfs).",
+        help="Explicit path to epochfs binary (defaults to EPOCHFS_BIN or target/release/epochfs).",
     )
     parser.add_argument(
         "--keep-scratch",
@@ -993,9 +995,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    bin_path = Path(args.bin) if args.bin is not None else eval_lib.get_epochfs_bin()
-    if not bin_path.is_file():
-        raise FileNotFoundError(f"epochfs binary not found: {bin_path}")
+    bin_path = eval_lib.resolve_epochfs_bin(args.bin, build_if_missing=True)
 
     run_dir = eval_lib.ensure_run_dir(args.run_id)
     scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e6_scaling")
@@ -1004,7 +1004,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         csv_path.unlink()
 
     tiers = _tier_configs(args.quick)
-    eval_lib.write_env_manifest(run_dir, workspace_dirs=[scratch_root], bin_path=bin_path)
+    eval_lib.write_env_manifest(
+        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, stage="e6"
+    )
     eval_lib.write_bench_params(
         run_dir,
         {

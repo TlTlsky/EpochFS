@@ -101,9 +101,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bin",
+        "--epochfs-bin",
+        dest="bin",
         type=Path,
         default=None,
-        help="Path to epochfs binary [default: target/release/epochfs].",
+        help="Path to epochfs binary [default: EPOCHFS_BIN or target/release/epochfs].",
     )
     return parser.parse_args(argv)
 
@@ -1401,12 +1403,16 @@ def _run(args: argparse.Namespace) -> int:
     needs_epochfs = selected != {"SQLITE-4K"}
     bin_path = None
     if needs_epochfs:
-        bin_path = args.bin.resolve() if args.bin is not None else eval_lib.get_epochfs_bin()
+        bin_path = eval_lib.resolve_epochfs_bin(args.bin, build_if_missing=True)
     run_dir = eval_lib.ensure_run_dir(args.run_id)
     scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e3_e4")
     params["selected_targets"] = sorted(selected)
     eval_lib.write_env_manifest(
-        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, include_epochfs=needs_epochfs
+        run_dir,
+        workspace_dirs=[scratch_root],
+        bin_path=bin_path,
+        include_epochfs=needs_epochfs,
+        stage="e3_e4",
     )
     eval_lib.write_bench_params(run_dir, {"e3_e4": params}, merge=True)
 

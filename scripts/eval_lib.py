@@ -64,7 +64,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
 # Canonical paths & schema constants
@@ -273,8 +273,39 @@ def _cargo_build_release() -> None:
     )
 
 
-def find_release_binaries(build_if_missing: bool = True) -> tuple[Path, Path]:
-    """Locate `target/release/epochfs` and `target/release/epochfs-mcp`, building if missing."""
+def _validate_executable(path: Path, label: str) -> Path:
+    """Validate that `path` exists, is a regular file, and is executable; return its realpath."""
+    expanded = path.expanduser()
+    if not expanded.exists():
+        raise FileNotFoundError(f"{label} does not exist: {expanded}")
+    if not expanded.is_file():
+        raise FileNotFoundError(f"{label} is not a file: {expanded}")
+    if not os.access(expanded, os.X_OK):
+        raise PermissionError(f"{label} is not executable: {expanded}")
+    return expanded.resolve(strict=True)
+
+
+def find_release_binaries(
+    build_if_missing: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """Locate `epochfs` and companion `epochfs-mcp`, honoring `EPOCHFS_BIN` without fallback."""
+    environ = os.environ if env is None else env
+    if "EPOCHFS_BIN" in environ:
+        raw_bin = environ["EPOCHFS_BIN"].strip()
+        if not raw_bin:
+            raise ValueError("EPOCHFS_BIN is set but empty/whitespace")
+        epochfs_bin = _validate_executable(Path(raw_bin), "EPOCHFS_BIN")
+        if "EPOCHFS_MCP_BIN" in environ:
+            raw_mcp = environ["EPOCHFS_MCP_BIN"].strip()
+            if not raw_mcp:
+                raise ValueError("EPOCHFS_MCP_BIN is set but empty/whitespace")
+            mcp_bin = _validate_executable(Path(raw_mcp), "EPOCHFS_MCP_BIN")
+        else:
+            sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
+            mcp_bin = _validate_executable(sibling_mcp, "companion epochfs-mcp")
+        return epochfs_bin, mcp_bin
+
     epochfs_bin = REPO_ROOT / "target" / "release" / "epochfs"
     mcp_bin = REPO_ROOT / "target" / "release" / "epochfs-mcp"
     if not (epochfs_bin.is_file() and mcp_bin.is_file()):
@@ -283,21 +314,30 @@ def find_release_binaries(build_if_missing: bool = True) -> tuple[Path, Path]:
                 f"Release binaries not found at {epochfs_bin} / {mcp_bin}"
             )
         _cargo_build_release()
-    if not epochfs_bin.is_file():
-        raise FileNotFoundError(f"epochfs binary missing after build: {epochfs_bin}")
-    if not mcp_bin.is_file():
-        raise FileNotFoundError(f"epochfs-mcp binary missing after build: {mcp_bin}")
-    return epochfs_bin, mcp_bin
+    return (
+        _validate_executable(epochfs_bin, "epochfs binary"),
+        _validate_executable(mcp_bin, "epochfs-mcp binary"),
+    )
 
 
 def get_epochfs_bin(build_if_missing: bool = True) -> Path:
-    """Return path to `target/release/epochfs`."""
+    """Return resolved path to `epochfs` (honoring `EPOCHFS_BIN` without fallback)."""
     return find_release_binaries(build_if_missing=build_if_missing)[0]
 
 
 def get_mcp_bin(build_if_missing: bool = True) -> Path:
-    """Return path to `target/release/epochfs-mcp`."""
+    """Return resolved path to companion `epochfs-mcp`."""
     return find_release_binaries(build_if_missing=build_if_missing)[1]
+
+
+def resolve_epochfs_bin(
+    explicit_bin: Path | str | None = None,
+    build_if_missing: bool = True,
+) -> Path:
+    """Resolve an explicit CLI `--epochfs-bin`/`--bin` path, else `get_epochfs_bin()`."""
+    if explicit_bin is not None:
+        return _validate_executable(Path(explicit_bin), "--epochfs-bin")
+    return get_epochfs_bin(build_if_missing=build_if_missing)
 
 
 def run_cli(
@@ -491,13 +531,13 @@ def collect_env_manifest(
     if not include_epochfs:
         epochfs_bin = mcp_bin = None
     elif bin_path is not None:
-        epochfs_bin = Path(bin_path)
-        sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
-        mcp_bin = (
-            sibling_mcp
-            if sibling_mcp.is_file()
-            else REPO_ROOT / "target" / "release" / "epochfs-mcp"
-        )
+        epochfs_bin = Path(bin_path).expanduser().resolve(strict=False)
+        env_mcp = os.environ.get("EPOCHFS_MCP_BIN", "").strip()
+        if env_mcp:
+            mcp_bin = Path(env_mcp).expanduser().resolve(strict=False)
+        else:
+            sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
+            mcp_bin = sibling_mcp.resolve(strict=False) if sibling_mcp.is_file() else None
     else:
         epochfs_bin, mcp_bin = find_release_binaries(build_if_missing=True)
 
@@ -546,6 +586,34 @@ def collect_env_manifest(
     return manifest
 
 
+def verify_env_manifest_binary_consistency(
+    manifest: Mapping[str, Any],
+) -> tuple[bool, str | None]:
+    """Verify cross-stage `epochfs` (and companion `epochfs-mcp`) SHA256 digests match."""
+    snapshots = manifest.get("stage_snapshots")
+    if not isinstance(snapshots, list) or not snapshots:
+        return True, None
+    bin_shas: dict[str, list[str]] = {}
+    mcp_shas: dict[str, list[str]] = {}
+    for idx, snap in enumerate(snapshots):
+        if not isinstance(snap, Mapping):
+            continue
+        label = str(snap.get("stage") or f"snapshot#{idx + 1}")
+        sha = str(snap.get("epochfs_sha256") or "")
+        if sha:
+            bin_shas.setdefault(sha, []).append(label)
+        msha = str(snap.get("epochfs_mcp_sha256") or "")
+        if msha:
+            mcp_shas.setdefault(msha, []).append(label)
+    if len(bin_shas) > 1:
+        detail = ", ".join(f"{sha[:12]}({','.join(stages)})" for sha, stages in sorted(bin_shas.items()))
+        return False, f"cross-stage epochfs binary SHA256 mismatch: {detail}"
+    if len(mcp_shas) > 1:
+        detail = ", ".join(f"{sha[:12]}({','.join(stages)})" for sha, stages in sorted(mcp_shas.items()))
+        return False, f"cross-stage epochfs-mcp binary SHA256 mismatch: {detail}"
+    return True, None
+
+
 def write_env_manifest(
     run_dir: Path,
     workspace_dirs: Sequence[Path] | None = None,
@@ -553,6 +621,7 @@ def write_env_manifest(
     repo_root: Path | None = None,
     *,
     include_epochfs: bool = True,
+    stage: str | None = None,
 ) -> Path:
     """Validate ext4 on workspace dirs and write/merge `env_manifest.json` in `run_dir`."""
     run_dir = Path(run_dir)
@@ -584,9 +653,14 @@ def write_env_manifest(
         "git_commit": manifest["git_commit"],
         "git_dirty": manifest["git_dirty"],
         "git_dirty_paths": manifest["git_dirty_paths"],
+        "epochfs_bin": manifest["epochfs_bin"],
         "epochfs_sha256": manifest["epochfs_sha256"],
+        "epochfs_mcp_bin": manifest["epochfs_mcp_bin"],
+        "epochfs_mcp_sha256": manifest["epochfs_mcp_sha256"],
         "workspace_dirs": ws_dirs_resolved,
     }
+    if stage:
+        current_snapshot["stage"] = stage
 
     if existing is not None:
         prior_fs_types = existing.get("fs_types")
@@ -602,7 +676,10 @@ def write_env_manifest(
                 "git_commit": existing.get("git_commit", ""),
                 "git_dirty": existing.get("git_dirty", False),
                 "git_dirty_paths": existing.get("git_dirty_paths", []),
+                "epochfs_bin": existing.get("epochfs_bin", ""),
                 "epochfs_sha256": existing.get("epochfs_sha256", ""),
+                "epochfs_mcp_bin": existing.get("epochfs_mcp_bin", ""),
+                "epochfs_mcp_sha256": existing.get("epochfs_mcp_sha256", ""),
                 "workspace_dirs": sorted((prior_fs_types or {}).keys())
                 if isinstance(prior_fs_types, dict)
                 else [],
@@ -612,9 +689,11 @@ def write_env_manifest(
         snapshots = [current_snapshot]
 
     commits = {str(s.get("git_commit", "")) for s in snapshots}
-    bin_shas = {str(s.get("epochfs_sha256", "")) for s in snapshots}
     manifest["stage_snapshots"] = snapshots
-    manifest["provenance_consistent"] = len(commits) <= 1 and len(bin_shas) <= 1
+    bins_ok, bin_err = verify_env_manifest_binary_consistency(manifest)
+    manifest["provenance_consistent"] = len(commits) <= 1 and bins_ok
+    if bin_err is not None:
+        manifest["binary_consistency_error"] = bin_err
 
     out_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"

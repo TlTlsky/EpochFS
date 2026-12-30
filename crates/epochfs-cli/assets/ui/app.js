@@ -25,6 +25,9 @@
     selectedConflictId: null,
     conflictViewMode: "diff",
     previewCheckpointName: null,
+    restorePreviewReqSeq: 0,
+    confirmedRestorePreview: null,
+    restoreSubmitInFlight: false,
     pollTimer: null,
   };
 
@@ -993,19 +996,55 @@
     }
   }
 
+  function clearConfirmedRestorePreview(hidePanel) {
+    state.restorePreviewReqSeq = (state.restorePreviewReqSeq || 0) + 1;
+    state.confirmedRestorePreview = null;
+    state.previewCheckpointName = null;
+    const confirmBtn = $("btn-confirm-restore");
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (hidePanel) {
+      const panel = $("restore-preview-panel");
+      if (panel) panel.hidden = true;
+    }
+  }
+
   async function previewCheckpointRestore(cpName) {
-    state.previewCheckpointName = cpName;
+    const reqSeq = (state.restorePreviewReqSeq || 0) + 1;
+    state.restorePreviewReqSeq = reqSeq;
+    const reqBranch = state.branch;
+    const reqTarget = String(cpName || "").trim();
+    const reqMode = "checkpoint";
+    const reqPaths = Object.freeze([]);
+
+    state.confirmedRestorePreview = null;
+    state.previewCheckpointName = null;
+    const confirmBtn = $("btn-confirm-restore");
+    if (confirmBtn) confirmBtn.disabled = true;
     $("restore-error-box").hidden = true;
     $("restore-force-checkbox").checked = false;
+    $("restore-preview-title").textContent = `正在加载分支 "${reqBranch}" 检查点 "${reqTarget}" 的恢复差异预览...`;
+    $("restore-preview-tbody").innerHTML =
+      '<tr><td colspan="4" class="empty-cell">正在获取恢复差异预览，确认按钮已暂时禁用...</td></tr>';
+    $("restore-preview-panel").hidden = false;
 
     const params = new URLSearchParams();
-    params.set("branch", state.branch);
-    params.set("preview_cp", cpName);
+    params.set("branch", reqBranch);
+    params.set("preview_cp", reqTarget);
 
     try {
       const data = await apiRequest("/api/checkpoints?" + params.toString());
+      if (reqSeq !== state.restorePreviewReqSeq || state.branch !== reqBranch) {
+        return;
+      }
       const files = (data && data.affected_files) || [];
-      $("restore-preview-title").textContent = `恢复至检查点 "${cpName}" 前核对受影响文件（共 ${files.length} 项变更）`;
+      state.confirmedRestorePreview = Object.freeze({
+        branch: reqBranch,
+        target: reqTarget,
+        mode: reqMode,
+        paths: reqPaths,
+      });
+      state.previewCheckpointName = reqTarget;
+      $("restore-preview-title").textContent = `恢复分支 "${reqBranch}" 至检查点 "${reqTarget}" 前核对受影响文件（共 ${files.length} 项变更）`;
       const tbody = $("restore-preview-tbody");
       if (!files.length) {
         tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">当前工作树与该检查点完全一致（0 个文件受影响，执行恢复将仅记录审计确认事件）</td></tr>';
@@ -1022,32 +1061,54 @@
           .join("");
       }
       $("restore-preview-panel").hidden = false;
+      if (confirmBtn) confirmBtn.disabled = Boolean(state.restoreSubmitInFlight);
     } catch (err) {
+      if (reqSeq !== state.restorePreviewReqSeq || state.branch !== reqBranch) {
+        return;
+      }
+      state.confirmedRestorePreview = null;
+      state.previewCheckpointName = null;
+      if (confirmBtn) confirmBtn.disabled = true;
+      $("restore-preview-tbody").innerHTML = "";
+      $("restore-preview-title").textContent = `分支 "${reqBranch}" 检查点 "${reqTarget}" 预览加载失败`;
+      const errBox = $("restore-error-box");
+      errBox.textContent = "预览检查点差异失败：" + err.message;
+      errBox.hidden = false;
+      $("restore-preview-panel").hidden = false;
       showToast("预览检查点差异失败：" + err.message, true);
     }
   }
 
   async function confirmExecuteRestore() {
-    const cpName = state.previewCheckpointName;
-    if (!cpName) return;
+    const confirmed = state.confirmedRestorePreview;
+    if (!confirmed || state.restoreSubmitInFlight) return;
+    if (state.branch !== confirmed.branch) {
+      clearConfirmedRestorePreview(true);
+      showToast("分支已切换，请重新预览差异后再确认恢复", true);
+      return;
+    }
     const force = $("restore-force-checkbox").checked;
     const errBox = $("restore-error-box");
+    const confirmBtn = $("btn-confirm-restore");
     errBox.hidden = true;
+    state.restoreSubmitInFlight = true;
+    if (confirmBtn) confirmBtn.disabled = true;
 
     try {
       const rep = await apiRequest("/api/restore", {
         method: "POST",
         body: {
-          branch: state.branch,
-          rev: cpName,
-          paths: [],
+          branch: confirmed.branch,
+          rev: confirmed.target,
+          target: confirmed.target,
+          mode: confirmed.mode,
+          paths: Array.from(confirmed.paths),
           force,
         },
       });
-      $("restore-preview-panel").hidden = true;
-      state.previewCheckpointName = null;
+      clearConfirmedRestorePreview(true);
       showToast(
-        `已安全恢复至 "${cpName}"（还原 ${rep.restored_files} 个文件，删除 ${rep.deleted_files} 个多余文件，审计事件 #${rep.audit_seq}）`,
+        `已安全恢复分支 "${confirmed.branch}" 至 "${confirmed.target}"（还原 ${rep.restored_files} 个文件，删除 ${rep.deleted_files} 个多余文件，审计事件 #${rep.audit_seq}）`,
         false
       );
       await Promise.all([pollOverview(), loadCheckpoints()]);
@@ -1055,6 +1116,11 @@
       errBox.textContent = err.message;
       errBox.hidden = false;
       showToast("恢复受阻：" + err.message, true);
+    } finally {
+      state.restoreSubmitInFlight = false;
+      if (confirmBtn) {
+        confirmBtn.disabled = !state.confirmedRestorePreview;
+      }
     }
   }
 
@@ -1208,7 +1274,7 @@
       state.branch = e.target.value || "main";
       state.selectedSeq = null;
       state.selectedConflictId = null;
-      $("restore-preview-panel").hidden = true;
+      clearConfirmedRestorePreview(true);
       await pollOverview();
       refreshActiveTab();
     });
@@ -1326,10 +1392,13 @@
       if (pBtn) previewCheckpointRestore(pBtn.getAttribute("data-preview-cp"));
     });
     $("btn-close-preview").addEventListener("click", () => {
-      $("restore-preview-panel").hidden = true;
-      state.previewCheckpointName = null;
+      clearConfirmedRestorePreview(true);
     });
-    $("btn-confirm-restore").addEventListener("click", confirmExecuteRestore);
+    const confirmBtn = $("btn-confirm-restore");
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.addEventListener("click", confirmExecuteRestore);
+    }
     $("btn-fsck-incremental").addEventListener("click", () => runFsck(true, false));
     $("btn-fsck-full").addEventListener("click", () => runFsck(false, true));
   }

@@ -995,63 +995,140 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
         cells.keys(),
         key=lambda m: (METADATA_CACHE_MODE_ORDER.get(m, 99), m),
     )
+
+    def _extract_mode_rounds(rows: list[Any], metric: str) -> tuple[dict[int, float], list[int]]:
+        by_round: dict[int, float] = {}
+        seen_counts: dict[int, int] = {}
+        for r in rows:
+            if not isinstance(r, dict) or r.get("warmup"):
+                continue
+            raw_round = r.get("round_idx") if r.get("round_idx") is not None else r.get("iteration")
+            raw_val = r.get(metric)
+            if raw_round is None or raw_val is None:
+                continue
+            try:
+                ridx = int(raw_round)
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            seen_counts[ridx] = seen_counts.get(ridx, 0) + 1
+            # Deterministic resolution: last row recorded for a given round_idx wins.
+            by_round[ridx] = val
+        dups = sorted(ridx for ridx, cnt in seen_counts.items() if cnt > 1)
+        return by_round, dups
+
+    raw_planned = data.get("planned_rounds") if data.get("planned_rounds") is not None else data.get("runs")
+    planned_rounds = int(raw_planned) if raw_planned is not None else None
     modes_out: dict[str, Any] = {}
+    mode_metric_rounds: dict[str, dict[str, dict[int, float]]] = {}
+    duplicate_rounds: dict[str, list[int]] = {}
+    completed_rounds: dict[str, int] = {}
+    completed_round_indices: dict[str, list[int]] = {}
+
     for mode in ordered_modes:
         cell = cells.get(mode) or {}
         rows = cell.get("rows") if isinstance(cell.get("rows"), list) else []
         warmup_excluded = sum(1 for r in rows if isinstance(r, dict) and r.get("warmup"))
+        git_by_r, git_dups = _extract_mode_rounds(rows, "git_ms")
+        stat_by_r, stat_dups = _extract_mode_rounds(rows, "stat_ms")
+        mode_metric_rounds[mode] = {"git_ms": git_by_r, "stat_ms": stat_by_r}
+        dups = sorted(set(git_dups) | set(stat_dups))
+        if dups:
+            duplicate_rounds[mode] = dups
+        common_mode_rounds = sorted(set(git_by_r) & set(stat_by_r))
+        completed_round_indices[mode] = common_mode_rounds
+        completed_rounds[mode] = len(common_mode_rounds)
+        # Recompute mode stats from deduplicated round rows when round_idx exists.
+        git_stats = compute_sample_stats([git_by_r[r] for r in sorted(git_by_r)]) if git_by_r else _coerce_stats_dict(cell.get("git_ms"), rows, "git_ms")
+        stat_stats = compute_sample_stats([stat_by_r[r] for r in sorted(stat_by_r)]) if stat_by_r else _coerce_stats_dict(cell.get("stat_ms"), rows, "stat_ms")
         modes_out[mode] = {
             "label": METADATA_CACHE_MODE_LABELS.get(mode, mode),
             "warmup_rows_excluded": warmup_excluded,
-            "git_ms": _coerce_stats_dict(cell.get("git_ms"), rows, "git_ms"),
-            "stat_ms": _coerce_stats_dict(cell.get("stat_ms"), rows, "stat_ms"),
+            "completed_rounds": len(common_mode_rounds),
+            "duplicate_rounds": dups,
+            "git_ms": git_stats,
+            "stat_ms": stat_stats,
         }
 
+    paired_by_metric: dict[str, list[int]] = {}
     for metric in ("git_ms", "stat_ms"):
-        ext4_mean = ((modes_out.get("ext4") or {}).get(metric) or {}).get("mean")
-        ttl0_mean = ((modes_out.get("ttl0") or {}).get(metric) or {}).get("mean")
-        for mode_entry in modes_out.values():
+        t0_map = (mode_metric_rounds.get("ttl0") or {}).get(metric) or {}
+        t1_map = (mode_metric_rounds.get("ttl1000") or {}).get(metric) or {}
+        paired_by_metric[metric] = sorted(set(t0_map) & set(t1_map))
+
+    paired_rounds = sorted(set(paired_by_metric["git_ms"]) & set(paired_by_metric["stat_ms"]))
+    paired_round_count = len(paired_rounds)
+    is_complete = paired_round_count >= 2 and (
+        planned_rounds is None or paired_round_count >= planned_rounds
+    )
+    completion_status = "COMPLETE" if is_complete else "INCOMPLETE"
+    headline_allowed = is_complete
+
+    for metric in ("git_ms", "stat_ms"):
+        ext4_map = (mode_metric_rounds.get("ext4") or {}).get(metric) or {}
+        t0_map = (mode_metric_rounds.get("ttl0") or {}).get(metric) or {}
+        for mode_key, mode_entry in modes_out.items():
             st = mode_entry[metric]
-            mean = st.get("mean")
-            st["overhead_ratio_vs_ext4"] = (
-                (mean / ext4_mean)
-                if (mean is not None and ext4_mean is not None and ext4_mean > 0.0)
-                else None
-            )
-            st["speedup_vs_ttl0"] = (
-                (ttl0_mean / mean)
-                if (ttl0_mean is not None and mean is not None and mean > 0.0)
-                else None
-            )
+            cur_map = (mode_metric_rounds.get(mode_key) or {}).get(metric) or {}
+            # Pair ratios strictly on common round_idx intersection; suppress headline when INCOMPLETE.
+            common_ext4 = sorted(set(cur_map) & set(ext4_map))
+            if headline_allowed and common_ext4:
+                cur_m = sum(cur_map[r] for r in common_ext4) / len(common_ext4)
+                ext_m = sum(ext4_map[r] for r in common_ext4) / len(common_ext4)
+                st["overhead_ratio_vs_ext4"] = (cur_m / ext_m) if ext_m > 0.0 else None
+            else:
+                st["overhead_ratio_vs_ext4"] = None
+            common_t0 = sorted(set(cur_map) & set(t0_map))
+            if headline_allowed and common_t0:
+                t0_m = sum(t0_map[r] for r in common_t0) / len(common_t0)
+                cur_m = sum(cur_map[r] for r in common_t0) / len(common_t0)
+                st["speedup_vs_ttl0"] = (t0_m / cur_m) if cur_m > 0.0 else None
+            else:
+                st["speedup_vs_ttl0"] = None
 
     comparisons: dict[str, Any] = {}
     for metric in ("git_ms", "stat_ms"):
-        ttl0_st = ((modes_out.get("ttl0") or {}).get(metric)) or {}
-        ttl1000_st = ((modes_out.get("ttl1000") or {}).get(metric)) or {}
-        t0_mean = ttl0_st.get("mean")
-        t1_mean = ttl1000_st.get("mean")
-        t0_med = ttl0_st.get("median")
-        t1_med = ttl1000_st.get("median")
+        t0_map = (mode_metric_rounds.get("ttl0") or {}).get(metric) or {}
+        t1_map = (mode_metric_rounds.get("ttl1000") or {}).get(metric) or {}
+        p_idx = paired_by_metric[metric]
+        t0_vals = [t0_map[r] for r in p_idx]
+        t1_vals = [t1_map[r] for r in p_idx]
+        t0_st = compute_sample_stats(t0_vals)
+        t1_st = compute_sample_stats(t1_vals)
+        t0_mean = t0_st.get("mean")
+        t1_mean = t1_st.get("mean")
+        t0_med = t0_st.get("median")
+        t1_med = t1_st.get("median")
+        paired_sp_mean = (
+            (t0_mean / t1_mean)
+            if (t0_mean is not None and t1_mean is not None and t1_mean > 0.0)
+            else None
+        )
+        paired_sp_med = (
+            (t0_med / t1_med)
+            if (t0_med is not None and t1_med is not None and t1_med > 0.0)
+            else None
+        )
+        paired_red_pct = (
+            ((1.0 - (t1_mean / t0_mean)) * 100.0)
+            if (t0_mean is not None and t0_mean > 0.0 and t1_mean is not None)
+            else None
+        )
         comparisons[metric] = {
+            "paired_rounds": p_idx,
+            "paired_round_count": len(p_idx),
             "ttl0_mean": t0_mean,
             "ttl1000_mean": t1_mean,
             "ttl0_median": t0_med,
             "ttl1000_median": t1_med,
-            "speedup_mean": (
-                (t0_mean / t1_mean)
-                if (t0_mean is not None and t1_mean is not None and t1_mean > 0.0)
-                else None
-            ),
-            "speedup_median": (
-                (t0_med / t1_med)
-                if (t0_med is not None and t1_med is not None and t1_med > 0.0)
-                else None
-            ),
-            "latency_reduction_pct": (
-                ((1.0 - (t1_mean / t0_mean)) * 100.0)
-                if (t0_mean is not None and t0_mean > 0.0 and t1_mean is not None)
-                else None
-            ),
+            "paired_only_speedup_mean": paired_sp_mean,
+            "paired_only_speedup_median": paired_sp_med,
+            "paired_only_latency_reduction_pct": paired_red_pct,
+            "speedup_mean": paired_sp_mean if headline_allowed else None,
+            "speedup_median": paired_sp_med if headline_allowed else None,
+            "latency_reduction_pct": paired_red_pct if headline_allowed else None,
         }
 
     return {
@@ -1059,6 +1136,16 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
         "path": str(json_path),
         "files": data.get("files"),
         "runs": data.get("runs"),
+        "planned_rounds": planned_rounds,
+        "completed_rounds": completed_rounds,
+        "completed_round_indices": completed_round_indices,
+        "paired_rounds": paired_rounds,
+        "paired_round_count": paired_round_count,
+        "duplicate_rounds": duplicate_rounds,
+        "completion_status": completion_status,
+        "headline_allowed": headline_allowed,
+        "epochfs_bin": data.get("epochfs_bin"),
+        "epochfs_sha256": data.get("epochfs_sha256"),
         "seed": data.get("seed"),
         "modes": modes_out,
         "comparisons": comparisons,
@@ -1197,6 +1284,34 @@ def analyze_shadow_git(json_path: Path) -> dict[str, Any]:
     }
 
 
+def _check_cross_stage_sha256(summary: dict[str, Any]) -> tuple[bool, str | None]:
+    env_data = ((summary.get("env_manifest") or {}).get("data")) or {}
+    bin_shas: dict[str, list[str]] = {}
+    mcp_shas: dict[str, list[str]] = {}
+    for idx, snap in enumerate(env_data.get("stage_snapshots") or []):
+        if not isinstance(snap, dict):
+            continue
+        label = str(snap.get("stage") or f"snapshot#{idx + 1}")
+        sha = str(snap.get("epochfs_sha256") or "")
+        if sha:
+            bin_shas.setdefault(sha, []).append(label)
+        msha = str(snap.get("epochfs_mcp_sha256") or "")
+        if msha:
+            mcp_shas.setdefault(msha, []).append(label)
+    meta = summary.get("metadata_cache")
+    if isinstance(meta, dict) and meta.get("status") == "present":
+        m_sha = str(meta.get("epochfs_sha256") or "")
+        if m_sha:
+            bin_shas.setdefault(m_sha, []).append("metadata_cache")
+    if len(bin_shas) > 1:
+        detail = ", ".join(f"{sha[:12]}({','.join(st)})" for sha, st in sorted(bin_shas.items()))
+        return False, f"cross-stage epochfs binary SHA256 mismatch: {detail}"
+    if len(mcp_shas) > 1:
+        detail = ", ".join(f"{sha[:12]}({','.join(st)})" for sha, st in sorted(mcp_shas.items()))
+        return False, f"cross-stage epochfs-mcp binary SHA256 mismatch: {detail}"
+    return True, None
+
+
 def build_summary(input_dir: Path) -> dict[str, Any]:
     input_dir = Path(input_dir)
     env_manifest = _read_json_optional(input_dir / "env_manifest.json")
@@ -1231,6 +1346,10 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
     shadow_git_path = resolve_shadow_git_path(input_dir)
     if shadow_git_path is not None:
         summary["shadow_git"] = analyze_shadow_git(shadow_git_path)
+    ok, err = _check_cross_stage_sha256(summary)
+    summary["env_manifest"]["binary_consistent"] = ok
+    if err is not None:
+        summary["env_manifest"]["binary_consistency_error"] = err
     return summary
 
 
@@ -1436,11 +1555,26 @@ def render_markdown(summary: dict[str, Any]) -> str:
             assert isinstance(meta_sec, dict)
             lines.append("### 6.1 FUSE Metadata Attribute Cache (`--attr-ttl-ms 0` vs `1000`)")
             files_desc = meta_sec.get("files") if meta_sec.get("files") is not None else "N/A"
-            runs_desc = meta_sec.get("runs") if meta_sec.get("runs") is not None else "N/A"
-            lines.append(f"- Tracked Files: `{files_desc}`, Measured Runs: `{runs_desc}`")
+            planned_desc = meta_sec.get("planned_rounds") if meta_sec.get("planned_rounds") is not None else "N/A"
+            completed_map = meta_sec.get("completed_rounds") or {}
+            completed_desc = ", ".join(f"{k}={v}" for k, v in completed_map.items()) or "none"
+            paired_count = meta_sec.get("paired_round_count", 0)
+            comp_status = meta_sec.get("completion_status", "INCOMPLETE")
+            lines.append(
+                f"- Tracked Files: `{files_desc}`, Planned Rounds: `{planned_desc}`, "
+                f"Completed Rounds: `{completed_desc}`, Paired Rounds: `{paired_count}`, "
+                f"Status: **{comp_status}**"
+            )
+            if meta_sec.get("duplicate_rounds"):
+                dup_desc = ", ".join(f"{k}={v}" for k, v in sorted(meta_sec["duplicate_rounds"].items()))
+                lines.append(f"- Duplicate `round_idx` resolved deterministically (last wins): `{dup_desc}`")
             cmp_git = (meta_sec.get("comparisons") or {}).get("git_ms") or {}
             cmp_stat = (meta_sec.get("comparisons") or {}).get("stat_ms") or {}
-            if cmp_git.get("speedup_mean") is not None or cmp_stat.get("speedup_mean") is not None:
+            if not meta_sec.get("headline_allowed"):
+                lines.append(
+                    "- **INCOMPLETE**: insufficient paired completed rounds for a headline speedup conclusion (headline speedup suppressed)."
+                )
+            elif cmp_git.get("speedup_mean") is not None or cmp_stat.get("speedup_mean") is not None:
                 git_sp = (
                     f"{cmp_git['speedup_mean']:.2f}x ({cmp_git['latency_reduction_pct']:.2f}% reduction)"
                     if cmp_git.get("speedup_mean") is not None
@@ -1454,7 +1588,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
                     else "N/A"
                 )
                 lines.append(
-                    f"- **TTL 0 -> 1000 Speedup (Mean)**: `git status` **{git_sp}**; batch `stat` **{stat_sp}**"
+                    f"- **TTL 0 -> 1000 Speedup (Mean, paired rounds={paired_count})**: `git status` **{git_sp}**; batch `stat` **{stat_sp}**"
                 )
             lines.append("")
             lines.append(
@@ -1569,6 +1703,9 @@ def write_reports(input_dir: Path, output_dir: Path | None = None) -> tuple[Path
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = build_summary(in_dir)
+    if summary["env_manifest"].get("binary_consistent") is False:
+        err = summary["env_manifest"].get("binary_consistency_error") or "cross-stage binary SHA256 mismatch"
+        raise ValueError(f"blocked summary generation: {err}")
     json_path = out_dir / "summary.json"
     md_path = out_dir / "summary.md"
     json_path.write_text(
