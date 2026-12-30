@@ -15,8 +15,7 @@ use epochfs_core::model::ConflictMode;
 use epochfs_core::model::{BranchId, EpochError};
 #[cfg(target_os = "linux")]
 use epochfs_core::wal_meta::{
-    Journal, MetaDb, clean_unmount_wal_cursor_hint, clear_mounted, mark_mounted,
-    record_clean_unmount, recover_branch_for_mount,
+    MetaDb, clear_mounted, mark_mounted, open_and_recover_branch_for_mount, record_clean_unmount,
 };
 #[cfg(target_os = "linux")]
 use epochfs_linux::fuse_fs::InterceptConfig;
@@ -218,14 +217,9 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         &args.branch,
     )?;
 
-    let wm_cursor = clean_unmount_wal_cursor_hint(&state_dir, &branch_id);
-    let (mut journal, report, _wal_used_wm) =
-        Journal::open_for_branch_with_watermark(&state_dir, &branch_id, wm_cursor)?;
     let cas = CasStore::open(&state_dir, CasConfig::default())?;
     let router = PathRouter::load_with_bypass(&canon_branch_lower, bypass_enabled)?;
-    let recovery_report = recover_branch_for_mount(
-        &mut journal,
-        &report,
+    let (mut journal, report, recovery_report) = open_and_recover_branch_for_mount(
         &state_dir,
         &canon_branch_lower,
         &branch_id,

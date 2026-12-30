@@ -978,6 +978,61 @@ pub fn clean_unmount_wal_cursor_hint(
     Some(seal.wal_cursor)
 }
 
+/// Opens `Journal` for mount (using the clean-unmount WAL watermark hint when eligible) and runs
+/// mount recovery. If the watermark-accelerated fast path rejects for any reason (including a
+/// lagging/replaced `meta.db`), drops the watermark-opened `Journal`, reopens via full byte-0
+/// `Journal::open_for_branch` so all committed WAL frames replay, and runs full `OfflineRepair`.
+pub fn open_and_recover_branch_for_mount(
+    state_dir: &Path,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+) -> Result<(Journal, JournalOpenReport, FsckReport)> {
+    validate_ws_id(branch_id.as_str())?;
+    let start = Instant::now();
+    let wm_cursor = clean_unmount_wal_cursor_hint(state_dir, branch_id);
+    let (mut journal, mut open_report, wal_used_wm) =
+        Journal::open_for_branch_with_watermark(state_dir, branch_id, wm_cursor)?;
+    if let Some(fast_report) = try_clean_unmount_fast_mount(
+        &mut journal,
+        &open_report,
+        state_dir,
+        work_dir,
+        branch_id,
+        cas,
+        start,
+    )? {
+        return Ok((journal, open_report, fast_report));
+    }
+
+    let seal_path = clean_unmount_marker_path(state_dir, branch_id);
+    if regular_marker_exists(&seal_path)? {
+        fsutil::remove_if_exists(&seal_path)?;
+    }
+    if wal_used_wm {
+        drop(journal);
+        let (full_journal, full_open_report) = Journal::open_for_branch(state_dir, branch_id)?;
+        journal = full_journal;
+        open_report = full_open_report;
+    }
+    let recovery_report = recover_branch(
+        &mut journal,
+        &open_report,
+        state_dir,
+        work_dir,
+        branch_id,
+        cas,
+        router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            verify_content: false,
+            incremental: false,
+        },
+    )?;
+    Ok((journal, open_report, recovery_report))
+}
+
 /// Mount-time recovery entry point: uses the O(1) clean-unmount fast verification path ONLY when
 /// every seal, watermark, WAL, `meta.db`, temp-directory, and top-level `work_dir` fingerprint
 /// invariant holds; otherwise automatically falls back 100% to full `OfflineRepair`.
@@ -2124,7 +2179,7 @@ pub fn collect_cas_references(
             {
                 let entry_res = (|| -> Result<TreeEntry> {
                     let mode = u32::try_from(mode_i64).map_err(|_| {
-                        EpochError::Storage(format!("pid/ppid out of range: {mode_i64}"))
+                        EpochError::Storage(format!("mode out of range: {mode_i64}"))
                     })?;
                     let updated_seq = u64::try_from(updated_seq_i64).map_err(|_| {
                         EpochError::Storage(format!("negative updated_seq: {updated_seq_i64}"))
@@ -2670,9 +2725,8 @@ fn load_branch_trees_for_unwind(
                 let rel_raw = row_str(row, 1)?;
                 let kind = parse_file_kind(row_str(row, 2)?)?;
                 let mode_i64 = row_i64(row, 3)?;
-                let mode = u32::try_from(mode_i64).map_err(|_| {
-                    EpochError::Storage(format!("pid/ppid out of range: {mode_i64}"))
-                })?;
+                let mode = u32::try_from(mode_i64)
+                    .map_err(|_| EpochError::Storage(format!("mode out of range: {mode_i64}")))?;
                 let size_i64 = row_i64(row, 4)?;
                 let size = u64::try_from(size_i64).map_err(|_| {
                     EpochError::Storage(format!("negative size in tree_entries: {size_i64}"))

@@ -3319,3 +3319,63 @@ fn single_pass_collect_cas_references_matches_reference_oracle_across_checkpoint
     assert!(rep.damaged_checkpoints.contains(&"cp-oob".to_string()));
     assert!(rep.damaged_checkpoints.contains(&"feat-gap".to_string()));
 }
+
+#[test]
+fn stale_meta_db_behind_clean_unmount_seal_reopens_journal_without_watermark_and_replays_wal() {
+    use epochfs_core::wal_meta::recovery::{
+        open_and_recover_branch_for_mount, record_clean_unmount,
+    };
+
+    let tmp = tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let work_dir = tmp.path().join("lower");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let main_branch = BranchId::new("main");
+    let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work_dir).unwrap();
+
+    // 1. Commit seq=1 (`a.txt` = "v1\n"), checkpoint meta.db, and snapshot stale meta.db.
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "a.txt", b"v1\n");
+    }
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+    let stale_db_bytes = fs::read(state_dir.join("meta.db")).unwrap();
+
+    // 2. Commit seq=2 (`a.txt` = "v2\n") and seal clean unmount at seq=2.
+    {
+        let (mut journal, _) = Journal::open_for_branch(&state_dir, &main_branch).unwrap();
+        write_and_commit_file(&mut journal, &cas, &work_dir, "main", "a.txt", b"v2\n");
+    }
+    record_clean_unmount(&state_dir, &work_dir, &main_branch).unwrap();
+
+    // 3. Externally roll back `meta.db` to the seq=1 snapshot while leaving `wal.log`,
+    //    `fsck_watermark.json`, and `main.clean_unmount.json` at seq=2.
+    let _ = fs::remove_file(state_dir.join("meta.db-wal"));
+    let _ = fs::remove_file(state_dir.join("meta.db-shm"));
+    fs::write(state_dir.join("meta.db"), &stale_db_bytes).unwrap();
+
+    // 4. Mount recovery must detect `db.max_seq() != seal.verified_seq`, reopen Journal WITHOUT
+    //    watermark, replay tx 2 from `wal.log` into `meta.db`, and finish with `ok == true`.
+    let (journal, open_rep, rec_rep) =
+        open_and_recover_branch_for_mount(&state_dir, &work_dir, &main_branch, &cas, &router)
+            .unwrap();
+    assert!(rec_rep.ok, "unexpected errors: {:?}", rec_rep.errors);
+    assert!(
+        !rec_rep.incremental_used,
+        "stale meta.db must bypass fast mount"
+    );
+    assert_eq!(
+        open_rep.replayed_txs, 1,
+        "fallback reopen without watermark must replay tx 2 from wal.log"
+    );
+    assert_eq!(journal.db().max_seq().unwrap(), Some(2));
+    let entry = journal
+        .db()
+        .get_tree_entry(&main_branch, &RelPath::new("a.txt").unwrap())
+        .unwrap()
+        .expect("a.txt in tree_entries");
+    assert_eq!(entry.content_hash, Some(ContentHash::of(b"v2\n")));
+    assert!(!state_dir.join("recovery/main.clean_unmount.json").exists());
+}
