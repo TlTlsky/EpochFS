@@ -14,7 +14,7 @@ use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::{BranchId, ContentHash, OpKind, RelPath};
 use epochfs_core::version::{HistoryFilter, collect_workspace_stats};
 use epochfs_core::wal_meta::{Journal, MetaDb};
-use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, mount_options};
+use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, spawn_view};
 
 fn fuse_available() -> bool {
     let fuse_ok = OpenOptions::new()
@@ -74,7 +74,7 @@ fn setup_intercepted_mount(
     )
     .unwrap();
 
-    let session = fuser::spawn_mount2(fs_impl, &mnt, &mount_options(ws_id)).expect("spawn_mount2");
+    let session = spawn_view(fs_impl, &mnt, ws_id).expect("spawn_view");
     (lower, mnt, state_dir, session)
 }
 
@@ -117,7 +117,7 @@ fn test1_staging_isolation_and_read_your_own_writes() {
     assert_eq!(fs::read(&target).unwrap(), b"half-written-v2");
     assert_eq!(fs::read(lower.join("doc.txt")).unwrap(), b"half-written-v2");
 
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let events = db
@@ -201,7 +201,7 @@ fn test2_handle_and_200ms_burst_coalescing() {
         events[0].meta.coalesced_count
     );
 
-    session.join();
+    session.umount_and_join().expect("unmount");
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn test3_static_gcc_binary_capture() {
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
     assert_eq!(cas.get(&ContentHash::of(payload)).unwrap(), payload);
 
-    session.join();
+    session.umount_and_join().expect("unmount");
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn test4_git_protection_and_epochfsignore_bypass() {
 
     // Wait for coalescer flush then unmount
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
     assert!(
@@ -445,7 +445,7 @@ fn test5_cross_route_dir_rename_and_open_handle_rerouting() {
     );
 
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
     assert!(cas.contains(&ContentHash::of(b"gen-a")));
@@ -581,7 +581,7 @@ fn test6_symlink_chmod_eopnotsupp_and_futimens_preserved_across_close() {
         "write after futimens must advance lower mtime"
     );
 
-    session.join();
+    session.umount_and_join().expect("unmount");
 }
 
 #[test]
@@ -622,7 +622,7 @@ fn test7_create_unlink_before_close_emits_create_then_unlink() {
     }
 
     thread::sleep(Duration::from_millis(280));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     for name in ["empty_ephemeral.txt", "written_ephemeral.txt"] {
@@ -715,7 +715,7 @@ fn test8_ordwr_mmap_shared_and_dup_fd_after_flush_keep_distinct_cas_objects() {
     );
 
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
     assert_eq!(
@@ -762,7 +762,7 @@ fn test9_internal_promote_name_rejected_with_eacces() {
     assert!(!lower.join(".epochfs-promote.ren").exists());
     assert!(lower.join("normal.txt").exists());
 
-    session.join();
+    session.umount_and_join().expect("unmount");
 }
 
 #[test]
@@ -820,7 +820,7 @@ fn test10_fork_exec_child_cloexec_flush_does_not_seal_staging() {
     );
 
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let events = db
@@ -904,7 +904,7 @@ fn test11_create_existing_o_trunc_returns_zero_size_and_rdonly_fchmod() {
     );
 
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let chmod_events = db
@@ -1038,7 +1038,7 @@ fn test12_fsync_and_tight_close_stat_consistency_plus_create_write_count() {
         f2_append.write_all(b"-second").unwrap();
     }
 
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db_after = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let two_events = db_after
@@ -1219,7 +1219,7 @@ fn test13_path_truncate_with_open_dirty_handle_and_write_only_modes() {
     assert_eq!(fs::read(lower.join("mode000.txt")).unwrap(), b"zero-mode");
 
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
@@ -1509,7 +1509,7 @@ fn test14_cross_route_rename_exchange_returns_exdev() {
     );
 
     thread::sleep(Duration::from_millis(120));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let tree = db.list_tree_entries(&BranchId::new("main")).unwrap();
@@ -1603,7 +1603,7 @@ fn test15_same_session_concurrent_o_append_preserves_all_lines_without_conflicts
     }
 
     thread::sleep(Duration::from_millis(180));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let conflicts = db
@@ -1715,7 +1715,7 @@ fn test16_same_session_independent_handles_keep_fsynced_positional_writes() {
     check("dup.txt", b"AAAABBBB");
 
     thread::sleep(Duration::from_millis(300));
-    session.join();
+    session.umount_and_join().expect("unmount");
 
     let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
     let conflicts = db

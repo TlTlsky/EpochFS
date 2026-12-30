@@ -40,7 +40,9 @@ use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 pub use crate::LinuxBackingIo;
 use crate::cache::LinuxFuseCacheInvalidator;
 pub use crate::fuse_fs::TtlPolicy;
-use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
+use crate::fuse_fs::{
+    EpochFuseFs, InterceptConfig, SerialFuseFs, SharedInterceptRuntime, mount_options,
+};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 
 const DAEMON_SOCK_NAME: &str = "daemon.sock";
@@ -983,8 +985,12 @@ impl DaemonControlState {
             let fs_view =
                 EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id)
                     .with_cache(self.cache.clone());
-            let mut session = Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
-                .map_err(|e| {
+            let mut session = Session::new(
+                SerialFuseFs::from(fs_view),
+                &canon_view_mnt,
+                &mount_options(&self.ws_id),
+            )
+            .map_err(|e| {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
                 format!(
                     "failed to mount view '{}' at '{}': {e}",
@@ -1004,7 +1010,6 @@ impl DaemonControlState {
                 .spawn(move || {
                     let res = session.run();
                     drop(registration);
-                    drop(session);
                     #[cfg(test)]
                     record_test_secondary_exit(&exited_mnt);
                     res
@@ -1443,7 +1448,11 @@ pub fn run_mount_multiview_with_ttl_policy(
     }
     let primary_fs =
         EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary").with_cache(cache.clone());
-    let mut session = match Session::new(primary_fs, &canon_mnt, &mount_options(ws_id)) {
+    let mut session = match Session::new(
+        SerialFuseFs::from(primary_fs),
+        &canon_mnt,
+        &mount_options(ws_id),
+    ) {
         Ok(s) => s,
         Err(e) => {
             shared.shutdown();
@@ -1459,7 +1468,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         .as_ref()
         .map(|c| c.register("primary", session.notifier()));
     if let Err(err) = remove_stale_socket_if_exists(&sock_path) {
-        session.unmount();
+        let _ = session.unmount();
         shared.shutdown();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
         return Err(err);
@@ -1468,7 +1477,7 @@ pub fn run_mount_multiview_with_ttl_policy(
     let listener = match bind_unix_socket(&sock_parent_dir, &sock_name, &sock_path) {
         Ok(l) => l,
         Err(err) => {
-            session.unmount();
+            let _ = session.unmount();
             shared.shutdown();
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
             return Err(err);
@@ -1500,7 +1509,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         Ok(h) => h,
         Err(e) => {
             let _ = fs::remove_file(&sock_path);
-            session.unmount();
+            let _ = session.unmount();
             shared.shutdown();
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
             return Err(EpochError::Platform(format!(
@@ -1522,7 +1531,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         let _ = listener_handle.join();
         let _ = fs::remove_file(&sock_path);
         daemon_state.teardown_all_secondary_views();
-        session.unmount();
+        let _ = session.unmount();
         drop(session);
         shared.shutdown();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
@@ -1548,8 +1557,7 @@ pub fn run_mount_multiview_with_ttl_policy(
     // 2. Unmount and join all remaining secondary BackgroundSessions cleanly.
     daemon_state.teardown_all_secondary_views();
 
-    // 3. Drop primary FUSE session and flush 100% of buffered coalescer events to WAL & SQLite.
-    drop(session);
+    // 3. Flush 100% of buffered coalescer events to WAL & SQLite (`run` dropped the primary session).
     shared.shutdown();
 
     let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
@@ -1838,7 +1846,7 @@ where
         }
     };
 
-    let mut session = match Session::new(fs_impl, mnt, &mount_options(ws_id)) {
+    let mut session = match Session::new(SerialFuseFs::from(fs_impl), mnt, &mount_options(ws_id)) {
         Ok(s) => s,
         Err(e) => {
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
@@ -1858,7 +1866,7 @@ where
     {
         sig_stop.store(true, Ordering::Release);
         let _ = sig_handle.join();
-        session.unmount();
+        let _ = session.unmount();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
         return Err(err);
     }
@@ -1974,10 +1982,10 @@ mod tests {
         struct Recorder(std::sync::mpsc::Sender<(u32, usize)>, Duration);
         impl fuser::Filesystem for Recorder {
             fn getattr(
-                &mut self,
-                req: &fuser::Request<'_>,
-                ino: u64,
-                _fh: Option<u64>,
+                &self,
+                req: &fuser::Request,
+                ino: fuser::INodeNo,
+                _fh: Option<fuser::FileHandle>,
                 reply: fuser::ReplyAttr,
             ) {
                 let epoch = std::time::UNIX_EPOCH;
@@ -2002,16 +2010,16 @@ mod tests {
             }
 
             fn opendir(
-                &mut self,
-                req: &fuser::Request<'_>,
-                _ino: u64,
-                _flags: i32,
+                &self,
+                req: &fuser::Request,
+                _ino: fuser::INodeNo,
+                _flags: fuser::OpenFlags,
                 reply: fuser::ReplyOpen,
             ) {
                 let fds = fs::read_dir(format!("/proc/{}/fd", req.pid())).map_or(0, |d| d.count());
                 let _ = self.0.send((req.pid(), fds));
                 thread::sleep(self.1);
-                reply.opened(1, 0);
+                reply.opened(fuser::FileHandle(1), fuser::FopenFlags::empty());
             }
         }
         let fuse_ok = Path::new("/dev/fuse").exists()
@@ -2036,7 +2044,7 @@ mod tests {
             fs::create_dir(&mnt).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let session =
-                fuser::spawn_mount2(Recorder(tx, delay), &mnt, &mount_options("fence")).unwrap();
+                fuser::spawn_mount(Recorder(tx, delay), &mnt, &mount_options("fence")).unwrap();
             let started = Instant::now();
             open_roots_in_child(std::slice::from_ref(&mnt), timeout);
             if delay.is_zero() {
@@ -2051,7 +2059,7 @@ mod tests {
                 "requested by a thread of the serving process"
             );
             assert_eq!(fds, 0, "inherited descriptors");
-            session.join();
+            session.umount_and_join().unwrap();
         }
     }
 
@@ -2750,8 +2758,8 @@ mod tests {
 
         let sec_exits_before = test_secondary_exit_count(&canon_sec);
         // Externally unmount ws-alpha's secondary view, then wait for `sec-a`'s session thread to
-        // finish `fuser::Mount::drop` (which in fuser 0.15.1 calls `fusermount3 -u` by path due to
-        // an inverted POLLERR check) before mounting `ws-beta` on the exact same directory.
+        // finish `fuser::Mount::drop` (which may unmount by path) before
+        // mounting `ws-beta` on the exact same directory.
         unmount(&shared_sec_mnt).unwrap();
         let wait_sec = Instant::now();
         while test_secondary_exit_count(&canon_sec) == sec_exits_before {

@@ -3,9 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use epochfs_core::cas::CasStore;
@@ -19,9 +20,10 @@ pub use epochfs_core::runtime::EngineState;
 use epochfs_core::staging::PendingFileTime;
 use epochfs_core::wal_meta::Journal;
 use fuser::{
-    FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow,
+    AccessFlags, BackgroundSession, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType,
+    Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
+    OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use nix::sys::statvfs::statvfs;
 
@@ -29,8 +31,8 @@ pub use crate::LinuxBackingIo;
 use crate::proc_probe::probe_caller;
 
 use crate::cache::LinuxFuseCacheInvalidator;
-const _: () = assert!(open_flags::VFS_FOPEN_DIRECT_IO == fuser::consts::FOPEN_DIRECT_IO);
-const _: () = assert!(open_flags::VFS_FOPEN_KEEP_CACHE == fuser::consts::FOPEN_KEEP_CACHE);
+const _: () = assert!(open_flags::VFS_FOPEN_DIRECT_IO == FopenFlags::FOPEN_DIRECT_IO.bits());
+const _: () = assert!(open_flags::VFS_FOPEN_KEEP_CACHE == FopenFlags::FOPEN_KEEP_CACHE.bits());
 
 /// Kernel attribute/entry TTL policy for intercepted mounts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,13 +47,21 @@ pub enum TtlPolicy {
 
 /// Returns the standard mount options for an EpochFS workspace view.
 #[must_use]
-pub fn mount_options(ws_id: &str) -> Vec<MountOption> {
-    vec![
+pub fn mount_options(ws_id: &str) -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![
         MountOption::FSName(format!("epochfs:{ws_id}")),
         MountOption::Subtype("epochfs".to_string()),
         MountOption::DefaultPermissions,
         MountOption::RW,
-    ]
+    ];
+    config.n_threads = Some(1);
+    config
+}
+
+/// Mounts `view` at `mnt` and serves it on background threads.
+pub fn spawn_view(view: EpochFuseFs, mnt: &Path, ws_id: &str) -> io::Result<BackgroundSession> {
+    fuser::spawn_mount(SerialFuseFs::from(view), mnt, &mount_options(ws_id))
 }
 
 /// Default [`AttributionProbe`] adapter wrapping [`crate::proc_probe::probe_caller`].
@@ -71,8 +81,8 @@ impl AttributionProbe for DefaultProcProbe {
     }
 }
 
-/// Linux `include/uapi/linux/fuse.h` `FOPEN_NOFLUSH` (`1 << 5`, Linux >= 6.0; ignored on older kernels).
-const FUSE_FOPEN_NOFLUSH: u32 = 1 << 5;
+/// `FOPEN_NOFLUSH` (Linux >= 6.0; ignored on older kernels).
+const FUSE_FOPEN_NOFLUSH: u32 = FopenFlags::FOPEN_NOFLUSH.bits();
 
 /// FUSE filesystem adapter backed by `lower_dir` (pass-through via `new`, write-intercepted via
 /// `with_interception` or `with_shared_runtime`).
@@ -376,7 +386,7 @@ fn to_fuse_kind(kind: VfsEntryKind) -> FileType {
 
 fn to_fuse_attr(attr: VfsAttr) -> FileAttr {
     FileAttr {
-        ino: attr.ino,
+        ino: INodeNo(attr.ino),
         size: attr.size,
         blocks: attr.blocks,
         atime: attr.atime,
@@ -402,21 +412,43 @@ fn to_pending_time(ts: Option<TimeOrNow>) -> PendingFileTime {
     }
 }
 
-impl Filesystem for EpochFuseFs {
-    fn init(
-        &mut self,
-        _req: &Request<'_>,
-        config: &mut KernelConfig,
-    ) -> std::result::Result<(), libc::c_int> {
-        let _ = config.add_capabilities(fuser::consts::FUSE_ATOMIC_O_TRUNC);
-        let _ = config.add_capabilities(fuser::consts::FUSE_FILE_OPS);
-        let _ = config.add_capabilities(fuser::consts::FUSE_ASYNC_READ);
-        let _ = config.add_capabilities(fuser::consts::FUSE_MAX_PAGES);
-        let _ = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS);
-        let _ = config.add_capabilities(fuser::consts::FUSE_DO_READDIRPLUS);
-        let _ = config.add_capabilities(fuser::consts::FUSE_READDIRPLUS_AUTO);
-        if self.metadata_cache_enabled() {
-            let _ = config.add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS);
+/// Serves one view through `fuser`, handling one request at a time.
+#[derive(Debug)]
+pub struct SerialFuseFs(Mutex<EpochFuseFs>);
+
+impl SerialFuseFs {
+    fn view(&self) -> MutexGuard<'_, EpochFuseFs> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl From<EpochFuseFs> for SerialFuseFs {
+    fn from(view: EpochFuseFs) -> Self {
+        Self(Mutex::new(view))
+    }
+}
+
+/// The core takes signed offsets; one beyond `i64::MAX` turns negative and is refused as `EINVAL`.
+fn file_offset(offset: u64) -> i64 {
+    offset as i64
+}
+
+fn fopen_flags(flags: u32) -> FopenFlags {
+    FopenFlags::from_bits_retain(flags)
+}
+
+impl Filesystem for SerialFuseFs {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        let this = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        let _ = config.add_capabilities(InitFlags::FUSE_FILE_OPS);
+        let _ = config.add_capabilities(InitFlags::FUSE_ASYNC_READ);
+        let _ = config.add_capabilities(InitFlags::FUSE_MAX_PAGES);
+        let _ = config.add_capabilities(InitFlags::FUSE_CACHE_SYMLINKS);
+        let _ = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS);
+        let _ = config.add_capabilities(InitFlags::FUSE_READDIRPLUS_AUTO);
+        if this.metadata_cache_enabled() {
+            let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         }
         if let Err(max_ra) = config.set_max_readahead(u32::MAX) {
             let _ = config.set_max_readahead(max_ra);
@@ -430,39 +462,50 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn destroy(&mut self) {
-        self.core.destroy();
+        let this = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        this.core.destroy();
     }
 
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        match self.lookup_with_ttl(parent, name) {
-            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
-            Err(err) => reply.error(err),
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let parent = parent.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.lookup_with_ttl(parent, name) {
+            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
-        self.core.forget_op(ino, nlookup);
-        if !self.core.has_nlookup(ino) {
-            self.page_cached_inodes.remove(&ino);
-            self.cached_content_hash.remove(&ino);
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        let ino = ino.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        this.core.forget_op(ino, nlookup);
+        if !this.core.has_nlookup(ino) {
+            this.page_cached_inodes.remove(&ino);
+            this.cached_content_hash.remove(&ino);
         }
     }
 
-    fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        match self.getattr_with_ttl(req.pid(), ino, fh) {
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let ino = ino.0;
+        let fh = fh.map(|fh| fh.0);
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.getattr_with_ttl(req.pid(), ino, fh) {
             Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
-            Err(err) => reply.error(if fh.is_none() {
-                self.map_stale_cached_enoent(ino, err)
+            Err(err) => reply.error(Errno::from_i32(if fh.is_none() {
+                this.map_stale_cached_enoent(ino, err)
             } else {
                 err
-            }),
+            })),
         }
     }
 
     fn setattr(
-        &mut self,
-        req: &Request<'_>,
-        ino: u64,
+        &self,
+        req: &Request,
+        ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
         gid: Option<u32>,
@@ -470,13 +513,17 @@ impl Filesystem for EpochFuseFs {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
-        fh: Option<u64>,
+        fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
-        _flags: Option<u32>,
+        _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        let ino = ino.0;
+        let fh = fh.map(|fh| fh.0);
+        let mut view = self.view();
+        let this = &mut *view;
         let spec = SetattrSpec {
             mode,
             uid,
@@ -486,83 +533,103 @@ impl Filesystem for EpochFuseFs {
             mtime: to_pending_time(mtime),
             fh,
         };
-        match self.setattr_with_ttl(req.pid(), req.uid(), ino, spec) {
+        match this.setattr_with_ttl(req.pid(), req.uid(), ino, spec) {
             Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
-            Err(err) => reply.error(if fh.is_none() {
-                self.map_stale_cached_enoent(ino, err)
+            Err(err) => reply.error(Errno::from_i32(if fh.is_none() {
+                this.map_stale_cached_enoent(ino, err)
             } else {
                 err
-            }),
+            })),
         }
     }
 
-    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
-        match self.core.readlink_op(ino) {
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let ino = ino.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.readlink_op(ino) {
             Ok(target) => reply.data(target.as_os_str().as_bytes()),
-            Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
+            Err(err) => reply.error(Errno::from_i32(this.map_stale_cached_enoent(ino, err))),
         }
     }
 
     fn mkdir(
-        &mut self,
-        req: &Request<'_>,
-        parent: u64,
+        &self,
+        req: &Request,
+        parent: INodeNo,
         name: &OsStr,
         mode: u32,
         umask: u32,
         reply: ReplyEntry,
     ) {
-        match self.mkdir_with_ttl(req.pid(), req.uid(), parent, name, mode, umask) {
-            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
-            Err(err) => reply.error(err),
+        let parent = parent.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.mkdir_with_ttl(req.pid(), req.uid(), parent, name, mode, umask) {
+            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        match self
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let parent = parent.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, false)
         {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        match self
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let parent = parent.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this
             .core
             .remove_entry_op(req.pid(), req.uid(), parent, name, true)
         {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn symlink(
-        &mut self,
-        req: &Request<'_>,
-        parent: u64,
+        &self,
+        req: &Request,
+        parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
         reply: ReplyEntry,
     ) {
-        match self.symlink_with_ttl(req.pid(), req.uid(), parent, link_name, target) {
-            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), 0),
-            Err(err) => reply.error(err),
+        let parent = parent.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.symlink_with_ttl(req.pid(), req.uid(), parent, link_name, target) {
+            Ok((ttl, attr)) => reply.entry(&ttl, &to_fuse_attr(attr), Generation(0)),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn rename(
-        &mut self,
-        req: &Request<'_>,
-        parent: u64,
+        &self,
+        req: &Request,
+        parent: INodeNo,
         name: &OsStr,
-        newparent: u64,
+        newparent: INodeNo,
         newname: &OsStr,
-        flags: u32,
+        flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        match self.core.rename_op(
+        let parent = parent.0;
+        let newparent = newparent.0;
+        let flags = flags.bits();
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.rename_op(
             req.pid(),
             req.uid(),
             parent,
@@ -572,218 +639,269 @@ impl Filesystem for EpochFuseFs {
             flags,
         ) {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn link(&mut self, _: &Request<'_>, _: u64, _: u64, _: &OsStr, reply: ReplyEntry) {
-        reply.error(libc::ENOSYS);
+    fn link(&self, _: &Request, _: INodeNo, _: INodeNo, _: &OsStr, reply: ReplyEntry) {
+        reply.error(Errno::ENOSYS);
     }
 
-    fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        match self.core.open_existing(req.pid(), req.uid(), ino, flags) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let ino = ino.0;
+        let flags = flags.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.open_existing(req.pid(), req.uid(), ino, flags) {
             Ok((fh, mut reply_flags)) => {
                 if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 {
-                    self.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
-                } else if !self.core.is_linked_worktree_mode() {
+                    this.track_writer(fh, ino, (flags & libc::O_TRUNC) != 0);
+                } else if !this.core.is_linked_worktree_mode() {
                     // Read-only handles carry zero flush state outside linked-worktree mode;
                     // skip synchronous FUSE_FLUSH on close.
                     reply_flags |= FUSE_FOPEN_NOFLUSH;
                 }
-                if self.cache.is_none() {
+                if this.cache.is_none() {
                     // Mounts without a cache Notifier cannot push page invalidations; drop
                     // FOPEN_KEEP_CACHE so open() revalidates the inode's page cache.
                     reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
-                    && let Some(live_hash) = self.core.handle_content_hash(fh)
+                    && let Some(live_hash) = this.core.handle_content_hash(fh)
                 {
-                    if self
+                    if this
                         .cached_content_hash
                         .get(&ino)
                         .is_some_and(|&cached| cached != live_hash)
                     {
                         reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                     }
-                    self.cached_content_hash.insert(ino, live_hash);
+                    this.cached_content_hash.insert(ino, live_hash);
                 }
                 if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
-                    self.direct_io_fhs.insert(fh);
+                    this.direct_io_fhs.insert(fh);
                 } else {
-                    self.page_cached_inodes.insert(ino);
+                    this.page_cached_inodes.insert(ino);
                 }
-                reply.opened(fh, reply_flags);
+                reply.opened(FileHandle(fh), fopen_flags(reply_flags));
             }
-            Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
+            Err(err) => reply.error(Errno::from_i32(this.map_stale_cached_enoent(ino, err))),
         }
     }
 
     fn create(
-        &mut self,
-        req: &Request<'_>,
-        parent: u64,
+        &self,
+        req: &Request,
+        parent: INodeNo,
         name: &OsStr,
         mode: u32,
         umask: u32,
         flags: i32,
         reply: ReplyCreate,
     ) {
-        match self
+        let parent = parent.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this
             .core
             .create_file(req.pid(), req.uid(), parent, name, mode, umask, flags)
         {
             Ok((attr, fh, reply_flags)) => {
-                self.track_writer(fh, attr.ino, true);
+                this.track_writer(fh, attr.ino, true);
                 if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
-                    self.direct_io_fhs.insert(fh);
+                    this.direct_io_fhs.insert(fh);
                 } else {
-                    self.page_cached_inodes.insert(attr.ino);
+                    this.page_cached_inodes.insert(attr.ino);
                 }
-                reply.created(&Duration::ZERO, &to_fuse_attr(attr), 0, fh, reply_flags);
+                reply.created(
+                    &Duration::ZERO,
+                    &to_fuse_attr(attr),
+                    Generation(0),
+                    FileHandle(fh),
+                    fopen_flags(reply_flags),
+                );
             }
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn read(
-        &mut self,
-        _: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
         size: u32,
-        _: i32,
-        _: Option<u64>,
+        _: OpenFlags,
+        _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        match self
+        let ino = ino.0;
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this
             .core
-            .read_handle_into(fh, offset, size, &mut self.read_buf)
+            .read_handle_into(fh, file_offset(offset), size, &mut this.read_buf)
         {
             Ok(n) => {
-                if !self.direct_io_fhs.contains(&fh) {
-                    self.page_cached_inodes.insert(ino);
-                    if let Some(h) = self.core.handle_content_hash(fh) {
-                        self.cached_content_hash.insert(ino, h);
+                if !this.direct_io_fhs.contains(&fh) {
+                    this.page_cached_inodes.insert(ino);
+                    if let Some(h) = this.core.handle_content_hash(fh) {
+                        this.cached_content_hash.insert(ino, h);
                     }
                 }
-                reply.data(&self.read_buf[..n]);
+                reply.data(&this.read_buf[..n]);
             }
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn write(
-        &mut self,
-        req: &Request<'_>,
-        _: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        req: &Request,
+        _: INodeNo,
+        fh: FileHandle,
+        offset: u64,
         data: &[u8],
-        _: u32,
-        _: i32,
-        _: Option<u64>,
+        _: WriteFlags,
+        _: OpenFlags,
+        _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.core.write_handle(req.pid(), fh, offset, data) {
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this
+            .core
+            .write_handle(req.pid(), fh, file_offset(offset), data)
+        {
             Ok(written) => {
-                self.mark_writer_dirty(fh);
+                this.mark_writer_dirty(fh);
                 reply.written(written);
             }
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
-        match self.core.flush_handle(req.pid(), req.uid(), fh) {
+    fn flush(&self, req: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.flush_handle(req.pid(), req.uid(), fh) {
             Ok(()) => {
-                if let Some(ino) = self.clear_writer_dirty(fh) {
-                    self.evict_self_page_cache(ino);
+                if let Some(ino) = this.clear_writer_dirty(fh) {
+                    this.evict_self_page_cache(ino);
                 }
                 reply.ok();
             }
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn release(
-        &mut self,
-        req: &Request<'_>,
-        _ino: u64,
-        fh: u64,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.direct_io_fhs.remove(&fh);
-        let dirty_ino = self
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        this.direct_io_fhs.remove(&fh);
+        let dirty_ino = this
             .untrack_writer(fh)
             .and_then(|(ino, was_dirty)| was_dirty.then_some(ino));
-        let res = self.core.release_handle(req.pid(), req.uid(), fh);
+        let res = this.core.release_handle(req.pid(), req.uid(), fh);
         if let Some(ino) = dirty_ino {
-            self.evict_self_page_cache(ino);
+            this.evict_self_page_cache(ino);
         }
         match res {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn fsync(&mut self, req: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
-        match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
+    fn fsync(&self, req: &Request, _: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
             Ok(()) => {
-                if let Some(ino) = self.clear_writer_dirty(fh) {
-                    self.evict_self_page_cache(ino);
+                if let Some(ino) = this.clear_writer_dirty(fh) {
+                    this.evict_self_page_cache(ino);
                 }
                 reply.ok();
             }
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        match self.core.opendir_op(ino) {
-            Ok(fh) => reply.opened(fh, 0),
-            Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let ino = ino.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.opendir_op(ino) {
+            Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
+            Err(err) => reply.error(Errno::from_i32(this.map_stale_cached_enoent(ino, err))),
         }
     }
 
     fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
-        mut reply: fuser::ReplyDirectory,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
     ) {
-        let res = self
-            .core
-            .readdir_op(ino, fh, offset, |child_ino, next_off, kind, name| {
-                reply.add(child_ino, next_off, to_fuse_kind(kind), name)
-            });
+        let ino = ino.0;
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        let res = this.core.readdir_op(
+            ino,
+            fh,
+            file_offset(offset),
+            |child_ino, next_off, kind, name| {
+                reply.add(
+                    INodeNo(child_ino),
+                    next_off as u64,
+                    to_fuse_kind(kind),
+                    name,
+                )
+            },
+        );
         match res {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
     fn readdirplus(
-        &mut self,
-        req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
-        let epoch = self.epoch();
-        let compute_tier = self.is_adaptive();
-        let cache = self.cache.clone();
-        let view_id = self.core.view_id().to_owned();
-        let writing_inodes = &self.writing_inodes;
-        let res = self.core.readdirplus_with_tier(
+        let ino = ino.0;
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        let epoch = this.epoch();
+        let compute_tier = this.is_adaptive();
+        let cache = this.cache.clone();
+        let view_id = this.core.view_id().to_owned();
+        let writing_inodes = &this.writing_inodes;
+        let res = this.core.readdirplus_with_tier(
             ino,
             fh,
-            offset,
+            file_offset(offset),
             req.pid(),
             compute_tier,
             |next_off, name, attr, tier| {
@@ -795,36 +913,52 @@ impl Filesystem for EpochFuseFs {
                 {
                     c.publish_with_tier(&view_id, attr.ino, Some(ino), tier, epoch, |d| ttl = d);
                 }
-                reply.add(attr.ino, next_off, name, &ttl, &to_fuse_attr(*attr), 0)
+                reply.add(
+                    INodeNo(attr.ino),
+                    next_off as u64,
+                    name,
+                    &ttl,
+                    &to_fuse_attr(*attr),
+                    Generation(0),
+                )
             },
         );
         match res {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn releasedir(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, reply: ReplyEmpty) {
-        self.core.releasedir_op(fh);
+    fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        this.core.releasedir_op(fh);
         reply.ok();
     }
 
     fn fsyncdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
         datasync: bool,
         reply: ReplyEmpty,
     ) {
-        match self.core.fsyncdir_op(ino, fh, datasync) {
+        let ino = ino.0;
+        let fh = fh.0;
+        let mut view = self.view();
+        let this = &mut *view;
+        match this.core.fsyncdir_op(ino, fh, datasync) {
             Ok(()) => reply.ok(),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
 
-    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
-        match statvfs(self.core.lower_dir()) {
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let mut view = self.view();
+        let this = &mut *view;
+        match statvfs(this.core.lower_dir()) {
             Ok(st) => reply.statfs(
                 st.blocks(),
                 st.blocks_free(),
@@ -835,11 +969,11 @@ impl Filesystem for EpochFuseFs {
                 st.name_max() as u32,
                 st.fragment_size() as u32,
             ),
-            Err(e) => reply.error(e as libc::c_int),
+            Err(e) => reply.error(Errno::from_i32(e as libc::c_int)),
         }
     }
 
-    fn access(&mut self, _req: &Request<'_>, _ino: u64, _mask: i32, reply: ReplyEmpty) {
+    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
         reply.ok();
     }
 }
@@ -1385,16 +1519,16 @@ mod tests {
         )
         .unwrap();
 
-        let sess_a = fuser::spawn_mount2(
+        let sess_a = spawn_view(
             EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1"),
             &mnt_a,
-            &mount_options("dual-ws"),
+            "dual-ws",
         )
         .unwrap();
-        let sess_b = fuser::spawn_mount2(
+        let sess_b = spawn_view(
             EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2"),
             &mnt_b,
-            &mount_options("dual-ws"),
+            "dual-ws",
         )
         .unwrap();
 
@@ -1424,10 +1558,10 @@ mod tests {
         fs::create_dir_all(mnt_b.join("custom_out")).unwrap();
         fs::write(mnt_b.join("custom_out/artifact.bin"), b"ignored-bytes").unwrap();
 
-        sess_b.join();
+        sess_b.umount_and_join().unwrap();
         fs::write(mnt_a.join("after_b_unmount.txt"), b"still-alive").unwrap();
 
-        sess_a.join();
+        sess_a.umount_and_join().unwrap();
         shared.shutdown();
 
         assert_eq!(
@@ -1898,8 +2032,8 @@ mod tests {
         let fs_b = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2")
             .with_cache(Some(Arc::clone(&cache)));
 
-        let sess_a = fuser::spawn_mount2(fs_a, &mnt_a, &mount_options("estale-a")).unwrap();
-        let sess_b = fuser::spawn_mount2(fs_b, &mnt_b, &mount_options("estale-b")).unwrap();
+        let sess_a = spawn_view(fs_a, &mnt_a, "estale-a").unwrap();
+        let sess_b = spawn_view(fs_b, &mnt_b, "estale-b").unwrap();
 
         // Populate positive 10s dentries in `mnt_b`'s Linux kernel dcache.
         assert_eq!(fs::metadata(mnt_b.join("git_02.txt")).unwrap().len(), 3);
