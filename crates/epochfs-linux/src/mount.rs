@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
+use epochfs_core::merge::commit::PreparedMerge;
 pub use epochfs_core::model::ConflictMode;
 use epochfs_core::model::{
     ActorId, ConflictKeepStrategy, EpochError, RelPath, Result, SessionId, TrustLevel,
@@ -46,6 +47,10 @@ use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
 const DAEMON_SOCK_NAME: &str = "daemon.sock";
 const DAEMON_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// A merge reads and writes every changed file before it answers.
+const MERGE_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Keeps the answer to `SettleForMerge` within one frame.
+const MAX_LISTED_UNSAVED: usize = 100;
 const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const RELEASE_FENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -157,7 +162,11 @@ fn send_daemon_request_at(
 ) -> Result<DaemonResponse> {
     let mut stream = connect_unix_socket(sock_dir, sock_name)?;
     verify_peer_uid(&stream)?;
-    let _ = stream.set_read_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
+    let timeout = match req {
+        DaemonRequest::Merge { .. } => MERGE_CLIENT_IO_TIMEOUT,
+        _ => DAEMON_CLIENT_IO_TIMEOUT,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
 
     let mut payload = serde_json::to_string(req)?;
@@ -759,6 +768,8 @@ impl DaemonControlState {
                 actor_id,
                 session_id,
             } => self.handle_resolve_conflict(conflict, strategy, force, actor_id, session_id),
+            DaemonRequest::SettleForMerge => self.handle_settle_for_merge(),
+            DaemonRequest::Merge { merge_id } => self.handle_merge(&merge_id),
         };
         res.unwrap_or_else(|message| DaemonResponse::Error { message })
     }
@@ -895,6 +906,28 @@ impl DaemonControlState {
             cache.sync_barrier();
         }
         Ok(DaemonResponse::ConflictResolved { report })
+    }
+
+    fn handle_settle_for_merge(&self) -> std::result::Result<DaemonResponse, String> {
+        self.wait_for_queued_releases();
+        let mut unsaved = self.shared.settle_for_merge().map_err(|e| e.to_string())?;
+        unsaved.truncate(MAX_LISTED_UNSAVED);
+        Ok(DaemonResponse::SettledForMerge {
+            unsaved,
+            bypass_enabled: self.shared.bypass_enabled(),
+        })
+    }
+
+    fn handle_merge(&self, merge_id: &str) -> std::result::Result<DaemonResponse, String> {
+        let merge = PreparedMerge::load(&self.state_dir, merge_id).map_err(|e| e.to_string())?;
+        reject_control_chars("actor_id", merge.actor_id.as_str()).map_err(|e| e.to_string())?;
+        reject_control_chars("session_id", merge.session_id.as_str()).map_err(|e| e.to_string())?;
+        self.wait_for_queued_releases();
+        let outcome = self.shared.merge_live(&merge).map_err(|e| e.to_string())?;
+        if let Some(cache) = &self.cache {
+            cache.sync_barrier();
+        }
+        Ok(DaemonResponse::Merged { outcome })
     }
 
     fn handle_create_view(

@@ -1117,6 +1117,8 @@ fn m1_mcp_stdio_all_eight_tools_and_stale_claim_check() {
             "handoff_verify",
             "conflicts_list",
             "conflicts_resolve",
+            "merge_preview",
+            "merge_apply",
         ]
     );
     for tool in tools {

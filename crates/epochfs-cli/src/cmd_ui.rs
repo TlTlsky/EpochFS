@@ -47,6 +47,8 @@ use crate::cmd_workspace::{
     try_send_branch_daemon_request, validate_ws_name,
 };
 
+mod merge;
+
 const EMBEDDED_INDEX_HTML: &str = include_str!("../assets/ui/index.html");
 const EMBEDDED_STYLES_CSS: &str = include_str!("../assets/ui/styles.css");
 const EMBEDDED_APP_JS: &str = include_str!("../assets/ui/app.js");
@@ -75,9 +77,15 @@ pub struct UiArgs {
     /// Serve index.html / styles.css / app.js directly from a local directory on each request
     #[arg(long, value_name = "DIR")]
     pub dev_assets: Option<PathBuf>,
+    /// Shell command that must succeed on a private copy before a merge is committed. It cannot be
+    /// chosen in the browser. Needs a loopback --host
+    #[arg(long, value_name = "COMMAND")]
+    pub merge_test: Option<String>,
+    /// Seconds after which the merge test counts as failed
+    #[arg(long, value_name = "SECS", default_value_t = crate::cmd_merge::DEFAULT_TEST_TIMEOUT_SECS)]
+    pub merge_test_timeout: u64,
 }
 
-#[derive(Clone)]
 struct UiAppState {
     state_dir: PathBuf,
     meta: WorkspaceMeta,
@@ -86,6 +94,7 @@ struct UiAppState {
     dev_assets: Option<PathBuf>,
     /// `--host` exactly as configured, accepted as a `Host` name besides loopback names.
     bind_host: String,
+    merges: merge::Merges,
 }
 
 #[derive(Debug)]
@@ -168,6 +177,10 @@ pub fn run_ui(args: UiArgs) -> Result<()> {
         .local_addr()
         .context("failed to query bound local socket address")?;
 
+    if args.merge_test.is_some() && !local_addr.ip().is_loopback() {
+        // Whoever reaches the port could otherwise run code of any branch on this machine.
+        bail!("--merge-test is only allowed when the workbench listens on a loopback address");
+    }
     if !local_addr.ip().is_loopback() {
         localized!(
             eprintln,
@@ -184,6 +197,7 @@ pub fn run_ui(args: UiArgs) -> Result<()> {
         csrf_token,
         dev_assets,
         bind_host: args.host,
+        merges: merge::Merges::new(args.merge_test, args.merge_test_timeout),
     });
 
     localized!(
@@ -241,7 +255,7 @@ fn worker_loop(rx: Arc<Mutex<Receiver<TcpStream>>>, app: Arc<UiAppState>) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, app: &UiAppState) -> io::Result<()> {
+fn handle_connection(mut stream: TcpStream, app: &Arc<UiAppState>) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
@@ -643,7 +657,11 @@ fn reject_foreign_request(
     None
 }
 
-fn dispatch_request(req: &HttpRequest, app: &UiAppState, local_ip: Option<IpAddr>) -> HttpResponse {
+fn dispatch_request(
+    req: &HttpRequest,
+    app: &Arc<UiAppState>,
+    local_ip: Option<IpAddr>,
+) -> HttpResponse {
     if let Some(refused) = reject_foreign_request(req, &app.bind_host, local_ip) {
         return refused;
     }
@@ -678,6 +696,13 @@ fn dispatch_request(req: &HttpRequest, app: &UiAppState, local_ip: Option<IpAddr
                 wrap_api_result(api_checkpoints_get(app, &req.query))
             }
             ("GET" | "HEAD", "/api/branches") => wrap_api_result(api_branches(app)),
+            ("GET" | "HEAD", "/api/merge") => wrap_api_result(merge::api_merge_get(app)),
+            ("POST", "/api/merge/preview") => {
+                wrap_api_result(merge::api_merge_preview_post(app, &req.body))
+            }
+            ("POST", "/api/merge/execute") => {
+                wrap_api_result(merge::api_merge_execute_post(app, &req.body))
+            }
             ("POST", "/api/checkpoints") => wrap_api_result(api_checkpoints_post(app, &req.body)),
             ("POST", "/api/restore") => wrap_api_result(api_restore_post(app, &req.body)),
             ("POST", "/api/conflicts/resolve") => {

@@ -249,6 +249,14 @@ pub fn recover_branch(
         }
     }
 
+    // Reads that were only in memory when the daemon died are lost. This must be stored before the
+    // marker, the only trace of the crash, is removed.
+    if repair && mounted_exists {
+        journal
+            .db()
+            .record_unclean_readset_gap(branch_id, fsutil::now_unix_ns())?;
+    }
+
     if repair && lower_sync_ok {
         remove_resolved_sidecars(journal.db(), work_dir, branch_id)?;
         crash_point()?;

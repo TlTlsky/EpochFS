@@ -21,13 +21,15 @@ use crate::cas::CasStore;
 use crate::coalesce::{CoalescedCommit, DraftEvent, WriteCoalescer};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
-    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, OpKind,
-    ReadSetEntry, RelPath, RestoreReport, Result, Seq, SessionId, ToolContext, TrustLevel,
-    WorkspaceEvent,
+    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, LookupKind,
+    OpKind, ReadLookup, ReadSetEntry, ReadSources, RelPath, RestoreReport, Result, Seq, SessionId,
+    ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, KernelCacheInvalidator, NoopCacheInvalidator};
 use crate::staging::DeferredCasBlob;
-use crate::wal_meta::{Journal, JournalLockMetrics, MetaDb};
+use crate::wal_meta::{
+    FormatVersion, Journal, JournalLockMetrics, MetaDb, ReadBatch, ReadsetGap, ReadsetGapReason,
+};
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
 pub const ROOT_INODE_ID: u64 = 1;
@@ -371,12 +373,23 @@ pub struct PendingReadSetValue {
     pub actor_id: ActorId,
     pub last_tool_name: String,
     pub trust_level: TrustLevel,
+    pub sources: ReadSources,
+    pub first_read_ns: i64,
+}
+
+/// First of the reads that a failed flush lost on one branch, until it is stored as a gap.
+#[derive(Debug, Clone, Copy)]
+struct LostReads {
+    seq: Seq,
+    ns: i64,
 }
 
 /// Lightweight in-memory buffer coalescing ReadSet registrations off the `Journal` I/O mutex.
 #[derive(Debug)]
 pub struct PendingReadSetBuffer {
     entries: HashMap<ReadSetKey, PendingReadSetValue>,
+    lookups: HashMap<(SessionId, BranchId, RelPath, LookupKind), (Seq, ReadSources)>,
+    lost: HashMap<BranchId, LostReads>,
     first_buffered_at: Option<Instant>,
     last_assigned_ns: i64,
     generation: u64,
@@ -388,6 +401,8 @@ impl PendingReadSetBuffer {
     pub fn new(initial_last_ns: i64) -> Self {
         Self {
             entries: HashMap::new(),
+            lookups: HashMap::new(),
+            lost: HashMap::new(),
             first_buffered_at: None,
             last_assigned_ns: initial_last_ns,
             generation: 0,
@@ -400,10 +415,39 @@ impl PendingReadSetBuffer {
         self.entries.len()
     }
 
-    /// Returns `true` when no pending ReadSet items are buffered.
+    /// Returns `true` when no pending ReadSet items or lookups are buffered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.lookups.is_empty()
+    }
+
+    fn buffered(&self) -> usize {
+        self.entries.len() + self.lookups.len()
+    }
+
+    /// Buffers a directory listing or a missing path, like [`Self::record`].
+    fn record_lookup(&mut self, lookup: ReadLookup, now_instant: Instant) -> (u64, bool) {
+        let was_empty = self.is_empty();
+        if was_empty {
+            self.first_buffered_at = Some(now_instant);
+        }
+        let key = (
+            lookup.session_id,
+            lookup.branch_id,
+            lookup.rel_path,
+            lookup.kind,
+        );
+        let value = self
+            .lookups
+            .entry(key)
+            .or_insert((lookup.first_seq, ReadSources::UNKNOWN));
+        value.0 = value.0.min(lookup.first_seq);
+        value.1 = value.1.union(lookup.sources);
+        self.generation = self.generation.saturating_add(1);
+        (
+            self.generation,
+            was_empty || self.buffered() >= READSET_BATCH_CAP,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,9 +459,10 @@ impl PendingReadSetBuffer {
         actor_id: ActorId,
         last_tool_name: String,
         trust_level: TrustLevel,
+        sources: ReadSources,
         now_instant: Instant,
     ) -> (u64, bool) {
-        let was_empty = self.entries.is_empty();
+        let was_empty = self.is_empty();
         if was_empty {
             self.first_buffered_at = Some(now_instant);
         }
@@ -436,6 +481,7 @@ impl PendingReadSetBuffer {
                     existing.last_tool_name = last_tool_name;
                 }
                 existing.trust_level = trust_level;
+                existing.sources = existing.sources.union(sources);
             }
             Entry::Vacant(vac) => {
                 vac.insert(PendingReadSetValue {
@@ -444,20 +490,22 @@ impl PendingReadSetBuffer {
                     actor_id,
                     last_tool_name,
                     trust_level,
+                    sources,
+                    first_read_ns: effective_ns,
                 });
             }
         }
 
         self.generation = self.generation.saturating_add(1);
-        let should_wake = was_empty || self.entries.len() >= READSET_BATCH_CAP;
+        let should_wake = was_empty || self.buffered() >= READSET_BATCH_CAP;
         (self.generation, should_wake)
     }
 
-    fn drain(&mut self) -> (Vec<ReadSetEntry>, u64) {
+    fn drain(&mut self) -> (ReadBatch, u64) {
         let raw = std::mem::take(&mut self.entries);
         self.first_buffered_at = None;
         let generation = self.generation;
-        let mut batch: Vec<ReadSetEntry> = raw
+        let mut entries: Vec<ReadSetEntry> = raw
             .into_iter()
             .map(|(k, v)| ReadSetEntry {
                 session_id: k.session_id,
@@ -469,16 +517,72 @@ impl PendingReadSetBuffer {
                 actor_id: v.actor_id,
                 last_tool_name: v.last_tool_name,
                 trust_level: v.trust_level,
+                sources: v.sources,
+                first_read_ns: v.first_read_ns,
             })
             .collect();
-        batch.sort_by_key(|e| (e.last_read_ns, e.first_seq));
-        (batch, generation)
+        entries.sort_by_key(|e| (e.last_read_ns, e.first_seq));
+        let lookups = std::mem::take(&mut self.lookups)
+            .into_iter()
+            .map(
+                |((session_id, branch_id, rel_path, kind), (first_seq, sources))| ReadLookup {
+                    session_id,
+                    branch_id,
+                    rel_path,
+                    kind,
+                    first_seq,
+                    sources,
+                },
+            )
+            .collect();
+        let gaps = self
+            .lost
+            .iter()
+            .map(|(branch_id, lost)| ReadsetGap {
+                branch_id: branch_id.clone(),
+                start_seq: lost.seq,
+                end_seq: None,
+                start_ns: lost.ns,
+                end_ns: None,
+                reason: ReadsetGapReason::FlushFailed,
+            })
+            .collect();
+        (
+            ReadBatch {
+                entries,
+                lookups,
+                gaps,
+            },
+            generation,
+        )
+    }
+
+    /// Remembers that `batch` could not be stored. The next batch that is stored carries a gap, so
+    /// the records that follow are not taken for the complete history.
+    fn note_lost(&mut self, batch: &ReadBatch) {
+        // Lookups have no time of their own; they were buffered together with the reads.
+        let ns = batch
+            .entries
+            .iter()
+            .map(|e| e.first_read_ns)
+            .min()
+            .unwrap_or(self.last_assigned_ns);
+        let reads = batch.entries.iter().map(|e| (&e.branch_id, e.first_seq));
+        let lookups = batch.lookups.iter().map(|l| (&l.branch_id, l.first_seq));
+        for (branch, seq) in reads.chain(lookups) {
+            let lost = self
+                .lost
+                .entry(branch.clone())
+                .or_insert(LostReads { seq, ns });
+            lost.seq = lost.seq.min(seq);
+            lost.ns = lost.ns.min(ns);
+        }
     }
 
     fn next_deadline(&self, interval: Duration, now: Instant) -> Option<Instant> {
-        if self.entries.is_empty() {
+        if self.is_empty() {
             None
-        } else if self.entries.len() >= READSET_BATCH_CAP {
+        } else if self.buffered() >= READSET_BATCH_CAP {
             Some(now)
         } else {
             self.first_buffered_at.map(|t| t + interval)
@@ -825,6 +929,8 @@ pub struct EngineState {
     enqueued_readset_gen: AtomicU64,
     flushed_readset_gen: AtomicU64,
     readset_flush_interval: Duration,
+    /// The workspace is v3, so read sources, lookups, and gaps are recorded.
+    records_read_sources: bool,
     branch_seqs: RwLock<HashMap<BranchId, Seq>>,
     cache_invalidator: RwLock<Arc<dyn KernelCacheInvalidator>>,
     meta_db_path: Option<PathBuf>,
@@ -853,6 +959,7 @@ impl EngineState {
         let initial_last_ns = journal.db().max_readset_last_read_ns().unwrap_or(0);
         let initial_branch_seqs = journal.db().branch_max_seqs().unwrap_or_default();
         let meta_db_path = journal.db().db_path().map(Path::to_path_buf);
+        let records_read_sources = matches!(journal.db().format(), Ok(FormatVersion::V3));
         let lock_metrics = Arc::clone(journal.lock_metrics());
         let readset_flush_interval = if coalesce_window.is_zero() {
             DEFAULT_READSET_FLUSH_INTERVAL
@@ -880,6 +987,7 @@ impl EngineState {
             enqueued_readset_gen: AtomicU64::new(0),
             flushed_readset_gen: AtomicU64::new(0),
             readset_flush_interval,
+            records_read_sources,
             branch_seqs: RwLock::new(initial_branch_seqs),
             cache_invalidator: RwLock::new(Arc::new(NoopCacheInvalidator)),
             meta_db_path,
@@ -1304,6 +1412,7 @@ impl EngineState {
         actor_id: &ActorId,
         last_tool_name: &str,
         trust_level: TrustLevel,
+        sources: ReadSources,
     ) {
         let now_ns = crate::fsutil::now_unix_ns();
         let now_instant = Instant::now();
@@ -1324,8 +1433,35 @@ impl EngineState {
                 actor_id.clone(),
                 last_tool_name.to_owned(),
                 trust_level,
+                sources,
                 now_instant,
             );
+            self.enqueued_readset_gen
+                .store(generation, Ordering::Release);
+            wake
+        };
+        if should_wake {
+            self.cv.notify_one();
+        }
+    }
+
+    /// Whether this workspace records read sources, lookups, and gaps (v3).
+    #[must_use]
+    pub const fn records_read_sources(&self) -> bool {
+        self.records_read_sources
+    }
+
+    /// Buffers a directory listing or a query for a missing path. Does nothing in v2 workspaces.
+    pub fn record_pending_lookup(&self, lookup: ReadLookup) {
+        if !self.records_read_sources {
+            return;
+        }
+        let should_wake = {
+            let mut buf = self
+                .pending_readsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (generation, wake) = buf.record_lookup(lookup, Instant::now());
             self.enqueued_readset_gen
                 .store(generation, Ordering::Release);
             wake
@@ -1364,12 +1500,19 @@ impl EngineState {
             }
             buf.drain()
         };
-        if !batch.is_empty()
-            && let Err(err) = self
-                .lock_journal()
-                .db()
-                .batch_upsert_readset_entries(&batch)
-        {
+        let stored = self.lock_journal().db().store_read_batch(&batch);
+        if self.records_read_sources && (stored.is_err() || !batch.gaps.is_empty()) {
+            let mut buf = self
+                .pending_readsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if stored.is_ok() {
+                buf.lost.clear();
+            } else {
+                buf.note_lost(&batch);
+            }
+        }
+        if let Err(err) = stored {
             if should_trip_circuit_breaker(&err) {
                 let msg = err.to_string();
                 eprintln!("epochfs: readset batch upsert error: {msg}");
@@ -2315,6 +2458,14 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<SessionId>,
     },
+    /// Commits everything that is buffered, including ReadSets, ahead of a merge.
+    SettleForMerge,
+    /// Commits a merge into this branch.
+    Merge {
+        /// Names a stored [`PreparedMerge`](crate::merge::commit::PreparedMerge), which can be larger
+        /// than a request.
+        merge_id: String,
+    },
 }
 
 /// Control response returned over `<state_dir>/daemon.sock`.
@@ -2348,6 +2499,15 @@ pub enum DaemonResponse {
     },
     ConflictResolved {
         report: ConflictResolveReport,
+    },
+    SettledForMerge {
+        /// Files that are open and have changes that are in no event yet. The list may be cut short.
+        unsaved: Vec<RelPath>,
+        /// Whether the mount ignores build directories and the like.
+        bypass_enabled: bool,
+    },
+    Merged {
+        outcome: crate::merge::commit::CommitOutcome,
     },
     Error {
         message: String,

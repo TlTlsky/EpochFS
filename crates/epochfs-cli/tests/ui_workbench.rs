@@ -487,6 +487,8 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
                 actor_id: ActorId::new("agent:antigravity"),
                 last_tool_name: "pytest".to_string(),
                 trust_level: TrustLevel::L3,
+                sources: epochfs_core::model::ReadSources::UNKNOWN,
+                first_read_ns: 0,
             }])
             .unwrap();
         drop(journal);

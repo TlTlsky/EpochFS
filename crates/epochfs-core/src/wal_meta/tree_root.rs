@@ -33,7 +33,7 @@ impl TreeRootHasher {
 }
 
 /// Root of an in-memory tree; `entries` must be in ascending order of `rel_path`.
-pub(super) fn tree_root_of_entries<'a>(
+pub(crate) fn tree_root_of_entries<'a>(
     entries: impl IntoIterator<Item = &'a TreeEntry>,
 ) -> ContentHash {
     let mut root = TreeRootHasher::default();

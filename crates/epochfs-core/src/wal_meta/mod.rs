@@ -20,3 +20,4 @@ pub use journal::*;
 pub use recovery::*;
 pub use repair::*;
 pub use sqlite::*;
+pub(crate) use tree_root::tree_root_of_entries;

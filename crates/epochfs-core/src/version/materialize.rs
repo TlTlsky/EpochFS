@@ -17,6 +17,8 @@ use super::mutation::MutationLog;
 use super::witness::{FileStamp, LinkPlan, WitnessStore, parallel_map, verify_source_file};
 use super::{TreeEntry, matches_path_filter};
 
+pub(crate) mod deltas;
+
 pub(super) static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct MaterializeOutcome {

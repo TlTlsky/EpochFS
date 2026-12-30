@@ -104,7 +104,7 @@ impl ContentAvailability {
         matches!(self, Self::NotNeeded | Self::Stored)
     }
 
-    const fn reason(self) -> &'static str {
+    pub(super) const fn reason(self) -> &'static str {
         match self {
             Self::NotNeeded | Self::Stored => "available",
             Self::Tombstoned => "content was removed by gc or purge",

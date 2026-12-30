@@ -113,7 +113,7 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <!-- ===================================================================== -->
-  <!-- 主功能页签导航栏（四大核心交互页签，与顶部概览栏共同构成五大中文视图） -->
+  <!-- 主功能页签导航栏（五个核心交互页签，与顶部概览栏共同构成六个中文视图） -->
   <!-- ===================================================================== -->
   <nav class="main-tabs-bar" role="tablist" aria-label="功能视图切换">
     <button type="button" role="tab" id="tab-btn-timeline" class="main-tab-btn active" aria-selected="true" aria-controls="panel-timeline" data-tab="timeline">
@@ -129,6 +129,9 @@
     </button>
     <button type="button" role="tab" id="tab-btn-checkpoints" class="main-tab-btn" aria-selected="false" aria-controls="panel-checkpoints" data-tab="checkpoints">
       <span>4. 检查点恢复与一致性自检</span>
+    </button>
+    <button type="button" role="tab" id="tab-btn-merge" class="main-tab-btn" aria-selected="false" aria-controls="panel-merge" data-tab="merge">
+      <span>5. 安全合并</span>
     </button>
   </nav>
 
@@ -457,6 +460,45 @@
           <div id="fsck-result-card" class="fsck-result-card">
             <div class="empty-placeholder">点击上方按钮执行增量或全量一致性自检，核验 WAL 帧、SQLite 索引、CAS 对象仓与工作目录状态。</div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- 视图 6：分支合并的预览与执行                                        -->
+    <!-- =================================================================== -->
+    <section id="panel-merge" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-merge" hidden>
+      <div class="section-card">
+        <div class="pane-header">
+          <div>
+            <h2>安全合并（<code>epochfs merge</code>）</h2>
+            <p class="section-desc">先预览，再确认。确认时只合并屏幕上的这一份预览；预览后任一分支有变化，都要重新预览。有冲突或测试失败时，目标分支不变。</p>
+          </div>
+        </div>
+        <form id="form-merge" class="cp-create-form">
+          <div class="filter-field">
+            <label for="merge-source">源分支（提供改动，不会被修改）</label>
+            <select id="merge-source" class="input-select"></select>
+          </div>
+          <div class="filter-field">
+            <label for="merge-target">目标分支（接收改动）</label>
+            <select id="merge-target" class="input-select"></select>
+          </div>
+          <div class="filter-actions">
+            <button id="btn-merge-preview" type="submit" class="btn btn-primary">预览合并</button>
+          </div>
+          <div class="merge-options">
+            <label class="checkbox-label"><input id="merge-run-test" type="checkbox" disabled> <span>预览时也运行测试</span></label>
+            <label class="checkbox-label"><input id="merge-reintroduce" type="checkbox"> <span>允许带回目标分支曾用恢复撤掉的改动</span></label>
+            <span id="merge-test-info" class="muted-meta"></span>
+          </div>
+        </form>
+        <div id="merge-result" aria-live="polite">
+          <div class="empty-placeholder">选择两个分支后点击“预览合并”。预览不会修改目标分支。</div>
+        </div>
+        <div id="merge-confirm-bar" class="restore-confirm-bar" hidden>
+          <span id="merge-confirm-text"></span>
+          <button id="btn-merge-execute" type="button" class="btn btn-danger" disabled>确认合并</button>
         </div>
       </div>
     </section>

@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::fsutil;
 
 use crate::model::{
-    ActorId, BranchId, ContentHash, EpochError, FileKind, OpKind, ReadSetEntry, RelPath, Result,
-    Seq, SessionId, TrustLevel,
+    ActorId, BranchId, ContentHash, EpochError, FileKind, OpKind, ReadLookup, ReadSetEntry,
+    ReadSources, ReadsetCoverage, RelPath, Result, Seq, SessionId, TrustLevel,
 };
 use crate::security_gc::redact::redact_str;
-use crate::wal_meta::MetaDb;
+use crate::wal_meta::{FormatVersion, MetaDb, ReadsetGap};
 
 /// Canonical handoff bundle format identifier.
 pub const HANDOFF_FORMAT_V1: &str = "epochfs-handoff/v1";
@@ -207,6 +207,11 @@ pub struct ReadSetStatusEntry {
     pub last_tool_name: String,
     #[serde(default = "crate::model::default_readset_trust_level")]
     pub trust_level: TrustLevel,
+    /// Ways in which this content was read; empty means unknown.
+    #[serde(default, skip_serializing_if = "ReadSources::is_unknown_ref")]
+    pub sources: ReadSources,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_ns")]
+    pub first_read_ns: i64,
     pub current_hash: Option<ContentHash>,
     pub status: ClaimStatus,
 }
@@ -408,6 +413,8 @@ pub fn readset_status(
             actor_id: entry.actor_id,
             last_tool_name: entry.last_tool_name,
             trust_level: entry.trust_level,
+            sources: entry.sources,
+            first_read_ns: entry.first_read_ns,
             current_hash,
             status: if is_fresh {
                 ClaimStatus::Fresh
@@ -417,6 +424,72 @@ pub fn readset_status(
         });
     }
     Ok(out)
+}
+
+/// Read records visible from a branch, including what was read on its ancestors before each fork.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadEvidence {
+    /// Each entry keeps the branch it was recorded on in `branch_id`.
+    ///
+    /// For an ancestor's entry, `last_read_ns` and `sources` may include later reads of the same
+    /// content by the same session; only the first read is known to precede the fork.
+    pub entries: Vec<ReadSetEntry>,
+    /// Lookups carry no time. An ancestor's lookup is included when it was first made at or before
+    /// the fork's sequence number.
+    pub lookups: Vec<ReadLookup>,
+    /// Gaps in the visible part of the history. Inside them a missing record means "unknown".
+    pub gaps: Vec<ReadsetGap>,
+    /// `Unknown` in v2, which does not track gaps.
+    pub coverage: ReadsetCoverage,
+}
+
+/// Collects what `session` (or every session) read on `branch` and, before each fork, on its
+/// ancestors.
+///
+/// A session that never read a file has no entry, but the absence proves it only when `coverage` is
+/// [`ReadsetCoverage::Complete`]. Two things are outside what this can see: reads that a running
+/// daemon in another process has not flushed (send it `FlushReadSets` first), and a crash that has
+/// not been recovered yet (its gap is written by the next mount or `fsck`).
+pub fn read_evidence(
+    db: &MetaDb,
+    session: Option<&SessionId>,
+    branch: &BranchId,
+) -> Result<ReadEvidence> {
+    crate::runtime::flush_live_engines_for_db(db)?;
+    require_branch(db, branch)?;
+    let mut entries = Vec::new();
+    let mut lookups = Vec::new();
+    let mut gaps = Vec::new();
+    for part in db.read_lineage(branch)? {
+        entries.extend(
+            db.list_readset(session, Some(&part.branch_id))?
+                .into_iter()
+                .filter(|e| e.first_seq <= part.upper_seq && e.first_read_ns <= part.upper_ns),
+        );
+        lookups.extend(
+            db.list_read_lookups(session, Some(&part.branch_id))?
+                .into_iter()
+                .filter(|l| l.first_seq <= part.upper_seq),
+        );
+        gaps.extend(
+            db.list_readset_gaps(&part.branch_id)?
+                .into_iter()
+                .filter(|g| g.start_seq <= part.upper_seq && g.start_ns <= part.upper_ns),
+        );
+    }
+    let coverage = if db.format()? != FormatVersion::V3 {
+        ReadsetCoverage::Unknown
+    } else if gaps.is_empty() && entries.iter().all(|e| !e.sources.is_unknown()) {
+        ReadsetCoverage::Complete
+    } else {
+        ReadsetCoverage::Incomplete
+    };
+    Ok(ReadEvidence {
+        entries,
+        lookups,
+        gaps,
+        coverage,
+    })
 }
 
 /// Registers a new claim bound to the session's live ReadSet inside a single `BEGIN IMMEDIATE` transaction.

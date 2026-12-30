@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 
 use crate::model::{EpochError, Result};
 
+pub use readset::{ReadBatch, ReadsetGap};
 pub(crate) use schema::newer_version_error;
 pub use schema::{EphemeralDbGuard, FormatVersion, ReadsetGapReason};
 pub use tombstones::{CasTombstone, TombstoneReason};

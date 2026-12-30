@@ -146,9 +146,10 @@ epochfs agent config antigravity --out ~/.gemini/antigravity/mcp_config.json
 epochfs agent config agents-md --out AGENTS.md
 ```
 
-- **Stdio MCP Server (`epochfs mcp` / `epochfs-mcp`)**：支持无参自动发现启动或按 `--workspace`/`--mount` 绑定启动，暴露 **14 个带权限注解的协作工具**：
+- **Stdio MCP Server (`epochfs mcp` / `epochfs-mcp`)**：支持无参自动发现启动或按 `--workspace`/`--mount` 绑定启动，暴露 **16 个带权限注解的协作工具**：
   - 只读状态与历史：`workspace_status`、`workspace_history`、`workspace_stats`、`workspace_branches`、`workspace_diff`
   - 检查点与并发冲突：`workspace_checkpoint`、`conflicts_list`、`conflicts_resolve`
+  - 分支合并（仅 v3 工作区）：`merge_preview`、`merge_apply`；后者必须带前者给出的 `plan_token`，预览后任一分支有变化就拒绝。测试命令只能在启动时用 `epochfs mcp --merge-test "<命令>"` 指定，设置后合并前必定运行
   - 读依赖、结论与交接：`workspace_readset`、`claim_register`、`claim_list`、`claim_check`、`handoff_export`、`handoff_verify`
   - 会话绑定与筛选：无参启动仅定位工作区（及挂载分支），不隐式筛选当前视图会话；`workspace_readset`、`claim_register`、`handoff_export` 支持显式 `session` 或 `EPOCHFS_SESSION`（均未提供时 `workspace_readset` 列出所有会话，后两者返回 `-32602`），按会话筛选 `workspace_history` 与 `claim_list` 需显式传入 `session`
   - 协议兼容：按握手协商的 `protocolVersion`（`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）处理；JSON-RPC 批量请求（数组）仅在协商到 `2025-03-26` 时接受并按序返回响应数组（纯通知批次不应答、空数组返回 `-32600`），其余版本遵循各自规范拒绝批处理；`2025-06-18` 起附带 `structuredContent`
@@ -255,6 +256,7 @@ bash scripts/build_win.sh --check --test --demo
 - **提交失败后的停写**：日志提交失败（如磁盘写满）后，挂载转为只读：改动返回 `EROFS`，读取照常。卸载时进程以非零状态退出，下次挂载对齐到已提交历史，未提交的文件内容移入 `lost+found`。
 - **挂载耗时随日志和文件数增长**：干净卸载后的挂载要校验整份日志并检查每个受管文件，云端 4 核容器热缓存实测约 0.42 ms/MB 日志加 1.2 ms/千文件。
 - **网页工作台的访问限制**：`epochfs ui` 只接受 `localhost`、回环地址、本机实际地址和 `--host` 指定的名称。绑定 `0.0.0.0` 后若用机器名访问，需改用 IP 或以 `--host <机器名>` 启动。
+- **网页合并的测试命令**：只能用 `epochfs ui --merge-test "<命令>"` 指定，不能在网页里填写，并且只允许在回环地址上使用。测试会以当前用户的权限运行源分支的代码，不是沙箱。
 - **WSL2 虚拟磁盘边界**：崩溃恢复严格针对用户态进程 `SIGKILL` 与异常退出场景；物理整机掉电的持久化仍受限于宿主机 Hyper-V 虚拟块设备缓存语义。
 
 ## AI 辅助工具使用说明

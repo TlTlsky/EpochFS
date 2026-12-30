@@ -1,6 +1,7 @@
 //! Five concurrency scenario policies, refcounted dual-key locks,
 //! conflict sidecar materialization, path tombstones, readset deduplication, and conflict resolution.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -13,8 +14,9 @@ use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, ConflictKeepStrategy, ConflictMode, ConflictResolutionMeta,
     ConflictResolveReport, ConflictStatusFilter, ContentHash, EpochError, EventMeta,
-    EvidenceSource, FileKind, FileState, InodeId, OpKind, RelPath, RestoreEventMeta, Result, Seq,
-    SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
+    EvidenceSource, FileKind, FileState, InodeId, LookupKind, OpKind, ReadSources, RelPath,
+    RestoreEventMeta, Result, Seq, SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot,
+    TrustLevel, WorkspaceEvent,
 };
 use crate::staging::metadata_mode;
 use crate::wal_meta::{Journal, MetaDb, PrepareIntent, RestoreIntent};
@@ -22,6 +24,9 @@ use crate::wal_meta::{Journal, MetaDb, PrepareIntent, RestoreIntent};
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
 const CONFLICT_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.conflict.";
 const RESOLVE_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.resolve.";
+
+/// Entries kept to skip repeated lookups; paths that never existed are otherwise unbounded.
+const LOOKUP_SEEN_CAPACITY: usize = 65_536;
 
 static PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -38,6 +43,8 @@ pub enum LockMode {
     Shared,
     Exclusive,
 }
+
+type ReadsetSeenKey = (SessionId, BranchId, RelPath);
 
 type AcquiredLockSlot = (LockKey, LockMode, Arc<RwLock<()>>);
 
@@ -65,7 +72,10 @@ pub struct ConcurrencyManager {
     locks: Mutex<HashMap<LockKey, LockEntry>>,
     conflict_mode: AtomicU8,
     tombstones: Mutex<HashMap<(BranchId, RelPath), TombstoneRecord>>,
-    readset_seen: Mutex<HashMap<(SessionId, BranchId, RelPath), ContentHash>>,
+    /// Latest recorded hash and the sources recorded for it. A source that is not in the set yet still
+    /// has to be recorded, or the first reader would hide every later one.
+    readset_seen: Mutex<HashMap<ReadsetSeenKey, (ContentHash, ReadSources)>>,
+    lookup_seen: Mutex<HashMap<(SessionId, BranchId, RelPath, LookupKind), ReadSources>>,
     readset_gen: AtomicU64,
     concurrent_read_seen: Mutex<HashSet<(SessionId, BranchId, RelPath, ContentHash)>>,
 }
@@ -85,6 +95,7 @@ impl ConcurrencyManager {
             conflict_mode: AtomicU8::new(encode_conflict_mode(conflict_mode)),
             tombstones: Mutex::new(HashMap::new()),
             readset_seen: Mutex::new(HashMap::new()),
+            lookup_seen: Mutex::new(HashMap::new()),
             readset_gen: AtomicU64::new(1),
             concurrent_read_seen: Mutex::new(HashSet::new()),
         }
@@ -217,7 +228,8 @@ impl ConcurrencyManager {
     }
 
     /// Atomically checks whether `content_hash` is the most recently recorded `readsets` hash
-    /// for `(session_id, branch_id, rel_path)` and returns `(is_recorded, generation)`.
+    /// for `(session_id, branch_id, rel_path)` and was recorded with `sources`, and returns
+    /// `(is_recorded, generation)`. [`ReadSources::UNKNOWN`] checks the hash alone.
     #[must_use]
     pub fn check_readset_recorded(
         &self,
@@ -225,65 +237,84 @@ impl ConcurrencyManager {
         branch_id: &BranchId,
         rel_path: &RelPath,
         content_hash: ContentHash,
+        sources: ReadSources,
     ) -> (bool, u64) {
         let seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let recorded = seen.get(&(session_id.clone(), branch_id.clone(), rel_path.clone()))
-            == Some(&content_hash);
+        let recorded = seen
+            .get(&(session_id.clone(), branch_id.clone(), rel_path.clone()))
+            .is_some_and(|(hash, known)| *hash == content_hash && known.contains(sources));
         let generation = self.readset_gen.load(Ordering::Relaxed);
         (recorded, generation)
     }
 
-    /// Returns `true` if `content_hash` is the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
-    #[must_use]
-    pub fn is_readset_recorded(
-        &self,
-        session_id: &SessionId,
-        branch_id: &BranchId,
-        rel_path: &RelPath,
-        content_hash: ContentHash,
-    ) -> bool {
-        self.check_readset_recorded(session_id, branch_id, rel_path, content_hash)
-            .0
-    }
-
     /// Records `content_hash` as the most recently recorded `readsets` hash for
-    /// `(session_id, branch_id, rel_path)`, advancing and returning the settled generation.
+    /// `(session_id, branch_id, rel_path)`, adding `sources` to those already recorded for it.
+    /// Returns the settled generation, which advances only when the hash changed: a new source for
+    /// known content does not make other handles check again.
     pub fn mark_readset_recorded(
         &self,
         session_id: &SessionId,
         branch_id: &BranchId,
         rel_path: &RelPath,
         content_hash: ContentHash,
+        sources: ReadSources,
     ) -> u64 {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = seen.insert(
-            (session_id.clone(), branch_id.clone(), rel_path.clone()),
-            content_hash,
-        ) != Some(content_hash);
-        if changed {
-            self.readset_gen.fetch_add(1, Ordering::Release) + 1
-        } else {
+        let key = (session_id.clone(), branch_id.clone(), rel_path.clone());
+        let same_hash = match seen.entry(key) {
+            Entry::Occupied(mut occ) if occ.get().0 == content_hash => {
+                let known = &mut occ.get_mut().1;
+                *known = known.union(sources);
+                true
+            }
+            Entry::Occupied(mut occ) => {
+                occ.insert((content_hash, sources));
+                false
+            }
+            Entry::Vacant(vac) => {
+                vac.insert((content_hash, sources));
+                false
+            }
+        };
+        if same_hash {
             self.readset_gen.load(Ordering::Relaxed)
+        } else {
+            self.readset_gen.fetch_add(1, Ordering::Release) + 1
         }
     }
 
-    /// Updates and returns `true` when `content_hash` differs from the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
-    pub fn should_record_readset(
+    /// Returns `true` when this lookup, from these `sources`, was not marked before.
+    pub fn should_record_lookup(
         &self,
         session_id: &SessionId,
         branch_id: &BranchId,
         rel_path: &RelPath,
-        content_hash: ContentHash,
+        kind: LookupKind,
+        sources: ReadSources,
     ) -> bool {
-        let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = seen.insert(
-            (session_id.clone(), branch_id.clone(), rel_path.clone()),
-            content_hash,
-        ) != Some(content_hash);
-        if changed {
-            self.readset_gen.fetch_add(1, Ordering::Release);
+        let mut seen = self.lookup_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= LOOKUP_SEEN_CAPACITY {
+            // Recording a lookup twice is harmless, so forgetting is safe.
+            seen.clear();
         }
-        changed
+        let key = (
+            session_id.clone(),
+            branch_id.clone(),
+            rel_path.clone(),
+            kind,
+        );
+        match seen.entry(key) {
+            Entry::Occupied(occ) if occ.get().contains(sources) => false,
+            Entry::Occupied(mut occ) => {
+                let known = occ.get_mut();
+                *known = known.union(sources);
+                true
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(sources);
+                true
+            }
+        }
     }
 
     /// Clears cached `readset_seen` entries matching `paths` (or all paths on `branch_id` when `paths` is empty).

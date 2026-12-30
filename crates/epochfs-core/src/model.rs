@@ -533,6 +533,17 @@ pub struct ReadSetEntry {
     pub last_tool_name: String,
     #[serde(default = "default_readset_trust_level")]
     pub trust_level: TrustLevel,
+    /// Ways in which this content was read. Always empty in v2 workspaces.
+    #[serde(default, skip_serializing_if = "ReadSources::is_unknown_ref")]
+    pub sources: ReadSources,
+    /// When this content was first read, or 0 if it was read before v3 recorded it.
+    #[serde(default, skip_serializing_if = "is_zero_ns")]
+    pub first_read_ns: i64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
+pub(crate) const fn is_zero_ns(ns: &i64) -> bool {
+    *ns == 0
 }
 
 /// Set of ways in which a file was read, stored as bits in `readsets.sources` (v3 only).
@@ -569,6 +580,49 @@ impl ReadSources {
     pub const fn is_unknown(self) -> bool {
         self.0 == 0
     }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
+    pub(crate) const fn is_unknown_ref(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Names of the sources in the set, in bit order; empty when unknown.
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (Self::DIRECT, "direct"),
+            (Self::SEARCH, "search"),
+            (Self::GIT, "git"),
+            (Self::BUILD, "build"),
+            (Self::EPOCHFS, "epochfs"),
+            (Self::OTHER, "other"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| self.contains(*bit))
+        .map(|(_, name)| name)
+        .collect()
+    }
+}
+
+/// What a lookup recorded in `readset_lookups` learned (v3 only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupKind {
+    /// The names in a directory.
+    List,
+    /// That a path does not exist.
+    Missing,
+}
+
+/// A directory listing, or a query for a path that did not exist (`readset_lookups`, v3 only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadLookup {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub rel_path: RelPath,
+    pub kind: LookupKind,
+    pub first_seq: Seq,
+    pub sources: ReadSources,
 }
 
 /// In-flight open writable file handle captured when creating a checkpoint.
