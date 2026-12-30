@@ -1,6 +1,6 @@
 # 磁盘格式 v3 设计
 
-任务 S2-3,依据 `upgrade/stage1` 的 `c9ba00a`。本文只是设计,代码还没有实现。标"实测"的结论跑过实验;标"读码"的来自源码;其余是设计要求,由 S2-4、S2-7 用测试证明。合并语义见 [merge.md](merge.md)。
+任务 S2-3 的设计,由 S2-4(日志、快照、迁移)和 S2-7(大文件)实现;实现时改动过的地方见第 17 节。标"实测"的结论跑过实验;标"读码"的来自设计时的源码(`c9ba00a`)。合并语义见 [merge.md](merge.md)。
 
 ## 1. 要解决什么
 
@@ -33,7 +33,8 @@
       snap-<epoch,20 位十进制>.snap
   cas/<xx>/<hash>              小文件和大文件的块
   cas/<xx>/<文件 hash>.chunks  大文件的块清单
-  recovery/v2-backup/          迁移前的备份,用户明确丢弃前一直保留
+  recovery/v2-backup/          迁移前的备份和 backup.json,用户明确丢弃前一直保留
+  recovery/purge_pending.json  尚未做完的 purge(第 7 节)
 ```
 
 **MANIFEST** 是一份 JSON,末尾带自身的 BLAKE3。字段:
@@ -47,7 +48,8 @@
 | `next_tx`、`next_frame_seq` | 截断点之后可用的最小编号 |
 | `oldest_gen` | 重放必须从哪一代开始 |
 | `required_features` | 不认识其中任何一项的程序必须拒绝打开 |
-| `state` | `active`、`migrating` 或 `converting_to_v2` |
+| `state` | `active`、`migrating`、`converting_to_v2` 或 `restoring_backup` |
+| `db_generation` | `meta.db` 从快照重建过几次;别的进程据此发现自己打开的是旧库 |
 | `v2` | 备份的位置和哈希、v2 日志结束位置;没有备份时为空 |
 
 替换方法:写临时文件,fsync,rename,fsync 目录。MANIFEST 损坏时普通命令拒绝打开;`fsck` 可以用快照头和段头重建它,前提是快照通过校验、各段从 `cut_seq + 1` 起连续。
@@ -115,7 +117,7 @@
 
 | 步骤 | 做什么 | 在这一步之后崩溃 |
 | --- | --- | --- |
-| 1 | 持 `commit.lock`:把所有外部事务应用到 `meta.db`,确认没有未结束事务,轮换。`cut_seq` 是刚封口的段的最后事件 | 旧快照加全部旧段,完整 |
+| 1 | 持 `commit.lock`:把所有外部事务应用到 `meta.db`,轮换。`cut_seq` 是刚封口的段的最后事件。当前段里有未结束的事务时不轮换,在当前段的开头截断,把那个事务留给恢复流程 | 旧快照加全部旧段,完整 |
 | 2 | 放开锁,用独立连接 `VACUUM INTO` 临时文件。期间的新事件也可能进入副本,重放时会按 `tx_id` 跳过 | 同上,删临时文件 |
 | 3 | 检查副本:`integrity_check`、事件连续且最大编号不小于 `cut_seq`、各分支 `tree_root` 相符。同时完整校验要删除的已封段。压缩,fsync,重新读回核对,rename,fsync 目录 | 同上,多一个没人引用的快照,可删 |
 | 4 | **持久屏障**:在 `meta.db` 用 `synchronous=FULL` 提交一个事务,再 fsync `state_dir` 目录 | 同上 |
@@ -130,7 +132,7 @@
 
 ### 4.3 什么时候做
 
-`gc`、最后一个分支干净卸载、`init`、迁移,以及已封段总量超过 `max(32 MiB, 当前快照大小)` 时由守护进程在后台做。只保留一份快照。**不保留归档段**,原因见第 11 节。
+`gc`、`purge`、迁移时一定做。最后一个分支干净卸载时,日志超过 `max(1 MiB, 快照大小的 1/4)` 才做,免得每次卸载都等。已封段总量超过 `max(32 MiB, 当前快照大小)` 时由守护进程在后台做,每写满一段检查一次。只保留一份快照。**不保留归档段**,原因见第 11 节。
 
 任何时刻都有两份完整来源:`meta.db`,以及"快照加其后的段"。
 
@@ -150,7 +152,7 @@
 
 ### 4.5 `init`
 
-基线树只在快照里。顺序是:创建 `wal/v3/` 和第一段,写基线到 `meta.db`,做第一份快照,装上 MANIFEST,最后才允许提交事件。MANIFEST 出现之前崩溃且事件数为 0,重新扫描目录建基线。
+(没有实现:`init` 仍建 v2 工作区,见第 12 节。)基线树只在快照里。顺序是:创建 `wal/v3/` 和第一段,写基线到 `meta.db`,做第一份快照,装上 MANIFEST,最后才允许提交事件。MANIFEST 出现之前崩溃且事件数为 0,重新扫描目录建基线。
 
 ## 5. SQLite 改动
 
@@ -162,6 +164,7 @@
 | `readset_lookups` | 会话、分支、路径、类型(列目录,或查询的路径不存在)、`first_seq`、`sources` |
 | `readset_gaps` | 分支、起止 `seq`、起止时间、原因 |
 | `unstored_content` | 哈希、大小、原因;由事件推出,可以重建 |
+| `events` | 索引 `idx_events_branch_seq (branch_id, seq)`,使打开时查各分支最后事件的耗时与历史长度无关 |
 
 `sources` 是位集合,同一主键再次读到时做按位或:
 
@@ -239,9 +242,9 @@ v2 的"已经记录过"缓存会吞掉后面的读者(读码:`concurrency.rs`、
 墓碑只在 SQLite 里。先删对象、后做快照时,一旦从旧快照重建,正常回收的内容会被报成数据损坏。
 
 - 块可能被多个大文件共用。gc 先读完全部清单建立可达集合;**有一份清单读不出来,就一个块也不删**。
-- purge 若在第 1、3 步之间中断,下次打开时看到"purge 墓碑还在、对象也还在",要继续删完。purge 的对象是敏感内容,不能停在半路。
+- purge 开始时写 `recovery/purge_pending.json`,做完才删。中途中断的,由恢复流程、gc 或下一次 purge 继续做完。purge 的对象是敏感内容,不能停在半路。
 - purge 只删除内容,路径名和哈希仍在历史中,与 v2 一致(读码)。
-- v2 备份存在时,gc 把备份引用的哈希都算作可达。purge 优先于备份,照常删除,并在 MANIFEST 里记下备份缺少哪些内容。
+- v2 备份存在时,gc 把备份引用的哈希都算作可达。purge 优先于备份,照常删除,并在 `recovery/v2-backup/backup.json` 里记下备份缺少哪些内容。
 
 ## 8. `Merge` 事件
 
@@ -293,7 +296,7 @@ v2 的"已经记录过"缓存会吞掉后面的读者(读码:`concurrency.rs`、
 
 ### 10.1 前提
 
-持有全部分支锁、`snapshot.lock` 和 `commit.lock`;所有分支已卸载;没有 `.mounted`、`.needs_sync`、未结束事务和残缺尾部;完整 `fsck` 通过;剩余空间不少于 `meta.db` 与 `wal.log` 之和的 3 倍。任一项不满足,列出原因并退出,不改任何内容。
+持有全部分支锁、`snapshot.lock` 和 `commit.lock`;所有分支已卸载;没有 `.mounted`、`.needs_sync`、未结束事务和残缺尾部;历史没有缺口、引用的 CAS 对象都在、没有做到一半的 purge(不读工作文件,只查这几项);剩余空间不少于 `meta.db` 与 `wal.log` 之和的 3 倍。任一项不满足,列出原因并退出,不改任何内容。
 
 ### 10.2 步骤
 
@@ -302,8 +305,8 @@ v2 的"已经记录过"缓存会吞掉后面的读者(读码:`concurrency.rs`、
 | 1 | 用 `VACUUM INTO` 备份 `meta.db`,**复制** `wal.log`;各自 fsync,读回核对哈希,写 `recovery/v2-backup/` | 仍是 v2 |
 | 2 | 建 `wal/v3/`:新 `log_id`、第一段。在 `meta.db` 的副本上改成 v3 表结构并填新列,用它做快照;写 MANIFEST,`state=migrating`,记下 v2 日志的结束位置和哈希。全部 fsync | 仍是 v2。再次运行 `migrate` 时删掉重建 |
 | 3 | 在 `meta.db` 用一个 `synchronous=FULL` 事务改表结构、填新列、把 `schema_version` 改为 3。**这是 commit point**。随后 fsync `state_dir` | 见下 |
-| 4 | 把**原来那个** `wal.log` 文件截成 0 字节,写入至少 32 字节的非 WAL 内容,fsync | 见下 |
-| 5 | 删除 `wal.log`,建同名目录,fsync `wal/` | 重做第 5 步 |
+| 4 | 把**原来那个** `wal.log` 文件的前 64 字节改写成非 WAL 内容,fsync,再截短到 64 字节,fsync。先改写后截短:中途断电时,能分清"已开始写坏"和"旧程序又写过" | 见下 |
+| 5 | 建一个目录,用 `renameat2(RENAME_EXCHANGE)` 与 `wal.log` 对换,再删掉旧文件,fsync `wal/`。`wal.log` 这个名字任何时刻都存在 | 重做第 5 步 |
 | 6 | MANIFEST 改为 `active` | 重做第 5、6 步 |
 
 第 3 步之后、第 4 步之前崩溃时,`meta.db` 是 v3,`wal.log` 仍是完整的 v2 日志。下次打开先比较日志与 MANIFEST 记下的结束位置:
@@ -371,13 +374,13 @@ v2 的"已经记录过"缓存会吞掉后面的读者(读码:`concurrency.rs`、
 
 ## 12. 新程序怎样对待 v2 工作区
 
-继续按 v2 读写,行为不变。合并和大文件分块不可用,提示先运行 `migrate`。S2-4 和 S2-7 都通过之后,新建工作区才默认使用 v3。不提供"部分 v3"。
+继续按 v2 读写,行为不变。合并和大文件分块不可用,提示先运行 `migrate`。新建工作区仍是 v2,要用 v3 就运行一次 `migrate`;改默认值另行决定。不提供"部分 v3"。
 
 ## 13. 加锁顺序
 
 `snapshot.lock → inner → pending_readsets → journal → wal/commit.lock`。
 
-`snapshot.lock` 用 `try_lock` 获取,拿不到就放弃这次快照。持有 `journal` 或 `commit.lock` 时不得再去拿它。压缩、校验和 `VACUUM INTO` 期间不得持有 core 锁。
+`snapshot.lock` 只用 `try_lock` 获取,从不等待,所以持有 `journal` 时去试也不会死锁;拿不到就放弃这次快照。`gc` 和 `purge` 删对象之前必须有快照,拿不到就放开其他锁后重试,最多 60 秒。压缩、校验和 `VACUUM INTO` 期间不得持有 core 锁。
 
 ## 14. 自我挑错的结果
 
@@ -426,3 +429,16 @@ S2-4:
 S2-7:65 MiB 文件修改 1 字节只新增一个块和一份清单,可以恢复到旧版本;分块写入每一步强杀;共用的块不会被 gc 误删;有坏清单时不删任何块。
 
 复现脚本在交付目录 `s2-3-evidence/`,不进仓库。
+
+## 17. 实现时的改动和实测
+
+| 改动 | 原因 |
+| --- | --- |
+| 待办的 purge 记在 `recovery/purge_pending.json`,不记在 `meta.db` | 记在库里会进快照,从快照重建后会把已做完的 purge 再做一遍 |
+| 挂载时的恢复只检查当前段起的事件所引用的 CAS 对象,`fsck` 检查全部 | 否则打开耗时随历史增长。对象总是先 fsync,事件才提交,所以更早的对象不会因崩溃而缺失 |
+| 转换命令每次开头先做完或撤销上一次被中断的转换 | `--restore-backup` 在移走 `meta.db` 之后连续被杀两次,重跑同一命令曾报"找不到 meta.db" |
+| 放不进一条记录的 restore 在碰工作目录之前就拒绝 | 原来先改完再回滚 |
+
+旧程序(`6987b08`、`e34974c`)在迁移后的工作区上,第 9 节和 10.3 的结论成立,只有一处补充:`meta.db` 丢失时,旧的 `claim add` 不打开日志,会留下一个空的 v2 `meta.db`。新程序能认出来,并从快照重建。
+
+断电安全的依据是在 ext4 上反复模拟断电(`EXT4_IOC_SHUTDOWN`,不刷日志)。局限:逐个去掉单次 fsync 时,多数情况测试看不出差别,因为相邻的 fsync 会让 ext4 一并提交;所以它证明的是现有顺序在 ext4 上安全,不是每一次 fsync 都不可少,也不覆盖其他文件系统。

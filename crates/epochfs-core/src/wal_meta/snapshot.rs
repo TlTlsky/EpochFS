@@ -34,6 +34,7 @@ const SNAPSHOT_MAGIC: [u8; 8] = *b"EPOCHSNP";
 const FORMAT: u32 = 3;
 const SNAPSHOT_HEADER_LEN: usize = 160;
 const HEADER_CRC_AT: usize = SNAPSHOT_HEADER_LEN - 4;
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
 const BUF_LEN: usize = 256 * 1024;
