@@ -36,6 +36,13 @@ struct Batch {
     done: mpsc::Sender<()>,
 }
 
+#[derive(Debug)]
+struct SelfInval {
+    target: Option<Notifier>,
+    ino: u64,
+    done: mpsc::Sender<()>,
+}
+
 #[derive(Debug, Default)]
 struct EpochState {
     next_gen: u64,
@@ -52,6 +59,8 @@ pub(crate) struct LinuxFuseCacheInvalidator {
     backoff_until: Mutex<HashMap<u64, Instant>>,
     tx: Option<mpsc::Sender<Batch>>,
     worker: Option<JoinHandle<()>>,
+    self_tx: Option<mpsc::Sender<SelfInval>>,
+    self_worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     dispatched_batches: std::sync::atomic::AtomicU64,
 }
@@ -77,15 +86,20 @@ impl Drop for Registration {
 impl Drop for LinuxFuseCacheInvalidator {
     fn drop(&mut self) {
         drop(self.tx.take());
+        drop(self.self_tx.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(self_worker) = self.self_worker.take() {
+            let _ = self_worker.join();
         }
     }
 }
 
 impl LinuxFuseCacheInvalidator {
-    /// Always starts the notification worker thread (even when `ttl == 0` under `Fixed`) so
-    /// `[0, EOF]` data page-cache invalidations (`inval_inode(ino, 0, -1)`) stay active.
+    /// Always starts the notification worker threads (even when `ttl == 0` under `Fixed`) so
+    /// `[0, EOF]` data page-cache invalidations (`inval_inode(ino, 0, -1)`) stay active without
+    /// same-view `flush`/`release` evictions head-of-line-blocking cross-view `inval_entry`.
     pub(crate) fn start(ttl: Duration, policy: TtlPolicy) -> io::Result<Arc<Self>> {
         let (tx, rx) = mpsc::channel::<Batch>();
         let worker = thread::Builder::new()
@@ -115,6 +129,20 @@ impl LinuxFuseCacheInvalidator {
                     let _ = batch.done.send(());
                 }
             })?;
+        let (self_tx, self_rx) = mpsc::channel::<SelfInval>();
+        let self_worker = thread::Builder::new()
+            .name("epochfs-self-notify".into())
+            .spawn(move || {
+                for item in self_rx {
+                    if let Some(target) = item.target
+                        && let Err(e) = target.inval_inode(item.ino, 0, -1)
+                        && !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTCONN))
+                    {
+                        eprintln!("epochfs: self page-cache invalidation failed: {e}");
+                    }
+                    let _ = item.done.send(());
+                }
+            })?;
         Ok(Arc::new(Self {
             ttl,
             policy,
@@ -124,6 +152,8 @@ impl LinuxFuseCacheInvalidator {
             backoff_until: Mutex::default(),
             tx: Some(tx),
             worker: Some(worker),
+            self_tx: Some(self_tx),
+            self_worker: Some(self_worker),
             #[cfg(test)]
             dispatched_batches: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -264,12 +294,10 @@ impl LinuxFuseCacheInvalidator {
             return true;
         };
         let (done, ack) = mpsc::channel();
-        if self.tx.as_ref().is_none_or(|tx| {
-            tx.send(Batch {
-                groups: vec![TargetedChanges {
-                    targets: vec![target],
-                    changes: vec![Change::Inode(ino)],
-                }],
+        if self.self_tx.as_ref().is_none_or(|tx| {
+            tx.send(SelfInval {
+                target: Some(target),
+                ino,
                 done,
             })
             .is_err()
@@ -312,19 +340,32 @@ impl LinuxFuseCacheInvalidator {
 
     /// Waits on the control-plane thread until all queued invalidations have been flushed to `/dev/fuse`.
     pub(crate) fn sync_barrier(&self) {
-        let Some(ref tx) = self.tx else {
-            return;
-        };
-        let (done, ack) = mpsc::channel();
-        if tx
-            .send(Batch {
-                groups: Vec::new(),
-                done,
-            })
-            .is_ok()
-            && ack.recv_timeout(Duration::from_secs(10)).is_err()
-        {
-            eprintln!("epochfs: control cache invalidation barrier delayed");
+        if let Some(ref tx) = self.tx {
+            let (done, ack) = mpsc::channel();
+            if tx
+                .send(Batch {
+                    groups: Vec::new(),
+                    done,
+                })
+                .is_ok()
+                && ack.recv_timeout(Duration::from_secs(10)).is_err()
+            {
+                eprintln!("epochfs: control cache invalidation barrier delayed");
+            }
+        }
+        if let Some(ref self_tx) = self.self_tx {
+            let (done, ack) = mpsc::channel();
+            if self_tx
+                .send(SelfInval {
+                    target: None,
+                    ino: 0,
+                    done,
+                })
+                .is_ok()
+                && ack.recv_timeout(Duration::from_secs(10)).is_err()
+            {
+                eprintln!("epochfs: self cache invalidation barrier delayed");
+            }
         }
     }
 

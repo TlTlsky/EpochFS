@@ -738,19 +738,20 @@ impl ViewSessionCore {
         let shared = &ctx.shared;
         let acc = flags & open_flags::O_ACCMODE;
         let append_mode = (flags & open_flags::O_APPEND) != 0;
-        let (mode, create_count_pending) = if matches!(open_mode, TrackedOpenMode::Existing)
-            && (flags & open_flags::O_TRUNC) != 0
-            && self.inodes.is_live(ino)
-        {
-            supersede_same_session_siblings_on_open_trunc(
-                shared,
-                ino,
-                &before_state,
-                &open_identity,
-            )
-        } else {
-            (before_state.mode, false)
-        };
+        let (mode, create_count_pending, open_create_pin) =
+            if matches!(open_mode, TrackedOpenMode::Existing)
+                && (flags & open_flags::O_TRUNC) != 0
+                && self.inodes.is_live(ino)
+            {
+                supersede_same_session_siblings_on_open_trunc(
+                    shared,
+                    ino,
+                    &before_state,
+                    &open_identity,
+                )
+            } else {
+                (before_state.mode, false, None)
+            };
 
         let opened_rel_path = self
             .inodes
@@ -840,6 +841,7 @@ impl ViewSessionCore {
                     had_trunc,
                     is_new_file: false,
                     create_count_pending,
+                    open_create_pin,
                     dirty,
                     dirty_flag: Arc::new(AtomicBool::new(dirty)),
                     detached: Arc::new(AtomicBool::new(false)),
@@ -2170,6 +2172,9 @@ impl ViewSessionCore {
                                 } else {
                                     (None, None)
                                 };
+                                let open_create_pin = shared
+                                    .engine
+                                    .pin_open_create(shared.branch_id.clone(), rel_path.clone());
                                 {
                                     let create_draft = DraftEvent::from_identity(
                                         &open_identity,
@@ -2206,6 +2211,7 @@ impl ViewSessionCore {
                                         .as_deref_mut()
                                 {
                                     tw.create_count_pending = true;
+                                    tw.open_create_pin = open_create_pin;
                                 }
                                 inval.push_entry(Some(&self.view_id), parent, name);
                                 drop(conc_lock);
@@ -4207,9 +4213,10 @@ fn supersede_same_session_siblings_on_open_trunc(
     ino: u64,
     before_state: &FileState,
     open_identity: &AttributedIdentity,
-) -> (u32, bool) {
+) -> (u32, bool, Option<crate::runtime::OpenCreatePin>) {
     let mut effective_mode = before_state.mode;
     let mut inherit_create_count_pending = false;
+    let mut inherited_pin = None;
     let mut entries: Vec<_> = shared
         .active_handles
         .snapshot()
@@ -4250,6 +4257,11 @@ fn supersede_same_session_siblings_on_open_trunc(
             tw.create_count_pending = false;
             inherit_create_count_pending = true;
         }
+        if inherited_pin.is_none() {
+            inherited_pin = tw.open_create_pin.take();
+        } else {
+            tw.open_create_pin = None;
+        }
         if let Some(st) = tw.staged.take() {
             let _ = st.discard();
         }
@@ -4265,7 +4277,7 @@ fn supersede_same_session_siblings_on_open_trunc(
         tw.update_committed_baseline(before_state);
     }
 
-    (effective_mode, inherit_create_count_pending)
+    (effective_mode, inherit_create_count_pending, inherited_pin)
 }
 
 /// Same-session handles share one inode on a native filesystem: once `sealed_fh` replaced the
@@ -4942,6 +4954,7 @@ fn seal_live_tracked_route(
     let conflict_sidecar = sidecar_rel.clone();
     // The live `lower_dir` file was replaced (even if a later parent-dir fsync fails):
     // same-session sibling handles across all views on this branch must rebase onto `after_state`.
+    let _held_create_pin = tw.open_create_pin.take();
     *promoted_for_siblings = Some((after_state.clone(), tw.open_identity.clone(), sidecar_rel));
     tw.update_committed_baseline(&after_state);
     tw.conflict_rejected = false;
@@ -4966,6 +4979,7 @@ fn seal_live_tracked_route(
     });
 
     if draft.meta.conflict.is_some() {
+        drop(_held_create_pin);
         shared.flush_path_or_prefix_errno(rel_path)?;
         shared.commit_events_errno(vec![draft.into_workspace_event()])?;
         shared.record_conflict_dir(rel_path);
@@ -4973,7 +4987,10 @@ fn seal_live_tracked_route(
             shared.record_conflict_dir(sc);
         }
     } else {
-        shared.submit_write_deferred_errno(draft, deferred_cas, absorb_create_unit)?;
+        let submit_res =
+            shared.submit_write_deferred_errno(draft, deferred_cas, absorb_create_unit);
+        drop(_held_create_pin);
+        submit_res?;
         if fsync_requested || tw.explicit_fsynced {
             shared.flush_path_or_prefix_errno(rel_path)?;
         }

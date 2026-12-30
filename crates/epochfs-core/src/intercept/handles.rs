@@ -35,6 +35,7 @@ pub struct TrackedWritableState {
     pub had_trunc: bool,
     pub is_new_file: bool,
     pub create_count_pending: bool,
+    pub open_create_pin: Option<crate::runtime::OpenCreatePin>,
     pub dirty: bool,
     pub dirty_flag: Arc<AtomicBool>,
     pub detached: Arc<AtomicBool>,

@@ -741,6 +741,21 @@ fn coalescer_txs(commits: Vec<CoalescedCommit>) -> Vec<Vec<CoalescedCommit>> {
     commits.into_iter().map(|c| vec![c]).collect()
 }
 
+/// RAII guard deferring background timer auto-expiry of an unsealed [`OpKind::Create`] draft
+/// while the creating writable handle remains open.
+#[derive(Debug)]
+pub struct OpenCreatePin {
+    engine: Arc<EngineState>,
+    branch_id: BranchId,
+    rel_path: RelPath,
+}
+
+impl Drop for OpenCreatePin {
+    fn drop(&mut self) {
+        self.engine.unpin_open_create(&self.branch_id, &self.rel_path);
+    }
+}
+
 /// Platform-independent mutex/condvar coordinator driving [`WriteCoalescer`],
 /// [`PendingReadSetBuffer`], [`KernelCacheInvalidator`], and [`Journal`] commits.
 pub struct EngineState {
@@ -1133,6 +1148,40 @@ impl EngineState {
     #[must_use]
     pub const fn coalesce_window(&self) -> Duration {
         self.coalesce_window
+    }
+
+    /// Pins `(branch_id, rel_path)` while its newly created `O_CREAT` handle remains open and
+    /// unsealed so background timer expiry does not prematurely split `OpKind::Create(0B)`.
+    #[must_use]
+    pub fn pin_open_create(
+        self: &Arc<Self>,
+        branch_id: BranchId,
+        rel_path: RelPath,
+    ) -> Option<OpenCreatePin> {
+        if self.coalesce_window.is_zero() {
+            return None;
+        }
+        {
+            let mut guard = self.lock_inner_raw();
+            guard
+                .coalescer
+                .pin_open_create(branch_id.clone(), rel_path.clone(), Instant::now());
+        }
+        Some(OpenCreatePin {
+            engine: Arc::clone(self),
+            branch_id,
+            rel_path,
+        })
+    }
+
+    pub(crate) fn unpin_open_create(&self, branch_id: &BranchId, rel_path: &RelPath) {
+        let released = {
+            let mut guard = self.lock_inner_raw();
+            guard.coalescer.unpin_open_create(branch_id, rel_path)
+        };
+        if released {
+            self.cv.notify_one();
+        }
     }
 
     /// Returns the registered [`KernelCacheInvalidator`] callback handle.

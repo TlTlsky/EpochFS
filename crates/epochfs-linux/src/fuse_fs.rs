@@ -171,6 +171,22 @@ impl EpochFuseFs {
             .is_some_and(|c| c.policy() == TtlPolicy::Adaptive)
     }
 
+    /// Maps `ENOENT` on a dead cached inode (`!is_live(ino)`) to `ESTALE` when metadata TTL caching
+    /// is active, prompting Linux VFS (`do_filp_open` / `vfs_statx` / `retry_estale`) to revalidate
+    /// the stale positive dentry via `LOOKUP_REVAL` (`FUSE_LOOKUP`) and proceed cleanly (e.g. into
+    /// `FUSE_CREATE` on cross-view `rm` + `touch`).
+    fn map_stale_cached_enoent(&self, ino: u64, err: libc::c_int) -> libc::c_int {
+        if err == libc::ENOENT
+            && self.metadata_cache_enabled()
+            && ino != epochfs_core::runtime::ROOT_INODE_ID
+            && !self.core.inodes.is_live(ino)
+        {
+            libc::ESTALE
+        } else {
+            err
+        }
+    }
+
     fn is_writing(&self, ino: u64) -> bool {
         self.writing_inodes.contains_key(&ino)
     }
@@ -435,7 +451,11 @@ impl Filesystem for EpochFuseFs {
     fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
         match self.getattr_with_ttl(req.pid(), ino, fh) {
             Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(if fh.is_none() {
+                self.map_stale_cached_enoent(ino, err)
+            } else {
+                err
+            }),
         }
     }
 
@@ -468,14 +488,18 @@ impl Filesystem for EpochFuseFs {
         };
         match self.setattr_with_ttl(req.pid(), req.uid(), ino, spec) {
             Ok((ttl, attr)) => reply.attr(&ttl, &to_fuse_attr(attr)),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(if fh.is_none() {
+                self.map_stale_cached_enoent(ino, err)
+            } else {
+                err
+            }),
         }
     }
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
         match self.core.readlink_op(ino) {
             Ok(target) => reply.data(target.as_os_str().as_bytes()),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
         }
     }
 
@@ -589,7 +613,7 @@ impl Filesystem for EpochFuseFs {
                 }
                 reply.opened(fh, reply_flags);
             }
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
         }
     }
 
@@ -720,7 +744,7 @@ impl Filesystem for EpochFuseFs {
     fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
         match self.core.opendir_op(ino) {
             Ok(fh) => reply.opened(fh, 0),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(self.map_stale_cached_enoent(ino, err)),
         }
     }
 
@@ -1802,6 +1826,132 @@ mod tests {
 
         drop(fs_a);
         drop(fs_b);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn stale_positive_dentry_after_unnotified_cross_view_unlink_revalidates_via_estale() {
+        let fuse_ok = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok()
+            && std::process::Command::new("fusermount3")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !fuse_ok {
+            return;
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        let mnt_a = dir.path().join("mnt_a");
+        let mnt_b = dir.path().join("mnt_b");
+        for d in [&state_dir, &lower_dir, &mnt_a, &mnt_b] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(lower_dir.join("git_02.txt"), b"v1\n").unwrap();
+        fs::write(lower_dir.join("deleted_open.txt"), b"gone\n").unwrap();
+        fs::write(lower_dir.join("deleted_chmod.txt"), b"gone2\n").unwrap();
+        fs::write(lower_dir.join("replaced.txt"), b"old-body\n").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let cache =
+            LinuxFuseCacheInvalidator::start(Duration::from_secs(10), TtlPolicy::Fixed).unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        shared.set_cache_invalidator(
+            Arc::clone(&cache) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+
+        let fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+        // Intentionally omit `cache.register("agy-s2", ...)` so cross-view `inval_entry` never
+        // reaches `mnt_b`'s kernel dcache, deterministically reproducing a delayed invalidation.
+        let fs_b = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s2")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        let sess_a = fuser::spawn_mount2(fs_a, &mnt_a, &mount_options("estale-a")).unwrap();
+        let sess_b = fuser::spawn_mount2(fs_b, &mnt_b, &mount_options("estale-b")).unwrap();
+
+        // Populate positive 10s dentries in `mnt_b`'s Linux kernel dcache.
+        assert_eq!(fs::metadata(mnt_b.join("git_02.txt")).unwrap().len(), 3);
+        assert_eq!(
+            fs::metadata(mnt_b.join("deleted_open.txt")).unwrap().len(),
+            5
+        );
+        assert_eq!(
+            fs::metadata(mnt_b.join("deleted_chmod.txt")).unwrap().len(),
+            6
+        );
+        assert_eq!(fs::metadata(mnt_b.join("replaced.txt")).unwrap().len(), 9);
+
+        // Mutate through `mnt_a`: unlink `git_02.txt`, `deleted_open.txt`, `deleted_chmod.txt`, and replace `replaced.txt`.
+        fs::remove_file(mnt_a.join("git_02.txt")).unwrap();
+        fs::remove_file(mnt_a.join("deleted_open.txt")).unwrap();
+        fs::remove_file(mnt_a.join("deleted_chmod.txt")).unwrap();
+        fs::remove_file(mnt_a.join("replaced.txt")).unwrap();
+        fs::write(mnt_a.join("replaced.txt"), b"new-version\n").unwrap();
+
+        // 1. `touch` (`openat(O_WRONLY|O_CREAT)`) on `mnt_b` must trigger kernel `LOOKUP_REVAL`
+        //    via `-ESTALE` and succeed via `FUSE_CREATE` instead of failing with `ENOENT`.
+        {
+            use std::io::Write;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(mnt_b.join("git_02.txt"))
+                .expect("open(O_CREAT) across stale positive dentry must revalidate and create");
+            f.write_all(b"recreated\n").unwrap();
+        }
+        assert_eq!(fs::read(mnt_a.join("git_02.txt")).unwrap(), b"recreated\n");
+
+        // 2. `open(O_RDONLY)` and `chmod` (`setattr`) on `mnt_b` must revalidate via `LOOKUP_REVAL`
+        //    -> `FUSE_LOOKUP` -> surface `NotFound` (`ENOENT`, never `ESTALE`) and evict the stale dentry.
+        let open_err = File::open(mnt_b.join("deleted_open.txt")).unwrap_err();
+        assert_eq!(open_err.kind(), std::io::ErrorKind::NotFound, "{open_err:?}");
+        assert_eq!(
+            fs::metadata(mnt_b.join("deleted_open.txt"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let perm = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        let chmod_err = fs::set_permissions(mnt_b.join("deleted_chmod.txt"), perm).unwrap_err();
+        assert_eq!(
+            chmod_err.kind(),
+            std::io::ErrorKind::NotFound,
+            "{chmod_err:?}"
+        );
+
+        // 3. `open(O_RDONLY)` on a replaced path must revalidate to the new inode seamlessly.
+        assert_eq!(
+            fs::read(mnt_b.join("replaced.txt")).unwrap(),
+            b"new-version\n"
+        );
+
+        drop(sess_b);
+        drop(sess_a);
         shared.shutdown();
     }
 }

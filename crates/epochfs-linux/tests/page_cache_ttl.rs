@@ -377,3 +377,66 @@ fn readdirplus_large_directory_listing_and_git_status_stay_accurate() {
         assert!(status.lines().all(|l| l.starts_with(" D ")), "{status}");
     }
 }
+
+#[test]
+fn cross_view_unlink_then_touch_under_ttl1000_and_rdwr_flush_load_never_fails() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    let env = Env::start(&[("churn.bin", b"seed")], 1000, TtlPolicy::Fixed, false);
+    let view_a = env.view("agy-a");
+    let view_b = env.view("agy-b");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let churn_path = view_b.join("churn.bin");
+    // Background `O_RDWR` write/close churn triggers continuous same-view page-cache evictions.
+    let bg = thread::spawn(move || {
+        let mut i = 0u64;
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&churn_path)
+                .unwrap();
+            f.write_all(&i.to_le_bytes()).unwrap();
+            f.flush().unwrap();
+            i += 1;
+        }
+    });
+
+    for round in 0..60u32 {
+        let target_a = view_a.join("git_02.txt");
+        let target_b = view_b.join("git_02.txt");
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&target_b)
+                .unwrap_or_else(|e| panic!("round {round} initial touch on view_b failed: {e:?}"));
+            writeln!(f, "b-{round}").unwrap();
+        }
+        // Cache positive dentry on view_b, unlink on view_a, immediately `touch` on view_b.
+        assert!(fs::metadata(&target_b).is_ok());
+        fs::remove_file(&target_a).unwrap();
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&target_b)
+                .unwrap_or_else(|e| {
+                    panic!("round {round} post-unlink touch on view_b failed: {e:?}")
+                });
+            writeln!(f, "recreated-{round}").unwrap();
+        }
+        fs::remove_file(&target_b).unwrap();
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    bg.join().unwrap();
+}

@@ -19,6 +19,7 @@ use crate::security_gc::policy::{
 use crate::staging::DeferredCasBlob;
 
 const MAX_WINDOW_MULTIPLIER: u32 = 5;
+const MAX_OPEN_CREATE_HOLD: Duration = Duration::from_secs(5);
 
 const INTERNAL_SIDECAR_RULES: &[&str] = &["*.epochfs-conflict.*", ".epochfs-conflict.*"];
 
@@ -495,6 +496,7 @@ struct BufferedEntry {
 pub struct WriteCoalescer {
     window: Duration,
     entries: Vec<BufferedEntry>,
+    open_creates: Vec<(BranchId, RelPath, usize, Instant)>,
 }
 
 impl WriteCoalescer {
@@ -504,7 +506,64 @@ impl WriteCoalescer {
         Self {
             window,
             entries: Vec::new(),
+            open_creates: Vec::new(),
         }
+    }
+
+    /// Marks `(branch_id, rel_path)` as having an open unsealed `O_CREAT` handle so background
+    /// timer expiry does not split `OpKind::Create(0B)` from its first handle-close write.
+    pub fn pin_open_create(&mut self, branch_id: BranchId, rel_path: RelPath, now: Instant) {
+        if let Some((_, _, count, pinned_at)) = self
+            .open_creates
+            .iter_mut()
+            .find(|(b, p, _, _)| *b == branch_id && *p == rel_path)
+        {
+            if *count == 0 {
+                *pinned_at = now;
+            }
+            *count = count.saturating_add(1);
+        } else {
+            self.open_creates.push((branch_id, rel_path, 1, now));
+        }
+    }
+
+    /// Decrements the open-create pin count for `(branch_id, rel_path)`, returning `true` when the
+    /// last open `O_CREAT` handle on that path has sealed or closed.
+    pub fn unpin_open_create(&mut self, branch_id: &BranchId, rel_path: &RelPath) -> bool {
+        let Some(pos) = self
+            .open_creates
+            .iter()
+            .position(|(b, p, _, _)| b == branch_id && p == rel_path)
+        else {
+            return false;
+        };
+        if self.open_creates[pos].2 <= 1 {
+            self.open_creates.swap_remove(pos);
+            true
+        } else {
+            self.open_creates[pos].2 -= 1;
+            false
+        }
+    }
+
+    fn open_create_hold_until(&self, entry: &BufferedEntry) -> Option<Instant> {
+        if self.open_creates.is_empty()
+            || entry.kind != EntryKind::Write
+            || entry.event.op != OpKind::Create
+        {
+            return None;
+        }
+        self.open_creates
+            .iter()
+            .find(|(b, p, count, _)| {
+                *count > 0 && *b == entry.event.branch_id && *p == entry.event.rel_path
+            })
+            .map(|(_, _, _, pinned_at)| *pinned_at + MAX_OPEN_CREATE_HOLD)
+    }
+
+    fn effective_deadline(&self, entry: &BufferedEntry) -> Instant {
+        self.open_create_hold_until(entry)
+            .map_or(entry.deadline, |hold| entry.deadline.max(hold))
     }
 
     /// Returns the configured coalescing window duration.
@@ -580,17 +639,22 @@ impl WriteCoalescer {
                 && e.event.branch_id == draft.branch_id
                 && e.event.rel_path == draft.rel_path
         }) {
+            let is_pinned_create = self
+                .open_create_hold_until(&self.entries[idx])
+                .is_some_and(|hold| now < hold);
             let can_fold = {
                 let entry = &self.entries[idx];
                 entry.event.actor_id == draft.actor_id
                     && entry.event.session_id == draft.session_id
                     && entry.event.meta.conflict_status == ConflictStatus::None
                     && draft.meta.conflict_status == ConflictStatus::None
-                    && now < entry.deadline
+                    && (now < entry.deadline || is_pinned_create)
             };
             if can_fold {
                 let entry = &mut self.entries[idx];
-                let added_count = if absorb_create_unit && entry.event.op == OpKind::Create {
+                let reset_post_close_window =
+                    absorb_create_unit && entry.event.op == OpKind::Create;
+                let added_count = if reset_post_close_window {
                     draft.meta.coalesced_count.saturating_sub(1)
                 } else {
                     draft.meta.coalesced_count
@@ -624,6 +688,9 @@ impl WriteCoalescer {
                 }
                 if let Some(superseded) = std::mem::replace(&mut entry.deferred_cas, deferred_cas) {
                     superseded.discard_pending();
+                }
+                if reset_post_close_window {
+                    entry.first_seen = now;
                 }
                 entry.deadline = capped_deadline(now, entry.first_seen, self.window);
                 return Vec::new();
@@ -857,7 +924,23 @@ impl WriteCoalescer {
 
     /// Drains in arrival order all buffered entries (with deferred CAS snapshots) whose deadline has reached `now`.
     pub fn drain_expired_commits(&mut self, now: Instant) -> Vec<CoalescedCommit> {
-        self.drain_matching_commits(|e| e.deadline <= now)
+        if self.open_creates.is_empty() {
+            return self.drain_matching_commits(|e| e.deadline <= now);
+        }
+        let mut drained = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in std::mem::take(&mut self.entries) {
+            if self.effective_deadline(&entry) <= now {
+                drained.push(CoalescedCommit {
+                    event: entry.event,
+                    deferred_cas: entry.deferred_cas,
+                });
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        drained
     }
 
     /// Drains all buffered entries in arrival order.
@@ -882,7 +965,10 @@ impl WriteCoalescer {
     /// Returns the earliest pending deadline, if any entries are buffered.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.entries.iter().map(|e| e.deadline).min()
+        self.entries
+            .iter()
+            .map(|e| self.effective_deadline(e))
+            .min()
     }
 
     /// Returns `true` if a tracked write or unlink event is currently buffered for `(branch_id, rel_path)`.

@@ -2391,4 +2391,87 @@ mod wht02_deferred_cas_tests {
             0
         );
     }
+
+    #[test]
+    fn open_create_exceeding_coalesce_window_folds_into_single_create_event() {
+        let tmp = tempdir().unwrap();
+        let (_lower_dir, state_dir, _cas, shared) =
+            setup_intercept(tmp.path(), Duration::from_millis(30), &[]);
+        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+
+        // 1. `open(O_CREAT)` held open longer than `coalesce_window` (80ms > 30ms) before
+        //    `write` + `close` must NOT split into `[Create(0B), Write(payload)]`.
+        let (_, fh, _) = view_a
+            .create_file(
+                101,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("slow_bash.txt"),
+                0o644,
+                0,
+                open_flags::O_WRONLY | open_flags::O_CREAT,
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(85));
+        let payload = b"payload-after-85ms\n";
+        view_a.write_handle(101, fh, 0, payload).unwrap();
+        view_a.flush_handle(101, 1000, fh).unwrap();
+        view_a.release_handle(101, 1000, fh).unwrap();
+
+        // 2. Empty `touch` (`open(O_CREAT)` held open 85ms > 30ms then closed with 0 writes)
+        //    must still auto-flush via background flusher once the handle closes.
+        let (_, empty_fh, _) = view_a
+            .create_file(
+                101,
+                1000,
+                ROOT_INODE_ID,
+                OsStr::new("slow_empty.txt"),
+                0o644,
+                0,
+                open_flags::O_WRONLY | open_flags::O_CREAT,
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(85));
+        view_a.flush_handle(101, 1000, empty_fh).unwrap();
+        view_a.release_handle(101, 1000, empty_fh).unwrap();
+        thread::sleep(Duration::from_millis(75));
+
+        let db_live = super::MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let empty_events = db_live
+            .query_history(&super::HistoryFilter {
+                branch: Some("main".to_string()),
+                path: Some(RelPath::new("slow_empty.txt").unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            empty_events.len(),
+            1,
+            "empty create must auto-flush once handle closes: {empty_events:?}"
+        );
+        assert_eq!(empty_events[0].op, OpKind::Create);
+        assert_eq!(empty_events[0].after_state.size, 0);
+
+        let bash_events = db_live
+            .query_history(&super::HistoryFilter {
+                branch: Some("main".to_string()),
+                path: Some(RelPath::new("slow_bash.txt").unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            bash_events.len(),
+            1,
+            "slow open(O_CREAT)->write->close must fold into 1 Create event, got: {bash_events:?}"
+        );
+        assert_eq!(bash_events[0].op, OpKind::Create);
+        assert_eq!(
+            bash_events[0].after_state.content_hash,
+            Some(ContentHash::of(payload))
+        );
+        assert_eq!(bash_events[0].meta.coalesced_count, 1);
+
+        drop(view_a);
+        shared.shutdown();
+    }
 }
