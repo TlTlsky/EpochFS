@@ -1061,13 +1061,16 @@ fn test5_dynamic_view_lifecycle_remove_view_and_zero_leak_cleanup() {
     );
 
     let db = MetaDb::open_read_only(env.state_dir.join("meta.db")).unwrap();
-    let b_events = db
+    let mut b_events = db
         .query_history(&HistoryFilter {
             path: Some(RelPath::new("after_a_removed.txt").unwrap()),
             limit: 10,
             ..HistoryFilter::default()
         })
         .unwrap();
+    // The kernel releases handles asynchronously, so the read through `mnt_main` may still see the
+    // writer as active and be logged as a concurrent `Read`.
+    b_events.retain(|e| e.op != OpKind::Read);
     assert_eq!(b_events.len(), 1);
     assert_eq!(b_events[0].actor_id.as_str(), "agent:antigravity");
     assert_eq!(b_events[0].session_id.as_str(), "agy-s2");
