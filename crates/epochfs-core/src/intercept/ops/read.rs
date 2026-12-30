@@ -331,30 +331,20 @@ impl ViewSessionCore {
         if offset < 0 {
             return Err(errno::EINVAL);
         }
-        if let Some((co_fh, ref co_h)) = self.handles.checked_out
-            && co_fh == fh
-            && let HandleKind::TrackedWritable(tw) = &co_h.kind
-        {
-            let (n, pending) = self.read_tracked_writable_into(tw, offset as u64, size, buf)?;
-            return self.finish_tracked_writable_read(n, pending);
-        }
-        let handle = match self.handles.get_entry(fh) {
-            Some(HandleEntry::SharedWritable { slot, .. }) => {
+        let handle = match self.handles.get(fh).ok_or(errno::EBADF)? {
+            HandleEntry::SharedWritable(h) => {
                 let (n, pending) = {
-                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = h.lock_slot();
                     let tw = guard.as_deref().ok_or(errno::EBADF)?;
                     self.read_tracked_writable_into(tw, offset as u64, size, buf)?
                 };
                 return self.finish_tracked_writable_read(n, pending);
             }
-            Some(HandleEntry::Local(h)) => h,
-            None => return Err(errno::EBADF),
+            HandleEntry::Local(h) => h,
         };
+        let handle = handle.read();
         match &handle.kind {
-            HandleKind::TrackedWritable(tw) => {
-                let (n, pending) = self.read_tracked_writable_into(tw, offset as u64, size, buf)?;
-                self.finish_tracked_writable_read(n, pending)
-            }
+            HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
             HandleKind::Passthrough { file, .. } => {
                 if let Some(ctx) = self.intercept.as_ref()
                     && let Some(vbytes) = ctx.shared.virtual_git_passthrough_bytes(fh)
@@ -443,14 +433,6 @@ impl ViewSessionCore {
     /// Returns the committed content hash bound to an open `TrackedReadOnly` handle, if any.
     #[must_use]
     pub fn handle_content_hash(&self, fh: u64) -> Option<ContentHash> {
-        match self.handles.get_entry(fh)? {
-            HandleEntry::Local(h) => match &h.kind {
-                HandleKind::TrackedReadOnly {
-                    committed_state, ..
-                } => committed_state.content_hash,
-                _ => None,
-            },
-            HandleEntry::SharedWritable { .. } => None,
-        }
+        self.handles.get_local(fh)?.read_only_hash.flatten()
     }
 }

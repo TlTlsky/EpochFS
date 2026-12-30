@@ -1069,7 +1069,7 @@ fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidati
     )
     .unwrap();
 
-    let mut view_agent = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agent-view");
+    let view_agent = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agent-view");
     let mut view_git = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "user-view");
 
     // Create baseline checkpoint `cp-wt-base` while `config.toml` has `limit = 100`.

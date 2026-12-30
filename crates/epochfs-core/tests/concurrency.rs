@@ -154,7 +154,7 @@ fn model_parsers_and_event_meta_backward_compat() {
 fn conc1_read_committed_isolation_readset_and_deduped_concurrent_read_events() {
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     let ino = create_and_seal(&mut v1, 101, "shared.txt", b"version-1");
     shared.flush_coalescer().unwrap();
@@ -275,7 +275,7 @@ fn conc1_read_committed_isolation_readset_and_deduped_concurrent_read_events() {
 fn conc2_sidecar_vs_reject_same_session_linearity_and_conflict_resolution() {
     let (_dir, state_dir, lower_dir, shared) = setup_runtime();
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     let base_bytes = b"base-v0";
     let h0 = ContentHash::of(base_bytes);
@@ -781,7 +781,7 @@ fn conc3_8_threads_200_cyclic_renames_deadlock_stress() {
         let m = Arc::clone(&mgr);
         let done = Arc::clone(&completed);
         handles.push(thread::spawn(move || {
-            let mut view = ViewSessionCore::with_shared_runtime(s, format!("t-{tid}"));
+            let view = ViewSessionCore::with_shared_runtime(s, format!("t-{tid}"));
             b.wait();
             for step in 0..200usize {
                 let src_idx = (tid + step) % 8;
@@ -889,7 +889,7 @@ fn conc4_and_conc5_branch_scoped_staging_and_live_checkpoint_restore() {
 fn resolve_conflict_live_force_refusal_and_detachment_including_keep_base() {
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     // 1. Real Sidecar conflict on `shared.rs`
     let ino = create_and_seal(&mut v1, 101, "shared.rs", b"base-v0");
@@ -1649,8 +1649,8 @@ fn resolve_conflict_rejects_symlink_ancestor_and_invalid_targets_with_zero_mutat
 #[test]
 fn concurrent_create_mkdir_symlink_with_parent_rename_no_lost_or_phantom_events() {
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
-    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     let dir_attr = v1
         .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("dir_a"), 0o755, 0)
@@ -1811,7 +1811,7 @@ fn concurrent_rename_and_path_setattr_plus_dirty_handle_no_deadlock() {
 
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     let ino = create_and_seal(&mut v1, 101, "r1.txt", b"setattr-target");
     shared.flush_coalescer().unwrap();
@@ -1903,8 +1903,8 @@ fn concurrent_rename_and_path_setattr_plus_dirty_handle_no_deadlock() {
 #[test]
 fn concurrent_parent_rename_with_child_remove_and_rename_no_lost_or_phantom_events() {
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
-    let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     let dir_attr = v1
         .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("dir_a"), 0o755, 0)
@@ -2159,7 +2159,7 @@ fn concurrent_unlink_setattr_open_handle_fallback_and_same_session_read_dedup() 
     // 1. Concurrent `unlink` vs `setattr_op` with an open handle must fall back cleanly instead of ENOENT.
     for i in 0..24usize {
         let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-        let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
         let name = format!("unlink_setattr_{i}.txt");
         let ino = create_and_seal(&mut v1, 101, &name, b"payload");
         let (ro_fh, _) = v1
@@ -2204,7 +2204,7 @@ fn concurrent_unlink_setattr_open_handle_fallback_and_same_session_read_dedup() 
         unlinker.join().unwrap();
 
         // After the last open handle closes, `setattr_op` on unlinked `ino` returns ENOENT.
-        let mut v_check = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+        let v_check = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
         assert_eq!(
             v_check.setattr_op(
                 101,
@@ -2232,8 +2232,8 @@ fn concurrent_unlink_setattr_open_handle_fallback_and_same_session_read_dedup() 
             .write_handle(101, wr_fh, 0, b"dirty-draft")
             .unwrap();
 
-        let mut r_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
-        let mut r_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let r_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let r_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
         let (fh_a, _) = r_a
             .open_existing(201, 1000, ino, open_flags::O_RDONLY)
             .unwrap();
@@ -2289,7 +2289,7 @@ fn concurrent_unlink_setattr_tracked_writable_and_readonly_fallback() {
     // handle is open (covering both unstaged and already-staged handles).
     for i in 0..24usize {
         let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-        let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
         let name = format!("unlink_wr_setattr_{i}.txt");
         let ino = create_and_seal(&mut v1, 101, &name, b"0123456789abcdef");
         let (wr_fh, _) = v1
@@ -2348,7 +2348,7 @@ fn concurrent_unlink_setattr_tracked_writable_and_readonly_fallback() {
     // 2. Deterministic and racing post-unlink `setattr_op` (`size: Some(...)`) on `TrackedReadOnly`
     // must return `EBADF` (never misrouting to `raw_lower_file()`/`EINVAL`), while `mode` succeeds.
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
     let ro_ino = create_and_seal(&mut v1, 101, "unlink_ro_det.txt", b"readonly-data");
     let (ro_fh, _) = v1
         .open_existing(101, 1000, ro_ino, open_flags::O_RDONLY)
@@ -2389,7 +2389,7 @@ fn concurrent_unlink_setattr_tracked_writable_and_readonly_fallback() {
 
     for i in 0..16usize {
         let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-        let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+        let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
         let name = format!("unlink_ro_race_{i}.txt");
         let ino = create_and_seal(&mut v1, 101, &name, b"ro-race-bytes");
         let (ro_fh, _) = v1
@@ -2429,7 +2429,7 @@ fn concurrent_unlink_setattr_tracked_writable_and_readonly_fallback() {
     // 3. Passthrough (`intercept.is_none()`) `resolve_setattr_target` fallback remains safe.
     let pt_path = lower_dir.join("pt_unlinked.txt");
     fs::write(&pt_path, b"passthrough").unwrap();
-    let mut pt = ViewSessionCore::new(lower_dir.clone());
+    let pt = ViewSessionCore::new(lower_dir.clone());
     let pt_attr = pt
         .lookup_op(ROOT_INODE_ID, OsStr::new("pt_unlinked.txt"))
         .unwrap();
@@ -2467,7 +2467,7 @@ fn concurrent_lookup_rename_remove_no_phantom_pinned_inodes() {
     use std::collections::HashMap;
 
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
-    let mut v_setup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let v_setup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
     let dir_attr = v_setup
         .mkdir_op(101, 1000, ROOT_INODE_ID, OsStr::new("dir_a"), 0o755, 0)
         .unwrap();
@@ -2504,9 +2504,9 @@ fn concurrent_lookup_rename_remove_no_phantom_pinned_inodes() {
     shared.flush_coalescer().unwrap();
     drop(v_setup);
 
-    let mut v_lookup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v_mut = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
-    let mut v_dir = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v_lookup = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
+    let v_mut = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v_dir = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
 
     let barrier = Arc::new(Barrier::new(3));
     let b_lookup = Arc::clone(&barrier);
@@ -2584,7 +2584,7 @@ fn concurrent_lookup_rename_remove_no_phantom_pinned_inodes() {
         }
     });
 
-    let (mut v_lookup, looked_up_counts) = looker.join().unwrap();
+    let (v_lookup, looked_up_counts) = looker.join().unwrap();
     mutator.join().unwrap();
     dir_renamer.join().unwrap();
 
@@ -3265,7 +3265,7 @@ fn unlinked_existing_writable_handle_ftruncate_emits_orphaned_write_after_unlink
 
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
     let branch = BranchId::new("main");
 
     // 1. Direct ftruncate (`fh: Some(fh)`) on an unlinked existing committed file.
@@ -3411,7 +3411,7 @@ fn concurrent_tracked_readonly_fchmod_alongside_rename_and_unlink() {
 
     let (_dir, _state_dir, lower_dir, shared) = setup_runtime();
     let mut v1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s1");
-    let mut v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
+    let v2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-s2");
     let branch = BranchId::new("main");
 
     // (a) Concurrent fchmod on TrackedReadOnly alongside rename_op.

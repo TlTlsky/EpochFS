@@ -2050,7 +2050,7 @@ mod wht02_deferred_cas_tests {
             ],
         );
         let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
-        let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+        let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
 
         // B1. Cross-session read mid-window solidifies Session A's deferred write before Session B records ReadSet.
         {
@@ -2397,7 +2397,7 @@ mod wht02_deferred_cas_tests {
         let tmp = tempdir().unwrap();
         let (_lower_dir, state_dir, _cas, shared) =
             setup_intercept(tmp.path(), Duration::from_millis(30), &[]);
-        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+        let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
 
         // 1. `open(O_CREAT)` held open longer than `coalesce_window` (80ms > 30ms) before
         //    `write` + `close` must NOT split into `[Create(0B), Write(payload)]`.

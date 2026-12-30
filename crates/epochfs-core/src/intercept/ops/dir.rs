@@ -24,12 +24,12 @@ impl ViewSessionCore {
     /// Synchronizes directory `ino` / `fh` on disk and flushes pending write-coalescer drafts
     /// (including deferred CAS snapshots) and [`crate::runtime::PendingReadSetBuffer`] entries.
     pub fn fsyncdir_op(
-        &mut self,
+        &self,
         ino: u64,
         fh: u64,
         datasync: bool,
     ) -> std::result::Result<(), VfsErrno> {
-        if !self.dir_handles.contains_key(&fh) {
+        if self.dir_handle(fh).is_none() {
             return Err(errno::EBADF);
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
@@ -67,10 +67,7 @@ impl ViewSessionCore {
     }
 
     /// Enumerates `.`, `..`, and non-internal children of directory `ino` without inserting unpinned inodes.
-    pub fn read_dir_entries(
-        &mut self,
-        ino: u64,
-    ) -> std::result::Result<Vec<DirEntryInfo>, VfsErrno> {
+    pub fn read_dir_entries(&self, ino: u64) -> std::result::Result<Vec<DirEntryInfo>, VfsErrno> {
         let (rel, abs) = self.resolve_abs(ino)?;
         let parent_ino = rel
             .parent()
@@ -106,17 +103,17 @@ impl ViewSessionCore {
     }
 
     /// Opens directory `ino` and caches its entries under a fresh directory handle ID.
-    pub fn opendir_op(&mut self, ino: u64) -> std::result::Result<u64, VfsErrno> {
+    pub fn opendir_op(&self, ino: u64) -> std::result::Result<u64, VfsErrno> {
         let entries = self.read_dir_entries(ino)?;
         let fh = self.alloc_fh();
-        self.dir_handles.insert(fh, entries);
+        self.insert_dir_handle(fh, entries);
         Ok(fh)
     }
 
     /// Streams directory entries starting at `offset` to `visit(ino, next_offset, kind, name)`,
     /// stopping early if `visit` returns `true` (buffer full).
     pub fn readdir_op<F>(
-        &mut self,
+        &self,
         ino: u64,
         fh: u64,
         offset: i64,
@@ -128,12 +125,9 @@ impl ViewSessionCore {
         if offset < 0 {
             return Err(errno::EINVAL);
         }
-        let fallback;
-        let entries = if let Some(cached) = self.dir_handles.get(&fh) {
-            cached
-        } else {
-            fallback = self.read_dir_entries(ino)?;
-            &fallback
+        let entries = match self.dir_handle(fh) {
+            Some(cached) => cached,
+            None => Arc::new(self.read_dir_entries(ino)?),
         };
         for (idx, entry) in entries.iter().enumerate().skip(offset as usize) {
             if visit(entry.ino, (idx + 1) as i64, entry.kind, &entry.name) {
@@ -147,7 +141,7 @@ impl ViewSessionCore {
     /// `offset`, bumping `nlookup` strictly for non-`.`/non-`..` entries accepted by `visit`
     /// (`visit` returns `true` when the reply buffer is full).
     pub fn readdirplus_op<F>(
-        &mut self,
+        &self,
         ino: u64,
         fh: u64,
         offset: i64,
@@ -164,7 +158,7 @@ impl ViewSessionCore {
     /// Streams `readdirplus` entries along with optional adaptive [`CacheTier`] classification.
     /// Never bumps `nlookup` for `"."`, `".."`, or any entry rejected (buffer full) by `visit`.
     pub fn readdirplus_with_tier<F>(
-        &mut self,
+        &self,
         ino: u64,
         fh: u64,
         offset: i64,
@@ -183,13 +177,13 @@ impl ViewSessionCore {
         let (dir_rel, dir_abs) = self.resolve_abs(ino)?;
         let dir_meta = fs::symlink_metadata(&dir_abs).map_err(|e| io_errno(&e))?;
 
-        let (entries, was_cached) = match self.dir_handles.remove(&fh) {
-            Some(cached) => (cached, true),
-            None => (self.read_dir_entries(ino)?, false),
+        let entries = match self.dir_handle(fh) {
+            Some(cached) => cached,
+            None => Arc::new(self.read_dir_entries(ino)?),
         };
-        let has_writers = caller_pid != 0 && !self.handles.entries.is_empty();
+        let has_writers = caller_pid != 0 && !self.handles.is_empty();
         let dir_still_live = self.inodes.get_live_rel(ino).as_deref() == Some(dir_rel.as_path());
-        let res = (|| -> std::result::Result<(), VfsErrno> {
+        {
             for (idx, entry) in entries.iter().enumerate().skip(offset as usize) {
                 let next_off = (idx + 1) as i64;
                 if entry.name == OsStr::new(".") || entry.name == OsStr::new("..") {
@@ -245,16 +239,12 @@ impl ViewSessionCore {
                 }
                 self.bump_nlookup(child_ino);
             }
-            Ok(())
-        })();
-        if was_cached {
-            self.dir_handles.insert(fh, entries);
         }
-        res
+        Ok(())
     }
 
     /// Releases cached directory entries associated with `fh`.
-    pub fn releasedir_op(&mut self, fh: u64) {
-        self.dir_handles.remove(&fh);
+    pub fn releasedir_op(&self, fh: u64) {
+        self.remove_dir_handle(fh);
     }
 }

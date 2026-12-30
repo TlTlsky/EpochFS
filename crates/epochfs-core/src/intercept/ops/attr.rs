@@ -1,6 +1,6 @@
 //! `getattr` / `setattr`, including truncate, chmod, and timestamp updates.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::{fs, io};
@@ -62,7 +62,7 @@ impl ViewSessionCore {
 
     /// Applies `setattr` (`chmod`, `truncate`, `utimens`, no-op `chown` check) against `ino` or `spec.fh`.
     pub fn setattr_op(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
@@ -88,9 +88,12 @@ impl ViewSessionCore {
                 None
             };
             let target = self.resolve_setattr_target(ino, fh)?;
-            let mut broke_handle_path: Option<PathBuf> = None;
             let meta = match &target {
-                SetattrTarget::Handle(file) => {
+                SetattrTarget::Handle(handle) => {
+                    let mut handle = handle.write();
+                    let HandleKind::Passthrough { file, .. } = &mut handle.kind else {
+                        return Err(errno::EBADF);
+                    };
                     let cur = file.metadata().map_err(|e| io_errno(&e))?;
                     let (cur_uid, cur_gid) = metadata_uid_gid(&cur);
                     check_chown_noop(cur_uid, cur_gid, uid, gid)?;
@@ -101,7 +104,11 @@ impl ViewSessionCore {
                         crate::fsutil::break_hardlink_if_shared(&abs).map_err(|e| io_errno(&e))?;
                         apply_path_setattr(&abs, mode, size, atime, mtime, None)?;
                         let updated = fs::symlink_metadata(&abs).map_err(|e| io_errno(&e))?;
-                        broke_handle_path = Some(abs);
+                        if fh.is_some()
+                            && let Some(reopened) = reopen_broken_link_fd(&abs, file)
+                        {
+                            *file = reopened;
+                        }
                         updated
                     } else {
                         apply_handle_setattr(file, mode, size, atime, mtime)?;
@@ -119,15 +126,6 @@ impl ViewSessionCore {
                     fs::symlink_metadata(abs).map_err(|e| io_errno(&e))?
                 }
             };
-            if let (Some(id), Some(abs)) = (fh, broke_handle_path) {
-                self.handles.check_in();
-                if let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(id)
-                    && let HandleKind::Passthrough { file, .. } = &mut handle.kind
-                    && let Some(reopened) = reopen_broken_link_fd(&abs, file)
-                {
-                    *file = reopened;
-                }
-            }
             return Ok(metadata_to_vfs_attr(ino, &meta));
         };
 
@@ -142,7 +140,7 @@ impl ViewSessionCore {
 
     /// [`Self::setattr_op`] on an intercepted view; the caller holds the restore barrier.
     pub(super) fn setattr_intercepted(
-        &mut self,
+        &self,
         shared: &Arc<SharedInterceptRuntime>,
         caller_pid: u32,
         caller_uid: u32,
@@ -232,7 +230,6 @@ impl ViewSessionCore {
                     check_chown_noop(cur_uid, cur_gid, uid, gid)?;
 
                     if let Some(ref caller_identity) = caller_identity {
-                        self.handles.check_in();
                         let mut dirty_entries: Vec<_> = shared
                             .active_handles
                             .snapshot()
@@ -443,7 +440,7 @@ impl ViewSessionCore {
     }
 
     fn setattr_unlinked_fallback(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
@@ -458,7 +455,7 @@ impl ViewSessionCore {
     }
 
     fn setattr_by_handle_id(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         ino: u64,
@@ -477,13 +474,11 @@ impl ViewSessionCore {
         } = spec;
         let has_any_time = atime.is_some() || mtime.is_some();
 
-        self.handles.check_in();
         let shared = Arc::clone(&self.intercept.as_ref().expect("intercept checked").shared);
         let _session_lock = self.lock_handle_session_inode(Some(&shared), id);
-        if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(id)
-            && slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        let entry = self.handles.get(id).ok_or(errno::EBADF)?;
+        if let HandleEntry::SharedWritable(h) = &entry
+            && h.lock_slot()
                 .as_deref()
                 .is_some_and(TrackedWritableState::is_detached)
         {
@@ -503,8 +498,8 @@ impl ViewSessionCore {
             BranchId,
         )> = None;
         let mut stat_by_path_after_break = false;
-        if let Some(HandleEntry::SharedWritable { slot, .. }) = self.handles.get_entry(id) {
-            let slot = Arc::clone(slot);
+        if let HandleEntry::SharedWritable(h) = &entry {
+            let slot = &h.slot;
             let mut broke_utimens_on_path = false;
             if mode.is_none() && size.is_none() && has_any_time {
                 let needs_break = slot
@@ -622,14 +617,12 @@ impl ViewSessionCore {
                 }
             }
             if mode.is_some() || size.is_some() || has_any_time {
-                record_writer_pid(&mut tw.writer_pids, caller_pid);
+                tw.writer_pids.record(caller_pid);
             }
-        } else {
+        } else if let HandleEntry::Local(handle) = &entry {
             let inodes = Arc::clone(&self.inodes);
             let lower_dir = self.lower_dir.clone();
-            let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(id) else {
-                return Err(errno::EBADF);
-            };
+            let mut handle = handle.write();
             match &mut handle.kind {
                 HandleKind::Passthrough { file, .. } => {
                     let will_mutate = mode.is_some() || size.is_some() || has_any_time;
@@ -932,7 +925,9 @@ impl ViewSessionCore {
                         apply_fd_utimens(file, atime, mtime)?;
                     }
                 }
-                HandleKind::TrackedWritable(_) => unreachable!("handled via SharedWritable above"),
+                HandleKind::TrackedWritable(_) => {
+                    unreachable!("handled via SharedWritable above")
+                }
             }
         }
         if let Some((_conc_lock, rel_path, before_state, after_state, branch_id)) = tracked_chmod {

@@ -53,7 +53,7 @@ fn readdir_does_not_insert_inodes_and_balances_pin_counts() {
     fs::write(dir.path().join("b.txt"), b"b").unwrap();
     fs::write(dir.path().join(".epochfs-promote.123.1"), b"tmp").unwrap();
 
-    let mut core = ViewSessionCore::new(dir.path().to_path_buf());
+    let core = ViewSessionCore::new(dir.path().to_path_buf());
     let entries = core.read_dir_entries(ROOT_INODE_ID).unwrap();
     assert_eq!(entries.len(), 4);
     assert!(!entries.iter().any(|e| e.name == ".epochfs-promote.123.1"));
@@ -114,7 +114,7 @@ fn getattr_falls_back_to_open_handle_when_unlinked_and_prefers_tracked_writable(
         Arc::new(DummyProbe),
     )
     .unwrap();
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
 
     let file_path = lower_dir.join("ephemeral.txt");
     fs::write(&file_path, b"hello").unwrap();
@@ -191,7 +191,7 @@ fn stat_handle_reflects_staged_pending_times_and_engine_poison_blocks_writes() {
         Arc::new(DummyProbe),
     )
     .unwrap();
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
 
     let file_path = lower_dir.join("timed.txt");
     fs::write(&file_path, b"v1").unwrap();
@@ -219,18 +219,21 @@ fn stat_handle_reflects_staged_pending_times_and_engine_poison_blocks_writes() {
         nsecs: 0,
     };
     {
-        let h = core.handles.get_mut(&fh).unwrap();
-        if let HandleKind::TrackedWritable(tw) = &mut h.kind {
-            let mut st = shared
-                .staging
-                .materialize_from_file(fh, tw.lower_file.as_ref().unwrap(), false)
-                .unwrap();
-            st.write_at(0, b"v2").unwrap();
-            tw.mark_dirty();
-            tw.pending_mtime = pft;
-            apply_file_times(st.file(), PendingFileTime::Omit, tw.pending_mtime).unwrap();
-            tw.staged = Some(st);
-        }
+        core.handles
+            .with_handle_mut(fh, |h| {
+                if let HandleKind::TrackedWritable(tw) = &mut h.kind {
+                    let mut st = shared
+                        .staging
+                        .materialize_from_file(fh, tw.lower_file.as_ref().unwrap(), false)
+                        .unwrap();
+                    st.write_at(0, b"v2").unwrap();
+                    tw.mark_dirty();
+                    tw.pending_mtime = pft;
+                    apply_file_times(st.file(), PendingFileTime::Omit, tw.pending_mtime).unwrap();
+                    tw.staged = Some(st);
+                }
+            })
+            .unwrap();
     }
 
     let attr = core.stat_ino_or_fh(ino, Some(fh)).unwrap();
@@ -385,7 +388,7 @@ fn symlink_op_persists_target_bytes_in_cas() {
         Arc::new(DummyProbe),
     )
     .unwrap();
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
 
     let target = Path::new("src/real.rs");
     let attr = core
@@ -438,8 +441,8 @@ fn active_handle_registry_tracks_across_views_and_cleans_up_on_remove_and_destro
     )
     .unwrap();
 
-    let mut view1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v1");
-    let mut view2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v2");
+    let view1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v1");
+    let view2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v2");
 
     let ino_a = view1.inodes.get_or_alloc(PathBuf::from("a.txt"));
     let ino_b = view2.inodes.get_or_alloc(PathBuf::from("b.txt"));
@@ -517,7 +520,7 @@ fn detached_handle_returns_estale_and_releases_cleanly_without_promoting() {
         Arc::new(DummyProbe),
     )
     .unwrap();
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
 
     let ino = core.inodes.get_or_alloc(PathBuf::from("doc.txt"));
     let (fh, _) = core
@@ -668,7 +671,7 @@ fn restore_barrier_helpers_reload_router_and_prune_inodes() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = Arc::clone(&completed);
     let handle = std::thread::spawn(move || {
-        let mut v2 = ViewSessionCore::with_shared_runtime(shared_clone, "v2");
+        let v2 = ViewSessionCore::with_shared_runtime(shared_clone, "v2");
         v2.mkdir_op(401, 1000, ROOT_INODE_ID, OsStr::new("sub"), 0o755, 0)
             .unwrap();
         completed_clone.store(true, Ordering::Release);
@@ -701,7 +704,7 @@ fn create_checkpoint_live_and_restore_live_handle_conflict_detach_estale_and_ino
         Arc::new(DummyProbe),
     )
     .unwrap();
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
     let pid = std::process::id();
 
     // Create and seal `app.txt` = b"v1\n".
@@ -858,7 +861,7 @@ fn read_handle_returns_estale_when_detached() {
         Arc::new(DummyProbe),
     )
     .unwrap();
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
 
     let ino_clean = core.inodes.get_or_alloc(PathBuf::from("clean.txt"));
     let ino_staged = core.inodes.get_or_alloc(PathBuf::from("staged.txt"));
@@ -963,7 +966,7 @@ fn same_session_independent_handles_keep_fsynced_disjoint_writes_and_truncate() 
         ],
         Arc::new(DummyProbe),
     );
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
     let rdwr = open_flags::O_RDWR;
 
     // #9: `a` writes + fsyncs + closes, then the independently opened `b` writes.
@@ -1041,7 +1044,7 @@ fn same_session_o_append_handles_keep_write_order_despite_reverse_close() {
         &[("two.log", b"seed\n"), ("three.log", b"seed\n")],
         Arc::new(DummyProbe),
     );
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
     let flags = open_flags::O_WRONLY | open_flags::O_APPEND;
 
     // #5: write via fd1 then fd2, close fd2 first.
@@ -1090,8 +1093,8 @@ fn content_only_handle_keeps_cross_session_chmod() {
     for name in ["sample.txt", "own.txt"] {
         fs::set_permissions(lower_dir.join(name), fs::Permissions::from_mode(0o644)).unwrap();
     }
-    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-a");
-    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-b");
+    let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-a");
+    let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-b");
     let mode_of = |name: &str| {
         fs::metadata(lower_dir.join(name))
             .unwrap()
@@ -1186,7 +1189,7 @@ fn o_trunc_supersedes_same_session_dirty_siblings_and_preserves_cross_session_co
         ],
         Arc::new(DummyProbe),
     );
-    let mut core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
     let rdwr = open_flags::O_RDWR;
     let wr_trunc = open_flags::O_WRONLY | open_flags::O_TRUNC;
 
@@ -1278,8 +1281,8 @@ fn o_trunc_supersedes_same_session_dirty_siblings_and_preserves_cross_session_co
         &[("sidecar.txt", b"00000000"), ("reject.txt", b"00000000")],
         Arc::new(PerViewProbe),
     );
-    let mut v_s1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s1");
-    let mut v_s2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s2");
+    let v_s1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s1");
+    let v_s2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s2");
 
     // Sidecar mode: s2 truncates to `""`, then s1 flushes `AAAA0000` -> conflict + empty sidecar.
     let ino_sc = v_s1.inodes.get_or_alloc(PathBuf::from("sidecar.txt"));
@@ -1324,8 +1327,8 @@ fn multiview_same_session_coordinates_pwrite_o_append_o_trunc_rename_and_isolate
         ],
         Arc::new(SharedWriterViewsProbe),
     );
-    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "a");
-    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "b");
+    let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "a");
+    let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "b");
     let rdwr = open_flags::O_RDWR;
     let wr_trunc = open_flags::O_WRONLY | open_flags::O_TRUNC;
 
@@ -1461,7 +1464,7 @@ fn multiview_same_session_coordinates_pwrite_o_append_o_trunc_rename_and_isolate
         Arc::new(SharedWriterViewsProbe),
     )
     .unwrap();
-    let mut view_feat = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_feat), "a");
+    let view_feat = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_feat), "a");
 
     let ino_main_iso = view_a.inodes.get_or_alloc(PathBuf::from("branch_iso.txt"));
     let ino_feat_iso = view_feat
@@ -1530,8 +1533,8 @@ fn multiview_same_session_simultaneous_disjoint_pwrite_preserves_both_blocks() {
         .unwrap();
         shared.set_conflict_mode(mode);
 
-        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "a");
-        let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "b");
+        let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "a");
+        let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "b");
         let rdwr = open_flags::O_RDWR;
 
         for i in 0..file_count {
@@ -1634,8 +1637,8 @@ fn multiview_same_session_simultaneous_disjoint_pwrite_preserves_both_blocks() {
         &[("cs_sidecar.bin", &init_8k), ("cs_reject.bin", &init_8k)],
         Arc::new(PerViewProbe),
     );
-    let mut s1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s1");
-    let mut s2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s2");
+    let s1 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s1");
+    let s2 = ViewSessionCore::with_shared_runtime(Arc::clone(&shared_cs), "s2");
     let ino_sc = s1.inodes.get_or_alloc(PathBuf::from("cs_sidecar.bin"));
     let (fh_1, _) = s1
         .open_existing(911, 1000, ino_sc, open_flags::O_RDWR)
@@ -1701,8 +1704,8 @@ fn tracked_rdonly_open_prebinds_readset_and_keeps_cache_only_without_active_writ
     let dir = tempfile::TempDir::new().unwrap();
     let (_lower, shared) =
         shared_runtime_with_files(dir.path(), &[("a.txt", b"v1\n")], Arc::new(PerViewProbe));
-    let mut reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "r");
-    let mut writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "w");
+    let reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "r");
+    let writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "w");
     let r_ino = reader
         .lookup_op(ROOT_INODE_ID, OsStr::new("a.txt"))
         .unwrap()
@@ -1759,7 +1762,7 @@ fn bypassed_and_git_object_rdonly_opens_keep_cache_while_writers_stay_direct_io(
     fs::write(lower.join("target/app.o"), b"elf").unwrap();
     fs::write(lower.join(".git/objects/ab/cdef"), b"blob").unwrap();
     fs::write(lower.join("t.txt"), b"tracked").unwrap();
-    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
     let target = view.lookup_op(ROOT_INODE_ID, OsStr::new("target")).unwrap();
     let obj_ino = view.lookup_op(target.ino, OsStr::new("app.o")).unwrap().ino;
     let (fh, flags) = view
@@ -1792,7 +1795,7 @@ fn readdirplus_op_bumps_nlookup_only_for_accepted_real_entries() {
     for name in ["a.txt", "b.txt", "c.txt"] {
         fs::write(dir.path().join(name), name.as_bytes()).unwrap();
     }
-    let mut core = ViewSessionCore::new(dir.path().to_path_buf());
+    let core = ViewSessionCore::new(dir.path().to_path_buf());
     let fh = core.opendir_op(ROOT_INODE_ID).unwrap();
 
     let mut accepted: Vec<(OsString, u64)> = Vec::new();
@@ -1812,7 +1815,7 @@ fn readdirplus_op_bumps_nlookup_only_for_accepted_real_entries() {
     .unwrap();
     assert_eq!(accepted.len(), 4);
     assert!(
-        !core.nlookup.contains_key(&ROOT_INODE_ID),
+        core.nlookup_count(ROOT_INODE_ID) == 0,
         "'.'/'..' must not bump nlookup"
     );
     let real: Vec<u64> = accepted
@@ -1822,10 +1825,10 @@ fn readdirplus_op_bumps_nlookup_only_for_accepted_real_entries() {
         .collect();
     assert_eq!(real.len(), 2);
     for ino in &real {
-        assert_eq!(core.nlookup.get(ino), Some(&1));
+        assert_eq!(core.nlookup_count(*ino), 1);
     }
     assert_eq!(
-        core.nlookup.len(),
+        core.nlookup_snapshot().len(),
         2,
         "rejected entry must not bump nlookup"
     );
@@ -1837,8 +1840,8 @@ fn readdirplus_op_bumps_nlookup_only_for_accepted_real_entries() {
     })
     .unwrap();
     assert_eq!(rest.len(), 1);
-    assert_eq!(core.nlookup.len(), 3);
-    assert!(core.nlookup.values().all(|&n| n == 1));
+    assert_eq!(core.nlookup_snapshot().len(), 3);
+    assert!(core.nlookup_snapshot().values().all(|&n| n == 1));
     for (_, ino) in accepted
         .iter()
         .chain(&rest)
@@ -1847,7 +1850,7 @@ fn readdirplus_op_bumps_nlookup_only_for_accepted_real_entries() {
         core.forget_op(*ino, 1);
     }
     assert!(
-        core.nlookup.is_empty(),
+        core.nlookup_snapshot().is_empty(),
         "FORGET must balance readdirplus lookups"
     );
     core.releasedir_op(fh);
@@ -1858,7 +1861,7 @@ fn read_handle_into_reuses_caller_buffer_without_reallocation() {
     let dir = tempfile::TempDir::new().unwrap();
     let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
     fs::write(dir.path().join("blob.bin"), &payload).unwrap();
-    let mut core = ViewSessionCore::new(dir.path().to_path_buf());
+    let core = ViewSessionCore::new(dir.path().to_path_buf());
     let ino = core
         .lookup_op(ROOT_INODE_ID, OsStr::new("blob.bin"))
         .unwrap()
@@ -2026,7 +2029,7 @@ fn oversized_streaming_blob_uses_direct_io_while_normal_file_keeps_cache() {
         Arc::new(PerViewProbe),
     )
     .unwrap();
-    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
     let s_ino = view
         .lookup_op(ROOT_INODE_ID, OsStr::new("small.bin"))
         .unwrap()
@@ -2070,7 +2073,7 @@ fn unlink_within_coalesce_window_batches_flushed_write_and_passes_fsck() {
         Arc::new(PerViewProbe),
     )
     .unwrap();
-    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
 
     let (attr, fh, _) = view
         .create_file(
@@ -2163,7 +2166,7 @@ fn unreadable_0200_same_size_overwrite_then_unlink_within_window_preserves_event
         Arc::new(PerViewProbe),
     )
     .unwrap();
-    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
 
     // 1. Create and durability-flush v1 ("aaaaaaaa", mode 0o200) into tree_entries.
     let (attr, fh, _) = view

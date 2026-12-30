@@ -15,7 +15,7 @@ use super::CacheInvalidationBatch;
 impl ViewSessionCore {
     /// Writes `data` at `offset` into open handle `fh`, returning the byte count written.
     pub fn write_handle(
-        &mut self,
+        &self,
         caller_pid: u32,
         fh: u64,
         offset: i64,
@@ -24,7 +24,6 @@ impl ViewSessionCore {
         if offset < 0 {
             return Err(errno::EINVAL);
         }
-        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<u32, VfsErrno> {
@@ -34,38 +33,36 @@ impl ViewSessionCore {
             }
             let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
             self.seal_dirty_sibling_writers(fh, &mut inval);
-            if let Some(HandleEntry::SharedWritable { ino, slot, .. }) = self.handles.get_entry(fh)
-            {
-                let ino_is_live = self.inodes.is_live(*ino);
-                let slot = Arc::clone(slot);
-                let Some(ctx) = self.intercept.as_ref() else {
-                    return Err(errno::EIO);
-                };
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
-                if tw.is_detached() {
-                    return Err(errno::ESTALE);
+            let handle = match self.handles.get(fh).ok_or(errno::EBADF)? {
+                HandleEntry::Local(h) => h,
+                HandleEntry::SharedWritable(h) => {
+                    let ino_is_live = self.inodes.is_live(h.ino);
+                    let Some(ctx) = self.intercept.as_ref() else {
+                        return Err(errno::EIO);
+                    };
+                    let mut guard = h.lock_slot();
+                    let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
+                    if tw.is_detached() {
+                        return Err(errno::ESTALE);
+                    }
+                    if tw.is_unlinked() || !ino_is_live {
+                        tw.mark_unlinked();
+                        tw.wrote_after_unlink = true;
+                    }
+                    let st = tw
+                        .ensure_staged(&ctx.shared.staging, fh, false)
+                        .map_err(|e| io_errno(&e))?;
+                    let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
+                    tw.writer_pids.record(caller_pid);
+                    tw.mark_dirty();
+                    tw.write_ops = tw.write_ops.saturating_add(1);
+                    if written > 0 {
+                        tw.pending_mtime = PendingFileTime::Omit;
+                    }
+                    return Ok(written as u32);
                 }
-                if tw.is_unlinked() || !ino_is_live {
-                    tw.mark_unlinked();
-                    tw.wrote_after_unlink = true;
-                }
-                let st = tw
-                    .ensure_staged(&ctx.shared.staging, fh, false)
-                    .map_err(|e| io_errno(&e))?;
-                let written = st.write_at(offset as u64, data).map_err(|e| io_errno(&e))?;
-                record_writer_pid(&mut tw.writer_pids, caller_pid);
-                tw.mark_dirty();
-                tw.write_ops = tw.write_ops.saturating_add(1);
-                if written > 0 {
-                    tw.pending_mtime = PendingFileTime::Omit;
-                }
-                return Ok(written as u32);
-            }
-
-            let Some(HandleEntry::Local(handle)) = self.handles.get_entry_mut(fh) else {
-                return Err(errno::EBADF);
             };
+            let mut handle = handle.write();
             let handle_ino = handle.ino;
             match &mut handle.kind {
                 HandleKind::Passthrough { file, dirty } => {
@@ -105,14 +102,15 @@ impl ViewSessionCore {
 
     /// Flushes `fh` on descriptor `close()` when `caller_pid` is the opener or an active writer.
     pub fn flush_handle(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
-        self.handles.check_in();
-        if let Some(HandleEntry::Local(h)) = self.handles.get_entry(fh)
-            && matches!(h.kind, HandleKind::TrackedReadOnly { .. })
+        if self
+            .handles
+            .get_local(fh)
+            .is_some_and(|h| h.is_tracked_read_only())
         {
             if let Some(ctx) = self.intercept.as_ref()
                 && ctx.shared.is_linked_worktree_mode()
@@ -128,17 +126,16 @@ impl ViewSessionCore {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
             let should_flush = {
                 let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-                let should_flush = match self.handles.get_entry(fh) {
-                    Some(HandleEntry::SharedWritable { slot, .. }) => {
-                        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let should_flush = match self.handles.get(fh).ok_or(errno::EBADF)? {
+                    HandleEntry::SharedWritable(h) => {
+                        let guard = h.lock_slot();
                         let tw = guard.as_deref().ok_or(errno::EBADF)?;
                         if tw.is_detached() {
                             return Err(errno::ESTALE);
                         }
-                        caller_pid == tw.owner_pid || tw.writer_pids.contains(&caller_pid)
+                        h.belongs_to(caller_pid)
                     }
-                    Some(HandleEntry::Local(handle)) => handle.kind.should_flush(caller_pid),
-                    None => return Err(errno::EBADF),
+                    HandleEntry::Local(h) => h.read().kind.should_flush(caller_pid),
                 };
                 if should_flush {
                     self.seal_handle_caller_inner(
@@ -160,14 +157,15 @@ impl ViewSessionCore {
 
     /// Seals and removes `fh` when the kernel drops the last open file description.
     pub fn release_handle(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
-        self.handles.check_in();
-        if let Some(HandleEntry::Local(h)) = self.handles.get_entry(fh)
-            && matches!(h.kind, HandleKind::TrackedReadOnly { .. })
+        if self
+            .handles
+            .get_local(fh)
+            .is_some_and(|h| h.is_tracked_read_only())
         {
             self.remove_handle(fh);
             if let Some(ctx) = self.intercept.as_ref()
@@ -184,17 +182,13 @@ impl ViewSessionCore {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
             let (seal_res, released_git) = {
                 let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-                let is_detached = match self.handles.get_entry(fh) {
-                    Some(HandleEntry::SharedWritable { slot, .. }) => slot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                let is_detached = self.handles.get_shared_writable(fh).is_some_and(|h| {
+                    h.lock_slot()
                         .as_deref()
-                        .is_some_and(TrackedWritableState::is_detached),
-                    _ => false,
-                };
+                        .is_some_and(TrackedWritableState::is_detached)
+                });
                 if is_detached {
-                    if let Some(mut removed) = self.remove_handle(fh)
-                        && let HandleKind::TrackedWritable(tw) = &mut removed.kind
+                    if let Some(mut tw) = self.remove_handle(fh)
                         && let Some(st) = tw.staged.take()
                     {
                         let _ = st.discard();
@@ -233,13 +227,12 @@ impl ViewSessionCore {
     /// Flushes and `fsync`s `fh` (promoting staged bytes + immediately flushing coalescer drafts
     /// and [`crate::runtime::PendingReadSetBuffer`]).
     pub fn fsync_handle(
-        &mut self,
+        &self,
         caller_pid: u32,
         caller_uid: u32,
         fh: u64,
         datasync: bool,
     ) -> std::result::Result<(), VfsErrno> {
-        self.handles.check_in();
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let mut inval = CacheInvalidationBatch::default();
         let res = (|| -> std::result::Result<(), VfsErrno> {
@@ -247,12 +240,8 @@ impl ViewSessionCore {
             if let Some(ref shared) = barrier {
                 {
                     let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
-                    if let Some(HandleEntry::SharedWritable { slot, .. }) =
-                        self.handles.get_entry(fh)
-                        && let Some(tw) = slot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_deref_mut()
+                    if let Some(h) = self.handles.get_shared_writable(fh)
+                        && let Some(tw) = h.lock_slot().as_deref_mut()
                     {
                         tw.explicit_fsynced = true;
                     }
@@ -266,9 +255,8 @@ impl ViewSessionCore {
                     .map_err(|e| commit_errno(&e))?;
                 return Ok(());
             }
-            let Some(HandleEntry::Local(handle)) = self.handles.get_entry(fh) else {
-                return Err(errno::EBADF);
-            };
+            let handle = self.handles.get_local(fh).ok_or(errno::EBADF)?;
+            let handle = handle.write();
             let live_abs = self
                 .inodes
                 .get_live_rel(handle.ino)

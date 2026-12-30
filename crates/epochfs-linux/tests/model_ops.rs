@@ -41,7 +41,7 @@ use epochfs_core::wal_meta::{
     FsckMode, RecoveryOptions, check_offline_read_only_with_options, clear_mounted, mark_mounted,
     open_and_recover_branch_for_mount, record_clean_unmount,
 };
-use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, mount_options};
+use epochfs_linux::fuse_fs::{EpochFuseFs, InterceptConfig, spawn_view};
 
 const SLOTS: usize = 3;
 /// Upper bound for shrinking one failure.
@@ -896,8 +896,8 @@ impl EpochMount {
         };
         let fs_impl = EpochFuseFs::with_interception(lower, journal, cas, cfg)
             .map_err(|e| format!("intercept: {e}"))?;
-        let session = fuser::spawn_mount2(fs_impl, self.mnt(), &mount_options("model"))
-            .map_err(|e| format!("fuse mount: {e}"))?;
+        let session =
+            spawn_view(fs_impl, &self.mnt(), "model").map_err(|e| format!("fuse mount: {e}"))?;
         self.session = Some(session);
         Ok(())
     }
@@ -905,7 +905,9 @@ impl EpochMount {
     /// Unmounts and verifies the backing directory and metadata.
     fn unmount(&mut self, oracle: &Path) -> Result<(), String> {
         if let Some(session) = self.session.take() {
-            session.join();
+            session
+                .umount_and_join()
+                .map_err(|e| format!("unmount: {e}"))?;
         }
         let (lower, state, branch) = (self.lower(), self.state(), BranchId::new("main"));
         clear_mounted(&state, &branch).map_err(|e| e.to_string())?;
@@ -943,7 +945,7 @@ impl EpochMount {
 impl Drop for EpochMount {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            session.join();
+            let _ = session.umount_and_join();
         }
     }
 }
