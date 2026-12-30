@@ -53,10 +53,8 @@ struct UiTestEnv {
 impl UiTestEnv {
     fn new(tag: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "epochfs_ui_e2e_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("epochfs_ui_e2e_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let lower = root.join("lower");
         let state_dir = root.join("state");
@@ -65,11 +63,7 @@ impl UiTestEnv {
         fs::create_dir_all(lower.join("src")).unwrap();
         fs::create_dir_all(&xdg_home).unwrap();
         fs::create_dir_all(&runtime_dir).unwrap();
-        fs::write(
-            lower.join("src/calc.py"),
-            b"def limit():\n    return 100\n",
-        )
-        .unwrap();
+        fs::write(lower.join("src/calc.py"), b"def limit():\n    return 100\n").unwrap();
         fs::write(lower.join("src/shared.py"), b"x = 0\n").unwrap();
 
         let env = Self {
@@ -121,7 +115,15 @@ impl UiTestEnv {
     fn spawn_ui(&self, extra_args: &[&str]) -> RunningUiServer {
         let mut child = self
             .cmd()
-            .args(["ui", "--workspace", "ui-demo", "--host", "127.0.0.1", "--port", "0"])
+            .args([
+                "ui",
+                "--workspace",
+                "ui-demo",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ])
             .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -193,8 +195,12 @@ impl RunningUiServer {
             content_type.starts_with("application/json"),
             "expected JSON content-type for GET {target}, got {content_type}"
         );
-        let val: Value = serde_json::from_slice(&body)
-            .unwrap_or_else(|e| panic!("invalid JSON from GET {target}: {e}; raw={:?}", String::from_utf8_lossy(&body)));
+        let val: Value = serde_json::from_slice(&body).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from GET {target}: {e}; raw={:?}",
+                String::from_utf8_lossy(&body)
+            )
+        });
         (status, val)
     }
 
@@ -313,8 +319,14 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     assert!(ui.startup_html.contains("id=\"workspace-overview-bar\""));
     assert!(ui.startup_html.contains("id=\"disconnect-banner\""));
     assert!(ui.startup_html.contains("id=\"workbench-main\""));
-    assert!(ui.startup_html.contains("class=\"skip-link\" href=\"#workbench-main\""));
-    assert!(ui.startup_html.contains("<meta name=\"color-scheme\" content=\"light\">"));
+    assert!(
+        ui.startup_html
+            .contains("class=\"skip-link\" href=\"#workbench-main\"")
+    );
+    assert!(
+        ui.startup_html
+            .contains("<meta name=\"color-scheme\" content=\"light\">")
+    );
     assert!(ui.startup_html.contains("id=\"btn-tl-load-more\""));
     assert!(ui.startup_html.contains("EpochFS 中文图形工作台"));
     assert!(
@@ -334,7 +346,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     ] {
         let (st, bytes, ct) = http_raw_request(&ui.addr, "GET", asset_path, None, None);
         assert_eq!(st, 200, "GET {asset_path}");
-        assert!(ct.starts_with(expected_ct), "unexpected ct for {asset_path}: {ct}");
+        assert!(
+            ct.starts_with(expected_ct),
+            "unexpected ct for {asset_path}: {ct}"
+        );
         let text = String::from_utf8(bytes).unwrap();
         assert!(
             !text.contains("http://") && !text.contains("https://"),
@@ -399,7 +414,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
         let cas = CasStore::open(&env.state_dir, CasConfig::default()).unwrap();
         let main_branch = BranchId::new("main");
         let calc_rel = RelPath::new("src/calc.py").unwrap();
-        let h_calc_v1 = cas.put_bytes(b"def limit():\n    return 100\n").unwrap().hash;
+        let h_calc_v1 = cas
+            .put_bytes(b"def limit():\n    return 100\n")
+            .unwrap()
+            .hash;
 
         // Session agy-s1 reads src/calc.py with L3 ReadSet v2 attribution.
         journal
@@ -454,7 +472,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
 
         // Now Session agy-s2 modifies src/calc.py (invalidating agy-s1's claim) AND triggers a write-write conflict on src/shared.py.
         let (mut journal, _) = Journal::open(&env.state_dir).unwrap();
-        let h_calc_v2 = cas.put_bytes(b"def limit():\n    return 200\n").unwrap().hash;
+        let h_calc_v2 = cas
+            .put_bytes(b"def limit():\n    return 200\n")
+            .unwrap()
+            .hash;
         fs::write(
             env.lower.join("src/calc.py"),
             b"def limit():\n    return 200\n",
@@ -655,7 +676,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
 
     let (_, cfl_resolved) = ui.get_json("/api/conflicts?branch=main&status=resolved");
     assert_eq!(cfl_resolved["conflicts"][0]["status"], "Resolved");
-    assert_eq!(cfl_resolved["conflicts"][0]["sidecar_exists_on_disk"], false);
+    assert_eq!(
+        cfl_resolved["conflicts"][0]["sidecar_exists_on_disk"],
+        false
+    );
 
     // 5. Checkpoints: POST create, GET preview_cp affected_files, POST restore, and GET branches.
     let (st_cp, cp_created) = ui.post_json(
@@ -675,7 +699,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     {
         let (mut journal, _) = Journal::open(&env.state_dir).unwrap();
         let cas = CasStore::open(&env.state_dir, CasConfig::default()).unwrap();
-        let h_calc_prev = cas.put_bytes(b"def limit():\n    return 200\n").unwrap().hash;
+        let h_calc_prev = cas
+            .put_bytes(b"def limit():\n    return 200\n")
+            .unwrap()
+            .hash;
         let h_calc_9999 = cas
             .put_bytes(b"def limit():\n    return 9999\n")
             .unwrap()
@@ -808,8 +835,9 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     let p1_events = page1["events"].as_array().unwrap();
     assert_eq!(p1_events.len(), 2);
     let oldest_p1 = p1_events.last().unwrap()["seq"].as_u64().unwrap();
-    let (st_page2, page2) =
-        ui.get_json(&format!("/api/history?branch=main&limit=2&before_seq={oldest_p1}"));
+    let (st_page2, page2) = ui.get_json(&format!(
+        "/api/history?branch=main&limit=2&before_seq={oldest_p1}"
+    ));
     assert_eq!(st_page2, 200);
     let p2_events = page2["events"].as_array().unwrap();
     assert!(!p2_events.is_empty());
@@ -822,7 +850,14 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
 
     // Fork a branch and verify /api/branches returns topology.
     env.run_cli(
-        &["fork", "--workspace", "ui-demo", "cp-safe", "--name", "feat-ui"],
+        &[
+            "fork",
+            "--workspace",
+            "ui-demo",
+            "cp-safe",
+            "--name",
+            "feat-ui",
+        ],
         0,
     );
     let (st_br, br_list) = ui.get_json("/api/branches");
@@ -998,11 +1033,7 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
     // Verify 2s `/api/overview` and `/api/readsets` polling uses `FlushReadSets` ONLY and does NOT
     // prematurely drain an active write-coalescing window (`--coalesce-ms 2500`)!
     let _ = fs::read_to_string(view_b.join("src/calc.py")).unwrap();
-    fs::write(
-        view_a.join("src/coalesce_probe.py"),
-        b"probe = 1\n",
-    )
-    .unwrap();
+    fs::write(view_a.join("src/coalesce_probe.py"), b"probe = 1\n").unwrap();
 
     let (st_ov_poll, ov_poll) = ui.get_json("/api/overview?branch=main");
     assert_eq!(st_ov_poll, 200);
@@ -1072,7 +1103,10 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         Some(&ui.csrf_token),
         &json!({ "branch": "main", "rev": "cp-live", "force": false }),
     );
-    assert_eq!(st_409, 409, "expected 409 while writable handle is open: {err_409}");
+    assert_eq!(
+        st_409, 409,
+        "expected 409 while writable handle is open: {err_409}"
+    );
     assert_eq!(err_409["code"], "ACTIVE_WRITABLE_HANDLES");
     assert!(
         err_409["error"]
@@ -1088,7 +1122,10 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         Some(&ui.csrf_token),
         &json!({ "branch": "main", "rev": "cp-live", "force": false }),
     );
-    assert_eq!(st_ok, 200, "online restore failed after closing handle: {rep_ok}");
+    assert_eq!(
+        st_ok, 200,
+        "online restore failed after closing handle: {rep_ok}"
+    );
     assert_eq!(
         fs::read_to_string(view_b.join("src/calc.py")).unwrap(),
         "def limit():\n    return 100\n",
@@ -1158,7 +1195,10 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
             "force": false,
         }),
     );
-    assert_eq!(st_cfl_ok, 200, "conflict resolve after closing handle failed: {rep_cfl_ok}");
+    assert_eq!(
+        st_cfl_ok, 200,
+        "conflict resolve after closing handle failed: {rep_cfl_ok}"
+    );
 }
 
 #[test]
@@ -1206,10 +1246,9 @@ fn ui_daemon_socket_barrier_protocol_avoids_ping_and_flush_on_overview_polling()
                         ),
                         DaemonRequest::FlushReadSets => ("FlushReadSets", DaemonResponse::Flushed),
                         DaemonRequest::Flush => ("Flush", DaemonResponse::Flushed),
-                        DaemonRequest::ListViews => (
-                            "ListViews",
-                            DaemonResponse::Views { views: Vec::new() },
-                        ),
+                        DaemonRequest::ListViews => {
+                            ("ListViews", DaemonResponse::Views { views: Vec::new() })
+                        }
                         DaemonRequest::LockMetrics => (
                             "LockMetrics",
                             DaemonResponse::LockMetrics {
@@ -1259,4 +1298,281 @@ fn ui_daemon_socket_barrier_protocol_avoids_ping_and_flush_on_overview_polling()
     stop.store(true, Ordering::Relaxed);
     let _ = server_thread.join();
     let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn e02_restore_preview_race_and_branch_switch_bind_confirmed_target() {
+    let app_js_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/ui/app.js");
+    let harness = r#"
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appCode = fs.readFileSync(process.env.APP_JS_PATH, "utf8");
+
+function makeEl(id, tag = "div") {
+  const listeners = new Map();
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    checked: false,
+    dataset: {},
+    classList: {
+      toggle() {},
+      add() {},
+      remove() {},
+      contains() { return false; },
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async dispatch(type, ev = {}) {
+      const fns = listeners.get(type) || [];
+      for (const fn of fns) {
+        await fn({ target: this, preventDefault() {}, ...ev });
+      }
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    appendChild() {},
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    focus() {},
+  };
+}
+
+function createApp() {
+  const els = new Map();
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, makeEl(id));
+    return els.get(id);
+  };
+  getEl("branch-select").value = "main";
+  getEl("restore-preview-panel").hidden = true;
+
+  const pendingPreviews = [];
+  const restorePosts = [];
+  const pendingRestorePosts = [];
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  const makeResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  });
+
+  const ctx = {
+    console,
+    URLSearchParams,
+    AbortController,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    window: { location: { origin: "http://127.0.0.1:1" } },
+    document: {
+      readyState: "complete",
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      querySelector: (sel) => {
+        if (sel.includes("epochfs-ui-token")) return { content: "tok", getAttribute: (k) => (k === "content" ? "tok" : "") };
+        if (sel.includes("epochfs-default-branch")) return { content: "main", getAttribute: (k) => (k === "content" ? "main" : "") };
+        return null;
+      },
+      createElement: (tag) => makeEl("", tag),
+      addEventListener: () => {},
+    },
+    fetch: (url, opts = {}) => {
+      if (url.startsWith("/api/checkpoints") && url.includes("preview_cp=")) {
+        const d = deferred();
+        pendingPreviews.push({ url, d });
+        return d.promise;
+      }
+      if (url === "/api/restore" && opts.method === "POST") {
+        const body = JSON.parse(opts.body);
+        restorePosts.push(body);
+        const d = deferred();
+        pendingRestorePosts.push({ body, d });
+        return d.promise;
+      }
+      if (url.startsWith("/api/branches")) {
+        return Promise.resolve(makeResp(200, { branches: [{ branch_id: "main" }, { branch_id: "feature" }] }));
+      }
+      if (url.startsWith("/api/overview")) {
+        return Promise.resolve(makeResp(200, { daemon_online: true, workspace_id: "ws", views: [], stats: {} }));
+      }
+      if (url.startsWith("/api/history")) {
+        return Promise.resolve(makeResp(200, { events: [], has_more: false }));
+      }
+      if (url.startsWith("/api/checkpoints")) {
+        return Promise.resolve(makeResp(200, { checkpoints: [] }));
+      }
+      return Promise.resolve(makeResp(200, {}));
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(appCode, ctx, { filename: "app.js" });
+
+  const clickPreview = async (cpName) => {
+    const btn = { getAttribute: (k) => (k === "data-preview-cp" ? cpName : null) };
+    await getEl("checkpoints-tbody").dispatch("click", {
+      target: { closest: (sel) => (sel === "button[data-preview-cp]" ? btn : null) },
+    });
+  };
+  const clickConfirm = async () => {
+    if (getEl("btn-confirm-restore").disabled) return;
+    await getEl("btn-confirm-restore").dispatch("click");
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  return { getEl, pendingPreviews, restorePosts, pendingRestorePosts, makeResp, clickPreview, clickConfirm, flush };
+}
+
+(async () => {
+  // Case 1: Only preview A -> confirm sends main / A
+  {
+    const app = createApp();
+    await app.flush();
+    await app.clickPreview("A");
+    assert.strictEqual(app.pendingPreviews.length, 1);
+    app.pendingPreviews[0].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, false);
+    assert.ok(app.getEl("restore-preview-title").textContent.includes("main"), "got title=" + JSON.stringify(app.getEl("restore-preview-title").textContent) + " pending=" + app.pendingPreviews.length);
+    assert.ok(app.getEl("restore-preview-title").textContent.includes("A"));
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 1);
+    assert.strictEqual(app.restorePosts[0].branch, "main");
+    assert.strictEqual(app.restorePosts[0].rev, "A");
+    // Double-click while POST is in-flight sends no duplicate POST
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, true);
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 1);
+    app.pendingRestorePosts[0].d.resolve(app.makeResp(200, { restored_files: 0, deleted_files: 0, audit_seq: 1 }));
+    await app.flush();
+  }
+
+  // Case 2: A displayed, B still in-flight -> Confirm MUST be disabled and send 0 POSTs
+  {
+    const app = createApp();
+    await app.flush();
+    await app.clickPreview("A");
+    app.pendingPreviews[0].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, false);
+
+    await app.clickPreview("B");
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, true, "confirm must disable when B starts");
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 0, "must not POST while B is in-flight");
+  }
+
+  // Case 3a: A clicked, B clicked, B returns first, late A arrives second -> stays B, POSTs B
+  {
+    const app = createApp();
+    await app.flush();
+    await app.clickPreview("A");
+    await app.clickPreview("B");
+    app.pendingPreviews[1].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, false);
+    assert.ok(app.getEl("restore-preview-title").textContent.includes("B"));
+
+    app.pendingPreviews[0].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.ok(app.getEl("restore-preview-title").textContent.includes("B"), "late A must be discarded");
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 1);
+    assert.strictEqual(app.restorePosts[0].branch, "main");
+    assert.strictEqual(app.restorePosts[0].rev, "B");
+  }
+
+  // Case 3b: A clicked, B clicked, A returns first -> discarded, confirm stays disabled until B arrives
+  {
+    const app = createApp();
+    await app.flush();
+    await app.clickPreview("A");
+    await app.clickPreview("B");
+    app.pendingPreviews[0].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, true, "stale A must not re-enable confirm");
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 0);
+
+    app.pendingPreviews[1].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, false);
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 1);
+    assert.strictEqual(app.restorePosts[0].branch, "main");
+    assert.strictEqual(app.restorePosts[0].rev, "B");
+  }
+
+  // Case 4: Waiting for A on main, switch branch to feature -> discarded, confirm disabled, 0 POSTs
+  {
+    const app = createApp();
+    await app.flush();
+    await app.clickPreview("A");
+    app.getEl("branch-select").value = "feature";
+    await app.getEl("branch-select").dispatch("change", { target: { value: "feature" } });
+    await app.flush();
+    assert.strictEqual(app.getEl("restore-preview-panel").hidden, true);
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, true);
+
+    app.pendingPreviews[0].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("restore-preview-panel").hidden, true);
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, true);
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 0);
+  }
+
+  // Case 5: A succeeded, then B preview fails -> stale A cleared, confirm disabled, 0 POSTs
+  {
+    const app = createApp();
+    await app.flush();
+    await app.clickPreview("A");
+    app.pendingPreviews[0].d.resolve(app.makeResp(200, { affected_files: [] }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, false);
+
+    await app.clickPreview("B");
+    app.pendingPreviews[1].d.resolve(app.makeResp(500, { error: "preview boom" }));
+    await app.flush();
+    assert.strictEqual(app.getEl("btn-confirm-restore").disabled, true, "failed B must keep confirm disabled");
+    assert.strictEqual(app.getEl("restore-error-box").hidden, false);
+    await app.clickConfirm();
+    assert.strictEqual(app.restorePosts.length, 0, "must never POST stale A or failed B");
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(harness)
+        .env("APP_JS_PATH", &app_js_path)
+        .output()
+        .expect("node must be available to test assets/ui/app.js");
+    assert!(
+        out.status.success(),
+        "E02 app.js regression failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

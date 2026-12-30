@@ -45,15 +45,27 @@ def measure(root, files, mode, args, iteration):
             end = time.perf_counter_ns()
             if result.stdout or total != args.files * 1024:
                 raise RuntimeError(f"workload mismatch in {mode}: {total}, {result.stdout[:200]!r}")
-            rows.append({"iteration": iteration, "warmup": index == 0,
-                         "git_ms": (mid - start) / 1e6, "stat_ms": (end - mid) / 1e6})
+            rows.append({
+                "round_idx": iteration,
+                "iteration": iteration,
+                "warmup": index == 0,
+                "git_ms": (mid - start) / 1e6,
+                "stat_ms": (end - mid) / 1e6,
+            })
     shutil.rmtree(cell)
     return rows
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=eval_lib.REPO_ROOT / "target/release/epochfs")
+    parser.add_argument(
+        "--bin",
+        "--epochfs-bin",
+        dest="bin",
+        type=Path,
+        default=None,
+        help="Explicit path to epochfs binary (defaults to EPOCHFS_BIN or target/release/epochfs)",
+    )
     parser.add_argument("--out", type=Path, default=Path("metadata_cache.json"))
     parser.add_argument("--scratch", type=Path, default=Path.home() / ".cache/epochfs-eval")
     parser.add_argument("--quick", action="store_true", help="smoke: 150 files, 2 runs")
@@ -66,7 +78,8 @@ def main():
         args.runs = 2 if args.quick else 5
     if args.files < 1 or args.runs < 1:
         parser.error("--files and --runs must be positive")
-    args.bin = args.bin.resolve(strict=True)
+    args.bin = eval_lib.resolve_epochfs_bin(args.bin, build_if_missing=False)
+    bin_sha256 = eval_lib._sha256_file(args.bin)
     # A caller may run inside a checkout or a Git hook. Never inherit an index,
     # worktree or repository while generating the disposable seed.
     for key in list(os.environ):
@@ -75,7 +88,21 @@ def main():
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     args.scratch.mkdir(exist_ok=True, parents=True)
     args.out.parent.mkdir(exist_ok=True, parents=True)
-    results = {"files": args.files, "seed": 20261226, "runs": args.runs, "cells": {}}
+    results = {
+        "files": args.files,
+        "seed": 20261226,
+        "runs": args.runs,
+        "planned_rounds": args.runs,
+        "completed_rounds": {},
+        "paired_rounds": [],
+        "completion_status": "INCOMPLETE",
+        "epochfs_bin": str(args.bin),
+        "epochfs_sha256": bin_sha256,
+        "cells": {},
+    }
+    eval_lib.write_env_manifest(
+        args.out.parent, workspace_dirs=[args.scratch], bin_path=args.bin, stage="metadata_cache"
+    )
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as temp:
         root = Path(temp)
         eval_lib.check_ext4(root)
@@ -89,6 +116,16 @@ def main():
                 cell["rows"].extend(measure(root, files, mode, args, iteration))
                 for key in ("git_ms", "stat_ms"):
                     cell[key] = compute_sample_stats([r[key] for r in cell["rows"] if not r["warmup"]])
+                completed = {
+                    m: sorted({r["round_idx"] for r in c["rows"] if not r["warmup"]})
+                    for m, c in results["cells"].items()
+                }
+                results["completed_rounds"] = {m: len(idxs) for m, idxs in completed.items()}
+                paired = sorted(set(completed.get("ttl0", ())) & set(completed.get("ttl1000", ())))
+                results["paired_rounds"] = paired
+                results["completion_status"] = (
+                    "COMPLETE" if len(paired) >= args.runs and len(paired) >= 2 else "INCOMPLETE"
+                )
                 print(iteration, mode, "git/stat median ms", cell["git_ms"]["median"],
                       cell["stat_ms"]["median"], flush=True)
                 args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

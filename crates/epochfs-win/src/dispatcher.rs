@@ -8,11 +8,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use epochfs_core::coalesce::{DraftEvent, PathRoute};
+use epochfs_core::concurrency::{LockKey, LockMode, TombstoneRecord};
 use epochfs_core::intercept::{
-    SetattrSpec, SharedInterceptRuntime, VfsAttr, VfsEntryKind, VfsErrno, ViewSessionCore, errno,
-    open_flags,
+    SetattrSpec, SharedInterceptRuntime, VfsAttr, VfsEntryKind, VfsErrno, ViewSessionCore,
+    capture_tracked_state, errno, io_errno, open_flags,
 };
-use epochfs_core::model::RelPath;
+use epochfs_core::model::{ConcurrencyEventMeta, EventMeta, FileState, InodeId, OpKind, RelPath};
+use epochfs_core::now_unix_ns;
+use epochfs_core::platform::AttributedIdentity;
 use epochfs_core::runtime::ROOT_INODE_ID;
 use epochfs_core::staging::PendingFileTime;
 
@@ -315,6 +319,14 @@ impl SharePolicy {
     }
 }
 
+/// Saved attribution identity of the handle that armed deferred delete-on-close (`E07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDeleteAttribution {
+    pub view_id: String,
+    pub caller: WinCallerContext,
+    pub identity: AttributedIdentity,
+}
+
 #[derive(Debug, Clone)]
 struct LockHandleSlot {
     id: u64,
@@ -322,6 +334,7 @@ struct LockHandleSlot {
     access: AccessRequested,
     share: SharePolicy,
     file_delete_on_close: bool,
+    delete_attr: Option<PendingDeleteAttribution>,
     dirty: bool,
 }
 
@@ -329,6 +342,7 @@ struct LockHandleSlot {
 struct PathLockEntry {
     handles: Vec<LockHandleSlot>,
     delete_pending: bool,
+    pending_delete: Option<PendingDeleteAttribution>,
 }
 
 #[derive(Debug, Default)]
@@ -354,6 +368,7 @@ struct AcquireLockSpec<'a> {
     granted_access: u32,
     share_access: u32,
     file_delete_on_close: bool,
+    delete_attr: Option<PendingDeleteAttribution>,
     dirty: bool,
     check_access_override: Option<u32>,
 }
@@ -452,6 +467,7 @@ impl WinLockTable {
             access: stored_req,
             share: new_share,
             file_delete_on_close: spec.file_delete_on_close,
+            delete_attr: spec.delete_attr,
             dirty: spec.dirty,
         });
         guard.id_to_key.insert(lock_id, spec.case_key.to_string());
@@ -533,7 +549,12 @@ impl WinLockTable {
         Ok(())
     }
 
-    fn set_delete_pending_by_id(&self, lock_id: u64, delete: bool) -> WinResult<()> {
+    fn set_delete_pending_by_id(
+        &self,
+        lock_id: u64,
+        delete: bool,
+        attr: Option<PendingDeleteAttribution>,
+    ) -> WinResult<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(case_key) = guard.id_to_key.get(&lock_id).cloned() else {
             return Err(ntstatus::STATUS_INVALID_HANDLE);
@@ -548,27 +569,42 @@ impl WinLockTable {
                 }
             }
             entry.delete_pending = true;
+            if attr.is_some() {
+                entry.pending_delete = attr;
+            }
+        } else if let Some(doc_handle) = entry.handles.iter().rev().find(|h| h.file_delete_on_close)
+        {
+            entry.delete_pending = true;
+            if doc_handle.delete_attr.is_some() {
+                entry.pending_delete = doc_handle.delete_attr.clone();
+            }
         } else {
-            entry.delete_pending = entry.handles.iter().any(|h| h.file_delete_on_close);
+            entry.delete_pending = false;
+            entry.pending_delete = None;
         }
         Ok(())
     }
 
-    fn release_handle_by_id(&self, lock_id: u64) -> (bool, bool) {
+    fn release_handle_by_id(&self, lock_id: u64) -> (bool, bool, Option<PendingDeleteAttribution>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(case_key) = guard.id_to_key.remove(&lock_id) else {
-            return (true, false);
+            return (true, false, None);
         };
         let Some(entry) = guard.by_case_key.get_mut(&case_key) else {
-            return (true, false);
+            return (true, false, None);
         };
         entry.handles.retain(|h| h.id != lock_id);
         let is_last = entry.handles.is_empty();
         let should_delete = entry.delete_pending;
-        if is_last {
-            guard.by_case_key.remove(&case_key);
-        }
-        (is_last, should_delete)
+        let pending_delete = if is_last {
+            guard
+                .by_case_key
+                .remove(&case_key)
+                .and_then(|e| e.pending_delete)
+        } else {
+            None
+        };
+        (is_last, should_delete, pending_delete)
     }
 
     /// Migrates lock entries and handle-ID mappings for `old_key` and all subtree keys
@@ -601,6 +637,9 @@ impl WinLockTable {
             }
             let target = guard.by_case_key.entry(mapped_key).or_default();
             target.handles.extend(old_entry.handles);
+            if old_entry.delete_pending && target.pending_delete.is_none() {
+                target.pending_delete = old_entry.pending_delete;
+            }
             target.delete_pending |= old_entry.delete_pending;
         }
     }
@@ -617,7 +656,6 @@ struct WinOpenHandleState {
     dirty: bool,
     #[cfg(windows)]
     posix_flags: i32,
-    #[cfg(windows)]
     open_caller: WinCallerContext,
     pending_readonly: bool,
 }
@@ -626,6 +664,7 @@ struct WinOpenHandleState {
 #[derive(Debug)]
 pub struct WinFsDispatcher {
     core: ViewSessionCore,
+    shared: Option<Arc<SharedInterceptRuntime>>,
     path_opts: WinPathOptions,
     locks: Arc<WinLockTable>,
     open_handles: HashMap<u64, WinOpenHandleState>,
@@ -638,6 +677,7 @@ impl WinFsDispatcher {
     pub fn new(lower_dir: PathBuf) -> Self {
         Self {
             core: ViewSessionCore::new(lower_dir),
+            shared: None,
             path_opts: WinPathOptions::default(),
             locks: Arc::new(WinLockTable::new()),
             open_handles: HashMap::new(),
@@ -653,13 +693,28 @@ impl WinFsDispatcher {
         path_opts: WinPathOptions,
         locks: Arc<WinLockTable>,
     ) -> Self {
+        let core = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), view_id);
         Self {
-            core: ViewSessionCore::with_shared_runtime(shared, view_id),
+            core,
+            shared: Some(shared),
             path_opts,
             locks,
             open_handles: HashMap::new(),
             next_fh: 0,
         }
+    }
+
+    fn capture_delete_attribution(
+        &self,
+        caller: WinCallerContext,
+    ) -> Option<PendingDeleteAttribution> {
+        let shared = self.shared.as_ref()?;
+        let identity = shared.resolve_caller(self.core.view_id(), caller.pid, caller.uid);
+        Some(PendingDeleteAttribution {
+            view_id: self.core.view_id().to_string(),
+            caller,
+            identity,
+        })
     }
 
     fn alloc_win_fh(&mut self) -> u64 {
@@ -883,12 +938,16 @@ impl WinFsDispatcher {
         if delete_on_close && !is_dir && (attr.perm & 0o200) == 0 {
             return Err(ntstatus::STATUS_CANNOT_DELETE);
         }
+        let delete_attr = delete_on_close
+            .then(|| self.capture_delete_attribution(caller))
+            .flatten();
         let lock_id = self.locks.try_acquire(AcquireLockSpec {
             view_id: self.core.view_id(),
             case_key: &case_key,
             granted_access,
             share_access,
             file_delete_on_close: delete_on_close,
+            delete_attr: delete_attr.clone(),
             dirty: truncate,
             check_access_override: share_check_access,
         })?;
@@ -915,7 +974,11 @@ impl WinFsDispatcher {
             }
         };
 
-        if delete_on_close && let Err(status) = self.locks.set_delete_pending_by_id(lock_id, true) {
+        if delete_on_close
+            && let Err(status) = self
+                .locks
+                .set_delete_pending_by_id(lock_id, true, delete_attr)
+        {
             if is_dir {
                 self.core.releasedir_op(core_fh);
             } else {
@@ -943,7 +1006,6 @@ impl WinFsDispatcher {
                 dirty: truncate,
                 #[cfg(windows)]
                 posix_flags,
-                #[cfg(windows)]
                 open_caller: caller,
                 pending_readonly: false,
             },
@@ -1092,12 +1154,16 @@ impl WinFsDispatcher {
                     self.release_ino_pin(parent_ino);
                     return Err(ntstatus::STATUS_CANNOT_DELETE);
                 }
+                let delete_attr = delete_on_close
+                    .then(|| self.capture_delete_attribution(caller))
+                    .flatten();
                 let lock_id = match self.locks.try_acquire(AcquireLockSpec {
                     view_id: self.core.view_id(),
                     case_key: &norm.case_key,
                     granted_access,
                     share_access,
                     file_delete_on_close: delete_on_close,
+                    delete_attr: delete_attr.clone(),
                     dirty: false,
                     check_access_override: None,
                 }) {
@@ -1135,7 +1201,9 @@ impl WinFsDispatcher {
                         }
                     };
                     if delete_on_close
-                        && let Err(status) = self.locks.set_delete_pending_by_id(lock_id, true)
+                        && let Err(status) =
+                            self.locks
+                                .set_delete_pending_by_id(lock_id, true, delete_attr.clone())
                     {
                         self.core.releasedir_op(core_fh);
                         let _ = self.locks.release_handle_by_id(lock_id);
@@ -1155,7 +1223,6 @@ impl WinFsDispatcher {
                             dirty: false,
                             #[cfg(windows)]
                             posix_flags: open_flags::O_RDONLY,
-                            #[cfg(windows)]
                             open_caller: caller,
                             pending_readonly: false,
                         },
@@ -1210,7 +1277,9 @@ impl WinFsDispatcher {
                 }
                 let pending_readonly = want_readonly && (attr.perm & 0o200) != 0;
                 if delete_on_close
-                    && let Err(status) = self.locks.set_delete_pending_by_id(lock_id, true)
+                    && let Err(status) =
+                        self.locks
+                            .set_delete_pending_by_id(lock_id, true, delete_attr)
                 {
                     let _ = self.core.release_handle(caller.pid, caller.uid, core_fh);
                     let _ = self.locks.release_handle_by_id(lock_id);
@@ -1235,7 +1304,6 @@ impl WinFsDispatcher {
                         dirty: false,
                         #[cfg(windows)]
                         posix_flags,
-                        #[cfg(windows)]
                         open_caller: caller,
                         pending_readonly,
                     },
@@ -1865,8 +1933,12 @@ impl WinFsDispatcher {
         self.locks.can_delete_by_id(ctx.lock_id)
     }
 
-    /// WinFsp `SetDelete` callback: marks or clears delete-pending state on `fh`.
-    pub fn set_delete(&mut self, fh: u64, delete_file: bool) -> WinResult<()> {
+    fn set_delete_with_caller(
+        &mut self,
+        fh: u64,
+        delete_file: bool,
+        caller: WinCallerContext,
+    ) -> WinResult<()> {
         let ctx = self
             .open_handles
             .get(&fh)
@@ -1897,8 +1969,21 @@ impl WinFsDispatcher {
                 }
             }
         }
+        let attr = delete_file
+            .then(|| self.capture_delete_attribution(caller))
+            .flatten();
         self.locks
-            .set_delete_pending_by_id(ctx.lock_id, delete_file)
+            .set_delete_pending_by_id(ctx.lock_id, delete_file, attr)
+    }
+
+    /// WinFsp `SetDelete` callback: marks or clears delete-pending state on `fh`.
+    pub fn set_delete(&mut self, fh: u64, delete_file: bool) -> WinResult<()> {
+        let caller = self
+            .open_handles
+            .get(&fh)
+            .ok_or(ntstatus::STATUS_INVALID_HANDLE)?
+            .open_caller;
+        self.set_delete_with_caller(fh, delete_file, caller)
     }
 
     fn perform_delete_unlink(
@@ -1922,6 +2007,174 @@ impl WinFsDispatcher {
         res
     }
 
+    fn perform_delete_unlink_with_attribution(
+        &mut self,
+        shared: &Arc<SharedInterceptRuntime>,
+        pending: &PendingDeleteAttribution,
+        rel_path: &RelPath,
+        is_dir: bool,
+    ) -> WinResult<()> {
+        if !matches!(shared.route(rel_path), PathRoute::Tracked) {
+            let mut req_core =
+                ViewSessionCore::with_shared_runtime(Arc::clone(shared), &pending.view_id);
+            let saved_core = std::mem::replace(&mut self.core, req_core);
+            let res = self.perform_delete_unlink(pending.caller, rel_path, is_dir);
+            req_core = std::mem::replace(&mut self.core, saved_core);
+            req_core.release_all_view_pins();
+            return res;
+        }
+
+        let rel_buf = rel_path
+            .as_str()
+            .split('/')
+            .fold(PathBuf::new(), |mut acc, seg| {
+                acc.push(seg);
+                acc
+            });
+        let abs = shared.lower_dir().join(&rel_buf);
+        let parent_rel_buf = rel_buf.parent().unwrap_or(std::path::Path::new(""));
+        let leaf = rel_buf.file_name().ok_or(ntstatus::STATUS_ACCESS_DENIED)?;
+
+        let mut inval_parent: Option<u64> = None;
+        let mut inval_ino: Option<u64> = None;
+        let res = (|| -> std::result::Result<(), VfsErrno> {
+            let _restore_guard = shared.read_restore_barrier();
+            let parent_ino = if parent_rel_buf.as_os_str().is_empty() {
+                ROOT_INODE_ID
+            } else {
+                shared
+                    .inodes
+                    .get_ino(parent_rel_buf)
+                    .unwrap_or(ROOT_INODE_ID)
+            };
+            let existing_ino = shared.inodes.get_ino(&rel_buf);
+            let mut lock_keys = Vec::new();
+            let mut anc = rel_path.as_str();
+            loop {
+                if let Ok(rp) = RelPath::new(anc) {
+                    lock_keys.push((LockKey::Path(rp), LockMode::Exclusive));
+                }
+                match anc.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => anc = parent,
+                    _ => break,
+                }
+            }
+            if parent_ino != ROOT_INODE_ID {
+                lock_keys.push((LockKey::Inode(parent_ino), LockMode::Exclusive));
+            }
+            if let Some(ino) = existing_ino {
+                lock_keys.push((LockKey::Inode(ino), LockMode::Exclusive));
+            }
+            let _conc_lock = shared.concurrency().acquire_with_modes(lock_keys);
+
+            if is_dir {
+                shared.flush_path_or_prefix_errno(rel_path)?;
+            }
+            let before_state = capture_tracked_state(
+                &abs,
+                rel_path,
+                shared.cas(),
+                shared.engine(),
+                shared.branch_id(),
+            )
+            .map_err(|e| io_errno(&e))?;
+            let branch_id = shared.branch_id().clone();
+
+            if is_dir {
+                std::fs::remove_dir(&abs).map_err(|e| io_errno(&e))?;
+            } else {
+                shared.backing().remove_file(&abs).map_err(|e| {
+                    if let epochfs_core::model::EpochError::Io(io_err) = e {
+                        io_errno(&io_err)
+                    } else {
+                        errno::EIO
+                    }
+                })?;
+            }
+
+            let removed_ino = shared.inodes.remove_path(&rel_buf).unwrap_or(0);
+            inval_parent = Some(parent_ino);
+            if removed_ino != ROOT_INODE_ID && removed_ino != 0 {
+                inval_ino = Some(removed_ino);
+            }
+            if !is_dir && removed_ino != 0 {
+                self.core.mark_unlinked_handles(removed_ino);
+                shared.active_handles().mark_ino_unlinked(removed_ino);
+                shared
+                    .concurrency()
+                    .record_unlink_tombstone(TombstoneRecord {
+                        branch_id: branch_id.clone(),
+                        rel_path: rel_path.clone(),
+                        unlinked_ino: removed_ino,
+                        actor_id: pending.identity.actor_id.clone(),
+                        session_id: pending.identity.session_id.clone(),
+                        unlinked_at_ns: now_unix_ns(),
+                    });
+            }
+
+            let op = if is_dir {
+                OpKind::Rmdir
+            } else {
+                OpKind::Unlink
+            };
+            let (audit_reason, concurrency) = if is_dir {
+                (None, None)
+            } else {
+                (
+                    Some("PathTombstone".to_string()),
+                    Some(ConcurrencyEventMeta {
+                        path_tombstone: true,
+                        ..Default::default()
+                    }),
+                )
+            };
+            let draft = DraftEvent::from_identity(
+                &pending.identity,
+                op,
+                branch_id,
+                rel_path.clone(),
+                InodeId(removed_ino),
+                before_state,
+                FileState::default(),
+            )
+            .with_meta(EventMeta {
+                coalesced_count: 1,
+                audit_reason,
+                concurrency,
+                ..EventMeta::default()
+            });
+            if is_dir {
+                shared.commit_events_errno(vec![draft.into_workspace_event()])?;
+            } else {
+                let has_open_handle = removed_ino != 0
+                    && !shared.active_handles().is_empty()
+                    && shared
+                        .active_handles()
+                        .snapshot()
+                        .into_iter()
+                        .any(|h| h.ino == removed_ino);
+                shared.submit_unlink_errno(draft, !has_open_handle)?;
+            }
+            drop(_conc_lock);
+            if !is_dir && rel_path.as_str() == ".epochfsignore" {
+                shared.reload_router();
+            }
+            Ok(())
+        })();
+
+        if let Some(p_ino) = inval_parent {
+            shared
+                .cache_invalidator()
+                .invalidate_entry(Some(&pending.view_id), p_ino, leaf);
+        }
+        if let Some(ino) = inval_ino {
+            shared
+                .cache_invalidator()
+                .invalidate_inode(Some(&pending.view_id), ino);
+        }
+        res.map_err(errno_to_ntstatus)
+    }
+
     /// WinFsp `Cleanup` callback: handles `FspCleanupDelete` and flushes dirty writes while
     /// keeping the handle and share lock alive until `Close`.
     pub fn cleanup(&mut self, caller: WinCallerContext, fh: u64, flags: u32) -> WinResult<()> {
@@ -1932,7 +2185,7 @@ impl WinFsDispatcher {
             .is_dir;
 
         if (flags & create_options::FSP_CLEANUP_DELETE) != 0 {
-            self.set_delete(fh, true)?;
+            self.set_delete_with_caller(fh, true, caller)?;
         }
 
         if !is_dir
@@ -1963,7 +2216,7 @@ impl WinFsDispatcher {
                 .map_err(errno_to_ntstatus)
         };
         let live_rel = self.live_rel_path_or(ctx.ino, &ctx.rel_path);
-        let (is_last, should_delete) = self.locks.release_handle_by_id(ctx.lock_id);
+        let (is_last, should_delete, pending_delete) = self.locks.release_handle_by_id(ctx.lock_id);
         if core_res.is_ok() && !ctx.is_dir && ctx.pending_readonly && !should_delete {
             let _ = self.core.setattr_op(
                 caller.pid,
@@ -1977,7 +2230,11 @@ impl WinFsDispatcher {
             );
         }
         let unlink_res = if is_last && should_delete {
-            self.perform_delete_unlink(caller, &live_rel, ctx.is_dir)
+            if let (Some(shared), Some(pending)) = (self.shared.clone(), pending_delete.as_ref()) {
+                self.perform_delete_unlink_with_attribution(&shared, pending, &live_rel, ctx.is_dir)
+            } else {
+                self.perform_delete_unlink(caller, &live_rel, ctx.is_dir)
+            }
         } else {
             Ok(())
         };
@@ -3033,6 +3290,486 @@ mod tests {
 
         drop(disp_a);
         drop(disp_b);
+        shared.shutdown();
+    }
+
+    fn setup_three_view_runtime() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        Arc<SharedInterceptRuntime>,
+        Arc<WinLockTable>,
+        Arc<FakeProcessInspector>,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lower_dir = dir.path().join("lower");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+
+        let inspector = Arc::new(FakeProcessInspector::new());
+        for (pid, exe) in [
+            (1001_u32, "git.exe"),
+            (1002_u32, "node.exe"),
+            (1003_u32, "python.exe"),
+        ] {
+            inspector.insert(
+                pid,
+                FakeProcessEntry {
+                    ppid: 100,
+                    image_path: Some(PathBuf::from(format!(r"C:\bin\{exe}"))),
+                    exe_name: Some(exe.into()),
+                    job_handles: HashSet::new(),
+                },
+            );
+        }
+        let jobs = Arc::new(WinJobRegistry::new());
+        let probe = Arc::new(WinAttributionProbe::new(Arc::clone(&inspector), jobs));
+        for (view_id, mnt, actor, sess) in [
+            ("view-a", r"X:\", "agent:a", "s-a"),
+            ("view-b", r"Y:\", "agent:b", "s-b"),
+            ("view-c", r"Z:\", "agent:c", "s-c"),
+        ] {
+            probe.register_view(ViewRegistration {
+                view_id: view_id.into(),
+                mount_point: PathBuf::from(mnt),
+                kind: ViewKind::IsolatedSession,
+                default_actor: ActorId::new(actor),
+                default_session: SessionId::new(sess),
+            });
+        }
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir: state_dir.clone(),
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            probe,
+        )
+        .unwrap();
+        let locks = Arc::new(WinLockTable::new());
+        (dir, lower_dir, state_dir, shared, locks, inspector)
+    }
+
+    fn query_unlink_events(
+        state_dir: &std::path::Path,
+        rel: &str,
+    ) -> Vec<epochfs_core::model::WorkspaceEvent> {
+        let db = MetaDb::open(state_dir.join("meta.db")).unwrap();
+        db.query_history(&HistoryFilter {
+            branch: Some("main".to_string()),
+            path: Some(RelPath::new(rel).unwrap()),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.op == OpKind::Unlink)
+        .collect()
+    }
+
+    #[test]
+    fn e07_deferred_delete_attributed_to_requester_both_close_orders() {
+        for close_a_first in [false, true] {
+            let (_dir, lower_dir, state_dir, shared, locks, _inspector) =
+                setup_three_view_runtime();
+            let mut disp_a = WinFsDispatcher::with_shared_runtime(
+                Arc::clone(&shared),
+                "view-a",
+                WinPathOptions::default(),
+                Arc::clone(&locks),
+            );
+            let mut disp_b = WinFsDispatcher::with_shared_runtime(
+                Arc::clone(&shared),
+                "view-b",
+                WinPathOptions::default(),
+                Arc::clone(&locks),
+            );
+            let caller_a = WinCallerContext::new(1001);
+            let caller_b = WinCallerContext::new(1002);
+
+            let ha = disp_a
+                .create(
+                    caller_a,
+                    r"\target.txt",
+                    CreateDisposition::Create,
+                    create_options::FILE_NON_DIRECTORY_FILE,
+                    access_mask::GENERIC_READ | access_mask::GENERIC_WRITE | access_mask::DELETE,
+                    create_options::FILE_ATTRIBUTE_NORMAL,
+                    share_mode::FILE_SHARE_ALL,
+                )
+                .unwrap();
+            disp_a
+                .write(caller_a, ha.fh, 0, b"payload", false, false)
+                .unwrap();
+            disp_a.flush(caller_a, ha.fh).unwrap();
+
+            let hb = disp_b
+                .open(
+                    caller_b,
+                    r"\target.txt",
+                    create_options::FILE_NON_DIRECTORY_FILE,
+                    access_mask::GENERIC_READ,
+                    share_mode::FILE_SHARE_ALL,
+                )
+                .unwrap();
+
+            disp_a.set_delete(ha.fh, true).unwrap();
+            if close_a_first {
+                disp_a
+                    .cleanup(caller_a, ha.fh, create_options::FSP_CLEANUP_DELETE)
+                    .unwrap();
+                disp_a.close(caller_a, ha.fh).unwrap();
+                assert!(lower_dir.join("target.txt").exists());
+                disp_b.cleanup(caller_b, hb.fh, 0).unwrap();
+                disp_b.close(caller_b, hb.fh).unwrap();
+            } else {
+                disp_b.cleanup(caller_b, hb.fh, 0).unwrap();
+                disp_b.close(caller_b, hb.fh).unwrap();
+                assert!(lower_dir.join("target.txt").exists());
+                disp_a
+                    .cleanup(caller_a, ha.fh, create_options::FSP_CLEANUP_DELETE)
+                    .unwrap();
+                disp_a.close(caller_a, ha.fh).unwrap();
+            }
+            assert!(!lower_dir.join("target.txt").exists());
+            shared.flush_coalescer().unwrap();
+
+            let unlinks = query_unlink_events(&state_dir, "target.txt");
+            assert_eq!(unlinks.len(), 1, "close_a_first={close_a_first}");
+            let ev = &unlinks[0];
+            assert_eq!(
+                ev.actor_id.as_str(),
+                "agent:a",
+                "close_a_first={close_a_first}"
+            );
+            assert_eq!(
+                ev.session_id.as_str(),
+                "s-a",
+                "close_a_first={close_a_first}"
+            );
+            assert_eq!(ev.tool.tool_name, "git", "close_a_first={close_a_first}");
+            assert_eq!(ev.trust_level, epochfs_core::model::TrustLevel::L3);
+
+            drop(disp_a);
+            drop(disp_b);
+            shared.shutdown();
+        }
+    }
+
+    #[test]
+    fn e07_deferred_delete_on_close_keeps_requester_snapshot_after_process_exit() {
+        let (_dir, lower_dir, state_dir, shared, locks, inspector) = setup_three_view_runtime();
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let mut disp_b = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-b",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let caller_a = WinCallerContext::new(1001);
+        let caller_b = WinCallerContext::new(1002);
+
+        let seed = disp_a
+            .create(
+                caller_a,
+                r"\ephem.txt",
+                CreateDisposition::Create,
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                create_options::FILE_ATTRIBUTE_NORMAL,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a.close(caller_a, seed.fh).unwrap();
+
+        let hb = disp_b
+            .open(
+                caller_b,
+                r"\ephem.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        let ha = disp_a
+            .open(
+                caller_a,
+                r"\ephem.txt",
+                create_options::FILE_NON_DIRECTORY_FILE | create_options::FILE_DELETE_ON_CLOSE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+
+        // Simulate A closing and exiting before B closes the final handle.
+        disp_a.cleanup(caller_a, ha.fh, 0).unwrap();
+        disp_a.close(caller_a, ha.fh).unwrap();
+        inspector.remove(1001);
+        assert!(lower_dir.join("ephem.txt").exists());
+
+        disp_b.cleanup(caller_b, hb.fh, 0).unwrap();
+        disp_b.close(caller_b, hb.fh).unwrap();
+        assert!(!lower_dir.join("ephem.txt").exists());
+        shared.flush_coalescer().unwrap();
+
+        let unlinks = query_unlink_events(&state_dir, "ephem.txt");
+        assert_eq!(unlinks.len(), 1);
+        assert_eq!(unlinks[0].actor_id.as_str(), "agent:a");
+        assert_eq!(unlinks[0].session_id.as_str(), "s-a");
+        assert_eq!(unlinks[0].tool.tool_name, "git");
+        assert_eq!(unlinks[0].trust_level, epochfs_core::model::TrustLevel::L3);
+
+        drop(disp_a);
+        drop(disp_b);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn e07_deferred_delete_cancel_keeps_file_and_clears_pending_attr() {
+        let (_dir, lower_dir, state_dir, shared, locks, _inspector) = setup_three_view_runtime();
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let mut disp_b = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-b",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let caller_a = WinCallerContext::new(1001);
+        let caller_b = WinCallerContext::new(1002);
+
+        let ha = disp_a
+            .create(
+                caller_a,
+                r"\keep_me.txt",
+                CreateDisposition::Create,
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE | access_mask::DELETE,
+                create_options::FILE_ATTRIBUTE_NORMAL,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        let hb = disp_b
+            .open(
+                caller_b,
+                r"\keep_me.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+
+        disp_a.set_delete(ha.fh, true).unwrap();
+        disp_b.set_delete(hb.fh, false).unwrap();
+        disp_a.close(caller_a, ha.fh).unwrap();
+        disp_b.close(caller_b, hb.fh).unwrap();
+
+        assert!(lower_dir.join("keep_me.txt").exists());
+        shared.flush_coalescer().unwrap();
+        assert!(query_unlink_events(&state_dir, "keep_me.txt").is_empty());
+
+        drop(disp_a);
+        drop(disp_b);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn e07_deferred_delete_cancel_then_rearm_by_c_attributes_to_c() {
+        let (_dir, lower_dir, state_dir, shared, locks, _inspector) = setup_three_view_runtime();
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let mut disp_b = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-b",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let mut disp_c = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-c",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let caller_a = WinCallerContext::new(1001);
+        let caller_b = WinCallerContext::new(1002);
+        let caller_c = WinCallerContext::new(1003);
+
+        let ha = disp_a
+            .create(
+                caller_a,
+                r"\rearm.txt",
+                CreateDisposition::Create,
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE | access_mask::DELETE,
+                create_options::FILE_ATTRIBUTE_NORMAL,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        let hb = disp_b
+            .open(
+                caller_b,
+                r"\rearm.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        let hc = disp_c
+            .open(
+                caller_c,
+                r"\rearm.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+
+        disp_a.set_delete(ha.fh, true).unwrap();
+        disp_b.set_delete(hb.fh, false).unwrap();
+        disp_c.set_delete(hc.fh, true).unwrap();
+
+        disp_a.close(caller_a, ha.fh).unwrap();
+        disp_c.close(caller_c, hc.fh).unwrap();
+        assert!(lower_dir.join("rearm.txt").exists());
+        disp_b.close(caller_b, hb.fh).unwrap();
+        assert!(!lower_dir.join("rearm.txt").exists());
+        shared.flush_coalescer().unwrap();
+
+        let unlinks = query_unlink_events(&state_dir, "rearm.txt");
+        assert_eq!(unlinks.len(), 1);
+        assert_eq!(unlinks[0].actor_id.as_str(), "agent:c");
+        assert_eq!(unlinks[0].session_id.as_str(), "s-c");
+        assert_eq!(unlinks[0].tool.tool_name, "python3");
+
+        drop(disp_a);
+        drop(disp_b);
+        drop(disp_c);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn e07_delete_on_close_attribution_survives_other_handle_cancel() {
+        let (_dir, lower_dir, state_dir, shared, locks, _inspector) = setup_three_view_runtime();
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let mut disp_b = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-b",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let caller_a = WinCallerContext::new(1001);
+        let caller_b = WinCallerContext::new(1002);
+
+        let seed = disp_a
+            .create(
+                caller_a,
+                r"\doc_fallback.txt",
+                CreateDisposition::Create,
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                create_options::FILE_ATTRIBUTE_NORMAL,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a.close(caller_a, seed.fh).unwrap();
+
+        let hb = disp_b
+            .open(
+                caller_b,
+                r"\doc_fallback.txt",
+                create_options::FILE_NON_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        let ha = disp_a
+            .open(
+                caller_a,
+                r"\doc_fallback.txt",
+                create_options::FILE_NON_DIRECTORY_FILE | create_options::FILE_DELETE_ON_CLOSE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+
+        // B cancels, but A still holds FILE_DELETE_ON_CLOSE -> A must remain the recorded deleter.
+        disp_b.set_delete(hb.fh, false).unwrap();
+        disp_a.close(caller_a, ha.fh).unwrap();
+        assert!(lower_dir.join("doc_fallback.txt").exists());
+        disp_b.close(caller_b, hb.fh).unwrap();
+        assert!(!lower_dir.join("doc_fallback.txt").exists());
+        shared.flush_coalescer().unwrap();
+
+        let unlinks = query_unlink_events(&state_dir, "doc_fallback.txt");
+        assert_eq!(unlinks.len(), 1);
+        assert_eq!(unlinks[0].actor_id.as_str(), "agent:a");
+        assert_eq!(unlinks[0].session_id.as_str(), "s-a");
+
+        drop(disp_a);
+        drop(disp_b);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn e07_deferred_rmdir_non_empty_returns_status_directory_not_empty() {
+        let (_dir, lower_dir, _state_dir, shared, locks, _inspector) = setup_three_view_runtime();
+        let mut disp_a = WinFsDispatcher::with_shared_runtime(
+            Arc::clone(&shared),
+            "view-a",
+            WinPathOptions::default(),
+            Arc::clone(&locks),
+        );
+        let caller_a = WinCallerContext::new(1001);
+
+        let hd = disp_a
+            .create(
+                caller_a,
+                r"\nonempty_dir",
+                CreateDisposition::Create,
+                create_options::FILE_DIRECTORY_FILE,
+                access_mask::GENERIC_READ | access_mask::DELETE,
+                create_options::FILE_ATTRIBUTE_DIRECTORY,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        disp_a.set_delete(hd.fh, true).unwrap();
+
+        // Simulate a child appearing on disk before final handle close triggers deferred Rmdir.
+        std::fs::write(lower_dir.join("nonempty_dir").join("child.txt"), b"x").unwrap();
+
+        let status = disp_a.close(caller_a, hd.fh).unwrap_err();
+        assert_eq!(status, ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
+        assert!(lower_dir.join("nonempty_dir").is_dir());
+
+        drop(disp_a);
         shared.shutdown();
     }
 }

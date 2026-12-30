@@ -189,7 +189,6 @@ fi
 RUN_DIR="eval/raw_results/${RUN_ID}"
 REPORT_DIR="eval/reports/${RUN_ID}"
 mkdir -p "$SCRATCH_BASE" "$RUN_DIR"
-EPOCHFS_BIN="${EPOCHFS_BIN:-$REPO_ROOT/target/release/epochfs}"
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 
 NEEDS_BIN=0
@@ -197,16 +196,57 @@ if stage_enabled e2 || stage_enabled e3 || stage_enabled e6 || stage_enabled met
     NEEDS_BIN=1
 fi
 
-if stage_enabled build || { [[ "$NEEDS_BIN" -eq 1 && ! -x "$EPOCHFS_BIN" ]]; }; then
+EPOCHFS_BIN_EXPLICIT=0
+if [[ "${EPOCHFS_BIN+x}" == "x" ]]; then
+    EPOCHFS_BIN_EXPLICIT=1
+    if [[ -z "${EPOCHFS_BIN//[[:space:]]/}" ]]; then
+        echo "error: EPOCHFS_BIN is set but empty/whitespace" >&2
+        exit 2
+    fi
+    if [[ ! -f "$EPOCHFS_BIN" || ! -x "$EPOCHFS_BIN" ]]; then
+        echo "error: EPOCHFS_BIN '$EPOCHFS_BIN' is missing or not executable (refusing to fall back)" >&2
+        exit 2
+    fi
+    EPOCHFS_BIN="$(realpath -e -- "$EPOCHFS_BIN")"
+    if [[ "${EPOCHFS_MCP_BIN+x}" == "x" ]]; then
+        if [[ -z "${EPOCHFS_MCP_BIN//[[:space:]]/}" || ! -f "$EPOCHFS_MCP_BIN" || ! -x "$EPOCHFS_MCP_BIN" ]]; then
+            echo "error: EPOCHFS_MCP_BIN '$EPOCHFS_MCP_BIN' is missing or not executable" >&2
+            exit 2
+        fi
+        export EPOCHFS_MCP_BIN="$(realpath -e -- "$EPOCHFS_MCP_BIN")"
+    else
+        COMPANION_MCP="$(dirname -- "$EPOCHFS_BIN")/epochfs-mcp"
+        if [[ ! -f "$COMPANION_MCP" || ! -x "$COMPANION_MCP" ]]; then
+            echo "error: companion epochfs-mcp '$COMPANION_MCP' is missing or not executable for EPOCHFS_BIN='$EPOCHFS_BIN'" >&2
+            exit 2
+        fi
+    fi
+    export EPOCHFS_BIN
+else
+    EPOCHFS_BIN="$REPO_ROOT/target/release/epochfs"
+fi
+
+if stage_enabled build && [[ "$EPOCHFS_BIN_EXPLICIT" -eq 0 ]]; then
     echo "[eval_all] Step 1/7: Building release binaries..."
     cargo build --release --locked -p epochfs-cli -p epochfs-mcp
+    EPOCHFS_BIN="$(realpath -e -- "$EPOCHFS_BIN")"
+    export EPOCHFS_BIN
+elif [[ "$NEEDS_BIN" -eq 1 && "$EPOCHFS_BIN_EXPLICIT" -eq 0 && ! -x "$EPOCHFS_BIN" ]]; then
+    echo "[eval_all] Step 1/7: Building release binaries..."
+    cargo build --release --locked -p epochfs-cli -p epochfs-mcp
+    EPOCHFS_BIN="$(realpath -e -- "$EPOCHFS_BIN")"
+    export EPOCHFS_BIN
 else
-    echo "[eval_all] Step 1/7: Skipping cargo build (stage filtered; binary=${EPOCHFS_BIN})."
+    if [[ "$NEEDS_BIN" -eq 1 && -x "$EPOCHFS_BIN" ]]; then
+        EPOCHFS_BIN="$(realpath -e -- "$EPOCHFS_BIN")"
+        export EPOCHFS_BIN
+    fi
+    echo "[eval_all] Step 1/7: Skipping cargo build (binary=${EPOCHFS_BIN})."
 fi
 
 if stage_enabled e2; then
     echo "[eval_all] Step 2/7: Running E2 attribution benchmark..."
-    python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+    python3 scripts/bench_attribution.py --run-id "$RUN_ID" --epochfs-bin "$EPOCHFS_BIN" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled e3; then
@@ -215,19 +255,19 @@ if stage_enabled e3; then
     if [[ "$INCLUDE_PASSTHROUGH" -eq 1 ]]; then
         PERF_ARGS+=(--include-passthrough)
     fi
-    python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
+    python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" --epochfs-bin "$EPOCHFS_BIN" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled e6; then
     echo "[eval_all] Step 4/7: Running E6 scaling benchmark..."
-    python3 scripts/bench_scaling.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+    python3 scripts/bench_scaling.py --run-id "$RUN_ID" --epochfs-bin "$EPOCHFS_BIN" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled metadata_cache; then
     if [[ "$HOST_OS" == "Linux" ]]; then
         echo "[eval_all] Step 5/7: Running FUSE metadata attribute cache benchmark (--attr-ttl-ms 0 vs 1000)..."
         python3 scripts/bench_metadata_cache.py \
-            --bin "$EPOCHFS_BIN" \
+            --epochfs-bin "$EPOCHFS_BIN" \
             --scratch "$SCRATCH_BASE" \
             --out "${RUN_DIR}/metadata_cache.json" \
             "${QUICK_ARGS[@]}"

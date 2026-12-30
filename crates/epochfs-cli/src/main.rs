@@ -230,7 +230,11 @@ fn main() -> ExitCode {
         } => cmd_workspace::run_init(lower, state_dir, name),
         Command::Mount(args) => cmd_mount::run_mount(args),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
-        Command::View { action } => cmd_view::run_view(action),
+        Command::View { action } => match cmd_view::run_view(action) {
+            Ok(Some(code)) => return ExitCode::from(code),
+            Ok(None) => Ok(()),
+            Err(err) => Err(err),
+        },
         Command::Run {
             actor,
             session,
@@ -349,7 +353,9 @@ mod tests {
 
     #[test]
     fn workspace_locator_allows_omission_and_enforces_four_way_mutual_exclusion() {
-        for sub in ["status", "history", "stats", "branches", "mcp", "fsck", "ui"] {
+        for sub in [
+            "status", "history", "stats", "branches", "mcp", "fsck", "ui",
+        ] {
             assert!(Cli::try_parse_from(["epochfs", sub]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--lower", "/tmp/l"]).is_ok());
             assert!(Cli::try_parse_from(["epochfs", sub, "--state-dir", "/tmp/s"]).is_ok());
