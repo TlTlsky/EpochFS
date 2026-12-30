@@ -917,7 +917,10 @@ impl EngineState {
         }
         let prior_error = guard.last_error.clone();
         let cas = guard.cas.clone();
-        let (expired, expired_paths) = if prior_error.is_none() && !self.coalesce_window.is_zero() {
+        let (expired, expired_paths) = if prior_error.is_none()
+            && !self.coalesce_window.is_zero()
+            && taken.iter().all(|(_, p)| p.is_ok())
+        {
             let now = Instant::now();
             if guard.coalescer.next_deadline().is_some_and(|dl| dl <= now) {
                 let drained = guard.coalescer.drain_expired_commits(now);
@@ -3187,17 +3190,20 @@ mod tests {
             .unwrap()
     }
 
-    /// Micro-benchmark: `EPOCHFS_GC_BENCH_DIR=/some/ext4/dir cargo test -p epochfs-core --release
-    /// --lib group_commit_8_thread_bench -- --ignored --nocapture`.
+    /// Concurrent 8-thread group-commit smoke test (default 96 commits, ~25 ms).
+    /// Set `EPOCHFS_RUN_MICROBENCH=1` (and optional `EPOCHFS_GC_BENCH_DIR=/path`) for the full
+    /// 1,600-commit throughput benchmark:
+    /// `EPOCHFS_RUN_MICROBENCH=1 cargo test -p epochfs-core --release --lib group_commit_8_thread_bench -- --nocapture`.
     #[test]
-    #[ignore = "micro-benchmark"]
     fn group_commit_8_thread_bench() {
+        let full_bench = std::env::var("EPOCHFS_RUN_MICROBENCH").as_deref() == Ok("1");
         let base =
             std::env::var_os("EPOCHFS_GC_BENCH_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = tempfile::tempdir_in(base).unwrap();
         let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
         let engine = EngineState::new(journal, Duration::ZERO);
-        let (threads, per_thread) = (8u64, 200u64);
+        let threads = 8u64;
+        let per_thread = if full_bench { 200u64 } else { 12u64 };
         let start = Instant::now();
         let handles: Vec<_> = (0..threads)
             .map(|t| {
@@ -3222,12 +3228,19 @@ mod tests {
         let elapsed = start.elapsed();
         let total = threads * per_thread;
         let batches = engine.wal_batches.load(Ordering::Relaxed);
-        println!(
-            "[group-commit-bench] {total} commits / {threads} threads in {elapsed:?}: {:.0} ops/s, {batches} WAL fsync batches ({:.2} tx/batch)",
-            total as f64 / elapsed.as_secs_f64(),
-            total as f64 / batches.max(1) as f64
-        );
-        assert_eq!(committed_events_raw(&engine).len() as u64, total.min(100));
+        if full_bench {
+            println!(
+                "[group-commit-bench] {total} commits / {threads} threads in {elapsed:?}: {:.0} ops/s, {batches} WAL fsync batches ({:.2} tx/batch)",
+                total as f64 / elapsed.as_secs_f64(),
+                total as f64 / batches.max(1) as f64
+            );
+        }
+        assert!(batches >= 1 && batches <= total);
+        let count = engine
+            .with_journal_mut(false, |j| j.db().event_count())
+            .unwrap();
+        assert_eq!(count, total);
+        assert_eq!(engine.current_branch_seq(&BranchId::new("main")), total);
     }
 
     #[test]
