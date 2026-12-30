@@ -46,7 +46,7 @@ pub use mount::{
 };
 pub use quarantine::{LostFoundItem, LostFoundManifest};
 pub use temp_clean::TempCleanReport;
-pub(crate) use wal_phase::touch_needs_sync;
+pub(crate) use wal_phase::{clear_needs_sync, needs_sync_is_set, touch_needs_sync};
 pub use wal_phase::{
     FSCK_WATERMARK_FILE, FsckBranchWatermark, FsckWatermarkFile, WalCheckReport,
     read_fsck_watermark,

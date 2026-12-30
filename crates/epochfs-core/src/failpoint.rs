@@ -25,6 +25,22 @@ pub const CHECKPOINT_MID_WRITE: &str = "checkpoint_mid_write";
 pub const RESTORE_MID_APPLY: &str = "restore_mid_apply";
 /// Extra failpoint: after WAL `Commit` + `fsync`, before SQLite `meta.db` materialization.
 pub const AFTER_WAL_COMMIT_BEFORE_SQLITE: &str = "after_wal_commit_before_sqlite";
+/// Merge: the new contents are stored, the target is untouched.
+pub const MERGE_AFTER_STORE: &str = "merge_after_store";
+/// Merge: the private copy for the test is complete, the command has not started.
+pub const MERGE_BEFORE_TEST: &str = "merge_before_test";
+/// Merge: `.needs_sync` is durable, nothing is in the WAL yet.
+pub const MERGE_AFTER_MARKER: &str = "merge_after_marker";
+/// Merge: `Prepare` is durable, the work directory is untouched.
+pub const MERGE_AFTER_PREPARE: &str = "merge_after_prepare";
+/// Merge: hit after every path that was changed in the work directory.
+pub const MERGE_APPLY_STEP: &str = "merge_apply_step";
+/// Merge: the work directory is complete, `Commit` is not written.
+pub const MERGE_AFTER_APPLY: &str = "merge_after_apply";
+/// Merge: committed and in SQLite, the kept originals are still there.
+pub const MERGE_BEFORE_CLEANUP: &str = "merge_before_cleanup";
+/// Merge: the kept originals are gone, `.needs_sync` is still there.
+pub const MERGE_BEFORE_UNMARK: &str = "merge_before_unmark";
 
 /// Every failpoint, with its aliases. New ones are named `<module>_<step>` and only need a line here.
 const FAILPOINTS: &[(&str, &[&str])] = &[
@@ -33,6 +49,14 @@ const FAILPOINTS: &[(&str, &[&str])] = &[
     (CHECKPOINT_MID_WRITE, &["FI-3", "fi-3"]),
     (RESTORE_MID_APPLY, &["FI-4", "fi-4"]),
     (AFTER_WAL_COMMIT_BEFORE_SQLITE, &[]),
+    (MERGE_AFTER_STORE, &[]),
+    (MERGE_BEFORE_TEST, &[]),
+    (MERGE_AFTER_MARKER, &[]),
+    (MERGE_AFTER_PREPARE, &[]),
+    (MERGE_APPLY_STEP, &[]),
+    (MERGE_AFTER_APPLY, &[]),
+    (MERGE_BEFORE_CLEANUP, &[]),
+    (MERGE_BEFORE_UNMARK, &[]),
 ];
 const SLOT_COUNT: usize = FAILPOINTS.len();
 

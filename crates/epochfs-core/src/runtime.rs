@@ -2458,6 +2458,14 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<SessionId>,
     },
+    /// Commits everything that is buffered, including ReadSets, ahead of a merge.
+    SettleForMerge,
+    /// Commits a merge into this branch.
+    Merge {
+        /// Names a stored [`PreparedMerge`](crate::merge::commit::PreparedMerge), which can be larger
+        /// than a request.
+        merge_id: String,
+    },
 }
 
 /// Control response returned over `<state_dir>/daemon.sock`.
@@ -2491,6 +2499,15 @@ pub enum DaemonResponse {
     },
     ConflictResolved {
         report: ConflictResolveReport,
+    },
+    SettledForMerge {
+        /// Files that are open and have changes that are in no event yet. The list may be cut short.
+        unsaved: Vec<RelPath>,
+        /// Whether the mount ignores build directories and the like.
+        bypass_enabled: bool,
+    },
+    Merged {
+        outcome: crate::merge::commit::CommitOutcome,
     },
     Error {
         message: String,

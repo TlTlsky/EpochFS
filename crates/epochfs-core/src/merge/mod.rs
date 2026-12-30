@@ -6,10 +6,16 @@
 
 pub mod alerts;
 mod attributes;
+pub mod commit;
+mod evidence;
+mod history;
 mod line_diff;
 pub mod lineage;
 #[cfg(test)]
 mod lineage_tests;
+pub mod plan;
+pub mod run;
+pub mod trial;
 #[cfg(test)]
 mod random_tests;
 pub mod renames;

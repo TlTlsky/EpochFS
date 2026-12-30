@@ -602,6 +602,12 @@ impl Journal {
         encode_event(ev)
     }
 
+    /// Whether a failed write or fsync has made this journal unusable. What the last transaction left
+    /// in the WAL is then unknown until the journal is opened again.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.wal.is_poisoned()
+    }
+
     /// On-disk format of this workspace.
     #[must_use]
     pub const fn format(&self) -> FormatVersion {

@@ -12,6 +12,7 @@ mod cmd_fsck;
 mod cmd_gc;
 mod cmd_handoff;
 mod cmd_history;
+mod cmd_merge;
 mod cmd_mount;
 mod cmd_purge;
 mod cmd_readset;
@@ -135,6 +136,8 @@ enum Command {
     Rollback(cmd_restore::RollbackArgs),
     /// Fork an isolated workspace branch from a historical revision
     Fork(cmd_fork::ForkArgs),
+    /// Merge the changes of one branch into another, completely or not at all
+    Merge(Box<cmd_merge::MergeArgs>),
     /// List workspace branches
     Branches {
         #[command(flatten)]
@@ -274,6 +277,10 @@ fn main() -> ExitCode {
         Command::Restore(args) => cmd_restore::run_restore(args, false),
         Command::Rollback(args) => cmd_restore::run_restore(args.into(), true),
         Command::Fork(args) => cmd_fork::run_fork(args),
+        Command::Merge(args) => match cmd_merge::run_merge(*args) {
+            Ok(code) => return ExitCode::from(code),
+            Err(err) => Err(err),
+        },
         Command::Branches { locator, json } => cmd_fork::run_branches(locator, json),
         Command::Conflicts { action } => cmd_conflicts::run_conflicts(action),
         Command::Claim { action } => match cmd_claim::run_claim(action) {

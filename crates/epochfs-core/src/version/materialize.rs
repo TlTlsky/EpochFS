@@ -16,6 +16,8 @@ use super::availability::{ContentAvailability, verified_content_availability};
 use super::mutation::MutationLog;
 use super::{TreeEntry, matches_path_filter};
 
+pub(crate) mod deltas;
+
 pub(super) static MATERIALIZE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct MaterializeOutcome {

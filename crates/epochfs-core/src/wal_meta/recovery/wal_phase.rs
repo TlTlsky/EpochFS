@@ -17,7 +17,9 @@ use crate::wal_meta::frame::{
 use crate::wal_meta::journal::{Journal, JournalOpenReport, PrepareIntent, acquire_commit_lock};
 use crate::wal_meta::sqlite::{EphemeralDbGuard, MetaDb};
 
-use super::{DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir};
+use super::{
+    DIR_MODE, FILE_MODE, needs_sync_marker_path, recovery_dir, regular_marker_exists,
+};
 
 /// Filename under `<state_dir>` storing per-branch verified `fsck` watermarks.
 pub const FSCK_WATERMARK_FILE: &str = "fsck_watermark.json";
@@ -528,4 +530,17 @@ pub(crate) fn touch_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result
     fsutil::ensure_private_dir(&dir, DIR_MODE)?;
     let path = needs_sync_marker_path(state_dir, branch_id);
     fsutil::write_private_file_atomic(&path, b"1\n", FILE_MODE)
+}
+
+/// Whether something already asked for [`touch_needs_sync`].
+pub(crate) fn needs_sync_is_set(state_dir: &Path, branch_id: &BranchId) -> Result<bool> {
+    validate_ws_id(branch_id.as_str())?;
+    regular_marker_exists(&needs_sync_marker_path(state_dir, branch_id))
+}
+
+/// Takes back [`touch_needs_sync`]. Only for whoever set the marker, once the work directory and the
+/// WAL are known to agree.
+pub(crate) fn clear_needs_sync(state_dir: &Path, branch_id: &BranchId) -> Result<()> {
+    validate_ws_id(branch_id.as_str())?;
+    fsutil::remove_if_exists(&needs_sync_marker_path(state_dir, branch_id))
 }

@@ -23,8 +23,9 @@ use crate::git_bridge::{GitHeadTracker, build_git_transition_event, is_linked_wo
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
     ConflictStatusFilter, ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath,
-    RestoreReport, Result as CoreResult, SessionId, WorkspaceEvent,
+    RestoreReport, Result as CoreResult, SessionId, TreeItemSnapshot, WorkspaceEvent,
 };
+use crate::merge::commit::{CommitOutcome, PreparedMerge, commit_merge};
 use crate::platform::{
     AttributedIdentity, AttributionProbe, BackingIo, CacheInvalidationOp, KernelCacheInvalidator,
 };
@@ -559,6 +560,101 @@ impl SharedInterceptRuntime {
             &inos_to_inval,
         );
         Ok(report)
+    }
+
+    /// Commits everything that is buffered, and returns the files that are open with changes that no
+    /// event records yet.
+    pub fn settle_for_merge(&self) -> CoreResult<Vec<RelPath>> {
+        let _barrier = self.write_restore_barrier();
+        self.flush_coalescer()?;
+        self.flush_pending_readsets_sync()?;
+        let mut unsaved: Vec<RelPath> = self
+            .snapshot_in_flight_handles()
+            .into_iter()
+            .filter(|h| h.dirty)
+            .map(|h| h.rel_path)
+            .collect();
+        unsaved.dedup();
+        Ok(unsaved)
+    }
+
+    /// Commits a merge into this branch while all views are kept from writing.
+    pub fn merge_live(&self, merge: &PreparedMerge) -> CoreResult<CommitOutcome> {
+        if merge.target != self.branch_id {
+            return Err(EpochError::InvalidArgument(format!(
+                "this merge is for branch '{}', not '{}'",
+                merge.target, self.branch_id
+            )));
+        }
+        let state_dir = self
+            .cas
+            .cas_dir()
+            .parent()
+            .ok_or_else(|| EpochError::Storage("object store has no state directory".into()))?;
+        let paths = merge.paths();
+        let (outcome, entries_to_inval, inos_to_inval) = {
+            let _barrier = self.write_restore_barrier();
+            let overlapping = if paths.is_empty() {
+                Vec::new()
+            } else {
+                self.overlapping_in_flight_handles(&paths)
+            };
+            if !overlapping.is_empty() {
+                return Ok(CommitOutcome::Refused {
+                    reason: format!(
+                        "files to be changed are open for writing: {}",
+                        list_handles(&overlapping)
+                    ),
+                });
+            }
+            if !self.is_linked_worktree_mode() {
+                let _ = self.refresh_linked_worktree_mode();
+            }
+            self.poll_linked_worktree_git_change(None)?;
+            let router = self
+                .router
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let outcome = self.engine.with_journal_mut(true, |journal| {
+                commit_merge(
+                    journal,
+                    state_dir,
+                    &self.lower_dir,
+                    &self.cas,
+                    &router,
+                    merge,
+                )
+            })?;
+            if !matches!(outcome, CommitOutcome::Committed { .. }) || paths.is_empty() {
+                return Ok(outcome);
+            }
+            self.concurrency
+                .clear_tombstones_for_paths(&self.branch_id, &paths);
+            let (entries_to_inval, inos_to_inval) =
+                collect_control_plane_invalidation_targets(&self.inodes, &paths);
+            let replaced: Vec<RelPath> = merge
+                .meta
+                .deltas
+                .iter()
+                .filter(|d| {
+                    let kind = |i: &Option<TreeItemSnapshot>| i.as_ref().map(|i| i.kind);
+                    d.after.is_none() || (d.before.is_some() && kind(&d.before) != kind(&d.after))
+                })
+                .map(|d| d.rel_path.clone())
+                .collect();
+            self.remove_inodes_for_paths(&replaced);
+            self.tracked_hash_cache.clear();
+            self.refresh_conflict_dirs();
+            self.reload_router();
+            (outcome, entries_to_inval, inos_to_inval)
+        };
+        dispatch_control_plane_invalidations(
+            self.cache_invalidator().as_ref(),
+            &entries_to_inval,
+            &inos_to_inval,
+        );
+        Ok(outcome)
     }
 
     /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, validates or detaches
@@ -1143,7 +1239,12 @@ fn rel_path_overlaps_targets(handle_rel: &RelPath, target_paths: &[RelPath]) -> 
 }
 
 fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
-    let summary = overlapping
+    let summary = list_handles(overlapping);
+    format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
+}
+
+fn list_handles(handles: &[InFlightHandleInfo]) -> String {
+    handles
         .iter()
         .map(|h| {
             format!(
@@ -1152,8 +1253,7 @@ fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
             )
         })
         .collect::<Vec<_>>()
-        .join(", ");
-    format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
+        .join(", ")
 }
 
 fn collect_control_plane_invalidation_targets(
