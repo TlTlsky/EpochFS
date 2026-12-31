@@ -249,7 +249,10 @@ fn main() -> ExitCode {
         } => cmd_workspace::run_init(lower, state_dir, name),
         Command::Mount(args) => cmd_mount::run_mount(args),
         Command::Unmount { mountpoint } => cmd_mount::run_unmount(mountpoint),
-        Command::View { action } => cmd_view::run_view(action),
+        Command::View { action } => match cmd_view::run_view(action) {
+            Ok(code) => return ExitCode::from(code),
+            Err(err) => Err(err),
+        },
         Command::Run {
             actor,
             session,
