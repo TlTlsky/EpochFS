@@ -2596,6 +2596,19 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<SessionId>,
     },
+    /// Separate wire variants ensure an older daemon cannot silently ignore the precondition.
+    RestorePreviewed {
+        rev: String,
+        paths: Vec<RelPath>,
+        force: bool,
+        preview_token: String,
+    },
+    ResolveConflictPreviewed {
+        conflict: String,
+        strategy: ConflictKeepStrategy,
+        force: bool,
+        preview_token: String,
+    },
     /// Commits everything that is buffered, including ReadSets, ahead of a merge.
     SettleForMerge,
     /// Commits a merge into this branch.
@@ -2638,6 +2651,7 @@ pub enum DaemonResponse {
     ConflictResolved {
         report: ConflictResolveReport,
     },
+    PreviewStale,
     SettledForMerge {
         /// Files that are open and have changes that are in no event yet. The list may be cut short.
         unsaved: Vec<RelPath>,

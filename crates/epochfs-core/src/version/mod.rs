@@ -9,6 +9,7 @@ mod materialize;
 mod mutation;
 #[cfg(all(test, unix))]
 mod n6_tests;
+pub mod preview;
 mod restore;
 #[cfg(all(test, unix))]
 mod s1_2_tests;
@@ -55,6 +56,7 @@ pub use materialize::materialize_tree_cow_hardlink;
 #[cfg(all(test, unix))]
 use materialize::materialize_tree_cow_hardlink_with;
 pub(crate) use materialize::{deltas, materialize_tree_for_recovery};
+pub(crate) use restore::restore_with_journal_checked;
 pub use restore::{RestoreOptions, restore_with_journal, restore_workspace};
 pub use stats::{WorkspaceStats, collect_workspace_stats};
 

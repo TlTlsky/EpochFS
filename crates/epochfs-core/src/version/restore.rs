@@ -53,6 +53,18 @@ pub fn restore_with_journal(
     router: &PathRouter,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport> {
+    restore_with_journal_checked(journal, work_dir, branch_id, cas, router, opts, None)
+}
+
+pub(crate) fn restore_with_journal_checked(
+    journal: &mut Journal,
+    work_dir: &Path,
+    branch_id: &BranchId,
+    cas: &CasStore,
+    router: &PathRouter,
+    opts: &RestoreOptions,
+    expected_preview: Option<&str>,
+) -> Result<RestoreReport> {
     let spec = RevisionSpec::parse(&opts.rev)?;
     if spec.target == RevisionTarget::Work {
         return Err(EpochError::InvalidArgument(
@@ -61,11 +73,31 @@ pub fn restore_with_journal(
     }
 
     check_git_locks(work_dir)?;
-    let _dirs = crate::fsutil::open_recorded_unreadable_dirs(journal.db(), branch_id, work_dir)?;
+    let ((target_branch, target_seq, target_all), current_all) =
+        journal.db().read_consistently(|db| {
+            Ok((
+                resolve_db_revision(db, branch_id, &spec)?,
+                db.list_tree_entries(branch_id)?,
+            ))
+        })?;
+    // Check the very trees we are about to apply. Re-resolving a moving target (e.g. another
+    // branch's @head) after a successful check would open a second race.
+    if let Some(expected) = expected_preview {
+        let preview = super::preview::restore_from_trees(
+            branch_id,
+            &spec,
+            &opts.paths,
+            &current_all,
+            &target_branch,
+            target_seq,
+            &target_all,
+        )?;
+        if preview.token != expected {
+            return Err(EpochError::Conflict(super::preview::PREVIEW_STALE.into()));
+        }
+    }
 
-    let (target_branch, target_seq, target_all) =
-        resolve_db_revision(journal.db(), branch_id, &spec)?;
-    let current_all = journal.db().list_tree_entries(branch_id)?;
+    let _dirs = crate::fsutil::open_recorded_unreadable_dirs(journal.db(), branch_id, work_dir)?;
 
     let mut target_map: BTreeMap<RelPath, TreeEntry> = BTreeMap::new();
     for entry in &target_all {
@@ -451,7 +483,7 @@ fn check_git_locks(work_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn snapshot_of(entry: &TreeEntry) -> TreeItemSnapshot {
+pub(super) fn snapshot_of(entry: &TreeEntry) -> TreeItemSnapshot {
     TreeItemSnapshot {
         kind: entry.kind,
         mode: entry.mode,

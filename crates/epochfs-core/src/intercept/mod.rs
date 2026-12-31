@@ -33,7 +33,7 @@ use crate::runtime::{EngineState, ROOT_INODE_ID, SharedInodeTable};
 use crate::staging::{DeferredCasBlob, StagingManager};
 use crate::version::{
     CheckpointOptions, HistoryFilterExt, RestoreOptions, create_checkpoint_with_journal,
-    restore_with_journal,
+    restore_with_journal_checked,
 };
 use crate::wal_meta::Journal;
 use backing::commit_errno;
@@ -493,6 +493,15 @@ impl SharedInterceptRuntime {
     /// flushes the coalescer, restores `lower_dir` to `opts.rev`, clears stale `self.inodes`
     /// entries for deleted or type-changed paths, and reloads `.epochfsignore`.
     pub fn restore_live(&self, opts: RestoreOptions) -> CoreResult<RestoreReport> {
+        self.restore_live_checked(opts, None)
+    }
+
+    /// Validate a confirmed preview only after draining writes under the exclusive barrier.
+    pub fn restore_live_checked(
+        &self,
+        opts: RestoreOptions,
+        expected_preview: Option<&str>,
+    ) -> CoreResult<RestoreReport> {
         let (report, entries_to_inval, inos_to_inval) = {
             let _barrier = self.write_restore_barrier();
             let overlapping = self.overlapping_in_flight_handles(&opts.paths);
@@ -511,13 +520,14 @@ impl SharedInterceptRuntime {
                 .clone();
             let (mut report, invalidated_paths, all_delta_paths) =
                 self.engine.with_journal_mut(true, |journal| {
-                    let report = restore_with_journal(
+                    let report = restore_with_journal_checked(
                         journal,
                         &self.lower_dir,
                         &self.branch_id,
                         &self.cas,
                         &router,
                         &opts,
+                        expected_preview,
                     )?;
                     let events = journal.db().query_history_ext(&HistoryFilterExt {
                         branch: Some(self.branch_id.as_str().to_string()),
@@ -680,14 +690,41 @@ impl SharedInterceptRuntime {
         force: bool,
         actor: Option<(ActorId, SessionId)>,
     ) -> CoreResult<ConflictResolveReport> {
+        self.resolve_conflict_live_checked(conflict_selector, strategy, force, actor, None)
+    }
+
+    /// Check both the file and its sidecar before preparing any change, even for forced requests.
+    pub fn resolve_conflict_live_checked(
+        &self,
+        conflict_selector: &str,
+        strategy: ConflictKeepStrategy,
+        force: bool,
+        actor: Option<(ActorId, SessionId)>,
+        expected_preview: Option<&str>,
+    ) -> CoreResult<ConflictResolveReport> {
         let (report, entries_to_inval, inos_to_inval) = {
             let _barrier = self.write_restore_barrier();
             let (mut report, kind_changed) = self.engine.with_journal_preflight_then_commit(
                 true,
                 |db| {
+                    let rec = db.read_consistently(|db| {
+                        let rec =
+                            db.get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?;
+                        if let Some(expected) = expected_preview {
+                            use crate::version::preview::{PREVIEW_STALE, conflict_preview};
+                            let stale = || EpochError::Conflict(PREVIEW_STALE.into());
+                            let open = rec
+                                .as_ref()
+                                .filter(|r| r.status == "Open")
+                                .ok_or_else(stale)?;
+                            if conflict_preview(db, open)?.token != expected {
+                                return Err(stale());
+                            }
+                        }
+                        Ok(rec)
+                    })?;
                     if !force
-                        && let Some(ref rec) =
-                            db.get_conflict_by_id_or_seq(&self.branch_id, conflict_selector)?
+                        && let Some(ref rec) = rec
                         && rec.status == "Open"
                     {
                         let overlapping =

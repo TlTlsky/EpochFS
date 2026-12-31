@@ -20,7 +20,7 @@ use epochfs_core::ensure_private_dir;
 use epochfs_core::merge::commit::PreparedMerge;
 pub use epochfs_core::model::ConflictMode;
 use epochfs_core::model::{
-    ActorId, ConflictKeepStrategy, EpochError, RelPath, Result, SessionId, TrustLevel,
+    ActorId, ConflictKeepStrategy, EpochError, Result, SessionId, TrustLevel,
 };
 use epochfs_core::platform::{AttributionProbe, VfsSessionHost, ViewMountSpec};
 use epochfs_core::runtime::validate_ws_id;
@@ -28,6 +28,7 @@ pub use epochfs_core::runtime::{
     ActiveViewInfo, DaemonRequest, DaemonResponse, parse_epochfs_mountinfo, unescape_mountinfo_path,
 };
 use epochfs_core::version::RestoreOptions;
+use epochfs_core::version::preview::PREVIEW_STALE;
 use epochfs_core::wal_meta::Journal;
 use epochfs_core::workspace::{
     paths_overlap, validate_lower_dir_basic,
@@ -702,14 +703,54 @@ impl DaemonControlState {
                 is_rollback,
                 actor_id,
                 session_id,
-            } => self.handle_restore(rev, paths, force, is_rollback, actor_id, session_id),
+            } => self.handle_restore(
+                RestoreOptions {
+                    rev,
+                    paths,
+                    force,
+                    is_rollback,
+                    actor_id,
+                    session_id,
+                    ..Default::default()
+                },
+                None,
+            ),
+            DaemonRequest::RestorePreviewed {
+                rev,
+                paths,
+                force,
+                preview_token,
+            } => self.handle_restore(
+                RestoreOptions {
+                    rev,
+                    paths,
+                    force,
+                    ..Default::default()
+                },
+                Some(&preview_token),
+            ),
             DaemonRequest::ResolveConflict {
                 conflict,
                 strategy,
                 force,
                 actor_id,
                 session_id,
-            } => self.handle_resolve_conflict(conflict, strategy, force, actor_id, session_id),
+            } => {
+                self.handle_resolve_conflict(conflict, strategy, force, actor_id, session_id, None)
+            }
+            DaemonRequest::ResolveConflictPreviewed {
+                conflict,
+                strategy,
+                force,
+                preview_token,
+            } => self.handle_resolve_conflict(
+                conflict,
+                strategy,
+                force,
+                None,
+                None,
+                Some(&preview_token),
+            ),
             DaemonRequest::SettleForMerge => self.handle_settle_for_merge(),
             DaemonRequest::Merge { merge_id } => self.handle_merge(&merge_id),
         };
@@ -809,27 +850,18 @@ impl DaemonControlState {
 
     fn handle_restore(
         &self,
-        rev: String,
-        paths: Vec<RelPath>,
-        force: bool,
-        is_rollback: bool,
-        actor_id: Option<ActorId>,
-        session_id: Option<SessionId>,
+        mut opts: RestoreOptions,
+        preview: Option<&str>,
     ) -> std::result::Result<DaemonResponse, String> {
-        let (actor_id, session_id) = Self::validate_optional_actor_session(actor_id, session_id)?;
+        (opts.actor_id, opts.session_id) =
+            Self::validate_optional_actor_session(opts.actor_id, opts.session_id)?;
         self.wait_for_queued_releases();
-        let report = self
-            .shared
-            .restore_live(RestoreOptions {
-                rev,
-                paths,
-                force,
-                is_rollback,
-                actor_id,
-                session_id,
-                ..Default::default()
-            })
-            .map_err(|e| e.to_string())?;
+        let report = match self.shared.restore_live_checked(opts, preview) {
+            Err(EpochError::Conflict(msg)) if msg == PREVIEW_STALE => {
+                return Ok(DaemonResponse::PreviewStale);
+            }
+            result => result.map_err(|e| e.to_string())?,
+        };
         if let Some(cache) = &self.cache {
             cache.sync_barrier();
         }
@@ -843,13 +875,19 @@ impl DaemonControlState {
         force: bool,
         actor_id: Option<ActorId>,
         session_id: Option<SessionId>,
+        preview: Option<&str>,
     ) -> std::result::Result<DaemonResponse, String> {
         let actor = Self::resolve_optional_actor(actor_id, session_id, "conflict-resolve")?;
         self.wait_for_queued_releases();
-        let report = self
+        let report = match self
             .shared
-            .resolve_conflict_live(&conflict, strategy, force, actor)
-            .map_err(|e| e.to_string())?;
+            .resolve_conflict_live_checked(&conflict, strategy, force, actor, preview)
+        {
+            Err(EpochError::Conflict(msg)) if msg == PREVIEW_STALE => {
+                return Ok(DaemonResponse::PreviewStale);
+            }
+            result => result.map_err(|e| e.to_string())?,
+        };
         if let Some(cache) = &self.cache {
             cache.sync_barrier();
         }

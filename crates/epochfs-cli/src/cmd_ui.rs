@@ -19,7 +19,7 @@ use epochfs_core::concurrency::resolve_conflict_with_journal;
 use epochfs_core::model::{
     BranchId, ConflictKeepStrategy, ConflictRecord, ConflictStatus, ConflictStatusFilter,
     ContentHash, EpochError, EvidenceSource, FileKind, FileState, OpKind, RelPath, Seq, SessionId,
-    TreeItemSnapshot, TrustLevel, WorkspaceEvent,
+    TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
 };
 use epochfs_core::readset::{
     ClaimFilter, ClaimKind, ClaimStatus, StaleCause, StaleReason, add_later_stale_reasons,
@@ -27,13 +27,13 @@ use epochfs_core::readset::{
 };
 use epochfs_core::runtime::{ActiveViewInfo, DaemonRequest, DaemonResponse};
 use epochfs_core::security_gc::redact::redact_str;
+use epochfs_core::version::preview::{RestorePreview, conflict_preview, restore_preview};
 use epochfs_core::version::{
-    CheckpointOptions, ContentAvailability, DiffChangeKind, FileDiff, HistoryFilterExt,
-    MAX_SIDE_BY_SIDE_DIFF_BYTES, RestoreOptions, RevisionSpec, RevisionTarget, SideBySideDiff,
-    StoredText, TreeEntry, collect_workspace_stats, compute_side_by_side_diff,
-    content_availability, create_checkpoint_with_journal, diff_revisions,
-    diff_revisions_side_by_side, read_stored_text_ro, restore_with_journal,
-    validate_checkpoint_name,
+    CheckpointOptions, ContentAvailability, HistoryFilterExt, MAX_SIDE_BY_SIDE_DIFF_BYTES,
+    RestoreOptions, RevisionSpec, RevisionTarget, SideBySideDiff, StoredText, TreeEntry,
+    collect_workspace_stats, compute_side_by_side_diff, content_availability,
+    create_checkpoint_with_journal, diff_revisions_side_by_side, read_stored_text_ro,
+    restore_with_journal, validate_checkpoint_name,
 };
 use epochfs_core::wal_meta::{FormatVersion, MetaDb};
 use epochfs_core::workspace::WorkspaceMeta;
@@ -1773,7 +1773,7 @@ fn api_conflicts(
         );
 
         let is_open = rec.status == "Open";
-        let state = conflict_state(&db, &rec)?;
+        let state = conflict_preview(&db, &rec).map_err(|e| ApiError::from_anyhow(e.into()))?;
         let mut current_cut = false;
         let mut current_diff = None;
         let (current_is, current_text) = match &state.current {
@@ -1855,41 +1855,6 @@ fn api_conflicts(
         "branch": branch,
         "conflicts": out,
     }))
-}
-
-struct ConflictState {
-    /// The file in the branch now.
-    current: Option<TreeItemSnapshot>,
-    /// Digest of everything a decision depends on; see [`ensure_conflict_is_current`].
-    token: String,
-}
-
-fn conflict_state(
-    db: &MetaDb,
-    rec: &ConflictRecord,
-) -> std::result::Result<ConflictState, ApiError> {
-    let entry = |path: &RelPath| {
-        db.get_tree_entry(&rec.branch_id, path)
-            .map(|entry| {
-                entry.map(|e| TreeItemSnapshot {
-                    kind: e.kind,
-                    mode: e.mode,
-                    size: e.size,
-                    content_hash: e.content_hash,
-                })
-            })
-            .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))
-    };
-    let current = entry(&rec.rel_path)?;
-    let sidecar = match &rec.sidecar_path {
-        Some(path) => entry(path)?,
-        None => None,
-    };
-    let identity = json!(["conflict", rec, current, sidecar]);
-    Ok(ConflictState {
-        current,
-        token: ContentHash::of(identity.to_string().as_bytes()).to_hex(),
-    })
 }
 
 /// What each decision would do to the file.
@@ -1993,7 +1958,8 @@ fn ensure_conflict_is_current(
         .ok_or_else(|| {
             ApiError::not_found(format!("未找到冲突 '{selector}'（分支 '{branch}'）"))
         })?;
-    if conflict_state(&db, &rec)?.token != token {
+    let current = conflict_preview(&db, &rec).map_err(|e| ApiError::from_anyhow(e.into()))?;
+    if current.token != token {
         return Err(ApiError {
             status: 409,
             message: format!(
@@ -2004,12 +1970,6 @@ fn ensure_conflict_is_current(
         });
     }
     Ok(())
-}
-
-struct RestorePreview {
-    files: Vec<FileDiff>,
-    /// Digest of everything the preview depends on; see [`ensure_preview_is_current`].
-    token: String,
 }
 
 /// Computes what restoring `paths` (everything if empty) of `branch_id` to `rev` would change right
@@ -2025,70 +1985,27 @@ fn compute_restore_preview(
     paths: &[RelPath],
     mounted: bool,
 ) -> std::result::Result<RestorePreview, ApiError> {
-    let failed = |e: EpochError| ApiError::from_anyhow(anyhow::Error::from(e));
     let spec = RevisionSpec::parse(rev).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let on_branch = spec.branch.as_ref().unwrap_or(branch_id);
-    // The name of a target, and what it stands for at the moment.
-    let target = match &spec.target {
-        RevisionTarget::Work => {
-            return Err(ApiError::bad_request("不能将工作目录恢复到 @work 自身"));
-        }
-        RevisionTarget::Checkpoint(name) => {
-            let cp = db
-                .resolve_checkpoint_with_ancestors(on_branch, name)
-                .map_err(failed)?
-                .ok_or_else(|| {
-                    ApiError::not_found(format!("未找到检查点 '{name}'（分支 '{on_branch}'）"))
-                })?;
-            json!(["cp", name, cp.branch_id, cp.seq])
-        }
-        RevisionTarget::Seq(seq) => json!(["seq", on_branch, seq]),
-        RevisionTarget::Head => {
-            json!([
-                "head",
-                on_branch,
-                db.max_seq_for_branch(on_branch).map_err(failed)?
-            ])
-        }
-    };
-    let from = if mounted && !paths.is_empty() {
-        "@head"
+    if spec.target == RevisionTarget::Work {
+        return Err(ApiError::bad_request("不能将工作目录恢复到 @work 自身"));
+    }
+    let work_dir = if mounted && !paths.is_empty() {
+        None
     } else {
-        "@work"
+        Some(
+            branch_work_dir(&app.state_dir, &app.meta, branch_id.as_str())
+                .map_err(ApiError::from_anyhow)?,
+        )
     };
-    let files = diff_revisions(
-        &app.state_dir,
-        &app.meta.lower_dir,
-        branch_id,
-        from,
-        rev,
-        paths,
-    )
-    .map_err(failed)?
-    .files;
-
-    let changes: Vec<Value> = files
-        .iter()
-        .map(|f| {
-            json!([
-                f.rel_path, f.old_kind, f.new_kind, f.old_mode, f.new_mode, f.old_size, f.new_size,
-                f.old_hash, f.new_hash
-            ])
-        })
-        .collect();
-    let chosen: BTreeSet<&RelPath> = paths.iter().collect();
-    let identity = json!(["restore", branch_id, target, chosen, changes]);
-    Ok(RestorePreview {
-        token: ContentHash::of(identity.to_string().as_bytes()).to_hex(),
-        files,
-    })
+    restore_preview(db, branch_id, &spec, paths, work_dir.as_deref())
+        .map_err(|e| ApiError::from_anyhow(e.into()))
 }
 
 fn affected_files_json(
     app: &UiAppState,
     db: &MetaDb,
     branch_id: &BranchId,
-    files: Vec<FileDiff>,
+    files: Vec<TreeDeltaEntry>,
 ) -> std::result::Result<Vec<Value>, ApiError> {
     let cas = CasStore::open_read_only(&app.state_dir, CasConfig::default());
     let tombstones = db
@@ -2096,25 +2013,29 @@ fn affected_files_json(
         .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
     let mut out = Vec::with_capacity(files.len());
     for f in files {
-        let (delta_kind, delta_kind_zh) = match f.change {
-            DiffChangeKind::Added => ("RestoreDeleted", "还原已删文件"),
-            DiffChangeKind::Deleted => ("DeleteExtra", "删除新增多余文件"),
-            DiffChangeKind::Modified => ("Modified", "内容回退至检查点版本"),
-            DiffChangeKind::ModeChanged => ("ModeChanged", "权限回退至检查点版本"),
-            DiffChangeKind::TypeChanged => ("TypeChanged", "文件类型还原"),
+        let (before, after) = (f.before.as_ref(), f.after.as_ref());
+        let (delta_kind, delta_kind_zh) = match (before, after) {
+            (None, Some(a)) | (Some(a), None) if a.kind == FileKind::Dir => continue,
+            (None, Some(_)) => ("RestoreDeleted", "还原已删文件"),
+            (Some(_), None) => ("DeleteExtra", "删除新增多余文件"),
+            (Some(b), Some(a)) if a.kind != b.kind => ("TypeChanged", "文件类型还原"),
+            (Some(b), Some(a)) if a.content_hash == b.content_hash && a.size == b.size => {
+                ("ModeChanged", "权限回退至检查点版本")
+            }
+            _ => ("Modified", "内容回退至检查点版本"),
         };
-        let content = match f.new_kind {
+        let content = match after {
             None => ContentAvailability::NotNeeded,
-            Some(kind) => content_availability(
+            Some(a) => content_availability(
                 &cas,
                 &tombstones,
                 &TreeEntry {
                     branch_id: branch_id.clone(),
                     rel_path: f.rel_path.clone(),
-                    kind,
-                    mode: f.new_mode.unwrap_or(0),
-                    size: f.new_size.unwrap_or(0),
-                    content_hash: f.new_hash,
+                    kind: a.kind,
+                    mode: a.mode,
+                    size: a.size,
+                    content_hash: a.content_hash,
                     updated_seq: 0,
                 },
             ),
@@ -2123,14 +2044,14 @@ fn affected_files_json(
             "rel_path": f.rel_path,
             "delta_kind": delta_kind,
             "delta_kind_zh": delta_kind_zh,
-            "before_kind": f.old_kind,
-            "after_kind": f.new_kind,
-            "before_mode": f.old_mode,
-            "after_mode": f.new_mode,
-            "before_size": f.old_size,
-            "after_size": f.new_size,
-            "before_hash": f.old_hash.map(|h| h.to_hex()),
-            "after_hash": f.new_hash.map(|h| h.to_hex()),
+            "before_kind": before.map(|b| b.kind),
+            "after_kind": after.map(|a| a.kind),
+            "before_mode": before.map(|b| b.mode),
+            "after_mode": after.map(|a| a.mode),
+            "before_size": before.map(|b| b.size),
+            "after_size": after.map(|a| a.size),
+            "before_hash": before.and_then(|b| b.content_hash).map(|h| h.to_hex()),
+            "after_hash": after.and_then(|a| a.content_hash).map(|h| h.to_hex()),
             // A restore leaves out `purged` files, and is refused as a whole if one is `missing`.
             "content": match content {
                 ContentAvailability::NotNeeded | ContentAvailability::Stored => "ok",
@@ -2368,6 +2289,17 @@ fn api_checkpoints_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Resul
     }))
 }
 
+/// The daemon can reject the confirmation even when the HTTP preflight just passed.
+fn confirmed_report<T>(report: Result<Option<T>>) -> std::result::Result<T, ApiError> {
+    report
+        .map_err(ApiError::from_restore_anyhow)?
+        .ok_or_else(|| ApiError {
+            status: 409,
+            code: Some("PREVIEW_STALE"),
+            message: "文件或目标版本已变化，未执行操作。请重新预览并核对后再确认。".into(),
+        })
+}
+
 fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Value, ApiError> {
     let body = parse_json_body(raw_body)?;
     let branch = resolve_json_branch(app, &body)?;
@@ -2381,13 +2313,11 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
         .map_err(ApiError::from_restore_anyhow)?;
     ensure_preview_is_current(app, &branch, &rev, &parsed_paths, preview_token)?;
 
-    let req = DaemonRequest::Restore {
+    let req = DaemonRequest::RestorePreviewed {
         rev: rev.clone(),
         paths: parsed_paths.clone(),
         force,
-        is_rollback: false,
-        actor_id: None,
-        session_id: None,
+        preview_token: preview_token.to_owned(),
     };
 
     let mut stale_preview = None;
@@ -2398,7 +2328,8 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
         &work_dir,
         OfflineUse::ReplaceFiles,
         |resp| match resp {
-            DaemonResponse::Restored { report } => Ok(report),
+            DaemonResponse::Restored { report } => Ok(Some(report)),
+            DaemonResponse::PreviewStale => Ok(None),
             other => bail!("unexpected daemon response to Restore: {other:?}"),
         },
         |journal| {
@@ -2420,15 +2351,15 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
                 session_id: None,
                 ..Default::default()
             };
-            Ok(restore_with_journal(
+            Ok(Some(restore_with_journal(
                 journal, &work_dir, &branch_id, &cas, &router, &opts,
-            )?)
+            )?))
         },
     );
     if let Some(err) = stale_preview {
         return Err(err);
     }
-    let report = report.map_err(ApiError::from_restore_anyhow)?;
+    let report = confirmed_report(report)?;
 
     let mut payload =
         serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
@@ -2469,12 +2400,11 @@ fn api_conflicts_resolve_post(
     let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)
         .map_err(ApiError::from_restore_anyhow)?;
     ensure_conflict_is_current(app, &branch, &target, preview_token)?;
-    let req = DaemonRequest::ResolveConflict {
+    let req = DaemonRequest::ResolveConflictPreviewed {
         conflict: target.clone(),
         strategy: keep,
         force,
-        actor_id: None,
-        session_id: None,
+        preview_token: preview_token.to_owned(),
     };
 
     let mut stale_preview = None;
@@ -2485,7 +2415,8 @@ fn api_conflicts_resolve_post(
         &work_dir,
         OfflineUse::ReplaceFiles,
         |resp| match resp {
-            DaemonResponse::ConflictResolved { report } => Ok(report),
+            DaemonResponse::ConflictResolved { report } => Ok(Some(report)),
+            DaemonResponse::PreviewStale => Ok(None),
             other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
         },
         |journal| {
@@ -2495,15 +2426,15 @@ fn api_conflicts_resolve_post(
                 bail!("preview is stale");
             }
             let cas = CasStore::open(&app.state_dir, CasConfig::default())?;
-            Ok(resolve_conflict_with_journal(
+            Ok(Some(resolve_conflict_with_journal(
                 journal, &work_dir, &branch_id, &cas, &target, keep, None,
-            )?)
+            )?))
         },
     );
     if let Some(err) = stale_preview {
         return Err(err);
     }
-    let report = report.map_err(ApiError::from_restore_anyhow)?;
+    let report = confirmed_report(report)?;
 
     let mut payload =
         serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;

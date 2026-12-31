@@ -296,27 +296,7 @@ fn resolve_diff_side<'a>(
     match &spec.target {
         RevisionTarget::Work => {
             let work_dir = branch_work_dir(state_dir, lower_dir, target_branch);
-            let meta = fs::symlink_metadata(&work_dir).map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    EpochError::NotFound(format!(
-                        "working directory not found for branch '{}': {}",
-                        target_branch,
-                        work_dir.display()
-                    ))
-                } else {
-                    EpochError::Io(e)
-                }
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(EpochError::Storage(format!(
-                    "working directory is not a regular directory: {}",
-                    work_dir.display()
-                )));
-            }
-            let router = PathRouter::load(&work_dir)?;
-            let mut entries = Vec::new();
-            walk_work_dir_ro(&work_dir, "", &router, target_branch, &mut entries)?;
-            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            let entries = read_work_tree(&work_dir, target_branch)?;
             Ok((entries, ByteSource::WorkDir(work_dir)))
         }
         _ => {
@@ -331,6 +311,31 @@ fn resolve_diff_side<'a>(
             ))
         }
     }
+}
+
+pub(super) fn read_work_tree(work_dir: &Path, target_branch: &BranchId) -> Result<Vec<TreeEntry>> {
+    let meta = fs::symlink_metadata(work_dir).map_err(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            EpochError::NotFound(format!(
+                "working directory not found for branch '{}': {}",
+                target_branch,
+                work_dir.display()
+            ))
+        } else {
+            EpochError::Io(e)
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(EpochError::Storage(format!(
+            "working directory is not a regular directory: {}",
+            work_dir.display()
+        )));
+    }
+    let router = PathRouter::load(work_dir)?;
+    let mut entries = Vec::new();
+    walk_work_dir_ro(work_dir, "", &router, target_branch, &mut entries)?;
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(entries)
 }
 
 fn walk_work_dir_ro(
