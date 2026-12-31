@@ -18,6 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
+if __package__:
+    from .eval_lib import verify_env_manifest_binary_consistency
+else:
+    from eval_lib import verify_env_manifest_binary_consistency
+
 # Student two-sided t_{0.975, df} critical values for 95% confidence interval (df = 1..30).
 T_CRIT_975: dict[int, float] = {
     1: 12.7062,
@@ -70,12 +75,14 @@ METADATA_CACHE_MODE_ORDER: dict[str, int] = {
     "ext4": 0,
     "passthrough": 1,
     "ttl0": 2,
-    "ttl1000": 3,
+    "ttl100": 3,
+    "ttl1000": 4,
 }
 METADATA_CACHE_MODE_LABELS: dict[str, str] = {
     "ext4": "Baseline-0 (ext4)",
     "passthrough": "Control-Passthrough",
     "ttl0": "EpochFS (--attr-ttl-ms 0)",
+    "ttl100": "EpochFS (--attr-ttl-ms 100)",
     "ttl1000": "EpochFS (--attr-ttl-ms 1000)",
 }
 SHADOW_GIT_SYSTEM_LABELS: dict[str, str] = {
@@ -166,14 +173,11 @@ def paired_samples(
     """Restrict two `(iteration, value)` samples to the rounds both sides completed.
 
     Means over different rounds are not comparable: an interrupted run can turn a speedup
-    into a slowdown. Samples covering identical rounds are returned unchanged. Otherwise
-    keep only rounds present exactly once on each side, since a repeated or unlabelled
-    round has no unambiguous partner.
+    into a slowdown. Keep only rounds present exactly once on each side, since a
+    repeated or unlabelled round has no unambiguous partner.
     """
     left_rounds = Counter(it for it, _ in left)
     right_rounds = Counter(it for it, _ in right)
-    if left_rounds == right_rounds:
-        return [v for _, v in left], [v for _, v in right]
     common = {
         it
         for it, n in left_rounds.items()
@@ -974,19 +978,7 @@ def analyze_recovery(path: Path) -> dict[str, dict[str, int]]:
 # ---------------------------------------------------------------------------
 
 
-def _coerce_stats_dict(
-    raw_stats: Any,
-    rows: Sequence[dict[str, Any]] | None = None,
-    row_key: str | None = None,
-) -> dict[str, Any]:
-    if rows and row_key:
-        samples = [
-            float(r[row_key])
-            for r in rows
-            if not r.get("warmup") and r.get(row_key) is not None
-        ]
-        if samples:
-            return compute_sample_stats(samples)
+def _coerce_stats_dict(raw_stats: Any) -> dict[str, Any]:
     if isinstance(raw_stats, dict) and "mean" in raw_stats:
         base = compute_sample_stats([])
         base.update(raw_stats)
@@ -1019,33 +1011,42 @@ def resolve_shadow_git_path(input_dir: Path) -> Path | None:
     return None
 
 
-def _paired_mode_stats(
-    cells: dict[str, Any],
-    modes: dict[str, Any],
-    base_mode: str,
-    mode: str,
-    metric: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Stats of `base_mode` and `mode` over the measured rounds both completed."""
-    samples = []
-    for name in (base_mode, mode):
-        rows = (cells.get(name) or {}).get("rows")
-        samples.append(
-            [
-                (r.get("iteration"), float(r[metric]))
-                for r in (rows if isinstance(rows, list) else [])
-                if not r.get("warmup") and r.get(metric) is not None
-            ]
-        )
-    if samples[0] and samples[1]:
-        base_vals, mode_vals = paired_samples(*samples)
-        return compute_sample_stats(base_vals), compute_sample_stats(mode_vals)
-    # Pre-aggregated cells carry no rounds: comparable only with equal sample counts.
-    base_st = (modes.get(base_mode) or {}).get(metric) or compute_sample_stats([])
-    mode_st = (modes.get(mode) or {}).get(metric) or compute_sample_stats([])
-    if base_st.get("n") != mode_st.get("n"):
-        return compute_sample_stats([]), compute_sample_stats([])
-    return base_st, mode_st
+CACHE_METRICS = ("git_ms", "stat_ms")
+
+
+def _extract_mode_rounds(
+    rows: list[Any],
+) -> tuple[dict[int, dict[str, float]], list[int], int]:
+    """Deduplicate whole measured rows before splitting metrics. Last row wins."""
+    rounds: dict[int, dict[str, float]] = {}
+    duplicates: set[int] = set()
+    invalid = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            invalid += 1
+            continue
+        if row.get("warmup"):
+            continue
+        idx = row.get("round_idx")
+        if idx is None:
+            idx = row.get("iteration")
+        if type(idx) is not int or idx < 1:
+            invalid += 1
+            continue
+        if idx in rounds:
+            duplicates.add(idx)
+        rounds[idx] = {}
+        for metric in CACHE_METRICS:
+            value = row.get(metric)
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                rounds[idx][metric] = float(value)
+        if len(rounds[idx]) != len(CACHE_METRICS):
+            invalid += 1
+    return rounds, sorted(duplicates), invalid
+
+
+def _ratio(a: float | None, b: float | None) -> float | None:
+    return a / b if a is not None and b is not None and b > 0 else None
 
 
 def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
@@ -1053,98 +1054,105 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
         return {"status": "not_present", "path": str(json_path)}
     data = json.loads(json_path.read_text(encoding="utf-8"))
     cells = data.get("cells") if isinstance(data, dict) else None
+    fingerprints = _reported_fingerprints(data)
     if not isinstance(cells, dict) or not cells:
-        return {
-            "status": "empty",
-            "path": str(json_path),
-            "modes": {},
-            "comparisons": {},
-        }
+        return {"status": "empty", "path": str(json_path), "modes": {},
+                "comparisons": {}, **fingerprints}
 
-    ordered_modes = sorted(
-        cells.keys(),
-        key=lambda m: (METADATA_CACHE_MODE_ORDER.get(m, 99), m),
-    )
-    modes_out: dict[str, Any] = {}
-    for mode in ordered_modes:
-        cell = cells.get(mode) or {}
+    planned = data.get("planned_rounds", data.get("runs"))
+    if type(planned) is not int or planned < 1:
+        planned = None
+    modes: dict[str, Any] = {}
+    samples: dict[str, dict[int, dict[str, float]]] = {}
+    completed: dict[str, list[int]] = {}
+    duplicates: dict[str, list[int]] = {}
+    invalid: dict[str, int] = {}
+    for mode in sorted(cells, key=lambda m: (METADATA_CACHE_MODE_ORDER.get(m, 99), m)):
+        cell = cells[mode] or {}
         rows = cell.get("rows") if isinstance(cell.get("rows"), list) else []
-        warmup_excluded = sum(1 for r in rows if isinstance(r, dict) and r.get("warmup"))
-        modes_out[mode] = {
+        by_round, repeated, bad = _extract_mode_rounds(rows)
+        samples[mode] = by_round
+        if repeated:
+            duplicates[mode] = repeated
+        if bad:
+            invalid[mode] = bad
+        completed[mode] = sorted(i for i, r in by_round.items() if len(r) == len(CACHE_METRICS))
+        modes[mode] = {
             "label": METADATA_CACHE_MODE_LABELS.get(mode, mode),
-            "warmup_rows_excluded": warmup_excluded,
-            "git_ms": _coerce_stats_dict(cell.get("git_ms"), rows, "git_ms"),
-            "stat_ms": _coerce_stats_dict(cell.get("stat_ms"), rows, "stat_ms"),
+            "warmup_rows_excluded": sum(1 for r in rows if isinstance(r, dict) and r.get("warmup")),
+            "completed_rounds": len(completed[mode]),
         }
+        for metric in CACHE_METRICS:
+            # Legacy aggregate-only cells remain descriptive and cannot be paired.
+            modes[mode][metric] = (
+                compute_sample_stats([r[metric] for r in by_round.values() if metric in r])
+                if rows else _coerce_stats_dict(cell.get(metric))
+            )
 
-    for metric in ("git_ms", "stat_ms"):
-        for mode, mode_entry in modes_out.items():
-            st = mode_entry[metric]
-            ext4_st, st_vs_ext4 = _paired_mode_stats(cells, modes_out, "ext4", mode, metric)
-            ext4_mean, mean = ext4_st["mean"], st_vs_ext4["mean"]
-            st["overhead_ratio_vs_ext4"] = (
-                (mean / ext4_mean)
-                if (mean is not None and ext4_mean is not None and ext4_mean > 0.0)
-                else None
-            )
-            ttl0_st, st_vs_ttl0 = _paired_mode_stats(cells, modes_out, "ttl0", mode, metric)
-            ttl0_mean, mean = ttl0_st["mean"], st_vs_ttl0["mean"]
-            st["speedup_vs_ttl0"] = (
-                (ttl0_mean / mean)
-                if (ttl0_mean is not None and mean is not None and mean > 0.0)
-                else None
-            )
+    def shared(left: str, right: str) -> list[int]:
+        return sorted(set(completed.get(left, ())).intersection(completed.get(right, ())))
+
+    paired = shared("ttl0", "ttl1000")
+    # All IDs are unique positive integers, so N IDs ending at N cover exactly 1..N.
+    complete = (
+        planned is not None
+        and not duplicates
+        and not invalid
+        and len(paired) == planned
+        and all(len(ids) == planned and ids[-1] == planned for ids in completed.values())
+    )
+
+    def paired_stats(mode: str, ids: list[int], metric: str) -> dict[str, Any]:
+        return compute_sample_stats([samples[mode][idx][metric] for idx in ids])
+
+    def ratio_fields(name: str, value: float | None) -> dict[str, float | None]:
+        # A partial ratio is diagnostic only. Keep all headline fields null.
+        return {name: value if complete else None, f"paired_only_{name}": value}
 
     comparisons: dict[str, Any] = {}
-    for metric in ("git_ms", "stat_ms"):
-        ttl0_st, ttl1000_st = _paired_mode_stats(cells, modes_out, "ttl0", "ttl1000", metric)
-        t0_mean = ttl0_st.get("mean")
-        t1_mean = ttl1000_st.get("mean")
-        t0_med = ttl0_st.get("median")
-        t1_med = ttl1000_st.get("median")
+    for metric in CACHE_METRICS:
+        for mode, entry in modes.items():
+            for base, name in (("ext4", "overhead_ratio_vs_ext4"), ("ttl0", "speedup_vs_ttl0")):
+                ids = shared(base, mode)
+                a = paired_stats(base, ids, metric)["mean"]
+                b = paired_stats(mode, ids, metric)["mean"]
+                value = _ratio(b, a) if base == "ext4" else _ratio(a, b)
+                entry[metric].update(ratio_fields(name, value))
+        t0 = paired_stats("ttl0", paired, metric)
+        t1 = paired_stats("ttl1000", paired, metric)
+        relative = _ratio(t1["mean"], t0["mean"])
         comparisons[metric] = {
-            "paired_runs": min(ttl0_st.get("n") or 0, ttl1000_st.get("n") or 0),
-            "ttl0_mean": t0_mean,
-            "ttl1000_mean": t1_mean,
-            "ttl0_median": t0_med,
-            "ttl1000_median": t1_med,
-            "speedup_mean": (
-                (t0_mean / t1_mean)
-                if (t0_mean is not None and t1_mean is not None and t1_mean > 0.0)
-                else None
-            ),
-            "speedup_median": (
-                (t0_med / t1_med)
-                if (t0_med is not None and t1_med is not None and t1_med > 0.0)
-                else None
-            ),
-            "latency_reduction_pct": (
-                ((1.0 - (t1_mean / t0_mean)) * 100.0)
-                if (t0_mean is not None and t0_mean > 0.0 and t1_mean is not None)
-                else None
-            ),
+            "paired_runs": len(paired),
+            "paired_rounds": paired,
+            "ttl0_mean": t0["mean"],
+            "ttl1000_mean": t1["mean"],
+            "ttl0_median": t0["median"],
+            "ttl1000_median": t1["median"],
+            **ratio_fields("speedup_mean", _ratio(t0["mean"], t1["mean"])),
+            **ratio_fields("speedup_median", _ratio(t0["median"], t1["median"])),
+            **ratio_fields("latency_reduction_pct", (1 - relative) * 100 if relative is not None else None),
         }
-
-    completed = {
-        mode: {metric: entry[metric].get("n") or 0 for metric in ("git_ms", "stat_ms")}
-        for mode, entry in modes_out.items()
-    }
-    counts = {n for by_metric in completed.values() for n in by_metric.values()}
-    expected = data.get("runs") if data.get("runs") is not None else max(counts)
-    paired_counts = {c["paired_runs"] for c in comparisons.values()}
-    complete = counts == {expected} and (
-        not {"ttl0", "ttl1000"} <= modes_out.keys() or paired_counts == {expected}
-    )
 
     return {
         "status": "present",
         "path": str(json_path),
+        **fingerprints,
         "files": data.get("files"),
         "runs": data.get("runs"),
-        "completed_runs": completed,
+        "planned_rounds": planned,
+        "completed_runs": {mode: {k: entry[k]["n"] for k in CACHE_METRICS}
+                           for mode, entry in modes.items()},
+        "completed_rounds": {mode: len(ids) for mode, ids in completed.items()},
+        "completed_round_indices": completed,
+        "paired_rounds": paired,
+        "paired_round_count": len(paired),
+        "duplicate_rounds": duplicates,
+        "invalid_rows": invalid,
         "complete": complete,
+        "completion_status": "COMPLETE" if complete else "INCOMPLETE",
+        "headline_allowed": complete,
         "seed": data.get("seed"),
-        "modes": modes_out,
+        "modes": modes,
         "comparisons": comparisons,
     }
 
@@ -1273,6 +1281,7 @@ def analyze_shadow_git(json_path: Path) -> dict[str, Any]:
     return {
         "status": "present",
         "path": str(json_path),
+        **_reported_fingerprints(data),
         "runs": int(data.get("runs") or 1),
         "warmups_excluded": int(data.get("warmups_excluded") or 0),
         "files": data.get("files"),
@@ -1283,6 +1292,23 @@ def analyze_shadow_git(json_path: Path) -> dict[str, Any]:
         "systems": systems_out,
         "comparison": comparison,
     }
+
+
+def _reported_fingerprints(data: Any) -> dict[str, Any]:
+    keys = ("epochfs_bin", "epochfs_sha256", "epochfs_mcp_bin", "epochfs_mcp_sha256")
+    return {k: data[k] for k in keys if isinstance(data, dict) and k in data}
+
+
+def _check_cross_stage_sha256(summary: dict[str, Any]) -> tuple[bool, str | None]:
+    """Combine independent stage manifests with the shell runner's latest records."""
+    manifest = (summary.get("env_manifest") or {}).get("data") or {}
+    snapshots = list(manifest.get("stage_snapshots") or [])
+    for record in (summary.get("stage_binaries") or {}).get("stages", {}).values():
+        snapshots.append({**record, "epochfs_sha256": record.get("sha256")})
+    for name in ("metadata_cache", "shadow_git"):
+        if name in summary:
+            snapshots.append({"stage": name, **_reported_fingerprints(summary[name])})
+    return verify_env_manifest_binary_consistency({**manifest, "stage_snapshots": snapshots})
 
 
 def build_summary(input_dir: Path) -> dict[str, Any]:
@@ -1318,16 +1344,18 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
     if stage_binaries_path.is_file():
         # A repeated stage replaces its raw data, so only its last record counts.
         stages = {r["stage"]: r for r in _read_jsonl_rows(stage_binaries_path)}
-        summary["stage_binaries"] = {
-            "stages": stages,
-            "consistent": len({r["sha256"] for r in stages.values()}) <= 1,
-        }
+        summary["stage_binaries"] = {"stages": stages}
     meta_cache_path = resolve_metadata_cache_path(input_dir)
     if meta_cache_path is not None:
         summary["metadata_cache"] = analyze_metadata_cache(meta_cache_path)
     shadow_git_path = resolve_shadow_git_path(input_dir)
     if shadow_git_path is not None:
         summary["shadow_git"] = analyze_shadow_git(shadow_git_path)
+    consistent, reason = _check_cross_stage_sha256(summary)
+    if not consistent:
+        raise ValueError(reason)
+    if "stage_binaries" in summary:
+        summary["stage_binaries"]["consistent"] = consistent
     return summary
 
 
@@ -1355,6 +1383,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
             f"- **Git Commit**: `{d.get('git_commit', 'N/A')}` (branch `{d.get('git_branch', 'N/A')}`, dirty=`{d.get('git_dirty', 'N/A')}`)"
         )
         lines.append(f"- **epochfs SHA256**: `{d.get('epochfs_sha256', 'N/A')}`")
+        if d.get("epochfs_mcp_sha256"):
+            lines.append(f"- **epochfs-mcp SHA256**: `{d['epochfs_mcp_sha256']}`")
         fs_types = d.get("fs_types") or {}
         if fs_types:
             fs_desc = ", ".join(f"`{k}`=`{v}`" for k, v in sorted(fs_types.items()))
@@ -1374,13 +1404,10 @@ def render_markdown(summary: dict[str, Any]) -> str:
         lines.append("- `bench_params.json`: not present")
     stage_bins = summary.get("stage_binaries")
     if stage_bins:
-        if not stage_bins["consistent"]:
-            lines.append(
-                "- **WARNING: stages benchmarked different epochfs binaries; "
-                "do not compare results across stages.**"
-            )
         for stage, rec in stage_bins["stages"].items():
             lines.append(f"- Stage `{stage}` binary: `{rec['path']}` (sha256 `{rec['sha256']}`)")
+            if rec.get("epochfs_mcp_sha256"):
+                lines.append(f"  - epochfs-mcp SHA256: `{rec['epochfs_mcp_sha256']}`")
     lines.append("")
 
     # E2 Attribution
@@ -1544,22 +1571,22 @@ def render_markdown(summary: dict[str, Any]) -> str:
             assert isinstance(meta_sec, dict)
             lines.append("### 6.1 FUSE Metadata Attribute Cache (`--attr-ttl-ms 0` vs `1000`)")
             files_desc = meta_sec.get("files") if meta_sec.get("files") is not None else "N/A"
-            runs_desc = meta_sec.get("runs") if meta_sec.get("runs") is not None else "N/A"
-            lines.append(f"- Tracked Files: `{files_desc}`, Measured Runs: `{runs_desc}`")
-            if meta_sec.get("complete") is False:
-                done = ", ".join(
-                    f"`{mode}`=" + "/".join(str(n) for n in by_metric.values())
-                    for mode, by_metric in meta_sec["completed_runs"].items()
-                )
-                paired = "/".join(
-                    str(c["paired_runs"]) for c in meta_sec["comparisons"].values()
-                )
-                lines[-1] = f"- Tracked Files: `{files_desc}`, Planned Runs: `{runs_desc}`"
+            runs_desc = meta_sec["planned_rounds"] or "unknown"
+            if meta_sec["headline_allowed"]:
+                lines.append(f"- Tracked Files: `{files_desc}`, Measured Runs: `{runs_desc}`")
+            else:
+                lines.append(f"- Tracked Files: `{files_desc}`, Planned Runs: `{runs_desc}`")
+                done = ", ".join(f"`{mode}`={n}" for mode, n in meta_sec["completed_rounds"].items())
                 lines.append(
-                    f"- **INCOMPLETE DATA**: measured `git`/`stat` samples: {done}; "
-                    f"rounds shared by TTL 0 and 1000: {paired}. Ratios use shared rounds "
-                    "only and are not a performance conclusion."
+                    f"- **INCOMPLETE DATA**. Completed rounds: {done}. "
+                    f"TTL 0 and 1000 share {meta_sec['paired_round_count']} complete rounds. "
+                    "Performance ratios withheld."
                 )
+                if meta_sec["duplicate_rounds"]:
+                    lines.append(f"- Duplicate round IDs (last measurement retained): "
+                                 f"`{json.dumps(meta_sec['duplicate_rounds'])}`")
+                if meta_sec["invalid_rows"]:
+                    lines.append(f"- Invalid rows by mode: `{json.dumps(meta_sec['invalid_rows'])}`")
             cmp_git = (meta_sec.get("comparisons") or {}).get("git_ms") or {}
             cmp_stat = (meta_sec.get("comparisons") or {}).get("stat_ms") or {}
             if cmp_git.get("speedup_mean") is not None or cmp_stat.get("speedup_mean") is not None:

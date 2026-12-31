@@ -59,7 +59,7 @@ def record(path, /, **data):
 
 
 def options(parser):
-    parser.add_argument("--bin", type=Path, default=os.getenv("EPOCHFS_BIN"))
+    parser.add_argument("--bin", "--epochfs-bin", type=Path, default=os.getenv("EPOCHFS_BIN") or None)
     parser.add_argument("--attr-ttl-ms", type=int, default=1000)
     parser.add_argument("--out", "--output-dir", "--out-dir", type=Path)
     parser.add_argument("--scratch", type=Path, default=Path.home() / ".cache/epochfs-eval")
@@ -70,7 +70,7 @@ def options(parser):
         candidates = [REPO_ROOT / "target" / profile / "epochfs" for profile in ("release", "debug")]
         args.bin = next((p for p in candidates if p.is_file()), candidates[0])
     args.bin = args.bin.resolve()
-    if not os.access(args.bin, os.X_OK):
+    if not args.bin.is_file() or not os.access(args.bin, os.X_OK):
         parser.error(f"build epochfs or supply --bin, missing executable {args.bin}")
     args.scratch = args.scratch.expanduser().resolve()
     args.scratch.mkdir(parents=True, exist_ok=True)

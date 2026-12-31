@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from calc_stats import compute_sample_stats
-from eval_lib import blake3_bytes
+from eval_lib import binary_fingerprints, blake3_bytes
 from exp_pipe_twoproc import (STEP_TIMEOUT_SEC, claim, cli, mounted, options,
                               overwrite, record, require, run_pair)
 
@@ -351,7 +351,8 @@ def trial(args):
     inputs = {filename(i): version(i, 0) for i in range(files-1)}
     inputs["counter"] = b"init"
     result = dict(files=files, saves=saves, rounds=count, quick=args.quick, coalesce_ms=0,
-                  binary=str(args.bin), attr_ttl_ms=args.attr_ttl_ms, delay_us=DELAYS_US)
+                  binary=str(args.bin), attr_ttl_ms=args.attr_ttl_ms, delay_us=DELAYS_US,
+                  **args.fingerprints)
     for label, trial in (("shadow", shadow_trial), ("epochfs", epoch_trial)):
         result[label] = trial(args, inputs, count, saves)
         print(label, json.dumps(result[label]), flush=True)
@@ -393,6 +394,7 @@ def main():
     parser.add_argument("--quick", action="store_true", help="smoke: 100 files, 10 saves, 10 races")
     parser.add_argument("--runs", type=int, help="repeat on fresh trees, plus one excluded warm-up")
     args = options(parser)
+    args.fingerprints = binary_fingerprints(args.bin)
     if args.runs is None:
         result = trial(args)
     else:
@@ -407,6 +409,7 @@ def main():
             if i:
                 measured.append(sample)
         result = aggregate(measured)
+        result.update(args.fingerprints)
         (args.out / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     return int(any(result["epochfs"][k] for k in
                    ("false_fresh", "missed_versions", "missing_claims", "read_drift"))

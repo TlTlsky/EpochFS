@@ -25,7 +25,7 @@ FAKE_BENCH = """
 import argparse, json, pathlib, sys
 import eval_lib
 parser = argparse.ArgumentParser()
-parser.add_argument("--bin")
+parser.add_argument("--bin", "--epochfs-bin")
 args, _ = parser.parse_known_args()
 binary = pathlib.Path(args.bin) if args.bin else eval_lib.get_epochfs_bin()
 eval_lib.append_jsonl(eval_lib.REPO_ROOT / "measured.jsonl",
@@ -68,6 +68,7 @@ class EvalAllBinaryTests(unittest.TestCase):
     def run_eval(self, *args: str, binary: str | None = None, cwd: Path | None = None):
         env = dict(os.environ, HOME=str(self.root), PATH=f"{self.root}/path:{os.environ['PATH']}")
         env.pop("EPOCHFS_BIN", None)
+        env.pop("EPOCHFS_MCP_BIN", None)
         if binary is not None:
             env["EPOCHFS_BIN"] = binary
         return subprocess.run(
@@ -124,15 +125,24 @@ class EvalAllBinaryTests(unittest.TestCase):
         self.assertIn("changed during the run", proc.stderr)
         self.assertEqual(set(self.measured()), {"bench_attribution"})
 
-    def test_report_warns_when_stages_of_one_run_used_different_binaries(self) -> None:
-        self.assertEqual(self.run_eval("--only", "e2").returncode, 0)
-        self.assertEqual(self.run_eval("--only", "e3,stats", binary=str(self.old)).returncode, 0)
-        report = self.repo / "eval/reports/t"
-        summary = json.loads((report / "summary.json").read_text("utf-8"))
-        self.assertIs(summary["stage_binaries"]["consistent"], False)
-        self.assertIn("different epochfs binaries", (report / "summary.md").read_text("utf-8"))
+    def test_mcp_replaced_during_stage_is_detected(self) -> None:
+        _executable(self.old.parent / "epochfs-mcp", "old mcp")
+        with (self.repo / "scripts/bench_attribution.py").open("a", encoding="utf-8") as fh:
+            fh.write('binary.with_name("epochfs-mcp").write_text("changed")\n')
+        proc = self.run_eval(binary=str(self.old))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("changed during the run", proc.stderr)
+        self.assertEqual(set(self.measured()), {"bench_attribution"})
 
-        # Re-running the odd stage with the same binary clears the warning.
+    def test_report_blocks_when_stages_of_one_run_used_different_binaries(self) -> None:
+        self.assertEqual(self.run_eval("--only", "e2").returncode, 0)
+        proc = self.run_eval("--only", "e3,stats", binary=str(self.old))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("SHA256", proc.stderr)
+        report = self.repo / "eval/reports/t"
+        self.assertFalse((report / "summary.json").exists())
+
+        # Re-running the odd stage with the same binary now permits a report.
         self.assertEqual(self.run_eval("--only", "e2,stats", binary=str(self.old)).returncode, 0)
         self.assertNotIn("different epochfs binaries", (report / "summary.md").read_text("utf-8"))
 

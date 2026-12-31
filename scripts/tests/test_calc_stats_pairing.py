@@ -47,11 +47,14 @@ class MetadataCachePairingTests(_TempDirTest):
         # Issue #22 E12: means are 100 / 200 = 0.50x, the only shared round is 100 / 50.
         mc, md = self.report(5, ttl0=[(1, 100.0)], ttl1000=[(1, 50.0), (2, 350.0)])
         for metric in ("git_ms", "stat_ms"):
-            self.assertEqual(mc["comparisons"][metric]["speedup_mean"], 2.0)
-            self.assertEqual(mc["comparisons"][metric]["speedup_median"], 2.0)
-            self.assertEqual(mc["comparisons"][metric]["latency_reduction_pct"], 50.0)
+            self.assertIsNone(mc["comparisons"][metric]["speedup_mean"])
+            self.assertEqual(mc["comparisons"][metric]["paired_only_speedup_mean"], 2.0)
+            self.assertIsNone(mc["comparisons"][metric]["speedup_median"])
+            self.assertEqual(mc["comparisons"][metric]["paired_only_speedup_median"], 2.0)
+            self.assertIsNone(mc["comparisons"][metric]["latency_reduction_pct"])
+            self.assertEqual(mc["comparisons"][metric]["paired_only_latency_reduction_pct"], 50.0)
             self.assertEqual(mc["comparisons"][metric]["paired_runs"], 1)
-            self.assertEqual(mc["modes"]["ttl1000"][metric]["speedup_vs_ttl0"], 2.0)
+            self.assertIsNone(mc["modes"]["ttl1000"][metric]["speedup_vs_ttl0"])
         self.assertIs(mc["complete"], False)
         self.assertIn("INCOMPLETE DATA", md)
         self.assertIn("Planned Runs: `5`", md)
@@ -75,7 +78,8 @@ class MetadataCachePairingTests(_TempDirTest):
 
     def test_ext4_ratio_uses_shared_rounds(self) -> None:
         mc, _ = self.report(2, ext4=[(1, 10.0)], ttl0=[(1, 20.0), (2, 180.0)])
-        self.assertEqual(mc["modes"]["ttl0"]["git_ms"]["overhead_ratio_vs_ext4"], 2.0)
+        self.assertIsNone(mc["modes"]["ttl0"]["git_ms"]["overhead_ratio_vs_ext4"])
+        self.assertEqual(mc["modes"]["ttl0"]["git_ms"]["paired_only_overhead_ratio_vs_ext4"], 2.0)
 
     def test_complete_run_keeps_all_rounds_and_is_not_flagged(self) -> None:
         mc, md = self.report(
@@ -88,6 +92,10 @@ class MetadataCachePairingTests(_TempDirTest):
 
 
 class OtherUnequalSampleTests(_TempDirTest):
+    def test_identical_duplicate_or_missing_ids_are_not_perf_pairs(self) -> None:
+        samples = [(1, 2.0), (1, 5.0), (None, 7.0), (2, 3.0)]
+        self.assertEqual(calc_stats.paired_samples(samples, samples), ([3.0], [3.0]))
+
     def test_perf_ratio_uses_shared_rounds(self) -> None:
         path = self.dir / "perf_raw.csv"
         with open(path, "w", encoding="utf-8", newline="") as fh:

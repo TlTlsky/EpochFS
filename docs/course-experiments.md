@@ -1,5 +1,7 @@
 # 课程实验复现
 
+跨版本对照、二进制摘要检查和配对轮次要求见[性能基准与压力测试规范](BENCHMARKING.md)。
+
 在 Linux 或 WSL2 的原生 ext4 工作区运行。使用普通用户，确保能读写 `/dev/fuse`，主目录缓存位于 ext4，已安装 Bash、Git、Python 3.10+（含 sqlite3）、Rust/Cargo、GCC 和静态链接库、`fusermount3`、`mountpoint`。SQLite 构建样本要求 Cargo 能离线构建。以下命令在仓库根目录的同一 Bash 会话执行，使用默认 Cargo 输出目录，每批换一个运行 ID。
 
 ```bash
@@ -37,7 +39,7 @@ python3 scripts/exp_pipe_twoproc.py --bin "$EPOCHFS_BIN" --all --attr-ttl-ms 100
 python3 scripts/bench_shadow_git_inotify.py --runs 5 --bin "$EPOCHFS_BIN" --out "$out/shadow"
 ```
 
-- `mount --attr-ttl-ms` 以毫秒设置内核属性缓存，默认 0，透传只允许 0。元数据实验比较 ext4、透传、TTL 0 和 1000 的热缓存 `git status` 与逐文件 `stat`，排除预热样本。
+- `mount --attr-ttl-ms` 以毫秒设置内核属性缓存，默认 0，透传只允许 0。元数据实验比较 ext4、透传、TTL 0、100 和 1000 毫秒的热缓存 `git status` 与逐文件 `stat`，排除预热样本。
 - 管道实验每步超时 10 秒。用 `--scenario table1` 替换 `--all` 可单跑先读后写及复测、先写后读、无关文档与改回原值三组。用 `--scenario table2` 单跑同时打开后甲先提交、乙先提交、甲提交后乙才打开三组，前两组分别裁决保留前版和当前版。核对 `summary.jsonl` 与各组 `trace.jsonl`。
 - 影子 Git 与 EpochFS 默认各用 2,000 个文件、100 次保存、50 轮交替。`--runs 5` 另跑一轮预热后独立测五轮。加 `--quick` 缩为 100、10、10。影子监听通过硬链接分离读入口，限固定长度原地覆盖。误报有效率以全部交替轮次为分母，漏捕率以每轮两个真实写入版本为分母。分别查 `summary.json` 中的 `late_reads`、`missing_claims`、`false_fresh` 和 `gaps_outside_window`。晚到的摘要只有在实际裁决为 Fresh 时才算误判，缺失单列。调度可能使实际间隔超出 0.5–2 毫秒。
 
@@ -49,6 +51,6 @@ python3 scripts/bench_perf_storage.py --bin "$EPOCHFS_BIN" --run-id "$run" --run
 python3 scripts/calc_stats.py --input "$out" --output "eval/reports/$run"
 ```
 
-- E2 自动使用默认 release 构建。隔离视图共 900 次操作，共享挂载边界与 ReadSet 探针单列。按全部操作计算覆盖率 `Matched/M`，准确率为 `TP/(M + FP_spurious)`，另列已匹配样本的条件准确率 `TP/Matched`。
+- E2 优先使用 `--epochfs-bin` 或 `--bin`，再读 `EPOCHFS_BIN`，默认使用 release 构建。隔离视图共 900 次操作，共享挂载边界与 ReadSet 探针单列。按全部操作计算覆盖率 `Matched/M`，准确率为 `TP/(M + FP_spurious)`，另列已匹配样本的条件准确率 `TP/Matched`。
 - SAVE-100 对比 0 和 200 毫秒写合并。每轮覆盖同一文件 100 次，每次 4 KiB，间隔 20 毫秒，仅末次显式 fsync。计时包含间隔，排除预热。独立工作区在第 50 次创建检查点，完成第 100 次后恢复并逐字节核验，详见 `save_100.jsonl`。
 - SQLITE-4K 在 SQLite WAL 模式下离线回放构建产物和同批保存数据，按文件提交，分别测 `synchronous=OFF/FULL`。WAL 页写放大为帧数乘 4096 再除以输入字节，不含检查点回写。详见 `sqlite_4k.jsonl`。仅反映单库回放开销，不能代表实际 AgentFS 挂载性能。

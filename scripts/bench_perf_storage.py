@@ -32,6 +32,7 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -101,9 +102,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bin",
+        "--epochfs-bin",
+        dest="bin",
         type=Path,
         default=None,
-        help="Path to epochfs binary [default: target/release/epochfs].",
+        help="Path to epochfs binary [default: EPOCHFS_BIN or target/release/epochfs].",
     )
     return parser.parse_args(argv)
 
@@ -1385,6 +1388,21 @@ def main(argv: list[str] | None = None) -> int:
         return _run(args)
 
 
+def _archive_previous_samples(run_dir: Path) -> None:
+    """Keep a partial rerun from relabelling old E3/E4 samples with a new binary."""
+    names = ("perf_raw.csv", "storage_metrics.csv", "save_100.jsonl", "sqlite_4k.jsonl")
+    previous = [run_dir / name for name in names if (run_dir / name).is_file()]
+    if not previous:
+        return
+    archive = Path(tempfile.mkdtemp(prefix="previous-e3-e4-", dir=run_dir))
+    for name in ("env_manifest.json", "bench_params.json", "stage_binaries.jsonl"):
+        if (run_dir / name).is_file():
+            shutil.copyfile(run_dir / name, archive / name)
+    for sample in previous:
+        sample.rename(archive / sample.name)
+    print(f"Archived earlier E3/E4 samples in {archive}", file=sys.stderr)
+
+
 def _run(args: argparse.Namespace) -> int:
     params = build_workload_params(args)
 
@@ -1394,6 +1412,8 @@ def _run(args: argparse.Namespace) -> int:
         unknown = [item for item in requested if item not in all_targets]
         if unknown:
             raise ValueError(f"Unknown --only targets {unknown}; valid: {all_targets}")
+        if not requested:
+            raise ValueError("--only requires at least one workload")
         selected = set(requested)
     else:
         selected = set(all_targets)
@@ -1401,12 +1421,17 @@ def _run(args: argparse.Namespace) -> int:
     needs_epochfs = selected != {"SQLITE-4K"}
     bin_path = None
     if needs_epochfs:
-        bin_path = args.bin.resolve() if args.bin is not None else eval_lib.get_epochfs_bin()
+        bin_path = eval_lib.resolve_epochfs_bin(args.bin, build_if_missing=True)
     run_dir = eval_lib.ensure_run_dir(args.run_id)
     scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e3_e4")
+    _archive_previous_samples(run_dir)
     params["selected_targets"] = sorted(selected)
     eval_lib.write_env_manifest(
-        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, include_epochfs=needs_epochfs
+        run_dir,
+        workspace_dirs=[scratch_root],
+        bin_path=bin_path,
+        include_epochfs=needs_epochfs,
+        stage="e3_e4",
     )
     eval_lib.write_bench_params(run_dir, {"e3_e4": params}, merge=True)
 
