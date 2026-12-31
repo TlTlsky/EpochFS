@@ -100,14 +100,25 @@
       .join("");
   }
 
+  function showBanner() {
+    const renew = state.connected && state.expired;
+    $("disconnect-banner").hidden = state.connected && !renew;
+    $("btn-reconnect").textContent = renew ? "重新载入" : "重新连接";
+    document.body.dataset.state = renew ? "expired" : state.connected ? "online" : "offline";
+  }
+
   function setConnected(connected) {
     const changed = connected !== state.connected;
     state.connected = connected;
     // 断线时冻结在最后一次成功的时刻,不能用失败时刻覆盖
     $("disconnect-frozen-time").textContent = fmt.hms(state.lastSuccess);
-    $("disconnect-banner").hidden = connected;
-    document.body.dataset.state = connected ? "online" : "offline";
-    if (connected && changed) load("reconnect");
+    showBanner();
+    if (!connected || !changed) return;
+    load("reconnect");
+    UI.sameSession().then((same) => {
+      if (!same) state.expired = true;
+      showBanner();
+    });
   }
 
   // 顶栏和导航上的数字,来自 /api/pulse
@@ -242,6 +253,7 @@
     $("btn-refresh-now").addEventListener("click", refresh);
     // 连上之后 setConnected 会让当前视图重新取数
     $("btn-reconnect").addEventListener("click", async () => {
+      if (state.connected && state.expired) return location.reload();
       await loadBranches();
       await refreshStatus();
     });

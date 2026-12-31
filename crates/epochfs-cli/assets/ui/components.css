@@ -106,7 +106,7 @@ select.field{cursor:pointer}select.field option{background:var(--sheet);color:va
 @starting-style{.toast{opacity:0;transform:translateY(8px)}}
 
 /* 断线时,带 data-write 的按键停用(点击由 components.js 拦下)。!important 用来压过悬停和按下的样子 */
-body[data-state=offline] [data-write]{background:none!important;box-shadow:inset 0 0 0 1px var(--rule2)!important;color:var(--mute)!important;font-weight:400;cursor:not-allowed;transform:none!important}
+body:is([data-state=offline],[data-state=expired]) [data-write]{background:none!important;box-shadow:inset 0 0 0 1px var(--rule2)!important;color:var(--mute)!important;font-weight:400;cursor:not-allowed;transform:none!important}
 
 /* 分栏手柄:axis=x 左右拖,axis=y 上下拖。热区 12px,看得见的是中间一小条 */
 .split{position:relative;align-self:stretch;z-index:2;touch-action:none;user-select:none;border-radius:2px}

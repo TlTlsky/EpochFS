@@ -54,7 +54,8 @@
   </header>
 
   <div id="disconnect-banner" class="offline" role="alert" hidden>
-    <span>连不上工作台服务，下面是 <strong id="disconnect-frozen-time">--:--:--</strong> 的内容，修改操作已暂停。请确认 <code>epochfs ui</code> 还在运行。</span>
+    <span class="gone">连不上工作台服务，下面是 <strong id="disconnect-frozen-time">--:--:--</strong> 的内容，修改操作已暂停。请确认 <code>epochfs ui</code> 还在运行。</span>
+    <span class="renew">工作台重启过。内容照常更新，重新载入页面后才能继续修改。</span>
     <button id="btn-reconnect" type="button" class="btn sm">重新连接</button>
   </div>
 

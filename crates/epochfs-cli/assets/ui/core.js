@@ -15,6 +15,7 @@ const UI = (() => {
     pulse: null, // 最近一次成功的 /api/pulse;换分支时清空
     overview: null, // 最近一次 /api/overview,只在启动、点刷新和打开状态面板时更新
     connected: true,
+    expired: false, // 工作台重启过,这个页面的令牌已作废:还能看,不能改
     lastSuccess: null, // Date:最近一次成功刷新
     view: "",
     params: {},
@@ -87,6 +88,10 @@ const UI = (() => {
       data = { error: text };
     }
     if (!resp.ok) {
+      if (resp.status === 403 && method === "POST" && !(await sameSession())) {
+        state.expired = true;
+        data.error = "工作台重启过，这个请求没有执行，重新载入页面后再试。";
+      }
       throw Object.assign(new Error(data?.error || `请求失败（HTTP ${resp.status}）`), {
         status: resp.status,
         code: data?.code,
@@ -94,6 +99,17 @@ const UI = (() => {
       });
     }
     return data;
+  }
+
+  // 令牌每次启动都会换。问不到时当作没换,由服务端把关
+  async function sameSession() {
+    try {
+      const html = await (await fetch("/", { cache: "no-store" })).text();
+      const now = new DOMParser().parseFromString(html, "text/html").querySelector('meta[name="epochfs-ui-token"]')?.content;
+      return !now || now === csrfToken;
+    } catch (_err) {
+      return true;
+    }
   }
 
   // 拼查询串,跳过空值:UI.query("/api/history", { branch, path: "" })
@@ -147,5 +163,5 @@ const UI = (() => {
     views.set(def.id, def);
   }
 
-  return { $, esc, fmt, who, api, query, gate, store, state, view, views };
+  return { $, esc, fmt, who, api, sameSession, query, gate, store, state, view, views };
 })();

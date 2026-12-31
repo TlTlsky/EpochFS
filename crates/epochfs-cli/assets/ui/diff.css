@@ -19,7 +19,8 @@
 .dv .del{background:var(--del)}.dv .del mark{background:var(--delw)}.dv .c.del::before{content:"−";content:"−" / "去掉"}
 .dv .n:is(.add,.del,.mine,.side-a,.side-b,.agreed){color:var(--ink)}
 /* 对面没有的行:细斜纹,和空行分开 */
-.dv .nil{background:repeating-linear-gradient(135deg,var(--rule) 0 1px,transparent 1px 6px)}
+.dv{--hatch:linear-gradient(135deg,transparent 46%,var(--rule) 46% 54%,transparent 54%) 0 0/8px 8px}
+.dv .nil{background:var(--hatch)}
 
 /* 三方对比和按人上色:--c 是身份色 */
 .dv .mine,.dv .side-a,.dv .side-b{background:color-mix(in oklab,var(--c) 11%,var(--sheet))}
@@ -70,6 +71,6 @@
 .dv.cols-2[data-pick=l] .c.r,.dv.cols-2[data-pick=r] .c.l{user-select:none}
 @media print{.dv-sec{content-visibility:visible}.dv-bar{position:static}.dv-tools{display:none}}
 /* 服务端略去的一段:和可以展开的折叠分开,没有手形 */
-.dv .mark.gap td{text-align:center;padding:var(--s2) var(--s3);background:repeating-linear-gradient(135deg,var(--rule) 0 1px,transparent 1px 6px)}
+.dv .mark.gap td{text-align:center;padding:var(--s2) var(--s3);background:var(--hatch)}
 .dv .mark.gap td{color:var(--ink)}
 .dv .mark.slim td{padding-block:0;color:var(--mute)}

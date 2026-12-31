@@ -172,7 +172,7 @@
   document.addEventListener(
     "click",
     (e) => {
-      if (UI.state.connected || !e.target.closest?.("[data-write]")) return;
+      if ((UI.state.connected && !UI.state.expired) || !e.target.closest?.("[data-write]")) return;
       e.preventDefault();
       e.stopPropagation();
     },

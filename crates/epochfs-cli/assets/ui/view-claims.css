@@ -7,6 +7,10 @@ ul{margin:0;padding:0;list-style:none}
 #claims-region{height:100%}
 /* 区域没有内容时下半部留白,不放空的提示框 */
 .detail [data-region=empty]>.state{display:none}
+/* 一条也没有时不留空的下半部,整页都是图纸 */
+.two:has(#claims-region[data-region=empty]){grid-template-rows:minmax(0,1fr)}
+.two:has(#claims-region[data-region=empty])>.detail,.chart:has(#claims-region[data-region=empty]) .key{display:none}
+#claims-region[data-region=empty]>.state{height:100%}
 
 /* 结论:一条一行,左边写结论,右边是它的线 */
 .lanes{height:100%;overflow:auto;display:flex;flex-direction:column}

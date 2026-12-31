@@ -66,6 +66,7 @@ UI.view({
 
 - 只有前台视图会收到 `load` 和 `pulse`。不要自己开定时器轮询;在 `pulse` 里比较 `now` 与 `before`(`/api/pulse` 的答复),哪一项变了再取哪一项。不要轮询 `/api/overview`,它每次扫描整个历史。
 - `load` 可能重叠,每个请求都用 `UI.gate()` 丢弃迟到的答复。
+- 工作台重启后,旧页面的令牌作废:外壳显示“重新载入”横条,`UI.state.expired` 为真,带 `data-write` 的按键和断线时一样停用。
 - `load` 自己处理错误,不要向外抛。
 - 视图之间不互相调用,跳转用 `UI.go("timeline", { seq })`。
 
