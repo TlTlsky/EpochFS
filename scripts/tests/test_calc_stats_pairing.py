@@ -117,6 +117,40 @@ class OtherUnequalSampleTests(_TempDirTest):
                 self.assertFalse((self.dir / "summary.json").exists())
                 self.assertFalse((self.dir / "summary.md").exists())
 
+    def test_perf_rejects_missing_fields_nonfinite_values_and_repeated_rounds(self) -> None:
+        path = self.dir / "perf_raw.csv"
+        base = dict(run_id="t", experiment="E3", workload="MA-1", config="Baseline-0",
+                    iteration=1, warmup=0, metric="latency", value=10, unit="ms")
+        invalid = [[dict(base, **{key: " "})]
+                   for key in ("experiment", "workload", "config", "metric", "unit")]
+        invalid.extend([dict(base, value=value)] for value in ("", " ", "NaN", "Infinity", "-Inf", "1e999"))
+        invalid.extend([
+            [dict(base, iteration=0, warmup=1, value="NaN"), base],
+            [base, base],
+            [base, dict(base, value=900)],
+        ])
+        for rows in invalid:
+            with self.subTest(rows=rows):
+                eval_lib.write_csv(path, eval_lib.PERF_RAW_COLUMNS, rows)
+                with self.assertRaisesRegex(ValueError, "perf_raw.csv"):
+                    calc_stats.write_reports(self.dir, self.dir)
+                self.assertFalse((self.dir / "summary.json").exists())
+                self.assertFalse((self.dir / "summary.md").exists())
+
+    def test_perf_distinguishes_absent_plan_from_invalid_json_types(self) -> None:
+        path = self.dir / "perf_raw.csv"
+        params = self.dir / "bench_params.json"
+        row = dict(run_id="t", experiment="E3", workload="MA-1", config="Baseline-0",
+                   iteration=1, warmup=0, metric="latency", value=10, unit="ms")
+        eval_lib.write_csv(path, eval_lib.PERF_RAW_COLUMNS, [row])
+        for plan in (None, [], "", 0, False, {"e3_e4": None}, {"e3_e4": {"runs": None}}):
+            with self.subTest(plan=plan):
+                params.write_text(json.dumps(plan), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "bench_params.json"):
+                    calc_stats.analyze_perf(path)
+        params.write_text("{}", encoding="utf-8")
+        self.assertEqual(calc_stats.analyze_perf(path)["status"], "present")
+
     def test_identical_duplicate_or_missing_ids_are_not_perf_pairs(self) -> None:
         samples = [(1, 2.0), (1, 5.0), (None, 7.0), (2, 3.0)]
         self.assertEqual(calc_stats.paired_samples(samples, samples), ([3.0], [3.0]))
@@ -134,6 +168,7 @@ class OtherUnequalSampleTests(_TempDirTest):
         self.assertEqual(st["n"], 2)
         self.assertEqual(st["mean"], 200.0)
         self.assertEqual(st["overhead_ratio"], 0.5)
+        self.assertEqual(st["diff_vs_baseline"], -50.0)
         self.assertEqual(st["paired_n"], 1)
         md = calc_stats.render_markdown(calc_stats.build_summary(self.dir))
         self.assertIn("0.500x (paired rounds n=1)", md)
