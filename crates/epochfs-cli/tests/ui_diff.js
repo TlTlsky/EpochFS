@@ -107,13 +107,26 @@ const checks = {
     const many = Array.from({ length: 9000 }, (_, i) => `x${i}`).join("\n");
     const r = diff.lines("", many);
     assert.deepEqual([r.truncated, r.changed, r.rows.length], [true, 9000, 4000]);
-    assert.match(diff.html(r), /后面可能还有没显示出来的改动/);
+    assert.match(plain(diff.html(r)), /有 5,000 行改动没有显示/);
   },
   "a truncated payload is never called identical"() {
     const rows = [{ change_kind: "equal", left_lineno: 1, left_text: "a", right_lineno: 1, right_text: "a" }];
     const html = diff.html({ rows, truncated: true, before_meta: file(), after_meta: file({ hash: "bb" }) });
     assert(!html.includes("相同"));
     assert.match(html, /可能还有/);
+  },
+  "lines the server left out are counted where they belong"() {
+    const line = (n, kind = "equal", right = `t${n}`) => ({ change_kind: kind, left_lineno: n, left_text: `t${n}`, right_lineno: n, right_text: right });
+    const rows = [...Array.from({ length: 40 }, (_, i) => line(8000 + i)), line(8040, "modify", "late change"), line(8041)];
+    const omitted = [{ row: 0, changed: false, left_start: 1, left_lines: 7999, right_start: 1, right_lines: 7999 }];
+    const quiet = plain(diff.html({ rows, omitted, truncated: false }));
+    assert.match(quiet, /还有 7,999 行未改动，文件太长，没有传到页面.*37 行未改动，展开.*late change/s);
+    assert(!/可能还有|没有显示/.test(quiet));
+    const lost = [{ row: 41, changed: true, left_start: 8041, left_lines: 12, right_start: 8041, right_lines: 15 }];
+    const loud = plain(diff.html({ rows, omitted: [...omitted, ...lost], truncated: true, omitted_changed_rows: 27, left_unread_bytes: 0, right_unread_bytes: 0 }));
+    assert.match(loud, /有 27 行改动没有显示.*late change.*约 15 行没有显示/s);
+    assert.match(plain(diff.html({ rows, truncated: true, omitted_changed_rows: 0, left_unread_bytes: 9, right_unread_bytes: 0 })), /有一部分内容没有比较/);
+    onlyOurTags(diff.html({ rows, omitted: [{ row: 0, changed: false, left_lines: "<b>", right_lines: 1 }] }), "omitted");
   },
   "renames, modes, binary and empty files each say what happened"() {
     const add = [{ change_kind: "add", right_lineno: 1, right_text: "body" }];

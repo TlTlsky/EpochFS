@@ -362,8 +362,12 @@
     // 只限制改动的行数:改动在文件后半段时也要看得到
     let left = MAX_ROWS;
     let truncated = false;
+    let lost = 0;
     const add = (row) => {
-      if (row.change_kind !== "equal" && left-- <= 0) truncated = true;
+      if (row.change_kind !== "equal" && left-- <= 0) {
+        truncated = true;
+        lost++;
+      }
       if (!truncated) rows.push(row);
     };
     const flush = (i1, j1) => {
@@ -384,6 +388,7 @@
     return {
       rows,
       truncated,
+      omitted_changed_rows: lost,
       is_binary: false,
       left_total_lines: a.length,
       right_total_lines: b.length,
@@ -396,14 +401,26 @@
   /* ------------------------------------------------------------ 内部模型 */
 
   /* 一行:{ k, l, lt, r, rt, lc, rc, h, ref }
-     k "=" 未改动,"x" 改动,"t" 小标题;lc、rc 是左右格的类名;h 是第几处改动;
+     k "=" 未改动,"x" 改动,"t" 小标题,"g" 服务端略去的一段;lc、rc 是左右格的类名;h 是第几处改动;
      ref 是行内差异的参照:缺省时左右互比,三方对比时各自和起点比。 */
-  function fromPayload(rows, tone) {
+  // 服务端没有传来的一段。不能展开,所以单独写明,不和可以展开的折叠混在一起
+  function gapRow(o) {
+    const n = Math.max(Number(o.left_lines) || 0, Number(o.right_lines) || 0);
+    const html = o.changed
+      ? `<b>这里有${n ? `约 ${num(n)} 行` : "一段"}没有显示，其中有改动，或者没有比较过。</b>`
+      : `还有 ${num(n)} 行未改动，文件太长，没有传到页面。`;
+    return { k: "g", l: null, lt: null, r: null, rt: null, html };
+  }
+
+  function fromPayload(rows, tone, omitted) {
     const out = [];
+    const gaps = new Map((omitted || []).map((o) => [Number(o.row), o]));
     const [DEL, ADD] = tone ? ["gone", "mine"] : ["del", "add"];
     let h = -1;
+    const gap = (i) => gaps.has(i) && out.push(gapRow(gaps.get(i)));
     for (let i = 0; i < rows.length; ) {
       const row = rows[i];
+      gap(i);
       if ((row.change_kind || "equal") === "equal") {
         out.push({ k: "=", l: row.left_lineno, lt: row.left_text ?? "", r: row.right_lineno, rt: row.right_text ?? row.left_text ?? "" });
         i++;
@@ -412,7 +429,7 @@
       h++;
       const dels = [];
       const adds = [];
-      for (; i < rows.length && (rows[i].change_kind || "equal") !== "equal"; i++) {
+      for (const start = i; i < rows.length && (rows[i].change_kind || "equal") !== "equal" && (i === start || !gaps.has(i)); i++) {
         const { left_lineno: l, right_lineno: r, left_text: lt, right_text: rt } = rows[i];
         if (l !== null && l !== undefined) dels.push([l, lt ?? ""]);
         if (r !== null && r !== undefined) adds.push([r, rt ?? ""]);
@@ -425,6 +442,7 @@
         });
       }
     }
+    gap(rows.length);
     return out;
   }
 
@@ -437,7 +455,7 @@
       rows,
       opts,
       lang: opts.highlight === false ? null : langOf(opts.path),
-      oneSided: rows.every((r) => r.k === "x" && r.lc === "nil") || rows.every((r) => r.k === "x" && r.rc === "nil"),
+      oneSided: ["lc", "rc"].some((c) => rows.some((r) => r.k === "x") && rows.every((r) => r.k === "g" || (r.k === "x" && r[c] === "nil"))),
       shown: new Uint8Array(rows.length),
       long: new Set(), // 已经展开全文的长行
       hunks: 0,
@@ -452,7 +470,8 @@
     let max = 1;
     rows.forEach((row, i) => {
       max = Math.max(max, row.l || 0, row.r || 0);
-      if (row.k === "=") return;
+      if (row.k === "g") m.shown[i] = 1;
+      if (row.k === "=" || row.k === "g") return;
       if (row.h !== undefined) m.hunks = Math.max(m.hunks, row.h + 1);
       for (let j = Math.max(0, i - context); j <= Math.min(rows.length - 1, i + context); j++) m.shown[j] = 1;
     });
@@ -492,6 +511,7 @@
     while (list.length <= i) {
       const text = m.rows[list.length][key];
       if (text === null || text === undefined || m.rows[list.length].k === "t") {
+        if (m.rows[list.length].k === "g") m.open[side] = null; // 中间缺了一段,不知道注释有没有结束
         list.push([]);
         continue;
       }
@@ -587,7 +607,7 @@
       if (row.h !== h) flush();
       h = row.h;
       if (row.k === "=") out.push([i, "r"]);
-      else if (row.k === "t") out.push([i, "t"]);
+      else if (row.k === "t" || row.k === "g") out.push([i, "t"]);
       else if (row.same) right.push([i, "r"]);
       else {
         // 三方对比里只有一边改时,没动的那边就是原来的内容,先写,画成去掉的样子
@@ -606,7 +626,7 @@
     if (i < 0) return `<tr class="name"><td colspan="3">${esc(side)}</td></tr>`;
     const row = m.rows[i];
     const hunk = row.h === undefined ? "" : ` data-h="${row.h}"`;
-    if (row.k === "t") return `<tr class="mark"${hunk}><td colspan="${m.layout === "split" ? 4 : 3}">${row.html}</td></tr>`;
+    if (row.k === "t" || row.k === "g") return `<tr class="${row.k === "g" ? "mark gap" : "mark"}"${hunk}><td colspan="${m.layout === "split" ? 4 : 3}">${row.html}</td></tr>`;
     if (side === "b") {
       return `<tr${hunk}><td class="n l${cls(row.lc)}"${no(row.l)}></td><td class="c l${cls(row.lc)}">${code(m, i, "l", color)}</td><td class="n r${cls(row.rc)}"${no(row.r)}></td><td class="c r${cls(row.rc)}">${code(m, i, "r", color)}</td></tr>`;
     }
@@ -626,6 +646,7 @@
   function headingFor(m, j) {
     for (let i = j - 1; i >= Math.max(0, j - 400); i--) {
       const text = m.rows[i].rt;
+      if (m.rows[i].k === "g") break; // 略去的那段里可能有更近的一个
       if (m.rows[i].k === "=" && text && HEADS.test(text)) return text.trim().replace(/\s*[{:]$/, "").slice(0, 80);
     }
     return "";
@@ -762,7 +783,10 @@
 
     if (payload.is_binary) return notes.join("") + say("二进制文件，不能逐行对比。", `<p>${same ? "内容没有变。" : sizeText(b, a)}</p>${hashText(b, a)}`);
     if (payload.truncated) {
-      notes.push(strip(`文件太大，只显示到第 ${num(rows.length ? Math.max(rows[rows.length - 1].left_lineno || 0, rows[rows.length - 1].right_lineno || 0) : 0)} 行。<b>后面可能还有没显示出来的改动。</b>`));
+      const lost = Number(payload.omitted_changed_rows) || 0;
+      const unread = Number(payload.left_unread_bytes) > 0 || Number(payload.right_unread_bytes) > 0;
+      if (lost) notes.push(strip(`改动太多，<b>有 ${num(lost)} 行改动没有显示。</b>`));
+      if (unread || !lost) notes.push(strip("文件太大，<b>有一部分内容没有比较，里面可能还有改动。</b>"));
     }
     if (!rows.length) {
       if (isDir) return say(!b?.exists ? "新建了一个目录。" : !a?.exists ? "删除了一个目录。" : "这是一个目录，没有逐行内容。");
@@ -773,10 +797,10 @@
       return notes.join("") + say(a?.exists || b?.exists ? "两边都是空文件。" : "没有逐行的内容改动。");
     }
 
-    const m = makeModel(fromPayload(rows, opts.tone), { ...opts, path });
+    const m = makeModel(fromPayload(rows, opts.tone, payload.omitted), { ...opts, path });
     if (!m.hunks) {
       const text = payload.truncated
-        ? "开头这部分没有改动。"
+        ? "比较过的部分没有改动。"
         : payload.eol_only || (hashes && !same)
           ? "文字相同，只有换行符或文件末尾的换行不同。"
           : opts.equalNote === false ? "" : "两边内容相同。";

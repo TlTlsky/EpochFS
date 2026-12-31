@@ -29,10 +29,11 @@ use epochfs_core::runtime::{ActiveViewInfo, DaemonRequest, DaemonResponse};
 use epochfs_core::security_gc::redact::redact_str;
 use epochfs_core::version::{
     CheckpointOptions, ContentAvailability, DiffChangeKind, FileDiff, HistoryFilterExt,
-    MAX_SIDE_BY_SIDE_DIFF_BYTES, RestoreOptions, RevisionSpec, RevisionTarget, TreeEntry,
-    collect_workspace_stats, compute_side_by_side_diff, content_availability,
-    create_checkpoint_with_journal, diff_revisions, diff_revisions_side_by_side,
-    read_cas_or_tombstone_ro, restore_with_journal, validate_checkpoint_name,
+    MAX_SIDE_BY_SIDE_DIFF_BYTES, RestoreOptions, RevisionSpec, RevisionTarget, SideBySideDiff,
+    StoredText, TreeEntry, collect_workspace_stats, compute_side_by_side_diff,
+    content_availability, create_checkpoint_with_journal, diff_revisions,
+    diff_revisions_side_by_side, read_stored_text_ro, restore_with_journal,
+    validate_checkpoint_name,
 };
 use epochfs_core::wal_meta::{FormatVersion, MetaDb};
 use epochfs_core::workspace::WorkspaceMeta;
@@ -1352,6 +1353,14 @@ fn api_history(
     }))
 }
 
+/// Adds the comparison to a response about one file.
+fn with_diff(mut head: Value, diff: SideBySideDiff) -> Value {
+    if let (Some(head), Value::Object(diff)) = (head.as_object_mut(), json!(diff)) {
+        head.extend(diff);
+    }
+    head
+}
+
 fn api_diff(
     app: &UiAppState,
     query: &BTreeMap<String, String>,
@@ -1413,20 +1422,21 @@ fn api_diff(
             (p, ev.before_state.clone(), ev.after_state.clone())
         };
 
-        let old_bytes = if before_state.exists && before_state.kind != Some(FileKind::Dir) {
-            read_cas_or_tombstone_ro(&app.state_dir, &db, before_state.content_hash.as_ref())
+        let old = if before_state.exists && before_state.kind != Some(FileKind::Dir) {
+            read_stored_text_ro(&app.state_dir, &db, before_state.content_hash.as_ref())
                 .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
         } else {
-            Vec::new()
+            StoredText::default()
         };
-        let new_bytes = if after_state.exists && after_state.kind != Some(FileKind::Dir) {
-            read_cas_or_tombstone_ro(&app.state_dir, &db, after_state.content_hash.as_ref())
+        let new = if after_state.exists && after_state.kind != Some(FileKind::Dir) {
+            read_stored_text_ro(&app.state_dir, &db, after_state.content_hash.as_ref())
                 .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?
         } else {
-            Vec::new()
+            StoredText::default()
         };
 
-        let sbs = compute_side_by_side_diff(&old_bytes, &new_bytes);
+        let sbs =
+            compute_side_by_side_diff(&old.bytes, &new.bytes).with_unread(old.unread, new.unread);
         let audit_reason = ev.meta.audit_reason.as_deref().map(redact_str).or_else(|| {
             ev.meta
                 .checkpoint
@@ -1435,17 +1445,10 @@ fn api_diff(
                 .map(redact_str)
         });
 
-        return Ok(json!({
+        let head = json!({
             "seq": ev.seq,
             "selected_path": selected_path,
             "restore_deltas": restore_deltas,
-            "is_binary": sbs.is_binary,
-            "truncated": sbs.truncated,
-            "left_total_lines": sbs.left_total_lines,
-            "right_total_lines": sbs.right_total_lines,
-            "added_lines": sbs.added_lines,
-            "deleted_lines": sbs.deleted_lines,
-            "modified_lines": sbs.modified_lines,
             "before_meta": file_state_json(&before_state),
             "after_meta": file_state_json(&after_state),
             "attribution": {
@@ -1468,8 +1471,8 @@ fn api_diff(
                 "coalesced_count": ev.meta.coalesced_count.max(1),
                 "audit_reason": audit_reason,
             },
-            "rows": sbs.rows,
-        }));
+        });
+        return Ok(with_diff(head, sbs));
     }
 
     let Some(from_rev) = query
@@ -1534,24 +1537,17 @@ fn api_diff(
         .map(|f| f.rel_path.as_str().to_string())
         .collect();
 
-    Ok(json!({
+    let head = json!({
         "from_rev": rev_diff.from_rev,
         "to_rev": rev_diff.to_rev,
         "selected_path": rev_diff.selected_path,
         "changed_files": changed_files,
         "files": rev_diff.changed_files,
-        "is_binary": rev_diff.diff.is_binary,
-        "truncated": rev_diff.diff.truncated,
-        "left_total_lines": rev_diff.diff.left_total_lines,
-        "right_total_lines": rev_diff.diff.right_total_lines,
-        "added_lines": rev_diff.diff.added_lines,
-        "deleted_lines": rev_diff.diff.deleted_lines,
-        "modified_lines": rev_diff.diff.modified_lines,
         "before_meta": file_state_json(&rev_diff.before_state),
         "after_meta": file_state_json(&rev_diff.after_state),
         "attribution": Value::Null,
-        "rows": rev_diff.diff.rows,
-    }))
+    });
+    Ok(with_diff(head, rev_diff.diff))
 }
 
 fn api_claims(
@@ -1746,32 +1742,40 @@ fn api_conflicts(
             .is_some_and(|sp| fs::symlink_metadata(work_dir.join(sp.as_str())).is_ok());
 
         let read = |hash: Option<&ContentHash>| {
-            read_cas_or_tombstone_ro(&app.state_dir, &db, hash.filter(|_| with_texts))
+            read_stored_text_ro(&app.state_dir, &db, hash.filter(|_| with_texts))
                 .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))
         };
-        let base_bytes = read(rec.base_hash.as_ref())?;
-        let prev_bytes = read(rec.prev_hash.as_ref())?;
-        let curr_bytes = read(rec.curr_hash.as_ref())?;
+        let base_stored = read(rec.base_hash.as_ref())?;
+        let prev_stored = read(rec.prev_hash.as_ref())?;
+        let curr_stored = read(rec.curr_hash.as_ref())?;
 
-        let sbs = compute_side_by_side_diff(&prev_bytes, &curr_bytes);
+        let compare = |old: &StoredText, new: &StoredText| {
+            compute_side_by_side_diff(&old.bytes, &new.bytes).with_unread(old.unread, new.unread)
+        };
+        let is_cut = |stored: &StoredText| {
+            stored.unread > 0 || stored.bytes.len() > MAX_SIDE_BY_SIDE_DIFF_BYTES
+        };
+        let sbs = compare(&prev_stored, &curr_stored);
         let base_text = truncate_inline_conflict_utf8(
             with_texts && rec.base_hash.is_some(),
-            &base_bytes,
+            &base_stored.bytes,
             MAX_SIDE_BY_SIDE_DIFF_BYTES,
         );
         let prev_text = truncate_inline_conflict_utf8(
             with_texts && rec.prev_hash.is_some(),
-            &prev_bytes,
+            &prev_stored.bytes,
             MAX_SIDE_BY_SIDE_DIFF_BYTES,
         );
         let curr_text = truncate_inline_conflict_utf8(
             with_texts && rec.curr_hash.is_some(),
-            &curr_bytes,
+            &curr_stored.bytes,
             MAX_SIDE_BY_SIDE_DIFF_BYTES,
         );
 
         let is_open = rec.status == "Open";
         let state = conflict_state(&db, &rec)?;
+        let mut current_cut = false;
+        let mut current_diff = None;
         let (current_is, current_text) = match &state.current {
             None => ("deleted", None),
             Some(now) if now.content_hash == rec.curr_hash => ("curr", None),
@@ -1779,11 +1783,17 @@ fn api_conflicts(
             Some(now) if now.content_hash == rec.base_hash => ("base", None),
             Some(now) => {
                 let hash = now.content_hash.as_ref().filter(|_| is_open && with_texts);
+                let now = read(hash)?;
                 let text = truncate_inline_conflict_utf8(
                     hash.is_some(),
-                    &read(hash)?,
+                    &now.bytes,
                     MAX_SIDE_BY_SIDE_DIFF_BYTES,
                 );
+                current_cut = is_cut(&now);
+                // The page cannot work out the later changes from texts that are cut.
+                if hash.is_some() && (current_cut || is_cut(&curr_stored)) {
+                    current_diff = Some(compare(&curr_stored, &now));
+                }
                 ("other", text)
             }
         };
@@ -1809,6 +1819,22 @@ fn api_conflicts(
             "resolved_strategy": rec.resolved_strategy,
             "resolved_ns": rec.resolved_ns,
             "is_binary": sbs.is_binary,
+            "truncated": sbs.truncated,
+            "left_total_lines": sbs.left_total_lines,
+            "right_total_lines": sbs.right_total_lines,
+            "added_lines": sbs.added_lines,
+            "deleted_lines": sbs.deleted_lines,
+            "modified_lines": sbs.modified_lines,
+            "omitted": sbs.omitted,
+            "omitted_changed_rows": sbs.omitted_changed_rows,
+            "left_unread_bytes": sbs.left_unread_bytes,
+            "right_unread_bytes": sbs.right_unread_bytes,
+            "texts_truncated": {
+                "base": is_cut(&base_stored),
+                "prev": is_cut(&prev_stored),
+                "curr": is_cut(&curr_stored),
+                "current": current_cut,
+            },
             "base_text": base_text,
             "prev_text": prev_text,
             "curr_text": curr_text,
@@ -1818,6 +1844,7 @@ fn api_conflicts(
             "current_is": current_is,
             "current_hash": state.current.as_ref().and_then(|c| c.content_hash).map(|h| h.to_hex()),
             "current_text": current_text,
+            "current_diff": current_diff,
             "outcomes": is_open.then(|| conflict_outcomes(&rec, state.current.as_ref())),
             "preview_token": is_open.then_some(state.token),
             "events": events,

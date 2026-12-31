@@ -1,4 +1,4 @@
-//! Line diff used by the three-way text merge: linear-space Myers O(ND) plus hunk sliding.
+//! Line diff used by the three-way text merge and the side-by-side view: linear-space Myers O(ND) plus hunk sliding.
 //!
 //! Which of several equally short diffs is picked decides whether two edits of repetitive code
 //! touch each other. The tie-breaking rules below were chosen so that the merge agrees with
@@ -9,9 +9,9 @@ use std::ops::Range;
 
 /// A maximal run of lines `old` replaced by `new`. Either side may be empty, not both.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Hunk {
-    pub(super) old: Range<usize>,
-    pub(super) new: Range<usize>,
+pub(crate) struct Hunk {
+    pub(crate) old: Range<usize>,
+    pub(crate) new: Range<usize>,
 }
 
 /// Search effort after which an optimal split is no longer looked for. Bounds the time for large
@@ -25,12 +25,12 @@ pub(super) fn split_lines(data: &[u8]) -> Vec<&[u8]> {
 
 /// Maps equal lines to equal numbers across all the files of one merge.
 #[derive(Default)]
-pub(super) struct Interner<'a> {
+pub(crate) struct Interner<'a> {
     ids: HashMap<&'a [u8], u32>,
 }
 
 impl<'a> Interner<'a> {
-    pub(super) fn intern(&mut self, lines: &[&'a [u8]]) -> Vec<u32> {
+    pub(crate) fn intern(&mut self, lines: &[&'a [u8]]) -> Vec<u32> {
         lines
             .iter()
             .map(|line| {
@@ -42,7 +42,7 @@ impl<'a> Interner<'a> {
 }
 
 /// Hunks that turn `old` into `new`, in order and separated by at least one common line.
-pub(super) fn diff(old: &[u32], new: &[u32]) -> Vec<Hunk> {
+pub(crate) fn diff(old: &[u32], new: &[u32]) -> Vec<Hunk> {
     let mut old_changed = vec![false; old.len()];
     let mut new_changed = vec![false; new.len()];
     mark_changes(old, new, &mut old_changed, &mut new_changed);

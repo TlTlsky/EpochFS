@@ -7,7 +7,6 @@
   const SIDES = ["prev", "base", "curr"];
   const RESOLVE_TIMEOUT_MS = 30000;
   const JOIN_MS = 280; // 与 --d-moment 一致
-  const TEXT_LIMIT = 2 * 1024 * 1024; // 接口只返回每份内容的前 2 MiB
   const FOLD_FROM = 60; // 短文件整份显示,长文件折起没改的部分
   const PURGED = "[PURGED]\n"; // 内容被彻底清除后,接口用它占位
 
@@ -41,7 +40,7 @@
   const tidy = (s) => s.replace(/([\u4e00-\u9fff]) (?=[\u4e00-\u9fff])/g, "$1");
   const verb = (c, k) => (k === "base" ? (c.base_hash ? "退回共同起点" : "两份都不要，删除文件") : tidy(`采用 ${name(c, k)} 的版本`));
 
-  // 一份内容:kind 是 text、none(当时没有这个文件)、binary、purged
+  // 一份内容:kind 是 text、none(当时没有这个文件)、binary、purged;cut 表示全文太长,接口只给了开头
   function version(c, k) {
     if (k === "now") {
       if (c.current_is === "deleted") return { kind: "none", text: null };
@@ -51,16 +50,40 @@
     const text = k === "now" ? c.current_text : c[`${k}_text`];
     if (!hash) return { kind: "none", text: null };
     if (text === PURGED) return { kind: "purged", text: null };
-    return text === null || text === undefined ? { kind: "binary", text: null } : { kind: "text", text };
+    return text === null || text === undefined ? { kind: "binary", text: null } : { kind: "text", text, k, cut: Boolean(c.texts_truncated?.[k === "now" ? "current" : k]) };
   }
 
-  // 接口截断时没有标志,只能看长度
-  const cutShort = (v) => v.kind === "text" && v.text.length > TEXT_LIMIT / 4 && new Blob([v.text]).size > TEXT_LIMIT - 4;
+  // 左右对调:接口只给一个方向的比较
+  const TURN = { add: "delete", delete: "add" };
+  const flip = (d) => ({
+    ...d,
+    rows: d.rows.map((r) => ({ change_kind: TURN[r.change_kind] || r.change_kind, left_lineno: r.right_lineno, left_text: r.right_text ?? r.left_text, right_lineno: r.left_lineno, right_text: r.left_text ?? r.right_text })),
+    omitted: (d.omitted || []).map((o) => ({ ...o, left_start: o.right_start, left_lines: o.right_lines, right_start: o.left_start, right_lines: o.left_lines })),
+    left_unread_bytes: d.right_unread_bytes,
+    right_unread_bytes: d.left_unread_bytes,
+    added_lines: d.deleted_lines,
+    deleted_lines: d.added_lines,
+  });
 
-  function compare(from, to) {
+  // 全文不完整时改用服务端按整个文件算的比较;没有就返回 null
+  function served(c, from, to) {
+    let d = null;
+    if (from.k === "prev" && to.k === "curr") d = { ...c, rows: c.sidecar_diff_rows || [] };
+    else if (from.k === "curr" && to.k === "prev") d = flip({ ...c, rows: c.sidecar_diff_rows || [] });
+    else if (from.k === "curr" && to.k === "now") d = c.current_diff;
+    if (!d) return null;
+    const { rows, omitted, truncated, omitted_changed_rows, left_unread_bytes, right_unread_bytes } = d;
+    return { rows, omitted, truncated, omitted_changed_rows, left_unread_bytes, right_unread_bytes, changed: (d.added_lines || 0) + (d.deleted_lines || 0) + (d.modified_lines || 0) };
+  }
+
+  function compare(c, from, to) {
     if ([from.kind, to.kind].some((k) => k === "binary" || k === "purged")) return null;
+    if (from.cut || to.cut) {
+      const whole = served(c, from, to);
+      if (whole) return whole;
+    }
     const d = UI.diff.lines(from.text, to.text);
-    d.partial = cutShort(from) || cutShort(to); // 行数也不准了;只是显示不下时行数仍是准的
+    d.partial = Boolean(from.cut || to.cut); // 行数也不准了;只是显示不下时行数仍是准的
     d.truncated ||= d.partial;
     return d;
   }
@@ -70,9 +93,8 @@
     const from = version(c, "base");
     const to = version(c, k);
     if (to.kind === "none") return "删除了它";
-    const d = compare(from, to);
-    if (!d) return "改了内容";
-    if (d.partial) return "改了很多行";
+    const d = compare(c, from, to);
+    if (!d || d.partial) return "改了内容";
     if (from.kind === "none") return `新建了它，共 ${d.changed} 行`;
     if (d.eol_only) return "只改了换行符";
     return d.changed ? `改了 ${d.changed} 行` : "没有改动文字";
@@ -80,7 +102,7 @@
 
   function lossOf(c, k) {
     const count = (s) => {
-      const d = compare(version(c, "base"), version(c, s));
+      const d = compare(c, version(c, "base"), version(c, s));
       return tidy(`${name(c, s)} 的${d && d.changed && !d.partial ? ` ${d.changed} 行` : ""}改动`);
     };
     const lost = ["prev", "curr"].filter((s) => s !== k).map(count);
@@ -394,7 +416,7 @@
   function plain(c, v, label) {
     if (MISSING[v.kind]) return say(MISSING[v.kind]);
     if (v.kind === "none") return say("这里没有这个文件。");
-    return v.text === "" ? say("这一份是空文件。") : (cutShort(v) ? say("文件太大，下面只有开头的一部分。") : "") + UI.diff.text(v.text, { path: c.rel_path, label });
+    return v.text === "" ? say("这一份是空文件。") : (v.cut ? say("文件太大，下面只有开头的一部分。") : "") + UI.diff.text(v.text, { path: c.rel_path, label });
   }
 
   // from 改成 to 的样子。截断、只有换行不同等情况由差异组件说明
@@ -403,7 +425,7 @@
     if (MISSING[from.kind]) return say("另一份不能逐行显示，比不出差别。") + plain(c, to, label);
     if (from.kind === "none" && to.kind === "none") return plain(c, to, label);
     const lead = to.kind === "none" ? "这一份里没有这个文件，下面是被删掉的内容。" : to.text === "" ? "这一份是空文件。" : "";
-    const d = compare(from, to);
+    const d = compare(c, from, to);
     const long = d.rows.length > FOLD_FROM;
     return (lead ? say(lead) : "") + (d.rows.length ? UI.diff.unified(d, { path: c.rel_path, tone: side, label, ...(long ? {} : { fold: false }) }) : "");
   }
@@ -416,7 +438,13 @@
     $(`cfl-who-${k}`).className = `who ${tone(c, k)}`;
     $(`cfl-who-${k}`).textContent = name(c, k);
     $(`cfl-sub-${k}`).textContent = tidy(`${when} ${k === "prev" ? "先" : "后"}写入${here}`);
-    el.innerHTML = code(c, version(c, "base"), version(c, k), tone(c, k), `${name(c, k)} 的改动`);
+    const [from, to, other] = [version(c, "base"), version(c, k), k === "prev" ? "curr" : "prev"];
+    const rival = version(c, other);
+    // 和起点比需要两份全文;文件太长时只有两边之间的比较是完整的
+    const direct = (from.cut || to.cut) && rival.kind === "text" && to.kind === "text";
+    el.innerHTML = direct
+      ? say(tidy(`文件太大，不能和共同起点逐行比。下面是它和 ${name(c, other)} 那一份的差别。`)) + code(c, rival, to, tone(c, k), `${name(c, k)} 的版本`)
+      : code(c, from, to, tone(c, k), `${name(c, k)} 的改动`);
     el.scrollTop = 0;
     $(`cfl-seg-${k}`).textContent = name(c, k);
   }

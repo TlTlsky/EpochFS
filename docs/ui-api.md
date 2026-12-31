@@ -88,6 +88,23 @@
 - 同一个会话在两个分支上算两条。`files` 按最近改动排列，最多 500 个；改名算在新名字上，整体恢复和合并不计入。
 - `older_events_exist` 为真时要告诉用户更早的没有算进来。
 
+## 改动对比：`GET /api/diff`
+
+参数不变：`seq=`（可加 `path=`），或 `from=&to=&path=`。改动在文件的哪个位置都会返回：先缩短很长的改动，再略去离改动远的未改动行。
+
+- 最多 4000 行改动、1.2 万行未改动。改动分成很多处时名额均分，每处至少显示第一行；只有超过 4000 处时，最后那些才没有。每类行的文字约 4 MiB 封顶。
+- 未改动的行不超过 1.2 万时全部返回，`omitted` 是空的。
+
+| 新增字段 | 内容 |
+|---|---|
+| `omitted` | 没有返回的行。`row` 表示它们排在 `rows[row]` 之前，等于 `rows` 的长度时在最后；每个位置最多一条。例：`{"row":0,"changed":false,"left_start":1,"left_lines":7989,"right_start":1,"right_lines":7989}` |
+| `omitted_changed_rows` | 已经比出来、但没有返回的改动行数 |
+| `left_unread_bytes`、`right_unread_bytes` | 没有比较的字节数，里面有没有改动不知道 |
+
+- `changed` 为假：略去的行两边完全相同。为真：其中有改动，或者没有比较过。
+- `truncated` 只在可能漏掉改动时为真：`omitted_changed_rows` 或未比较的字节不为 0。只略去未改动的行时为假，但页面仍应写出略去了多少行。
+- 首尾相同的部分不占名额。中间每边最多比较 8 MiB、20 万行，分块保存的文件（默认大于 64 MiB）只读开头 8 MiB。超出时 `added_lines` 等只算比较过的部分；分块文件的总行数也只算读到的部分。
+
 ## 改动行数：`GET /api/line-stats?seqs=77,78`
 
 单独一个接口，因为要读出两个版本逐行比较。一次最多 200 个序号。先画图，再补行数。
@@ -119,6 +136,9 @@
 | `preview_token` | 裁决时原样带回；已裁决的为 `null` |
 | `current_is` | 文件现在是哪一份：`curr`、`prev`、`base`、`other`（冲突之后又被改过）、`deleted` |
 | `current_hash`、`current_text` | `current_text` 只在未裁决且为 `other` 时有；二进制为 `null` |
+| `omitted`、`truncated`、`added_lines` 等 | `sidecar_diff_rows` 的附加信息，含义和 `/api/diff` 相同。`sidecar_diff_rows` 也不再只有开头 4000 行 |
+| `texts_truncated` | `{"base":false,"prev":false,"curr":false,"current":false}`。为真表示那份全文超过 2 MiB，只给了开头，不要拿它自己比较，改用 `sidecar_diff_rows` 或 `current_diff` |
+| `current_diff` | 只在 `current_is` 为 `other`，且 `curr` 或 `current` 的全文被截断时有：左边是 `curr`，右边是文件现在的内容，格式同 `/api/diff` 的对比部分。其余为 `null` |
 | `outcomes` | `{"prev": {"changes_file": true, "deletes_file": false}, "curr": …, "base": …}`；已裁决的为 `null` |
 | `events` | 画两条线用：`base`、`prev` 是写出那一份的事件 `{seq, timestamp_ns, session_id}`；`prev_read_base`、`curr_read_base` 是两边第一次读到共同起点 `{after_seq, timestamp_ns}`。查不到为 `null`，v2 工作区的 `timestamp_ns` 也是 `null` |
 

@@ -69,3 +69,6 @@
 .dv-ren{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--s1) var(--s3);margin:var(--s1) 0 0}.dv-ren dt{color:var(--mute);font:var(--t-note);line-height:20px}.dv-ren dd{margin:0;color:var(--ink);overflow-wrap:anywhere}.dv-ren .dir{color:var(--mute)}
 .dv.cols-2[data-pick=l] .c.r,.dv.cols-2[data-pick=r] .c.l{user-select:none}
 @media print{.dv-sec{content-visibility:visible}.dv-bar{position:static}.dv-tools{display:none}}
+/* 服务端略去的一段:和可以展开的折叠分开,没有手形 */
+.dv .mark.gap td{text-align:center;padding:var(--s2) var(--s3);background:repeating-linear-gradient(135deg,var(--rule) 0 1px,transparent 1px 6px)}
+.dv .mark.gap td{color:var(--ink)}
