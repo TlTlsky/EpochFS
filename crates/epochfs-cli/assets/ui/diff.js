@@ -10,7 +10,7 @@
   const STEP = 20; // 每次多显示的行数
   const CHUNK = 120; // 每段的行数;看不见的段浏览器不排版
   const LONG = 1200; // 超过这么多字符的行只显示要紧的部分
-  const MAX_ROWS = 4000; // 与 /api/diff 的上限一致
+  const MAX_ROWS = 4000; // 最多画多少行改动;没改的行可以折叠,不受限
   const NARROW = 720; // 组件窄于此宽度时自动用单栏
   const KEEP = 24; // 已离开页面的差异最多记住几份
 
@@ -174,7 +174,7 @@
         }
         if (i > a0) walk(i, a1, j, b1, depth + 1);
       }
-      pairs.push(...tail.reverse());
+      for (let k = tail.length - 1; k >= 0; k--) pairs.push(tail[k]);
     };
     const myers = (a0, a1, b0, b1) => {
       const n = a1 - a0;
@@ -359,10 +359,12 @@
     const total = { added_lines: 0, deleted_lines: 0, modified_lines: 0 };
     let i = 0;
     let j = 0;
+    // 只限制改动的行数:改动在文件后半段时也要看得到
+    let left = MAX_ROWS;
     let truncated = false;
     const add = (row) => {
-      if (rows.length < MAX_ROWS) rows.push(row);
-      else truncated = true;
+      if (row.change_kind !== "equal" && left-- <= 0) truncated = true;
+      if (!truncated) rows.push(row);
     };
     const flush = (i1, j1) => {
       for (; i < i1 || j < j1; ) {
@@ -435,6 +437,7 @@
       rows,
       opts,
       lang: opts.highlight === false ? null : langOf(opts.path),
+      oneSided: rows.every((r) => r.k === "x" && r.lc === "nil") || rows.every((r) => r.k === "x" && r.rc === "nil"),
       shown: new Uint8Array(rows.length),
       long: new Set(), // 已经展开全文的长行
       hunks: 0,
@@ -444,7 +447,8 @@
       sections: new Map(),
       layout: "",
     };
-    const context = opts.fold === false ? Infinity : opts.context ?? CONTEXT;
+    // 要求全部展开,但文件实在太长时,仍折叠离改动很远的部分
+    const context = opts.fold !== false ? opts.context ?? CONTEXT : rows.length > 2 * MAX_ROWS ? 300 : Infinity;
     let max = 1;
     rows.forEach((row, i) => {
       max = Math.max(max, row.l || 0, row.r || 0);
@@ -452,7 +456,7 @@
       if (row.h !== undefined) m.hunks = Math.max(m.hunks, row.h + 1);
       for (let j = Math.max(0, i - context); j <= Math.min(rows.length - 1, i + context); j++) m.shown[j] = 1;
     });
-    if (context === Infinity || !m.hunks) m.shown.fill(1);
+    if (context === Infinity || !m.hunks) m.shown.fill(1, 0, m.hunks ? rows.length : 2 * MAX_ROWS);
     eachRun(m.shown, 0, rows.length, (i, j, on) => {
       if (!on && j - i < FOLD_MIN) m.shown.fill(1, i, j);
     });
@@ -666,6 +670,7 @@
   const narrow = () => (globalThis.innerWidth || 1440) <= 820;
   const wanted = (m, width) => {
     if (m.opts.layout) return m.opts.layout;
+    if (m.oneSided) return "unified"; // 整份新增或整份删除,另一栏全是空的
     if (width ? width < NARROW : narrow()) return "unified";
     return preferred;
   };
@@ -676,7 +681,7 @@
     const hunks = m.hunks
       ? `<span class="dv-nav"><button type="button" class="btn quiet sm" data-dv="prev" title="上一处改动（P）" aria-label="上一处改动">↑</button><output aria-live="polite">${num(m.hunks)} 处改动</output><button type="button" class="btn quiet sm" data-dv="next" title="下一处改动（N）" aria-label="下一处改动">↓</button></span>`
       : "";
-    const seg = m.opts.layout
+    const seg = m.opts.layout || m.oneSided
       ? ""
       : `<span class="seg" role="group" aria-label="版式">${[["split", "双栏"], ["unified", "单栏"]].map(([v, n]) => `<button type="button" data-dv="layout:${v}" aria-pressed="${m.layout === v}">${n}</button>`).join("")}</span>`;
     const name = (html, side) => `<span class="dv-name ${side}">${html}</span>`;
@@ -687,10 +692,12 @@
     m.layout = wanted(m);
     const { opts } = m;
     const tone = opts.tone ? ` toned ${esc(opts.tone)}` : "";
-    const html = `<div id="dv-${m.id}" class="dv ${m.layout}${tone}${opts.className ? ` ${opts.className}` : ""}" data-diff tabindex="0" role="region" aria-label="${esc(opts.label || "改动对比")}" style="--digits:${m.digits}">${barHTML(m)}${before}<div class="dv-body">${sectionsHTML(m, 0, m.rows.length)}</div></div>`;
+    const html = `<div id="dv-${m.id}" class="dv ${COLS[m.layout]}${tone}${opts.className ? ` ${opts.className}` : ""}" data-diff tabindex="0" role="group" aria-label="${esc(opts.label || "改动对比")}" style="--digits:${m.digits}">${barHTML(m)}${before}<div class="dv-body">${sectionsHTML(m, 0, m.rows.length)}</div></div>`;
     later(() => attach(m));
     return html;
   }
+
+  const COLS = { split: "cols-2", unified: "cols-1" }; // 公共样式里 .split 是分栏手柄
 
   const later = (fn) => (globalThis.queueMicrotask ? queueMicrotask(fn) : setTimeout(fn, 0));
 
@@ -755,7 +762,7 @@
 
     if (payload.is_binary) return notes.join("") + say("二进制文件，不能逐行对比。", `<p>${same ? "内容没有变。" : sizeText(b, a)}</p>${hashText(b, a)}`);
     if (payload.truncated) {
-      notes.push(strip(`文件太大，只对比了开头的 ${num(rows.length)} 行。<b>后面可能还有没显示出来的改动。</b>`));
+      notes.push(strip(`文件太大，只显示到第 ${num(rows.length ? Math.max(rows[rows.length - 1].left_lineno || 0, rows[rows.length - 1].right_lineno || 0) : 0)} 行。<b>后面可能还有没显示出来的改动。</b>`));
     }
     if (!rows.length) {
       if (isDir) return say(!b?.exists ? "新建了一个目录。" : !a?.exists ? "删除了一个目录。" : "这是一个目录，没有逐行内容。");
@@ -872,7 +879,12 @@
     const clashes = parts.filter((p) => p.kind === "clash").length;
     let nth = 0;
     let total = 0;
+    let cut = false;
     for (const p of parts) {
+      if (total > MAX_ROWS) {
+        cut = true;
+        break;
+      }
       const [a0, a1] = p.a;
       const [b0, b1] = p.b;
       if (p.kind === "same") {
@@ -881,8 +893,9 @@
       }
       h++;
       const o = p.o ? O.slice(...p.o) : null;
-      const left = A.slice(a0, a1);
-      const right = B.slice(b0, b1);
+      if (Math.max(a1 - a0, b1 - b0) > 2 * MAX_ROWS) cut = true;
+      const left = A.slice(a0, Math.min(a1, a0 + 2 * MAX_ROWS));
+      const right = B.slice(b0, Math.min(b1, b0 + 2 * MAX_ROWS));
       total += Math.max(left.length, right.length);
       let title;
       if (p.kind === "clash") {
@@ -921,7 +934,7 @@
     const key = (side, i) => `<span class="who ${esc(side.who || "sys")}">${esc(label[i])}</span>`;
     const twins = (a.who || "sys") === (b.who || "sys") ? " twins" : "";
     const pickCls = { a: " pick-a", b: " pick-b", base: " pick-base" }[opts.pick] || "";
-    const m = makeModel(rows.slice(0, 2 * MAX_ROWS), {
+    const m = makeModel(rows, {
       ...opts,
       tone: null,
       className: `three a-${esc(a.who || "sys")} b-${esc(b.who || "sys")}${twins}${pickCls}`,
@@ -930,14 +943,14 @@
       label: opts.label || `${label[0]} 与 ${label[1]} 的改动对比`,
     });
     const notes = [];
-    if (opts.truncated || rows.length > 2 * MAX_ROWS) notes.push(strip("文件太大，只对比了前面的部分。<b>后面可能还有没显示出来的改动。</b>"));
+    if (opts.truncated || cut) notes.push(strip("文件太大，没有全部显示。<b>后面可能还有没显示出来的改动。</b>"));
     if (!total && !m.hunks) notes.push(strip(given ? "两边都和起点相同。" : "这里没有冲突的内容。"));
     return shell(m, notes.join(""));
   }
 
   // 只显示一份内容,带行号和高亮
   function text(content, opts = {}) {
-    const rows = splitLines(content).slice(0, 2 * MAX_ROWS).map((t, i) => ({ k: "=", l: null, lt: t, r: i + 1, rt: t }));
+    const rows = splitLines(content).map((t, i) => ({ k: "=", l: null, lt: t, r: i + 1, rt: t }));
     if (!rows.length) return say("空文件。");
     return shell(makeModel(rows, { label: "文件内容", ...opts, bar: false, layout: "unified", className: "one" }));
   }
@@ -966,7 +979,7 @@
     }
     if (m.attached) return;
     m.attached = true;
-    fit(m, root);
+    fit(m, root, false);
     colorLater(m, root);
     if (!m.opts.layout && globalThis.ResizeObserver) {
       m.size = new ResizeObserver(() => (root.isConnected ? fit(m, root) : m.size.disconnect()));
@@ -974,12 +987,12 @@
     }
   }
 
-  function fit(m, root) {
+  function fit(m, root, keep = true) {
     const width = root.clientWidth;
     if (!width) return; // 在没打开的视图里
     root.classList.toggle("tight", width < NARROW);
     const next = wanted(m, width);
-    if (next !== m.layout) relayout(m, root, next);
+    if (next !== m.layout) relayout(m, root, next, keep);
   }
 
   function colorLater(m, root) {
@@ -1011,14 +1024,16 @@
     el.removeAttribute("data-raw");
   }
 
-  function relayout(m, root, layout) {
-    // 版式变了,眼前的那处改动留在原来的高度
+  function relayout(m, root, layout, keep = true) {
+    // 版式变了,眼前的那处改动留在原来的高度;刚画出来或改动不在视野里时不动滚动位置
     const box = scroller(root);
     const top = box ? box.getBoundingClientRect().top : 0;
-    const anchor = [...root.querySelectorAll("tr[data-h]")].find((r) => r.getBoundingClientRect().top >= top);
+    const bottom = Math.min(globalThis.innerHeight, box ? box.getBoundingClientRect().bottom : Infinity);
+    const inView = (r) => r.getBoundingClientRect().top >= top && r.getBoundingClientRect().top < bottom;
+    const anchor = keep ? [...root.querySelectorAll("tr[data-h]")].find(inView) : undefined;
     const y = anchor?.getBoundingClientRect().top;
-    root.classList.remove(m.layout);
-    root.classList.add((m.layout = layout));
+    m.layout = layout;
+    for (const [name, c] of Object.entries(COLS)) root.classList.toggle(c, name === layout);
     m.sections.clear();
     root.querySelector(".dv-body").innerHTML = sectionsHTML(m, 0, m.rows.length);
     root.querySelectorAll('[data-dv^="layout:"]').forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.dv === `layout:${layout}`)));
@@ -1056,7 +1071,15 @@
     m.cursor = (to + m.hunks) % m.hunks;
     light(m, root);
     const row = root.querySelector(`tr[data-h="${m.cursor}"]`);
-    row?.scrollIntoView({ block: "start" });
+    if (row) {
+      // 先露出来,浏览器才会给没排过版的段算出真实高度;再停在顶栏下面三行处。只滚装着差异的那一层
+      row.scrollIntoView({ block: "nearest" });
+      const bar = root.querySelector(".dv-bar");
+      const box = scroller(root);
+      const top = bar ? bar.offsetHeight + (parseFloat(getComputedStyle(bar).top) || 0) : 0;
+      const edge = box ? box.getBoundingClientRect().top : 0;
+      (box || globalThis).scrollBy(0, row.getBoundingClientRect().top - edge - top - 64);
+    }
     const out = root.querySelector(".dv-nav output");
     if (out) out.textContent = `${m.cursor + 1} / ${m.hunks}`;
   }
@@ -1104,7 +1127,7 @@
 
   // 双栏时只选中按下的那一栏,复制出来不会两边混在一起
   document.addEventListener("pointerdown", (e) => {
-    const cell = e.target.closest?.(".dv.split td.c");
+    const cell = e.target.closest?.(".dv.cols-2 td.c");
     if (cell) cell.closest(".dv").dataset.pick = cell.classList.contains("l") ? "l" : "r";
   });
 
