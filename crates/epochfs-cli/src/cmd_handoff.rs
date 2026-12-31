@@ -35,7 +35,10 @@ pub enum HandoffCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Verify a handoff bundle against the current workspace state
+    /// Verify a handoff bundle against the current workspace state.
+    ///
+    /// Use --branch first, then the active branch found via --mount or the current
+    /// directory, then the bundle's source branch when offline.
     Verify {
         #[command(flatten)]
         locator: WorkspaceLocator,
@@ -180,6 +183,24 @@ fn run_handoff_verify(
         strict_tree,
     )?;
 
+    // The bundle comes from another agent. Do not print untrusted terminal control characters.
+    if report.branch_id != bundle.branch_id
+        && validate_ws_name(bundle.branch_id.as_str()).is_ok()
+        && validate_ws_name(report.branch_id.as_str()).is_ok()
+    {
+        let notice = localized!(
+            format,
+            "note: cross-branch verification: bundle source branch '{}' verified against target branch '{}'",
+            "提示：跨分支核验：交接包来源分支“{}”正在按目标分支“{}”进行核验",
+            bundle.branch_id,
+            report.branch_id
+        );
+        if json_out {
+            eprintln!("{notice}");
+        } else {
+            println!("{notice}");
+        }
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

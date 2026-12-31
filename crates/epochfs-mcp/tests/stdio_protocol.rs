@@ -74,7 +74,12 @@ if [[ "$cmd" == "claim" && "$sub" == "verify" ]]; then
 fi
 
 if [[ "$cmd" == "handoff" && "$sub" == "verify" ]]; then
-  echo '{"verdict":"Reject","status":"Stale","integrity_ok":true,"reject_reasons":["src/lib.rs changed"]}'
+  printf '%s\n' "${STUB_HANDOFF_NOTICE:-}" >&2
+  if [[ "${STUB_HANDOFF_ACCEPT:-0}" == "1" ]]; then
+    echo '{"branch_id":"feat","verdict":"Accept","status":"Fresh","integrity_ok":true}'
+    exit 0
+  fi
+  echo '{"branch_id":"feat","verdict":"Reject","status":"Stale","integrity_ok":true,"reject_reasons":["src/lib.rs changed"]}'
   exit 3
 fi
 
@@ -338,6 +343,52 @@ fn initialize_ping_notifications_tools_list_and_errors() {
 }
 
 #[test]
+fn handoff_verify_schema_documents_branch_priority_and_forwards_stderr_notices() {
+    let dir = TempDir::new("e08_mcp_schema");
+    let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"handoff_verify","arguments":{"bundle_path":"/tmp/h.json"}}}"#,
+    ];
+    let en = "note: cross-branch verification: bundle source branch 'main' verified against target branch 'feat'";
+    let zh = "提示：跨分支核验：交接包来源分支“main”正在按目标分支“feat”进行核验";
+    for (notice, accept, code) in [(en, "0", 3), (zh, "1", 0)] {
+        let stderr = format!(
+            "private log\n{}\n{}\n{notice}\nprivate path",
+            en.replace("feat", "wrong"),
+            en.replace("main", "\x1b[31mmain"),
+        );
+        let (responses, _) = run_mcp_subprocess(
+            &stub_bin,
+            &argv_log,
+            &[
+                ("STUB_HANDOFF_NOTICE", &stderr),
+                ("STUB_HANDOFF_ACCEPT", accept),
+            ],
+            &requests,
+        );
+        let tool = responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "handoff_verify")
+            .unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        assert!(desc.contains("specified branch, the active mounted branch, or the bundle source branch, in that order"));
+        let branch = tool["inputSchema"]["properties"]["branch"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(branch.contains("mounted branch, then the bundle source branch"));
+        let result = &responses[2]["result"];
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["exit_code"], code);
+        assert_eq!(result["structuredContent"]["notices"], json!([notice]));
+        assert!(!result.to_string().contains("private"));
+    }
+}
+
+#[test]
 fn all_eight_tools_map_exact_argv_and_handle_stale_and_array_results() {
     let dir = TempDir::new("tools");
     let (stub_bin, argv_log) = create_stub_epochfs(&dir.path);
@@ -386,6 +437,11 @@ fn all_eight_tools_map_exact_argv_and_handle_stale_and_array_results() {
         "Reject"
     );
     assert_eq!(responses[7]["result"]["structuredContent"]["exit_code"], 3);
+    assert!(
+        responses[7]["result"]["structuredContent"]
+            .get("notices")
+            .is_none()
+    );
 
     let log_contents = fs::read_to_string(&argv_log).expect("read argv log");
     let lines: Vec<&str> = log_contents.lines().collect();

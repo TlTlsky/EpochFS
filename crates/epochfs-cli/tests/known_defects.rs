@@ -845,24 +845,41 @@ fn e08_verify_on_another_branch_does_not_silently_use_the_source_branch() {
     ]);
     let feat = ws.mount_as("feat", NO_COALESCE, &[]);
     put_synced(&feat.join("foo"), "CHANGED");
-    let code = |out: &Output| out.status.code();
-    assert_eq!(
-        code(&verify_bundle(&ws, &main, &[])),
-        Some(0),
-        "SETUP: bundle on its own branch"
-    );
-    assert_eq!(
-        code(&verify_bundle(&ws, &feat, &["--branch", "feat"])),
-        Some(3),
-        "SETUP: bundle on feat, branch given explicitly"
-    );
+    for out in [
+        verify_bundle(&ws, &main, &[]),
+        verify_bundle(&ws, &feat, &["--branch", "main"]),
+    ] {
+        assert!(out.status.success(), "{}", describe(&out));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("cross-branch"));
+    }
 
-    // Checking feat (exit 3) or demanding an explicit --branch are both fine; accepting is not.
-    let out = verify_bundle(&ws, &feat, &[]);
+    for out in [
+        verify_bundle(&ws, &feat, &[]),
+        verify_bundle(&ws, &main, &["--branch", "feat"]),
+    ] {
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["branch_id"], "feat");
+        assert_eq!(report["verdict"], "Reject");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "note: cross-branch verification: bundle source branch 'main' verified against target branch 'feat'"
+        ));
+    }
+
+    let out = ws.cli(&[
+        "--lang",
+        "zh",
+        "handoff",
+        "verify",
+        "bundle.json",
+        "--mount",
+        path_str(&feat),
+        "--strict-tree",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
     assert!(
-        !out.status.success(),
-        "[E08] foo differs on the mounted branch 'feat', but verification accepted the bundle: {}",
-        describe(&out)
+        String::from_utf8_lossy(&out.stdout)
+            .contains("交接包来源分支“main”正在按目标分支“feat”进行核验")
     );
 }
 

@@ -484,9 +484,9 @@ fn handle_tools_list(params: Option<&Value>) -> Result<Value, RpcError> {
                 ("checkpoint", Str("Optional checkpoint name to record in the handoff bundle.")),
                 ("branch", Str(BRANCH_DESC)),
             ], &["bundle_path"]),
-            tool_entry("handoff_verify", "Verify an exported cross-agent handoff bundle against the current workspace state.", READ_ONLY, &[
+            tool_entry("handoff_verify", "Verify a handoff against the specified branch, the active mounted branch, or the bundle source branch, in that order.", READ_ONLY, &[
                 ("bundle_path", Str("Path to the exported handoff bundle JSON file.")),
-                ("branch", Str(BRANCH_DESC)),
+                ("branch", Str("Target branch override. Defaults to the mounted branch, then the bundle source branch when offline.")),
             ], &["bundle_path"]),
             tool_entry("conflicts_list", "List recorded concurrent write-write conflicts in the workspace.", READ_ONLY, &[
                 ("branch", Str(BRANCH_DESC)),
@@ -818,6 +818,7 @@ fn handle_tools_call(
         output,
         inv.allowed_exit_codes,
         include_structured,
+        name == "handoff_verify",
     ))
 }
 
@@ -1368,13 +1369,41 @@ fn format_merge_result(
             include_structured,
         );
     }
-    format_tool_result(output, OK_ONLY, include_structured)
+    format_tool_result(output, OK_ONLY, include_structured, false)
+}
+
+// Keep CLI diagnostics (paths, logs, and potentially sensitive data) out of successful results.
+// Only the two localized cross-branch templates may accompany a matching verification report.
+fn handoff_notice<'a>(stderr: &'a str, report: &Value) -> Option<&'a str> {
+    fn valid_branch(s: &str) -> bool {
+        (1..=128).contains(&s.len())
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+    let target = report.get("branch_id")?.as_str()?;
+    if !valid_branch(target) {
+        return None;
+    }
+    stderr.lines().find(|line| {
+        let branches = line
+            .strip_prefix("note: cross-branch verification: bundle source branch '")
+            .and_then(|s| s.strip_suffix('\''))
+            .and_then(|s| s.split_once("' verified against target branch '"))
+            .or_else(|| {
+                line.strip_prefix("提示：跨分支核验：交接包来源分支“")?
+                    .strip_suffix("”进行核验")?
+                    .split_once("”正在按目标分支“")
+            });
+        branches.is_some_and(|(from, to)| from != target && to == target && valid_branch(from))
+    })
 }
 
 fn format_tool_result(
     output: Result<CommandOutput, ExecError>,
     allowed_exit_codes: &[i32],
     include_structured: bool,
+    handoff_verify: bool,
 ) -> Value {
     let out = match output {
         Ok(o) => o,
@@ -1400,12 +1429,13 @@ fn format_tool_result(
     let (stdout, stderr) = (out.stdout.trim(), out.stderr.trim());
     if allowed_exit_codes.contains(&out.exit_code) {
         match serde_json::from_str::<Value>(stdout) {
-            Ok(parsed) => build_tool_response(
-                stdout,
-                merge_exit_code(parsed, out.exit_code),
-                false,
-                include_structured,
-            ),
+            Ok(parsed) => {
+                let mut report = merge_exit_code(parsed, out.exit_code);
+                if handoff_verify && let Some(notice) = handoff_notice(&out.stderr, &report) {
+                    report["notices"] = json!([notice]);
+                }
+                build_tool_response(stdout, report, false, include_structured)
+            }
             Err(err) => build_tool_response(
                 format!(
                     "epochfs returned invalid JSON (exit {}): {err}",
