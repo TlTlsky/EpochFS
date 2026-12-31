@@ -1239,6 +1239,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_worker_count_is_a_fallback_only() {
+        assert_eq!(configured_threads(None, None), 4);
+        assert_eq!(configured_threads(None, Some("1")), 1);
+        assert_eq!(configured_threads(None, Some(" 8 ")), 8);
+        assert_eq!(configured_threads(None, Some("100")), 32);
+        assert_eq!(configured_threads(None, Some("bad")), 1);
+        assert_eq!(configured_threads(Some("6"), Some("1")), 6);
+        assert_eq!(configured_threads(Some("0"), Some("8")), 4);
+    }
+
+    #[test]
     fn all_opens_drop_changed_pages_until_one_of_them_reads() {
         let (old, new) = (ContentHash::of(b"old"), ContentHash::of(b"new"));
         let mut pages = PageCacheState::default();

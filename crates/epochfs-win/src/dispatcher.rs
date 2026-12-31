@@ -3167,6 +3167,67 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_detached_time_update_leaves_the_replacement_alone() {
+        let (_dir, lower, _state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-a");
+        let caller = WinCallerContext::new(1001);
+        let path = lower.join("detach.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let fh = open_as(
+            &mut disp,
+            caller.pid,
+            r"\detach.txt",
+            0,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+        );
+        assert_eq!(shared.detach_overlapping_handles(&[]), 1);
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            disp.set_basic_info(
+                caller,
+                fh,
+                None,
+                None,
+                None,
+                Some(133_000_000_000_000_000),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+        let _ = disp.close(caller, fh);
+        drop(disp);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn dispatcher_sibling_seal_keeps_the_data_writer() {
+        let (_dir, lower, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-shared");
+        let a = WinCallerContext::new(2001);
+        let b = WinCallerContext::new(2002);
+        let path = lower.join("pair.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let access = access_mask::GENERIC_READ | access_mask::GENERIC_WRITE;
+        let fh = open_as(&mut disp, a.pid, r"\pair.txt", 0, access);
+        let other = open_as(&mut disp, a.pid, r"\pair.txt", 0, access);
+        disp.write(b, fh, 0, b"new", false, false).unwrap();
+        disp.flush(a, other).unwrap();
+        disp.close(a, other).unwrap();
+        disp.close(a, fh).unwrap();
+        drop(disp);
+        shared.shutdown();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Write, "pair.txt"),
+            "s-job-b"
+        );
+    }
+
+    #[test]
     fn dispatcher_sets_readonly_and_write_time_together() {
         let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
         let mut disp = view(&shared, &locks, "view-a");

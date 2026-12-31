@@ -930,6 +930,22 @@ mod tests {
     }
 
     #[test]
+    fn immediate_put_does_not_steal_a_pending_group_sync() {
+        let root = tempdir().unwrap();
+        let store = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        let data = b"shared shard";
+        let hash = ContentHash::of(data);
+        store.mark_shard_dirty(&hash);
+        store.put_bytes(data).unwrap();
+        assert!(store.put_bytes(data).unwrap().deduped);
+        fsutil::FAIL_DIR_SYNC.set(Some(store.object_path(&hash).parent().unwrap().to_owned()));
+        let flush = store.sync_dirty_shards();
+        fsutil::FAIL_DIR_SYNC.set(None);
+        assert!(flush.is_err());
+        store.sync_dirty_shards().unwrap();
+    }
+
+    #[test]
     fn dedup_retries_failed_shard_sync() {
         let root = tempdir().unwrap();
         let store = CasStore::open(root.path(), CasConfig::default()).unwrap();
