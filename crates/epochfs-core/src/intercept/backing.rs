@@ -1283,9 +1283,18 @@ pub(crate) fn capture_tracked_state_with_head(
     )
 }
 
-/// Captures [`FileState`] from `abs` with optional CAS content hashing.
+/// Captures [`FileState`] from `abs`. With a CAS, syncs stored content even on a dedup hit.
 pub fn capture_state_from_path(abs: &Path, cas: Option<&CasStore>) -> io::Result<FileState> {
     Ok(capture_state_inner(abs, cas, None, None, None, false)?.0)
+}
+
+/// A newly tracked file cannot inherit a cached hash from the former destination.
+pub(super) fn capture_imported_state(abs: &Path, cas: &CasStore) -> io::Result<FileState> {
+    let state = capture_state_from_path(abs, Some(cas))?;
+    if state.kind == Some(FileKind::File) && state.content_hash.is_none() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(state)
 }
 
 fn capture_state_inner(
@@ -1374,7 +1383,14 @@ fn capture_state_inner(
                     match hash_res {
                         Ok((hash, size, head)) => {
                             inline_head = head;
-                            let final_state = if pending_hash == Some(hash)
+                            let final_state = if tree_lookup.is_none() {
+                                // Imported content has no earlier tracked event to rely on.
+                                // A peer's object may be visible before its directory is synced.
+                                let outcome = cas
+                                    .put_file_with_hint(abs, Some((hash, size)))
+                                    .map_err(epoch_error_to_io)?;
+                                (outcome.size, Some(outcome.hash))
+                            } else if pending_hash == Some(hash)
                                 || !cas.stores_size(size).map_err(epoch_error_to_io)?
                                 || cas.contains(&hash)
                             {
@@ -1462,7 +1478,10 @@ mod tests {
 
         assert!(published.is_err() && object.is_file());
         assert_eq!(read.unwrap().0.content_hash, Some(hash));
-        assert!(imported.is_err(), "an import must cover its own CAS dependency");
+        assert!(
+            imported.is_err(),
+            "an import must cover its own CAS dependency"
+        );
         let retry = capture_state_from_path(&src, Some(&peer)).unwrap();
         assert_eq!(retry.content_hash, Some(hash));
         assert_eq!(peer.get(&hash).unwrap(), data);

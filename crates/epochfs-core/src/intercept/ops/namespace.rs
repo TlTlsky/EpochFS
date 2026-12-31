@@ -11,9 +11,9 @@ use crate::git_bridge::{
     classify_relevant_git_removal, classify_relevant_git_rename, virtualized_worktree_dot_git_bytes,
 };
 use crate::intercept::backing::{
-    LocalBackingIo, VfsAttr, VfsErrno, capture_state_from_path, create_lower_dir_with_mode,
-    epoch_err_errno, errno, execute_lower_rename, io_errno, metadata_to_vfs_attr,
-    remove_lower_entry, validate_rename_flags,
+    LocalBackingIo, VfsAttr, VfsErrno, capture_imported_state, capture_state_from_path,
+    create_lower_dir_with_mode, epoch_err_errno, errno, execute_lower_rename, io_errno,
+    metadata_to_vfs_attr, remove_lower_entry, validate_rename_flags,
 };
 use crate::intercept::handles::{ViewSessionCore, path_to_relpath};
 use crate::intercept::{SharedInterceptRuntime, now_unix_ns};
@@ -855,9 +855,8 @@ impl ViewSessionCore {
                         }
                     }
                     (other, PathRoute::Tracked) => {
-                        let moved_state =
-                            capture_runtime_tracked_state(&new_abs, &new_rel_path, shared)
-                                .map_err(|e| io_errno(&e))?;
+                        let moved_state = capture_imported_state(&new_abs, &shared.cas)
+                            .map_err(|e| io_errno(&e))?;
                         let is_dir = moved_state.kind == Some(FileKind::Dir);
                         let create_op = match moved_state.kind {
                             Some(FileKind::Dir) => OpKind::Mkdir,
@@ -1033,8 +1032,7 @@ fn collect_moved_dir_children(
             }
             PathRoute::Tracked => {
                 let child_state =
-                    capture_runtime_tracked_state(&child_abs, &child_rel_path, shared)
-                        .map_err(|e| io_errno(&e))?;
+                    capture_imported_state(&child_abs, &shared.cas).map_err(|e| io_errno(&e))?;
                 let child_op = match child_state.kind {
                     Some(FileKind::Dir) => OpKind::Mkdir,
                     Some(FileKind::Symlink) => OpKind::Symlink,

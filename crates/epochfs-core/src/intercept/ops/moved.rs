@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::coalesce::{DraftEvent, PathRoute};
 use crate::fsutil::open_unsearchable_parents;
 use crate::intercept::ViewInterceptContext;
-use crate::intercept::backing::{VfsErrno, capture_state_from_path, errno, io_errno, open_flags};
+use crate::intercept::backing::{VfsErrno, capture_imported_state, errno, io_errno, open_flags};
 use crate::intercept::handles::{HandleKind, ViewSessionCore, path_to_relpath};
 use crate::model::{FileKind, FileState, InodeId, OpKind, RelPath};
 use crate::platform::AttributedIdentity;
@@ -151,7 +151,14 @@ pub(super) fn record_in_place_change(
             })
             .unwrap_or_default();
         shared.tracked_hash_cache.remove(&abs);
-        let after = capture_state_from_path(&abs, Some(&shared.cas)).map_err(|e| io_errno(&e))?;
+        let after = capture_imported_state(&abs, &shared.cas)
+            .inspect_err(|_| {
+                // The write has already reached lower, even if this is the last release.
+                shared.engine.mark_lower_diverged(&format!(
+                    "in-place write to '{rel_path}' could not be stored"
+                ));
+            })
+            .map_err(|e| io_errno(&e))?;
         if after == before || after.kind != Some(FileKind::File) {
             return Ok(());
         }
