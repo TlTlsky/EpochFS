@@ -12,7 +12,8 @@ const UI = (() => {
     defaultBranch: meta("epochfs-default-branch") || "main",
     branch: meta("epochfs-default-branch") || "main",
     branches: [], // /api/branches 返回的原始行
-    overview: null, // 最近一次成功的 /api/overview
+    pulse: null, // 最近一次成功的 /api/pulse;换分支时清空
+    overview: null, // 最近一次 /api/overview,只在启动、点刷新和打开状态面板时更新
     connected: true,
     lastSuccess: null, // Date:最近一次成功刷新
     view: "",

@@ -1,10 +1,11 @@
-/* 外壳:挂载视图、导航、地址同步、分支切换、2 秒一次的概览、断线提示、主题。最后加载。 */
+/* 外壳:挂载视图、导航、地址同步、分支切换、2 秒一次的状态轮询、断线提示、主题。最后加载。 */
 (() => {
   "use strict";
   const { $, esc, fmt, api, query, gate, store, state, views, toast } = UI;
   const POLL_INTERVAL_MS = 2000;
   // 连不上会立刻失败;答得慢不等于断线,断线会停用修改操作,所以多等一会儿
-  const OVERVIEW_TIMEOUT_MS = 10000;
+  const STATUS_TIMEOUT_MS = 10000;
+  const pulseGate = gate();
   const overviewGate = gate();
   let polling = false;
 
@@ -67,13 +68,13 @@
 
   async function setBranch(name, { push = true } = {}) {
     state.branch = name;
-    state.overview = null;
+    state.pulse = null;
     $("branch-select").value = name;
     // 每个视图都要作废自己的旧数据、在途请求和预览
     for (const v of views.values()) v.reset?.();
     state.params = {};
     writeUrl(push);
-    await Promise.all([load("branch"), refreshOverview()]);
+    await Promise.all([load("branch"), refreshStatus()]);
   }
 
   /* ---- 分支列表与概览 ---- */
@@ -82,7 +83,7 @@
     try {
       list = (await api("/api/branches")).branches || [];
     } catch (_err) {
-      return; // 概览会接着报告断线或服务端错误
+      return; // 状态轮询会接着报告断线或服务端错误
     }
     if (!list.length) return;
     state.branches = list;
@@ -109,20 +110,25 @@
     if (connected && changed) load("reconnect");
   }
 
-  function renderOverview(ov) {
-    const list = ov.views || [];
-    const stale = Number(ov.stale_claims ?? 0);
-    const open = Number(ov.open_conflicts ?? 0);
-    const stats = ov.stats || {};
-    $("ov-workspace-id").textContent = ov.workspace_id || "-";
+  // 顶栏和导航上的数字,来自 /api/pulse
+  function renderPulse(p) {
+    const stale = Number(p.stale_claims ?? 0);
+    const open = Number(p.open_conflicts ?? 0);
     $("ov-mount-status").innerHTML =
       (stale ? `<span class="st-claims">${stale} 条结论过期，</span>` : "") +
-      (ov.daemon_online ? `${list.length} 个视图已挂载` : "未挂载");
+      (p.daemon_online ? `${Number(p.views ?? 0)} 个视图已挂载` : "未挂载");
     for (const [id, n] of [["conflicts", open], ["claims", stale]]) {
       const badge = $(`tab-badge-${id}`);
       badge.hidden = n === 0;
       badge.textContent = String(n);
     }
+  }
+
+  // 工作区名字和状态面板,来自 /api/overview
+  function renderOverview(ov) {
+    const list = ov.views || [];
+    const stats = ov.stats || {};
+    $("ov-workspace-id").textContent = ov.workspace_id || "-";
     $("ov-views-list").innerHTML = list.length
       ? list
           .map(
@@ -144,34 +150,43 @@
           ? `平均 ${Number(stats.lock_wait_avg_ms ?? 0).toFixed(3)} ms，峰值 ${Number(stats.lock_wait_max_ms ?? 0).toFixed(3)} ms，争用 ${stats.lock_contended_count ?? 0} 次`
           : "挂载后才有数据",
       ],
-      ["上次更新", fmt.hms(state.lastSuccess)],
+      ["读取时间", fmt.hms(new Date())],
     ];
     $("ov-facts").innerHTML = facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
   }
 
-  // 视图改了数据以后调用,让角标和状态马上更新
+  /* 每 2 秒一次,也在视图改了数据以后调用。只问几个数字,历史再长也快;
+     具体哪一项变了,由前台视图在 pulse(now, before) 里比较后自己取。 */
+  async function refreshStatus() {
+    const turn = pulseGate.next();
+    try {
+      const now = await api(query("/api/pulse", { branch: state.branch }), { timeoutMs: STATUS_TIMEOUT_MS });
+      if (!turn.current) return;
+      const before = state.pulse;
+      state.pulse = now;
+      state.lastSuccess = new Date();
+      renderPulse(now);
+      setConnected(true);
+      if (before) views.get(state.view).pulse?.(now, before);
+    } catch (err) {
+      if (!turn.current) return;
+      setConnected(!err.offline); // 服务在线但读取失败,不能说成断线
+      if (!err.offline) $("ov-mount-status").textContent = "状态读取失败";
+    }
+  }
+
+  // 要扫描整个历史,只在启动、点“刷新”和打开状态面板时读
   async function refreshOverview() {
     const turn = overviewGate.next();
     try {
-      const ov = await api(query("/api/overview", { branch: state.branch }), { timeoutMs: OVERVIEW_TIMEOUT_MS });
+      const ov = await api(query("/api/overview", { branch: state.branch }), { timeoutMs: STATUS_TIMEOUT_MS });
       if (!turn.current) return;
-      const before = state.overview;
       state.overview = ov;
-      state.lastSuccess = new Date();
       renderOverview(ov);
-      setConnected(true);
-      if (before) views.get(state.view).overview?.(ov, before);
     } catch (err) {
       if (!turn.current) return;
-      if (err.offline) {
-        setConnected(false);
-      } else {
-        // 服务在线但读取失败,不能说成断线
-        setConnected(true);
-        if (!state.overview) $("ov-workspace-id").textContent = "";
-        $("ov-mount-status").textContent = "状态读取失败";
-        $("ov-facts").innerHTML = `<dt>原因</dt><dd>${esc(err.message)}</dd>`;
-      }
+      if (!state.overview) $("ov-workspace-id").textContent = "";
+      $("ov-facts").innerHTML = `<dt>原因</dt><dd>${esc(err.message)}</dd>`;
     }
   }
 
@@ -180,7 +195,7 @@
     if (document.hidden || polling) return;
     polling = true;
     try {
-      await refreshOverview();
+      await refreshStatus();
     } finally {
       polling = false;
     }
@@ -222,13 +237,16 @@
     $("branch-select").addEventListener("change", (e) => setBranch(e.target.value));
     const refresh = async () => {
       await loadBranches();
-      await Promise.all([refreshOverview(), load("refresh")]);
+      await Promise.all([refreshStatus(), refreshOverview(), load("refresh")]);
     };
     $("btn-refresh-now").addEventListener("click", refresh);
     // 连上之后 setConnected 会让当前视图重新取数
     $("btn-reconnect").addEventListener("click", async () => {
       await loadBranches();
-      await refreshOverview();
+      await refreshStatus();
+    });
+    $("status-menu").addEventListener("toggle", (e) => {
+      if (e.target.open) refreshOverview();
     });
     document.querySelectorAll("[data-theme-toggle]").forEach((b) => b.addEventListener("click", nextTheme));
     window.addEventListener("popstate", () => {
@@ -241,7 +259,8 @@
         state.branch = url.branch;
         $("branch-select").value = url.branch;
         for (const v of views.values()) v.reset?.();
-        refreshOverview();
+        state.pulse = null;
+        refreshStatus();
       }
       state.params = url.params;
       load("history");
@@ -263,11 +282,11 @@
     bind();
     await loadBranches();
     writeUrl(false);
-    await Promise.all([refreshOverview(), load("open")]);
+    await Promise.all([refreshStatus(), refreshOverview(), load("open")]);
     document.addEventListener("visibilitychange", tick);
     setInterval(tick, POLL_INTERVAL_MS);
   }
 
-  Object.assign(UI, { go, setParams, setBranch, refreshOverview, loadBranches });
+  Object.assign(UI, { go, setParams, setBranch, refreshStatus, loadBranches });
   boot();
 })();

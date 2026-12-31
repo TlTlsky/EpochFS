@@ -150,12 +150,12 @@
           keep: keepStrategy,
           force: false,
           // 屏幕上这份内容的校验值;内容变了服务端会拒绝
-          preview_token: conflict.preview_token || undefined,
+          preview_token: conflict.preview_token,
         },
       });
       const sidecarMsg = res.removed_sidecar ? `，已自动清理副本 ${res.removed_sidecar}` : "";
       toast(`冲突 ${res.conflict_id} 已完成裁决（${labelMap[keepStrategy]}，审计事件 #${res.audit_seq}${sidecarMsg}）`, false);
-      await Promise.all([UI.refreshOverview(), loadConflicts()]);
+      await Promise.all([UI.refreshStatus(), loadConflicts()]);
     } catch (err) {
       if (err.code === "PREVIEW_STALE") await loadConflicts(); // 让用户重新核对,不自动重试
       toast("冲突裁决失败：" + err.message, true);

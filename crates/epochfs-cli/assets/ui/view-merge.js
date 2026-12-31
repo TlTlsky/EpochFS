@@ -210,7 +210,7 @@
       $("merge-result").innerHTML = mergeAlertBox("error", `${doing}出错：${current.error}`);
     } else {
       renderMergeReport(current.report, body);
-      if (current.action === "execute") UI.refreshOverview();
+      if (current.action === "execute") UI.refreshStatus();
     }
   }
 

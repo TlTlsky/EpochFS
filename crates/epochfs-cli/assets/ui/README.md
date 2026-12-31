@@ -8,6 +8,8 @@
 epochfs ui --workspace <ws> --dev-assets crates/epochfs-cli/assets/ui
 ```
 
+服务端接口见仓库的 `docs/ui-api.md`。
+
 ## 文件
 
 | 文件 | 内容 | 谁改 |
@@ -47,7 +49,7 @@ UI.view({
   mount(panel) {},           // 只调用一次:绑定事件
   async load({ reason, params }) {},
   reset() {},                // 换分支:作废在途请求、预览和选中项,清空画面
-  overview(ov, before) {},   // 可选:本视图在前台时,每次概览刷新后调用
+  pulse(now, before) {},     // 可选:本视图在前台时,每 2 秒调用一次
 });
 ```
 
@@ -63,7 +65,7 @@ UI.view({
 
 规则:
 
-- 只有前台视图会收到 `load` 和 `overview`。不要自己开定时器轮询;用 `overview` 比较 `ov` 与 `before`,发现变化再取数。
+- 只有前台视图会收到 `load` 和 `pulse`。不要自己开定时器轮询;在 `pulse` 里比较 `now` 与 `before`(`/api/pulse` 的答复),哪一项变了再取哪一项。不要轮询 `/api/overview`,它每次扫描整个历史。
 - `load` 可能重叠,每个请求都用 `UI.gate()` 丢弃迟到的答复。
 - `load` 自己处理错误,不要向外抛。
 - 视图之间不互相调用,跳转用 `UI.go("timeline", { seq })`。
@@ -86,14 +88,14 @@ UI.view({
 | `UI.query(路径, 参数)` | 拼查询串,跳过空值 |
 | `UI.gate()` | `const turn = gate.next()`,等到答复后 `if (!turn.current) return` |
 | `UI.store.get/set(键, 值)` | 本机偏好;值为 `null` 时删除 |
-| `UI.state` | 只读:`branch`、`defaultBranch`、`branches`、`overview`、`connected`、`lastSuccess`、`view`、`params` |
+| `UI.state` | 只读:`branch`、`defaultBranch`、`branches`、`pulse`(换分支后到第一次答复前为 `null`)、`overview`(可能是旧的)、`connected`、`lastSuccess`、`view`、`params` |
 | `UI.go(id, params)` | 切换视图,替换地址参数 |
 | `UI.setParams(改动, { push })` | 记住看到哪了,不触发取数;`push` 会留下一条后退记录 |
 | `UI.setBranch(名)`、`UI.loadBranches()` | 换分支;重新读取分支列表 |
-| `UI.refreshOverview()` | 改了数据后调用,更新角标 |
+| `UI.refreshStatus()` | 改了数据后调用,更新角标 |
 | `UI.diff.html(payload, { left, right })` | 并排差异的 HTML |
 
-`UI.go`、`setParams`、`setBranch`、`refreshOverview`、`loadBranches` 由最后加载的 `shell.js` 提供,只能在 `mount` 或之后使用。
+`UI.go`、`setParams`、`setBranch`、`refreshStatus`、`loadBranches` 由最后加载的 `shell.js` 提供,只能在 `mount` 或之后使用。
 
 ## 组件
 
@@ -137,7 +139,7 @@ UI.view({
 
 ## 测试
 
-- `cargo test -p epochfs-cli --test ui_workbench`:静态文件和接口。
+- `cargo test -p epochfs-cli --test ui_workbench` 与 `--test ui_api`:静态文件和接口。
 - `cargo test -p epochfs-cli --test known_defects e02`:在简陋的假 DOM 里跑真实脚本,核对“确认的恢复就是屏幕上的预览”,共九个场景。需要装有 node。
   - 它依赖这些 id 和属性:`checkpoints-tbody`、`restore-preview-panel`、`restore-preview-tbody`、`btn-confirm-restore`、`branch-select`、`data-preview-cp`。重做检查点视图时可以改驱动,九个场景不能减少。
   - 假 DOM 的 `querySelector` 返回 `null`。`mount` 里按 id 取元素,新的浏览器接口先判断是否存在。

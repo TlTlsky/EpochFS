@@ -64,7 +64,7 @@
       $("cp-name-input").value = "";
       $("cp-note-input").value = "";
       toast(`已创建检查点 "${cp.name}"（事件序号 @seq:${cp.seq}）`, false);
-      await Promise.all([UI.refreshOverview(), loadCheckpoints()]);
+      await Promise.all([UI.refreshStatus(), loadCheckpoints()]);
     } catch (err) {
       toast("创建检查点失败：" + err.message, true);
     }
@@ -155,7 +155,7 @@
         `已将分支 "${preview.branch}" 安全恢复至 "${preview.cpName}"（还原 ${rep.restored_files} 个文件，删除 ${rep.deleted_files} 个多余文件，审计事件 #${rep.audit_seq}）`,
         false
       );
-      await Promise.all([UI.refreshOverview(), loadCheckpoints()]);
+      await Promise.all([UI.refreshStatus(), loadCheckpoints()]);
     } catch (err) {
       if (own.restorePreview === preview) {
         errBox.textContent = err.message;
