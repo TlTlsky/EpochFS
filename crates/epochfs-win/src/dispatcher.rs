@@ -3094,6 +3094,79 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_readonly_must_preserve_the_duplicate_writer() {
+        let (_dir, lower, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-shared");
+        let opener = WinCallerContext::new(2001);
+        let writer = WinCallerContext::new(2002);
+        let path = lower.join("dup_attr.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let fh = open_as(
+            &mut disp,
+            opener.pid,
+            r"\dup_attr.txt",
+            0,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+        );
+        disp.write(writer, fh, 0, b"new", false, false).unwrap();
+        disp.set_basic_info(
+            opener,
+            fh,
+            Some(create_options::FILE_ATTRIBUTE_READONLY),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        disp.close(opener, fh).unwrap();
+        drop(disp);
+        shared.shutdown();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Write, "dup_attr.txt"),
+            "s-job-b"
+        );
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Chmod, "dup_attr.txt"),
+            "s-job-a"
+        );
+    }
+
+    #[test]
+    fn dispatcher_time_only_updates_the_committed_file() {
+        let (_dir, lower, _state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-a");
+        let caller = WinCallerContext::new(1001);
+        for (idx, flush) in [true, false].into_iter().enumerate() {
+            let name = format!("time{idx}.txt");
+            let path = lower.join(&name);
+            std::fs::write(&path, b"old").unwrap();
+            let fh = open_as(
+                &mut disp,
+                caller.pid,
+                &format!(r"\{name}"),
+                0,
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+            );
+            if flush {
+                disp.write(caller, fh, 0, b"new", false, false).unwrap();
+                disp.flush(caller, fh).unwrap();
+            }
+            let modified = 133_000_000_000_000_000;
+            disp.set_basic_info(caller, fh, None, None, None, Some(modified), None)
+                .unwrap();
+            disp.close(caller, fh).unwrap();
+            assert_eq!(
+                system_time_to_filetime(std::fs::metadata(&path).unwrap().modified().unwrap()),
+                modified
+            );
+        }
+        drop(disp);
+        shared.shutdown();
+    }
+
+    #[test]
     fn dispatcher_sets_readonly_and_write_time_together() {
         let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
         let mut disp = view(&shared, &locks, "view-a");

@@ -270,8 +270,17 @@ fn reject_non_dir_or_symlink(path: &Path, meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Flushes directory metadata to disk (`fsync`) on Unix, refusing symlinks; no-op on non-Unix.
 pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.with_borrow(|target| target.as_deref() == Some(dir)) {
+        return Err(io::Error::other("injected directory sync failure").into());
+    }
     #[cfg(unix)]
     {
         let mut opts = OpenOptions::new();

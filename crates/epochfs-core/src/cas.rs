@@ -930,6 +930,25 @@ mod tests {
     }
 
     #[test]
+    fn dedup_retries_failed_shard_sync() {
+        let root = tempdir().unwrap();
+        let store = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        let data = b"durable after retry";
+        let path = store.object_path(&ContentHash::of(data));
+        fsutil::FAIL_DIR_SYNC.set(Some(path.parent().unwrap().to_owned()));
+        assert!(store.put_bytes(data).is_err());
+        assert!(path.is_file());
+        let retry = store.put_bytes(data);
+        fsutil::FAIL_DIR_SYNC.set(None);
+        assert!(
+            retry.is_err(),
+            "a visible link still needs its directory synced"
+        );
+        assert!(store.put_bytes(data).unwrap().deduped);
+        assert_eq!(store.get(&ContentHash::of(data)).unwrap(), data);
+    }
+
+    #[test]
     fn medium_dedup_does_not_need_a_writable_tmp_directory() {
         let dir = tempdir().unwrap();
         let store = CasStore::open(dir.path(), CasConfig::default()).unwrap();
