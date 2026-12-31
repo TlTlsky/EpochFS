@@ -677,6 +677,34 @@ mod tests {
     }
 
     #[test]
+    fn successful_chunk_sync_does_not_enqueue_a_redundant_group_sync() {
+        let (_dir, cas) = v3();
+        cas.put_bytes(b"aaaabbbbaaaadd").unwrap();
+        let chunk = cas.object_path(&ContentHash::of(b"aaaa"));
+        fsutil::FAIL_DIR_SYNC.set(Some(chunk.parent().unwrap().to_owned()));
+        let group = cas.sync_dirty_shards();
+        fsutil::FAIL_DIR_SYNC.set(None);
+        group.unwrap();
+    }
+
+    #[test]
+    fn hinted_manifest_reuse_syncs_visible_chunks_before_returning() {
+        let (dir, cas) = v3();
+        let data = b"aaaabbbbaaaadd";
+        let out = cas.put_bytes(data).unwrap();
+        let part = cas.object_path(&ContentHash::of(b"aaaa"));
+        assert_ne!(part.parent(), cas.manifest_path(&out.hash).parent());
+        // The existing manifest can be older than a replacement for a missing part.
+        let absent = dir.path().join("no-source-needed");
+        let hint = Some((out.hash, out.size));
+        fsutil::FAIL_DIR_SYNC.set(Some(part.parent().unwrap().to_owned()));
+        let reuse = cas.put_file_with_hint(&absent, hint);
+        fsutil::FAIL_DIR_SYNC.set(None);
+        assert!(reuse.is_err());
+        assert!(cas.put_file_with_hint(&absent, hint).unwrap().deduped);
+    }
+
+    #[test]
     fn repeated_chunks_still_check_the_short_tail_and_missing_parts() {
         let (_dir, cas) = v3();
         let data = b"aaaaaaaaaaaaaa";
