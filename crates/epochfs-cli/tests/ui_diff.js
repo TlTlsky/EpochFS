@@ -167,3 +167,6 @@ for (const [name, run] of Object.entries(checks)) {
   }
 }
 console.log(`${Object.keys(checks).length} checks`);
+
+// 复用现有的 Node 测试入口，保证 cargo test 也运行视图交互检查。
+require("./ui_views.js");
