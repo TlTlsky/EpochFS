@@ -581,6 +581,32 @@ pub fn evaluate_claims_read_only(db: &MetaDb, filter: &ClaimFilter) -> Result<Ve
     Ok(out)
 }
 
+/// Adds to each stale claim a reason for every other dependency that differs now.
+///
+/// What is stored with a claim is only what made it stale, not what changed afterwards. The stored
+/// reasons stay first, even if their file has its old content again.
+pub fn add_later_stale_reasons(db: &MetaDb, claims: &mut [ClaimRecord]) -> Result<()> {
+    let unstored: Vec<ClaimRecord> = claims
+        .iter()
+        .map(|claim| ClaimRecord {
+            stale_reasons: Vec::new(),
+            ..claim.clone()
+        })
+        .collect();
+    for (claim, live) in claims.iter_mut().zip(db.evaluate_claims_ro(&unstored)?) {
+        for mut reason in live {
+            if claim.stale_reasons.iter().any(|r| r.path == reason.path) {
+                continue;
+            }
+            for text in [&mut reason.changed_by, &mut reason.changed_by_tool] {
+                *text = text.as_deref().map(redact_str);
+            }
+            claim.stale_reasons.push(reason);
+        }
+    }
+    Ok(())
+}
+
 /// Computes the canonical BLAKE3 hex digest of `bundle` with `bundle_digest` set to `""`.
 #[must_use]
 pub fn compute_bundle_digest(bundle: &HandoffBundle) -> String {

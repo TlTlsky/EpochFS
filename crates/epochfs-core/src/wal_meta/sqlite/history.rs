@@ -189,6 +189,45 @@ impl MetaDb {
         rows.map(|r| r?).collect()
     }
 
+    /// Sequence of the event that has `skip` events between itself and `after`, going forward. `None`
+    /// if there are not that many. Bounds the work of queries whose filter may match rarely.
+    pub fn seq_after(
+        &self,
+        branch: Option<&BranchId>,
+        after: Seq,
+        skip: usize,
+    ) -> Result<Option<Seq>> {
+        self.nth_seq(branch, "seq > ?1 ORDER BY seq ASC", after, skip)
+    }
+
+    /// Like [`Self::seq_after`], but going back from `from`, which counts as the first event.
+    pub fn seq_back_from(
+        &self,
+        branch: Option<&BranchId>,
+        from: Seq,
+        skip: usize,
+    ) -> Result<Option<Seq>> {
+        self.nth_seq(branch, "seq <= ?1 ORDER BY seq DESC", from, skip)
+    }
+
+    fn nth_seq(
+        &self,
+        branch: Option<&BranchId>,
+        range: &str,
+        seq: Seq,
+        skip: usize,
+    ) -> Result<Option<Seq>> {
+        let of_branch = branch.map_or("", |_| "branch_id = ?2 AND ");
+        let sql = format!("SELECT seq FROM events WHERE {of_branch}{range} LIMIT 1 OFFSET {skip}");
+        let mut args = vec![Value::Integer(i64::try_from(seq).unwrap_or(i64::MAX))];
+        args.extend(branch.map(|b| Value::Text(b.as_str().to_owned())));
+        let found: Option<i64> = self
+            .conn
+            .query_row(&sql, params_from_iter(args), |row| row.get(0))
+            .optional()?;
+        found.map(|seq| from_i64(seq, "seq")).transpose()
+    }
+
     /// Lists recorded conflicts filtered by optional `branch_id`, `status`, and `path`, ordered by `event_seq ASC`.
     pub fn list_conflicts(
         &self,

@@ -863,6 +863,7 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
             "branch": "main",
             "rev": "cp-safe",
             "force": false,
+            "preview_token": cp_prev["preview_token"],
         }),
     );
     assert_eq!(st_rest, 200, "restore failed: {rest_rep}");
@@ -1187,6 +1188,7 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         "def limit():\n    return 777\n"
     );
 
+    let live_token = preview_token(&ui, "main", "cp-live");
     // Hold an open writable file handle in view_a -> POST /api/restore with force=false MUST return 409!
     let open_writer = OpenOptions::new()
         .write(true)
@@ -1195,7 +1197,9 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
     let (st_409, err_409) = ui.post_json(
         "/api/restore",
         Some(&ui.csrf_token),
-        &json!({ "branch": "main", "rev": "cp-live", "force": false }),
+        &json!({
+            "branch": "main", "rev": "cp-live", "force": false, "preview_token": live_token,
+        }),
     );
     assert_eq!(
         st_409, 409,
@@ -1214,7 +1218,9 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
     let (st_ok, rep_ok) = ui.post_json(
         "/api/restore",
         Some(&ui.csrf_token),
-        &json!({ "branch": "main", "rev": "cp-live", "force": false }),
+        &json!({
+            "branch": "main", "rev": "cp-live", "force": false, "preview_token": live_token,
+        }),
     );
     assert_eq!(
         st_ok, 200,
@@ -1312,7 +1318,11 @@ fn ui_restore_right_after_close_is_not_refused_while_the_view_is_busy() {
     let (status, body) = ui.post_json("/api/checkpoints", Some(&ui.csrf_token), &create);
     assert_eq!(status, 200, "{body}");
 
-    let restore = json!({ "branch": "main", "rev": "cp", "paths": ["src/calc.py"] });
+    let mut restore = json!({ "branch": "main", "rev": "cp", "paths": ["src/calc.py"] });
+    let (status, preview) = ui.post_json("/api/restore/preview", Some(&ui.csrf_token), &restore);
+    assert_eq!(status, 200, "{preview}");
+    // Stays valid throughout: what happens to other files does not matter.
+    restore["preview_token"] = preview["preview_token"].clone();
     let cli_restore = [
         "restore",
         "cp",

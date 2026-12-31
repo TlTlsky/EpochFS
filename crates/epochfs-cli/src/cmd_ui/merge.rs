@@ -20,7 +20,7 @@ use std::time::Duration;
 use epochfs_core::merge::plan::MergeRequest;
 use epochfs_core::merge::run::{MergeReport, RunOptions};
 use epochfs_core::merge::tree::{Choice, MergeOptions, Resolution};
-use epochfs_core::merge::trial::TestSpec;
+use epochfs_core::merge::trial::{OutputText, TestOutput, TestSpec};
 use epochfs_core::model::{ActorId, BranchId, RelPath, SessionId, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,9 +46,27 @@ impl Merges {
                 command,
                 timeout: Duration::from_secs(test_timeout_secs),
                 copy_paths: Vec::new(),
+                output: None,
             }),
             job: Mutex::new(None),
         }
+    }
+
+    /// The configured test. Every merge gets its own output, so that a page cannot take that of an
+    /// earlier merge for the latest one.
+    fn test(&self) -> Option<TestSpec> {
+        self.test.clone().map(|test| TestSpec {
+            output: Some(TestOutput::default()),
+            ..test
+        })
+    }
+
+    /// Number and state of the latest merge, for the poll of the page.
+    pub(super) fn summary(&self) -> Value {
+        self.job().as_ref().map_or(
+            Value::Null,
+            |job| json!({ "id": job.id, "action": job.action, "state": job.state.name() }),
+        )
     }
 
     fn job(&self) -> MutexGuard<'_, Option<Job>> {
@@ -71,6 +89,17 @@ struct Job {
     target: BranchId,
     #[serde(flatten)]
     state: JobState,
+    /// What the test has printed so far.
+    #[serde(serialize_with = "read_output")]
+    test_output: Option<TestOutput>,
+}
+
+fn read_output<S: serde::Serializer>(
+    output: &Option<TestOutput>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let text: Option<OutputText> = output.as_ref().and_then(TestOutput::read);
+    text.serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +108,16 @@ enum JobState {
     Running,
     Done { report: Box<MergeReport> },
     Failed { error: String },
+}
+
+impl JobState {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done { .. } => "done",
+            Self::Failed { .. } => "failed",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,7 +177,7 @@ pub(super) fn api_merge_preview_post(app: &Arc<UiAppState>, raw_body: &[u8]) -> 
     options.dry_run = true;
     options.conflict_texts = true;
     if run_test {
-        let test = app.merges.test.clone().ok_or_else(|| {
+        let test = app.merges.test().ok_or_else(|| {
             ApiError::bad_request("没有配置合并测试；请用 epochfs ui --merge-test \"<命令>\" 启动")
         })?;
         options.test = Some(test);
@@ -155,7 +194,7 @@ pub(super) fn api_merge_execute_post(app: &Arc<UiAppState>, raw_body: &[u8]) -> 
     })?;
     let mut options = run_options(body)?;
     options.expected_plan = Some(token);
-    options.test.clone_from(&app.merges.test);
+    options.test = app.merges.test();
     start(app, Action::Execute, options)
 }
 
@@ -232,6 +271,7 @@ fn start(app: &Arc<UiAppState>, action: Action, options: RunOptions) -> ApiResul
         source: options.request.source.clone(),
         target: options.request.target.clone(),
         state: JobState::Running,
+        test_output: options.test.as_ref().and_then(|test| test.output.clone()),
     };
     let app_of_job = Arc::clone(app);
     thread::Builder::new()
