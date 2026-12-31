@@ -45,7 +45,7 @@
 #panel-merge .m-fold>summary{display:flex;align-items:center;min-height:var(--hit-sm);padding:0 var(--s3);cursor:pointer;color:var(--acc);font:var(--t-note);background:var(--paper);outline-offset:-2px}
 #panel-merge .m-opt{display:flex;flex-wrap:wrap;gap:var(--s2)}
 #panel-merge .m-result{margin-top:var(--s2);min-height:20px}
-#panel-merge .m-diff:not(:empty){margin:var(--s2) 0 var(--s3);max-height:420px;overflow:auto;box-shadow:0 0 0 1px var(--rule2)}#panel-merge :is(.m-clash,.m-foot)>.link{display:inline-flex;align-items:center;min-height:max(24px,var(--hit-sm))}
+#panel-merge .m-diff:not(:empty){--stick-top:0px;margin:var(--s2) 0 var(--s3);max-height:420px;overflow:auto;box-shadow:0 0 0 1px var(--rule2)}#panel-merge :is(.m-clash,.m-foot)>.link{display:inline-flex;align-items:center;min-height:max(24px,var(--hit-sm))}
 
 /* 名字、文件、测试输出 */
 #panel-merge .m-names>li+li{margin-top:var(--s5);padding-top:var(--s4);border-top:1px solid var(--rule)}#panel-merge .m-names h3{font:var(--t-lead);font-weight:600;margin:0 0 var(--s1)}#panel-merge .m-names h3 code{font-size:15px}
