@@ -480,7 +480,11 @@ fn make_dir_writable_recursive_impl(dir: &Path, clear_file_readonly: bool) -> Re
             let _ = make_dir_writable_recursive_impl(&p, clear_file_readonly);
         } else if clear_file_readonly && child.is_file() {
             #[cfg(any(not(unix), test))]
-            let _ = clear_non_unix_readonly_path(&p);
+            if child.permissions().readonly() {
+                // Clearing an attribute on a linked file would also clear it outside this tree.
+                break_hardlink_if_shared(&p)?;
+                clear_non_unix_readonly_path(&p)?;
+            }
         }
     }
     Ok(())
@@ -526,6 +530,65 @@ pub(crate) fn metadata_nlink(meta: &fs::Metadata) -> u64 {
     }
 }
 
+/// Only permit in-place changes when we can establish exclusive ownership of the file.
+pub(crate) fn has_single_link(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        metadata_nlink(meta) == 1
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileStandardInfo {
+            allocation_size: i64,
+            end_of_file: i64,
+            number_of_links: u32,
+            delete_pending: u8,
+            directory: u8,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                file: *mut std::ffi::c_void,
+                class: i32,
+                info: *mut FileStandardInfo,
+                size: u32,
+            ) -> i32;
+        }
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+        else {
+            return false;
+        };
+        let mut info = FileStandardInfo::default();
+        // SAFETY: the live handle and writable FILE_STANDARD_INFO buffer remain valid
+        // for this synchronous FileStandardInfo (class 1) query.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                1,
+                &mut info,
+                std::mem::size_of::<FileStandardInfo>() as u32,
+            )
+        };
+        ok != 0 && info.number_of_links == 1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+
 /// Breaks a shared hardlink (`nlink > 1`) on a regular non-symlink file at `path` by copying
 /// its payload, mode, and timestamps into a private sibling temporary file and atomically
 /// renaming it over `path`.
@@ -547,7 +610,7 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(false);
     }
-    if metadata_nlink(&meta) <= 1 {
+    if has_single_link(path, &meta) {
         return Ok(false);
     }
 
@@ -640,6 +703,9 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
         }
         crate::staging::apply_file_times(&tmp_file, orig_atime, orig_mtime)?;
         set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
+        // Windows also uses this path when repairing an existing linked CAS object.
+        #[cfg(not(unix))]
+        tmp_file.sync_all()?;
         drop(tmp_file);
         crate::staging::replace_file_atomic(&tmp_path, path)?;
         Ok(())

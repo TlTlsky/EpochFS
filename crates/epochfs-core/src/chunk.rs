@@ -183,6 +183,13 @@ impl ChunkReader {
     fn load_next(&mut self) -> Result<()> {
         let (index, hash) = (self.next, self.manifest.chunks[self.next]);
         let want = self.manifest.chunk_len(index);
+        // The previous buffer is still verified and immutable. Reuse it only for
+        // consecutive identical parts, never for a different-length tail.
+        if index > 0 && self.manifest.chunks[index - 1] == hash && self.chunk.len() as u64 == want {
+            self.next += 1;
+            self.pos = 0;
+            return Ok(());
+        }
         let fail = |why: &str| {
             EpochError::Storage(format!(
                 "chunk {index} ({hash}) of {} {why}",
@@ -197,7 +204,11 @@ impl ChunkReader {
             Err(EpochError::NotFound(_)) => return Err(fail("is missing")),
             Err(err) => return Err(err),
         };
-        file.take(want + 1).read_to_end(&mut self.chunk)?;
+        if let Err(err) = file.take(want + 1).read_to_end(&mut self.chunk) {
+            // A retry must never serve the unverified prefix of a failed read.
+            self.chunk.clear();
+            return Err(err.into());
+        }
         if self.chunk.len() as u64 != want || ContentHash::of(&self.chunk) != hash {
             self.chunk.clear();
             return Err(fail("is damaged"));
@@ -303,18 +314,58 @@ impl CasStore {
     pub fn is_complete(&self, hash: &ContentHash) -> bool {
         self.has_single(hash)
             || self.load_manifest(hash).is_ok_and(|manifest| {
-                manifest.is_some_and(|m| {
-                    m.chunks
-                        .iter()
-                        .enumerate()
-                        .all(|(i, chunk)| self.single_len(chunk) == Some(m.chunk_len(i)))
-                })
+                manifest.is_some_and(|m| self.check_parts(&m, false).unwrap_or(false))
             })
     }
 
-    fn single_len(&self, hash: &ContentHash) -> Option<u64> {
-        let meta = fs::symlink_metadata(self.object_path(hash)).ok()?;
-        meta.is_file().then_some(meta.len())
+    // Check once per run of identical chunks. A final short chunk must still match
+    // its own length. Nothing is cached across calls or shared with another reader.
+    fn check_parts(&self, m: &ChunkManifest, protect: bool) -> Result<bool> {
+        let mut previous = None;
+        for (i, chunk) in m.chunks.iter().enumerate() {
+            let len = m.chunk_len(i);
+            if previous != Some((chunk, len)) && !self.valid_part(chunk, len, protect)? {
+                return Ok(false);
+            }
+            previous = Some((chunk, len));
+        }
+        Ok(true)
+    }
+
+    fn valid_part(&self, hash: &ContentHash, len: u64, _protect: bool) -> Result<bool> {
+        let path = self.object_path(hash);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() == len => meta,
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        #[cfg(not(unix))]
+        if _protect {
+            crate::cas::protect_existing(&path, &meta)?;
+        }
+        #[cfg(unix)]
+        let _ = meta;
+        Ok(true)
+    }
+
+    // Mutating callers only. Read-only availability checks must never change attributes.
+    pub(crate) fn reuse_large(&self, hash: &ContentHash) -> Result<bool> {
+        if crate::cas::reusable_object(&self.object_path(hash))? {
+            return Ok(true);
+        }
+        let Ok(Some(m)) = self.load_manifest(hash) else {
+            return Ok(false);
+        };
+        self.reuse_manifest(hash, &m)
+    }
+
+    fn reuse_manifest(&self, _hash: &ContentHash, m: &ChunkManifest) -> Result<bool> {
+        #[cfg(not(unix))]
+        if !crate::cas::reusable_object(&self.manifest_path(_hash))? {
+            return Ok(false);
+        }
+        self.check_parts(m, true)
     }
 
     /// Opens `hash` for sequential reading without assembling a chunked object first.
@@ -376,7 +427,7 @@ impl CasStore {
             total_len += len;
             let hash = ContentHash::of(&buf);
             chunks.push(hash);
-            if seen.insert(hash) && self.single_len(&hash) != Some(len) {
+            if seen.insert(hash) && !self.valid_part(&hash, len, true)? {
                 let (path, mut file) = self.create_tmp_part()?;
                 let guard = TempPartGuard::new(path);
                 file.write_all(&buf)?;
@@ -442,7 +493,11 @@ impl CasStore {
     fn publish_manifest(&self, manifest: &ChunkManifest) -> Result<bool> {
         let hash = &manifest.file_hash;
         // A damaged manifest is replaced even if a single object makes it redundant: it blocks gc.
-        let existed = self.load_manifest(hash).is_ok() && self.is_complete(hash);
+        let existed = match self.load_manifest(hash) {
+            Ok(Some(m)) => self.reuse_manifest(hash, &m)?,
+            Ok(None) => crate::cas::reusable_object(&self.object_path(hash))?,
+            Err(_) => false,
+        };
         if !existed {
             let (path, mut file) = self.create_tmp_part()?;
             let mut guard = TempPartGuard::new(path);
@@ -452,7 +507,9 @@ impl CasStore {
             self.seal_tmp(file)?;
             // Whatever has this name now is unusable, unless another writer was faster.
             self.link_tmp(&mut guard, &self.manifest_path(hash), |_| {
-                self.load_manifest(hash).is_ok_and(|m| m.is_some())
+                self.load_manifest(hash).is_ok_and(|manifest| {
+                    manifest.is_some_and(|m| self.check_parts(&m, false).unwrap_or(false))
+                })
             })?;
         }
         self.sync_shard(hash.as_bytes()[0])?;
@@ -601,6 +658,8 @@ mod tests {
                 assert!(readonly(p));
                 fsutil::set_path_mode(p, 0o644).unwrap();
             }
+            let outside = dir.path().join(format!("outside-{hinted}"));
+            fs::hard_link(&paths[0], &outside).unwrap();
             assert!(cas.is_complete(&hash));
             assert!(paths.iter().all(|p| !readonly(p)));
             let out = if hinted {
@@ -611,6 +670,8 @@ mod tests {
             };
             assert!(out.deduped);
             assert!(paths.iter().all(readonly));
+            assert!(!readonly(&outside));
+            fs::write(outside, b"edit").unwrap();
             assert_eq!(cas.get(&hash).unwrap(), data);
         }
     }
@@ -629,6 +690,9 @@ mod tests {
         fs::write(&path, manifest.encode()).unwrap();
         assert!(!cas.is_complete(&hash));
         assert!(cas.get(&hash).is_err());
+        cas.put_bytes(data).unwrap();
+        assert!(cas.is_complete(&hash));
+        assert_eq!(cas.get(&hash).unwrap(), data);
     }
 
     fn v3() -> (TempDir, CasStore) {

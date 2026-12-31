@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
 use crate::model::{BranchId, ContentHash, EpochError, RelPath, Result, TxId};
+use crate::staging::PromoteTmpGuard;
 
 use super::lower_sync::crash_point;
 use super::{DIR_MODE, FILE_MODE, os_str_bytes};
@@ -160,9 +161,8 @@ impl LostFoundRecorder {
 
     /// Moves a large file instead of copying it, so that recoveries interrupted again and again do
     /// not each leave another full copy. The manifest is written before the move: at any crash
-    /// the bytes are either still at `src` or listed in `lost+found`. Falls back to a copy, which
-    /// leaves `src` for the caller, when `src` shares its inode with another branch or cannot be
-    /// renamed (other filesystem, read-only parent).
+    /// the bytes are either still at `src` or listed in `lost+found`. If a move is impossible or
+    /// would preserve a hardlink, sync a private copy and its manifest before unlinking `src`.
     fn quarantine_large_file(
         &mut self,
         src: &Path,
@@ -172,7 +172,7 @@ impl LostFoundRecorder {
         original_path: &str,
         reason: &str,
     ) -> Result<()> {
-        if fsutil::metadata_nlink(&fs::symlink_metadata(src)?) == 1 {
+        if fsutil::has_single_link(src, &fs::symlink_metadata(src)?) {
             let dst = self.ensure_dest_parent(subdir, rel_path)?;
             let (blake3, size) = fsutil::hash_path_blake3(src)?;
             self.items.push(LostFoundItem {
@@ -196,7 +196,18 @@ impl LostFoundRecorder {
             }
             self.items.pop();
         }
-        self.quarantine_copy_file(src, subdir, rel_path, kind, original_path, reason)
+        self.quarantine_copy_file(src, subdir, rel_path, kind, original_path, reason)?;
+        self.write_manifest()?;
+        // Retaining the source until materialization would make each interrupted
+        // recovery copy this large file again. Drop only the work tree's name.
+        let parent = src
+            .parent()
+            .ok_or_else(|| EpochError::Storage("missing source parent".into()))?;
+        {
+            let _guard = fsutil::TempWritableDirGuard::acquire(parent)?;
+            fsutil::remove_if_exists(src)?;
+        }
+        fsutil::fsync_dir(parent)
     }
 
     pub(super) fn quarantine_move_file(
@@ -209,25 +220,37 @@ impl LostFoundRecorder {
         reason: &str,
     ) -> Result<()> {
         let dst = self.ensure_dest_parent(subdir, rel_path)?;
-        let (hash, size) = fsutil::hash_path_blake3(src)?;
-        match fs::rename(src, &dst) {
-            Ok(()) => {
+        // A crash between linking an undo backup and replacing the original leaves
+        // both names on the same inode. Renaming the backup alone would let changes
+        // to the recovered file (including chmod) affect the live original.
+        let copy_then_unlink = || -> Result<_> {
+            let digest = copy_private_file(src, &dst)?;
+            fsutil::remove_if_exists(src)?;
+            Ok(digest)
+        };
+        let (size, blake3) = if fsutil::has_single_link(src, &fs::symlink_metadata(src)?) {
+            let (hash, size) = fsutil::hash_path_blake3(src)?;
+            if fs::rename(src, &dst).is_ok() {
                 fsutil::set_path_mode(&dst, FILE_MODE)?;
                 if let Some(parent) = dst.parent() {
-                    let _ = fsutil::fsync_dir(parent);
+                    fsutil::fsync_dir(parent)?;
                 }
+                (size, hash)
+            } else {
+                copy_then_unlink()?
             }
-            Err(_) => {
-                copy_private_file(src, &dst)?;
-                fsutil::remove_if_exists(src)?;
-            }
+        } else {
+            copy_then_unlink()?
+        };
+        if let Some(parent) = src.parent() {
+            fsutil::fsync_dir(parent)?;
         }
         self.items.push(LostFoundItem {
             kind: kind.to_string(),
             original_path: original_path.to_string(),
             branch: self.branch.clone(),
             size,
-            blake3: hash,
+            blake3,
             reason: reason.to_string(),
             tx_id: self.tx_id,
         });
@@ -357,6 +380,10 @@ pub(super) fn copy_private_file(src: &Path, dst: &Path) -> Result<(u64, ContentH
     }
     fsutil::open_nofollow(&mut wopts);
     let mut out_file = wopts.open(dst)?;
+    // Only clean up a file we created. A failed copy must leave the source intact.
+    let mut cleanup = PromoteTmpGuard {
+        path: Some(dst.to_path_buf()),
+    };
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; STREAM_BUF_SIZE];
@@ -373,8 +400,9 @@ pub(super) fn copy_private_file(src: &Path, dst: &Path) -> Result<(u64, ContentH
     fsutil::set_file_mode(&out_file, FILE_MODE)?;
     out_file.sync_all()?;
     if let Some(parent) = dst.parent() {
-        let _ = fsutil::fsync_dir(parent);
+        fsutil::fsync_dir(parent)?;
     }
+    cleanup.path = None;
     Ok((
         total,
         ContentHash::from_bytes(*hasher.finalize().as_bytes()),

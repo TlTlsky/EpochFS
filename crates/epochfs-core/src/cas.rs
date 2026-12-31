@@ -279,7 +279,7 @@ impl CasStore {
             if !self.stores_size(size)? {
                 return Ok(PutOutcome::skipped(hash, size));
             }
-            if self.is_complete(&hash) {
+            if self.reuse_large(&hash)? {
                 self.sync_shard(hash.as_bytes()[0])?;
                 return Ok(PutOutcome::stored(hash, size, true));
             }
@@ -577,7 +577,11 @@ impl CasStore {
             .path()
             .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
         let replacing = match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() && keep(&meta) => return guard.remove_now(),
+            Ok(meta) if meta.is_file() && keep(&meta) => {
+                #[cfg(not(unix))]
+                protect_existing(path, &meta)?;
+                return guard.remove_now();
+            }
             Ok(meta) if !meta.is_file() => {
                 return Err(EpochError::Storage(format!(
                     "CAS object path is not a regular file: {}",
@@ -602,8 +606,11 @@ impl CasStore {
             if matches!(
                 err.kind(),
                 io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-            ) && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && keep(&meta))
+            ) && let Ok(meta) = fs::symlink_metadata(path)
+                && meta.is_file()
+                && keep(&meta)
             {
+                protect_existing(path, &meta)?;
                 return guard.remove_now();
             }
             return Err(EpochError::Io(err));
@@ -694,13 +701,27 @@ impl CasStore {
 
 /// Repair older Windows objects, including a write interrupted between
 /// unlinking the temporary hardlink and setting the final attribute.
-fn reusable_object(path: &Path) -> Result<bool> {
-    let regular = fsutil::is_regular_file(path)?;
-    #[cfg(not(unix))]
-    if regular && !fs::symlink_metadata(path)?.permissions().readonly() {
+pub(crate) fn reusable_object(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            #[cfg(not(unix))]
+            protect_existing(path, &meta)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn protect_existing(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    if !meta.permissions().readonly() {
+        // Legacy objects may have writable aliases outside the store.
+        fsutil::break_hardlink_if_shared(path)?;
         fsutil::set_path_mode(path, OBJECT_FILE_MODE)?;
     }
-    Ok(regular)
+    Ok(())
 }
 
 /// Windows shares FILE_ATTRIBUTE_READONLY across hardlinks. Publish synced bytes,

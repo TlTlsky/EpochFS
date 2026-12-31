@@ -9,7 +9,11 @@ fn set_mode(path: &Path, mode: u32) {
     }
     #[cfg(not(unix))]
     {
-        let mut permissions = fs::metadata(path).unwrap().permissions();
+        let meta = fs::metadata(path).unwrap();
+        if meta.is_dir() {
+            return;
+        }
+        let mut permissions = meta.permissions();
         permissions.set_readonly(mode & 0o222 == 0);
         fs::set_permissions(path, permissions).unwrap();
     }

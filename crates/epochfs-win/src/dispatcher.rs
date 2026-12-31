@@ -676,6 +676,9 @@ struct WinOpenHandleState {
     #[cfg(windows)]
     posix_flags: i32,
     open_caller: WinCallerContext,
+    /// A duplicate handle can be flushed by a different job. Keep the last data writer
+    /// separate from the opener used to reopen the handle after a directory rename.
+    last_writer: WinCallerContext,
     /// Opener identity, captured at open for handles able to request a delete.
     delete_identity: Option<AttributedIdentity>,
     pending_readonly: bool,
@@ -1031,6 +1034,7 @@ impl WinFsDispatcher {
                 #[cfg(windows)]
                 posix_flags,
                 open_caller: caller,
+                last_writer: caller,
                 delete_identity,
                 pending_readonly: false,
             },
@@ -1249,6 +1253,7 @@ impl WinFsDispatcher {
                             #[cfg(windows)]
                             posix_flags: open_flags::O_RDONLY,
                             open_caller: caller,
+                            last_writer: caller,
                             delete_identity,
                             pending_readonly: false,
                         },
@@ -1333,6 +1338,7 @@ impl WinFsDispatcher {
                         #[cfg(windows)]
                         posix_flags,
                         open_caller: caller,
+                        last_writer: caller,
                         delete_identity,
                         pending_readonly,
                     },
@@ -1384,77 +1390,68 @@ impl WinFsDispatcher {
         write_to_eof: bool,
         constrained_io: bool,
     ) -> WinResult<u32> {
-        let (ino, core_fh) = {
-            let ctx = self
-                .open_handles
-                .get(&fh)
-                .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
-            if ctx.is_dir {
-                return Err(ntstatus::STATUS_FILE_IS_A_DIRECTORY);
-            }
-            (ctx.ino, ctx.core_fh)
-        };
+        let ctx = self
+            .open_handles
+            .get_mut(&fh)
+            .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
+        if ctx.is_dir {
+            return Err(ntstatus::STATUS_FILE_IS_A_DIRECTORY);
+        }
 
-        let cur_size = self
-            .core
-            .getattr_op(caller.pid, ino, Some(core_fh))
-            .map_err(errno_to_ntstatus)?
-            .size;
-
-        let effective_offset = if write_to_eof || offset == u64::MAX {
-            cur_size
-        } else {
-            offset
-        };
-
-        let slice = if constrained_io {
-            if effective_offset >= cur_size {
+        // A positioned write is validated by write_handle. Only append and
+        // constrained I/O need the current length. Preserve the metadata check
+        // for empty writes, which bypass write_handle.
+        let append = write_to_eof || offset == u64::MAX;
+        let (effective_offset, slice) = if append || constrained_io || data.is_empty() {
+            let size = self
+                .core
+                .getattr_op(caller.pid, ctx.ino, Some(ctx.core_fh))
+                .map_err(errno_to_ntstatus)?
+                .size;
+            let start = if append { size } else { offset };
+            let len = if constrained_io {
+                let avail = usize::try_from(size.saturating_sub(start)).unwrap_or(usize::MAX);
+                data.len().min(avail)
+            } else {
+                data.len()
+            };
+            if len == 0 {
                 return Ok(0);
             }
-            let avail = usize::try_from(cur_size - effective_offset).unwrap_or(usize::MAX);
-            &data[..data.len().min(avail)]
+            (start, &data[..len])
         } else {
-            data
+            (offset, data)
         };
-
-        if slice.is_empty() {
-            return Ok(0);
-        }
 
         let off =
             i64::try_from(effective_offset).map_err(|_| ntstatus::STATUS_INVALID_PARAMETER)?;
         let written = self
             .core
-            .write_handle(caller.pid, core_fh, off, slice)
+            .write_handle(caller.pid, ctx.core_fh, off, slice)
             .map_err(errno_to_ntstatus)?;
-        if written > 0
-            && let Some(ctx) = self.open_handles.get_mut(&fh)
-        {
+        if written > 0 {
             ctx.dirty = true;
+            ctx.last_writer = caller;
             self.locks.set_handle_dirty(ctx.lock_id, true);
         }
         Ok(written)
     }
 
-    /// WinFsp `Flush` callback: flushes/seals dirty buffered writes on `fh`.
+    /// WinFsp `Flush` is an explicit sync, including for a duplicated handle.
     pub fn flush(&mut self, caller: WinCallerContext, fh: u64) -> WinResult<()> {
-        let (is_dir, core_fh, lock_id) = {
-            let ctx = self
-                .open_handles
-                .get(&fh)
-                .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
-            (ctx.is_dir, ctx.core_fh, ctx.lock_id)
-        };
-        if is_dir {
+        let ctx = self
+            .open_handles
+            .get_mut(&fh)
+            .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
+        if ctx.is_dir {
             return Ok(());
         }
+        let writer = if ctx.dirty { ctx.last_writer } else { caller };
         self.core
-            .flush_handle(caller.pid, caller.uid, core_fh)
+            .fsync_handle(writer.pid, writer.uid, ctx.core_fh, false)
             .map_err(errno_to_ntstatus)?;
-        if let Some(ctx) = self.open_handles.get_mut(&fh) {
-            ctx.dirty = false;
-        }
-        self.locks.set_handle_dirty(lock_id, false);
+        ctx.dirty = false;
+        self.locks.set_handle_dirty(ctx.lock_id, false);
         Ok(())
     }
 
@@ -1566,6 +1563,7 @@ impl WinFsDispatcher {
             .map_err(errno_to_ntstatus)?;
         if let Some(ctx) = self.open_handles.get_mut(&fh) {
             ctx.dirty = true;
+            ctx.last_writer = caller;
             self.locks.set_handle_dirty(ctx.lock_id, true);
         }
         Ok(vfs_attr_to_win_info(&attr))
@@ -2044,10 +2042,12 @@ impl WinFsDispatcher {
 
         if !is_dir
             && let Some(ctx) = self.open_handles.get_mut(&fh)
-            && self
+            // The opener may flush a duplicate in core even after a different job wrote.
+            // Keep the dirty lock until Flush or Close can seal as the actual writer.
+            && (!ctx.dirty || ctx.last_writer == caller)
+            && let Ok(true) = self
                 .core
-                .flush_handle(caller.pid, caller.uid, ctx.core_fh)
-                .is_ok()
+                .flush_handle_with_status(caller.pid, caller.uid, ctx.core_fh)
         {
             ctx.dirty = false;
             self.locks.set_handle_dirty(ctx.lock_id, false);
@@ -2066,8 +2066,9 @@ impl WinFsDispatcher {
             self.core.releasedir_op(ctx.core_fh);
             Ok(())
         } else {
+            let writer = if ctx.dirty { ctx.last_writer } else { caller };
             self.core
-                .release_handle(caller.pid, caller.uid, ctx.core_fh)
+                .release_handle(writer.pid, writer.uid, ctx.core_fh)
                 .map_err(errno_to_ntstatus)
         };
         let live_rel = self.live_rel_path_or(ctx.ino, &ctx.rel_path);
@@ -2981,6 +2982,42 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_offset_writes_keep_holes_and_respect_handle_errors() {
+        let (_dir, lower_dir, _state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-a");
+        let caller = WinCallerContext::new(1001);
+        let name = r"\offset.txt";
+        seed(&mut disp, name, false);
+        let read = open_as(&mut disp, caller.pid, name, 0, access_mask::GENERIC_READ);
+        assert_eq!(
+            disp.write(caller, read, 0, b"blocked", false, false),
+            Err(ntstatus::STATUS_INVALID_HANDLE)
+        );
+        assert!(!disp.open_handles[&read].dirty);
+        disp.close(caller, read).unwrap();
+
+        let fh = open_as(&mut disp, caller.pid, name, 0, access_mask::GENERIC_WRITE);
+        assert_eq!(
+            disp.write(caller, fh, u64::MAX - 1, b"!", false, false),
+            Err(ntstatus::STATUS_INVALID_PARAMETER)
+        );
+        assert_eq!(disp.write(caller, fh, 4, b"abc", false, false), Ok(3));
+        assert_eq!(disp.write(caller, fh, 6, b"YZ", false, true), Ok(1));
+        assert_eq!(disp.write(caller, fh, u64::MAX, b"+", false, false), Ok(1));
+        finish(&mut disp, caller.pid, fh, 0);
+        assert_eq!(
+            disp.write(caller, fh, 0, b"!", false, false),
+            Err(ntstatus::STATUS_INVALID_HANDLE)
+        );
+        drop(disp);
+        shared.shutdown();
+        assert_eq!(
+            std::fs::read(lower_dir.join("offset.txt")).unwrap(),
+            b"x\0\0\0abY+"
+        );
+    }
+
+    #[test]
     fn dispatcher_flush_seals_a_duplicate_handle_for_the_writer() {
         let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
         let mut disp = view(&shared, &locks, "view-shared");
@@ -3020,6 +3057,39 @@ mod tests {
         assert_eq!(
             sole_session(&state_dir, OpKind::Write, "duplicate.txt"),
             "s-job-a"
+        );
+    }
+
+    #[test]
+    fn dispatcher_cleanup_by_opener_preserves_the_duplicate_writer() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-shared");
+        let opener = WinCallerContext::new(2001);
+        let writer = WinCallerContext::new(2002);
+        let path = lower_dir.join("handover.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let fh = open_as(
+            &mut disp,
+            opener.pid,
+            r"\handover.txt",
+            0,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+        );
+        disp.write(writer, fh, 0, b"new", false, false).unwrap();
+        disp.cleanup(opener, fh, 0).unwrap();
+        let ctx = &disp.open_handles[&fh];
+        assert!(ctx.dirty);
+        assert_eq!(
+            locks.can_rename_tree_for_view(&ctx.case_key, "view-shared", true),
+            Err(ntstatus::STATUS_SHARING_VIOLATION)
+        );
+        disp.close(opener, fh).unwrap();
+        drop(disp);
+        shared.shutdown();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Write, "handover.txt"),
+            "s-job-b"
         );
     }
 

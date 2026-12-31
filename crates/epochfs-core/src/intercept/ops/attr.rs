@@ -298,16 +298,20 @@ impl ViewSessionCore {
                                         shared,
                                         before_state.content_hash,
                                     )?;
-                                    shared
-                                        .backing
-                                        .set_mode(&abs, m)
-                                        .map_err(|e| epoch_err_errno(&e))?;
+                                    apply_path_setattr(
+                                        &abs,
+                                        Some(m),
+                                        None,
+                                        atime,
+                                        mtime,
+                                        Some(shared.backing.as_ref()),
+                                    )?;
                                     (None, m & 0o7777)
                                 } else {
                                     (None, before_state.mode)
                                 };
-                                apply_path_utimens(&abs, atime, mtime)?;
                                 Ok(if let Some(outcome) = trunc_outcome {
+                                    apply_path_utimens(&abs, atime, mtime)?;
                                     FileState {
                                         exists: true,
                                         kind: Some(FileKind::File),

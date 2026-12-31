@@ -16,7 +16,10 @@ use crate::model::{
     InodeId, OpKind, RecoveryEventMeta, RelPath, Result, Seq, SessionId, ToolContext, TrustLevel,
     TxId, WorkspaceEvent,
 };
-use crate::staging::{PROMOTE_PREFIX, is_internal_promote_name, metadata_mode};
+use crate::staging::{
+    PROMOTE_PREFIX, PromoteTmpGuard, is_internal_promote_name, metadata_mode,
+    remove_file_clearing_readonly, replace_file_atomic,
+};
 use crate::version::{TreeEntry, materialize_tree_for_recovery};
 use crate::wal_meta::frame::WalWatermarkCursor;
 use crate::wal_meta::journal::{CommitReceipt, Journal};
@@ -700,7 +703,7 @@ fn move_file_back(work_dir: &Path, src: &Path, to: &RelPath) -> Result<()> {
             }
             with_writable_dir(&parent, || {
                 // A file here is uncommitted and was quarantined with the other drifted entries.
-                match fs::remove_file(&dir) {
+                match remove_file_clearing_readonly(&dir) {
                     Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
                     _ => {}
                 }
@@ -716,18 +719,34 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     let (Some(src_parent), Some(dst_parent)) = (src.parent(), dst.parent()) else {
         return Err(EpochError::Storage("cannot move a root directory".into()));
     };
+    if src_parent == dst_parent {
+        with_writable_dir(src_parent, || replace_file_atomic(src, dst))?;
+        // One sync after restoring permissions covers both directory entries.
+        return fsutil::fsync_dir(src_parent);
+    }
+    let mut copied = false;
     with_writable_dir(src_parent, || {
-        with_writable_dir(dst_parent, || match fs::rename(src, dst) {
+        with_writable_dir(dst_parent, || match replace_file_atomic(src, dst) {
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                 let tmp = dst_parent.join(format!("{PROMOTE_PREFIX}{}.back", std::process::id()));
                 copy_private_file(src, &tmp).map_err(std::io::Error::other)?;
-                fs::rename(&tmp, dst)?;
-                fs::remove_file(src)
+                let mut cleanup = PromoteTmpGuard {
+                    path: Some(tmp.clone()),
+                };
+                replace_file_atomic(&tmp, dst)?;
+                cleanup.path = None;
+                copied = true;
+                Ok(())
             }
             res => res,
-        })
+        })?;
+        // Publish the new name durably before dropping the only other copy.
+        fsutil::fsync_dir(dst_parent).map_err(std::io::Error::other)?;
+        if copied {
+            remove_file_clearing_readonly(src)?;
+        }
+        Ok(())
     })?;
-    fsutil::fsync_dir(dst_parent)?;
     fsutil::fsync_dir(src_parent)
 }
 
@@ -1400,6 +1419,26 @@ mod tests {
             |ws| {
                 assert_eq!(ws.read("small").as_deref(), Some(&b"s"[..]));
                 assert_eq!(ws.lost_found(), [NEW]);
+            },
+        );
+    }
+
+    #[test]
+    fn interrupted_quarantine_preserves_one_private_copy_of_a_linked_large_file() {
+        check(
+            "extra large file linked outside the work tree",
+            |w| {
+                let fresh = w.join("fresh");
+                fs::write(&fresh, NEW).unwrap();
+                fs::hard_link(&fresh, w.parent().unwrap().join("outside")).unwrap();
+                fsutil::set_path_mode(&fresh, 0o444).unwrap();
+            },
+            |ws| {
+                assert_eq!(ws.read("fresh"), None);
+                assert_eq!(ws.lost_found(), [NEW]);
+                let outside = ws.work.parent().unwrap().join("outside");
+                assert_eq!(fs::read(&outside).unwrap(), NEW);
+                assert!(fs::metadata(outside).unwrap().permissions().readonly());
             },
         );
     }

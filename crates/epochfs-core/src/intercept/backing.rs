@@ -840,6 +840,18 @@ pub(crate) fn apply_fd_utimens(
     apply_file_times(file, atime, mtime).map_err(|e| io_errno(&e))
 }
 
+/// Updating timestamps needs only attribute access. Requesting data writes fails
+/// after the same SetBasicInfo call makes a file read-only.
+#[cfg(windows)]
+fn open_for_attributes(abs: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
+    OpenOptions::new()
+        .access_mode(0x80 | 0x100)
+        .custom_flags(0x0020_0000 | 0x0200_0000)
+        .open(abs)
+}
+
 pub(crate) fn apply_path_utimens(
     abs: &Path,
     atime: PendingFileTime,
@@ -876,6 +888,9 @@ pub(crate) fn apply_path_utimens(
         if meta.file_type().is_symlink() {
             return Ok(());
         }
+        #[cfg(windows)]
+        let file = open_for_attributes(abs).map_err(|e| io_errno(&e))?;
+        #[cfg(not(windows))]
         let file = OpenOptions::new()
             .write(true)
             .open(abs)
@@ -908,12 +923,33 @@ pub(crate) fn apply_path_setattr(
     mtime: PendingFileTime,
     backing: Option<&dyn BackingIo>,
 ) -> std::result::Result<(), VfsErrno> {
+    // Acquire timestamp access before changing permissions. Keep a handle so
+    // rollback cannot change the permissions of a replacement file.
+    #[cfg(windows)]
+    let combined = if mode.is_some() && size.is_none() && (atime.is_some() || mtime.is_some()) {
+        let file = open_for_attributes(abs).map_err(|e| io_errno(&e))?;
+        let meta = file.metadata().map_err(|e| io_errno(&e))?;
+        if meta.file_type().is_symlink() {
+            return Err(errno::EOPNOTSUPP);
+        }
+        Some((file, meta.permissions()))
+    } else {
+        None
+    };
     if let Some(m) = mode {
         if let Some(b) = backing {
             b.set_mode(abs, m).map_err(|e| epoch_err_errno(&e))?;
         } else {
             set_non_symlink_permissions(abs, m).map_err(|e| io_errno(&e))?;
         }
+    }
+    #[cfg(windows)]
+    if let Some((file, saved)) = combined {
+        if let Err(err) = apply_file_times(&file, atime, mtime) {
+            file.set_permissions(saved).map_err(|e| io_errno(&e))?;
+            return Err(io_errno(&err));
+        }
+        return Ok(());
     }
     if let Some(new_size) = size {
         OpenOptions::new()
