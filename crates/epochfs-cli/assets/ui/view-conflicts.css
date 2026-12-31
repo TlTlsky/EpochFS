@@ -3,7 +3,7 @@
 #panel-conflicts .cfl-body{flex:1;height:auto}
 /* 等待、空和出错时仍认得出是那张图纸 */
 #panel-conflicts :is(.cfl-page,.cfl-body):is([data-region=loading],[data-region=empty],[data-region=error]){margin:var(--s3) var(--s3) var(--s5);height:auto;flex:1;min-height:320px;justify-content:center;border-radius:var(--rad-leaf);box-shadow:var(--leaf);
---rule:light-dark(var(--slate-915),var(--blue-365));background:var(--grain,none),linear-gradient(var(--rule) 1px,transparent 1px) 0 -1px/100% 24px,linear-gradient(90deg,var(--rule) 1px,transparent 1px) -1px 0/48px 100%,var(--plan)}
+--rule:var(--plan-rule);background:var(--grain,none),linear-gradient(var(--rule) 1px,transparent 1px) 0 -1px/100% 24px,linear-gradient(90deg,var(--rule) 1px,transparent 1px) -1px 0/48px 100%,var(--plan)}
 #panel-conflicts .cfl-page:is([data-region=loading],[data-region=empty],[data-region=error]){height:calc(100% - var(--s3) - var(--s5))}
 #panel-conflicts [data-region]:is([data-region=empty],[data-region=error],[data-region=loading])>.state>p{background:var(--plan);box-shadow:0 0 0 4px var(--plan)}
 /* 队列 */

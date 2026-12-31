@@ -30,7 +30,7 @@
 --desk:light-dark(var(--slate-845),var(--slate-165));
 --paper:light-dark(var(--slate-925),var(--slate-185));
 --sheet:light-dark(var(--slate-976),var(--slate-220));
---plan:light-dark(var(--slate-976),var(--blue-310));
+--plan:light-dark(var(--slate-976),var(--blue-310));--plan-rule:light-dark(var(--slate-915),var(--blue-365));
 --trough:light-dark(var(--slate-780),var(--slate-125));
 /* 线:rule 是最细的分隔,rule2 是可见的边 */
 --rule:light-dark(var(--slate-900),var(--slate-290));--rule2:light-dark(var(--blue-760),var(--blue-420));
@@ -84,7 +84,7 @@
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 /* 图纸:给放图的容器加 .plan,里面的 --paper、--rule、--mute 会换成图纸上的值。
    纸的颗粒 --grain 由脚本生成一次(见 TOKENS.md),没有它也能正常显示。 */
-.plan{--paper:var(--plan);--rule:light-dark(var(--slate-915),var(--blue-365));--rule2:light-dark(var(--blue-800),var(--blue-460));--mute:light-dark(var(--slate-430),var(--blue-830));
+.plan{--paper:var(--plan);--rule:var(--plan-rule);--rule2:light-dark(var(--blue-800),var(--blue-460));--mute:light-dark(var(--slate-430),var(--blue-830));
 background:var(--grain,none),var(--paper);box-shadow:var(--leaf);border-radius:var(--rad-leaf)}
 @media(prefers-reduced-motion:reduce){:root{--d-down:.01ms;--d-hover:.01ms;--d-move:.01ms;--d-glide:.01ms;--d-moment:.01ms;--dip:none}}
 @media(max-width:600px){:root{--gutter:16px}}

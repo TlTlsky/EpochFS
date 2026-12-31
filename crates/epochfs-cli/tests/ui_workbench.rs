@@ -977,6 +977,8 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     assert_eq!(st_fsck_full, 200);
     assert_eq!(fsck_full["ok"], true);
     assert!(env.state_dir.join("fsck_watermark.json").is_file());
+    // The page prints a repair command with this path; it must work from any directory.
+    assert!(PathBuf::from(fsck_full["state_dir"].as_str().unwrap()).is_absolute());
 
     let (st_fsck_inc, fsck_inc) = ui.post_json(
         "/api/fsck",

@@ -2549,6 +2549,9 @@ fn api_fsck_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Value
     let mut payload =
         serde_json::to_value(&report).map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
     if let Some(obj) = payload.as_object_mut() {
+        // The page shows a repair command, which has to work from any directory.
+        let state_dir = std::fs::canonicalize(&app.state_dir).unwrap_or(app.state_dir.clone());
+        obj.insert("state_dir".to_string(), json!(state_dir));
         obj.insert("online_mounted".to_string(), Value::Bool(online_mounted));
         obj.insert("elapsed_ms".to_string(), json!(report.duration_ms));
         obj.insert(

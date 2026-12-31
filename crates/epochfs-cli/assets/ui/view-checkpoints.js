@@ -493,9 +493,11 @@
     if (lost) facts[1][1] = `${lost} 处找不到${full ? `，重新计算了 ${Number(cas.objects_verified) || 0} 份` : ""}`;
     if (rep.tombstoned_refs) facts.push(["主动清除的内容", `${rep.tombstoned_refs} 处，不算问题`]);
     const raw = [...errors, ...warnings];
+    const quote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+    const repair = `epochfs fsck --state-dir ${rep.state_dir ? quote(rep.state_dir) : "<状态目录>"}${rep.branch === "main" ? "" : ` --branch ${quote(String(rep.branch))}`}`;
     return `${rep.ok
       ? `<p><b>${drift || warnings.length ? "存储完好，但有要留意的地方。" : "通过，没有发现问题。"}</b>用了 ${Number(rep.elapsed_ms) || 0} 毫秒。</p>`
-      : `<div class="note"><p><b>发现问题。</b>${problems.join("")}</p><p>先不要恢复或清理。卸载后可以试着修复，损坏的内容不一定找得回来：</p><code class="cmd">epochfs fsck --state-dir ${esc(rep.state_dir || "<状态目录>")}${rep.branch === "main" ? "" : ` --branch ${esc(rep.branch)}`}</code></div>`}
+      : `<div class="note"><p><b>发现问题。</b>${problems.join("")}</p><p>先不要恢复或清理。这里只检查，不会修复。要修复，先卸载全部分支，再在终端运行下面的命令。损坏的内容不一定找得回来：</p><code class="cmd">${esc(repair)}</code></div>`}
       <dl class="kv">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
       ${raw.length ? `<details${rep.ok ? "" : " open"}><summary class="link">自检原文 ${raw.length} 条</summary><ul class="raw">${raw.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></details>` : ""}`;
   }

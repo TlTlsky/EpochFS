@@ -406,10 +406,13 @@
   // 服务端没有传来的一段。不能展开,所以单独写明,不和可以展开的折叠混在一起
   function gapRow(o) {
     const n = Math.max(Number(o.left_lines) || 0, Number(o.right_lines) || 0);
-    const html = o.changed
+    const small = !o.changed && n <= 20;
+    const html = small
+      ? `略去 ${num(n)} 行未改动`
+      : o.changed
       ? `<b>这里有${n ? `约 ${num(n)} 行` : "一段"}没有显示，其中有改动，或者没有比较过。</b>`
       : `还有 ${num(n)} 行未改动，文件太长，没有传到页面。`;
-    return { k: "g", l: null, lt: null, r: null, rt: null, html };
+    return { k: "g", l: null, lt: null, r: null, rt: null, html, small };
   }
 
   function fromPayload(rows, tone, omitted) {
@@ -626,7 +629,7 @@
     if (i < 0) return `<tr class="name"><td colspan="3">${esc(side)}</td></tr>`;
     const row = m.rows[i];
     const hunk = row.h === undefined ? "" : ` data-h="${row.h}"`;
-    if (row.k === "t" || row.k === "g") return `<tr class="${row.k === "g" ? "mark gap" : "mark"}"${hunk}><td colspan="${m.layout === "split" ? 4 : 3}">${row.html}</td></tr>`;
+    if (row.k === "t" || row.k === "g") return `<tr class="${row.k === "g" ? `mark gap${row.small ? " slim" : ""}` : "mark"}"${hunk}><td colspan="${m.layout === "split" ? 4 : 3}">${row.html}</td></tr>`;
     if (side === "b") {
       return `<tr${hunk}><td class="n l${cls(row.lc)}"${no(row.l)}></td><td class="c l${cls(row.lc)}">${code(m, i, "l", color)}</td><td class="n r${cls(row.rc)}"${no(row.r)}></td><td class="c r${cls(row.rc)}">${code(m, i, "r", color)}</td></tr>`;
     }

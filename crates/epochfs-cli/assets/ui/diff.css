@@ -72,3 +72,4 @@
 /* 服务端略去的一段:和可以展开的折叠分开,没有手形 */
 .dv .mark.gap td{text-align:center;padding:var(--s2) var(--s3);background:repeating-linear-gradient(135deg,var(--rule) 0 1px,transparent 1px 6px)}
 .dv .mark.gap td{color:var(--ink)}
+.dv .mark.slim td{padding-block:0;color:var(--mute)}
