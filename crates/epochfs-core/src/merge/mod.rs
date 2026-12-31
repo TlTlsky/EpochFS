@@ -9,7 +9,7 @@ pub mod attributes;
 pub mod commit;
 mod evidence;
 mod history;
-mod line_diff;
+pub(crate) mod line_diff;
 pub mod lineage;
 pub mod plan;
 pub mod renames;

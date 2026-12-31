@@ -80,6 +80,10 @@ impl ChunkManifest {
         &self.chunks
     }
 
+    pub(crate) fn total_len(&self) -> u64 {
+        self.total_len
+    }
+
     fn chunk_len(&self, index: usize) -> u64 {
         let size = u64::from(self.chunk_size);
         self.total_len.saturating_sub(index as u64 * size).min(size)

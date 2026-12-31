@@ -4,17 +4,19 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::coalesce::{PathRoute, PathRouter};
 use crate::fsutil;
+use crate::merge::line_diff::{Interner, diff as line_diff};
 use crate::model::{BranchId, ContentHash, EpochError, FileKind, FileState, RelPath, Result};
 use crate::staging::{is_internal_promote_name, metadata_mode};
 use crate::wal_meta::MetaDb;
 
-use super::availability::{read_cas_object_ro, read_large_prefix_ro};
+use super::availability::{StoredText, read_cas_object_ro, read_large_prefix_ro};
 use super::{
     RevisionSpec, RevisionTarget, TreeEntry, branch_work_dir, matches_path_filter,
     resolve_db_revision,
@@ -966,11 +968,21 @@ fn format_unified_hunks(ops: &[LineEdit<'_>], context_lines: usize, out: &mut St
     }
 }
 
-/// Maximum byte size (`2 MiB`) per side before [`compute_side_by_side_diff`] truncates input text.
+/// Longest text (`2 MiB`) that the web page is sent as a whole.
 pub const MAX_SIDE_BY_SIDE_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum aligned row count (`4,000`) emitted by [`compute_side_by_side_diff`] before truncation.
+/// Most changed rows returned by [`compute_side_by_side_diff`].
 pub const MAX_SIDE_BY_SIDE_DIFF_ROWS: usize = 4_000;
+
+/// Most unchanged rows returned by [`compute_side_by_side_diff`].
+pub const MAX_SIDE_BY_SIDE_EQUAL_ROWS: usize = 12_000;
+
+/// Between the first and the last difference, this much of each side is compared.
+pub(super) const MAX_COMPARED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMPARED_LINES: usize = 200_000;
+
+/// Text of the changed and of the unchanged rows, counting both sides.
+const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
 
 /// Line-level change kind for a single aligned row in [`SideBySideDiff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -992,10 +1004,24 @@ pub struct SideBySideRow {
     pub change_kind: SideBySideChangeKind,
 }
 
+/// Lines that belong before `rows[row]` (or after the last row) but were left out. There is at most
+/// one entry for each `row`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedLines {
+    pub row: usize,
+    /// `false`: the lines are the same on both sides. `true`: there are changes among them.
+    pub changed: bool,
+    pub left_start: usize,
+    pub left_lines: usize,
+    pub right_start: usize,
+    pub right_lines: usize,
+}
+
 /// Structured dual-column line diff returned by [`compute_side_by_side_diff`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SideBySideDiff {
     pub is_binary: bool,
+    /// Changes may be missing from `rows`. Left out unchanged lines alone do not count.
     pub truncated: bool,
     pub left_total_lines: usize,
     pub right_total_lines: usize,
@@ -1003,33 +1029,211 @@ pub struct SideBySideDiff {
     pub deleted_lines: usize,
     pub modified_lines: usize,
     pub rows: Vec<SideBySideRow>,
+    pub omitted: Vec<OmittedLines>,
+    /// Changed rows that were found and counted but are not in `rows`.
+    pub omitted_changed_rows: usize,
+    /// Bytes that were not compared, so that nothing is known about changes in them.
+    pub left_unread_bytes: u64,
+    pub right_unread_bytes: u64,
 }
 
-fn floor_utf8_boundary(s: &str, max_bytes: usize) -> (&str, bool) {
-    if s.len() <= max_bytes {
-        return (s, false);
+impl SideBySideDiff {
+    /// Adds what the caller could not load of either side.
+    #[must_use]
+    pub fn with_unread(mut self, left: u64, right: u64) -> Self {
+        self.left_unread_bytes += left;
+        self.right_unread_bytes += right;
+        self.truncated |= !self.is_binary && left + right > 0;
+        self
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+}
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    (&s[..end], true)
+    &s[..end]
 }
 
-fn split_clean_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        Vec::new()
-    } else {
-        text.lines().collect()
+/// Start of the line after the first `n` lines, or the end of the text.
+fn after_lines(text: &str, n: usize) -> usize {
+    let mut ends = text.bytes().enumerate().filter(|(_, b)| *b == b'\n');
+    match n {
+        0 => 0,
+        _ => ends.nth(n - 1).map_or(text.len(), |(at, _)| at + 1),
+    }
+}
+
+/// Start of the last `n` lines of a text that is empty or ends with a newline.
+fn before_last_lines(text: &str, n: usize) -> usize {
+    let mut ends = text.bytes().enumerate().rev().filter(|(_, b)| *b == b'\n');
+    ends.nth(n).map_or(0, |(at, _)| at + 1)
+}
+
+/// Lengths of the common start and the common end, both made of whole lines.
+fn common_ends(old: &str, new: &str) -> (usize, usize) {
+    if old == new {
+        return (0, old.len());
+    }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let start = a[..same]
+        .iter()
+        .rposition(|c| *c == b'\n')
+        .map_or(0, |at| at + 1);
+    let (a, b) = (&a[start..], &b[start..]);
+    let same = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let tail = &a[a.len() - same..];
+    let end = tail
+        .iter()
+        .position(|c| *c == b'\n')
+        .map_or(0, |at| tail.len() - at - 1);
+    (start, end)
+}
+
+/// The largest length to which all `lens` can be cut so that at most `max` remain in total.
+fn fair_cap(lens: impl Iterator<Item = usize>, max: usize) -> usize {
+    let mut lens: Vec<usize> = lens.collect();
+    lens.sort_unstable();
+    let mut left = max;
+    for (i, &len) in lens.iter().enumerate() {
+        let share = left / (lens.len() - i);
+        if len > share {
+            return share;
+        }
+        left -= len;
+    }
+    usize::MAX
+}
+
+/// Consecutive lines that are all equal or all changed.
+struct Block<'a> {
+    equal: bool,
+    left_start: usize,
+    right_start: usize,
+    left: &'a [&'a str],
+    right: &'a [&'a str],
+}
+
+impl Block<'_> {
+    fn rows(&self) -> usize {
+        self.left.len().max(self.right.len())
+    }
+
+    fn bytes(&self, rows: Range<usize>) -> usize {
+        let side = |lines: &[&str]| -> usize {
+            let rows = rows.start.min(lines.len())..rows.end.min(lines.len());
+            lines[rows].iter().map(|line| line.len()).sum()
+        };
+        side(self.left) + side(self.right)
+    }
+}
+
+fn push_blocks<'a>(
+    blocks: &mut Vec<Block<'a>>,
+    old: &'a [&'a str],
+    new: &'a [&'a str],
+    (left_start, right_start): (usize, usize),
+) {
+    let mut lines = Interner::default();
+    let a = lines.intern(&old.iter().map(|l| l.as_bytes()).collect::<Vec<_>>());
+    let b = lines.intern(&new.iter().map(|l| l.as_bytes()).collect::<Vec<_>>());
+    let mut push = |equal, left: Range<usize>, right: Range<usize>| {
+        if !left.is_empty() || !right.is_empty() {
+            blocks.push(Block {
+                equal,
+                left_start: left_start + left.start,
+                right_start: right_start + right.start,
+                left: &old[left],
+                right: &new[right],
+            });
+        }
+    };
+    let (mut i, mut j) = (0, 0);
+    for hunk in line_diff(&a, &b) {
+        push(true, i..hunk.old.start, j..hunk.new.start);
+        (i, j) = (hunk.old.end, hunk.new.end);
+        push(false, hunk.old, hunk.new);
+    }
+    push(true, i..old.len(), j..new.len());
+}
+
+impl SideBySideDiff {
+    fn omit(&mut self, changed: bool, left: Range<usize>, right: Range<usize>) {
+        if left.is_empty() && right.is_empty() {
+            return;
+        }
+        if let Some(last) = self.omitted.last_mut()
+            && last.row == self.rows.len()
+        {
+            last.changed |= changed;
+            last.left_lines += left.len();
+            last.right_lines += right.len();
+            return;
+        }
+        self.omitted.push(OmittedLines {
+            row: self.rows.len(),
+            changed,
+            left_start: left.start,
+            left_lines: left.len(),
+            right_start: right.start,
+            right_lines: right.len(),
+        });
+    }
+
+    fn push_block(&mut self, block: &Block<'_>, shown: &[Range<usize>]) {
+        let clip = |line: &str, unread: &mut u64| {
+            let text = floor_utf8_boundary(line, MAX_SIDE_BY_SIDE_DIFF_BYTES);
+            *unread += (line.len() - text.len()) as u64;
+            text.to_owned()
+        };
+        let part = |lines: &[&str], start: usize, rows: Range<usize>| {
+            start + rows.start.min(lines.len())..start + rows.end.min(lines.len())
+        };
+        let mut at = 0;
+        let end = block.rows()..block.rows();
+        for range in shown.iter().chain([&end]) {
+            let gap = at..range.start;
+            self.omit(
+                !block.equal,
+                part(block.left, block.left_start, gap.clone()),
+                part(block.right, block.right_start, gap),
+            );
+            for i in range.clone() {
+                let (left, right) = (block.left.get(i), block.right.get(i));
+                self.rows.push(SideBySideRow {
+                    left_lineno: left.map(|_| block.left_start + i),
+                    left_text: left.map(|l| clip(l, &mut self.left_unread_bytes)),
+                    right_lineno: right.map(|_| block.right_start + i),
+                    right_text: right.map(|r| clip(r, &mut self.right_unread_bytes)),
+                    change_kind: match (left, right) {
+                        _ if block.equal => SideBySideChangeKind::Equal,
+                        (Some(_), Some(_)) => SideBySideChangeKind::Modify,
+                        (Some(_), None) => SideBySideChangeKind::Delete,
+                        _ => SideBySideChangeKind::Add,
+                    },
+                });
+            }
+            at = range.end;
+        }
     }
 }
 
 /// Computes an aligned left/right side-by-side line diff between `old_bytes` and `new_bytes`.
 ///
-/// - Accurately detects binary payloads (NUL bytes or invalid UTF-8) without breaking multi-byte UTF-8 Chinese text.
-/// - Pairs consecutive deletion + insertion runs into [`SideBySideChangeKind::Modify`] rows while keeping
-///   unpaired lines as [`SideBySideChangeKind::Delete`] or [`SideBySideChangeKind::Add`] with exact 1-based line numbers.
-/// - Protects memory and UI rendering latency on huge files via UTF-8-safe byte and row truncation caps.
+/// - Payloads with NUL bytes or invalid UTF-8 are binary and have no rows.
+/// - Lines removed and added at the same place are paired into [`SideBySideChangeKind::Modify`]
+///   rows, the rest are [`SideBySideChangeKind::Delete`] or [`SideBySideChangeKind::Add`].
+/// - The number of rows is bounded, but wherever a change is in the file, its first rows are
+///   returned: long changes are shortened first, and unchanged lines are left out far from changes.
+///   Only with more than [`MAX_SIDE_BY_SIDE_DIFF_ROWS`] separate changes are the last ones missing.
+/// - What is missing is listed in [`SideBySideDiff::omitted`].
 #[must_use]
 pub fn compute_side_by_side_diff(old_bytes: &[u8], new_bytes: &[u8]) -> SideBySideDiff {
     if is_binary_payload(old_bytes) || is_binary_payload(new_bytes) {
@@ -1038,127 +1242,132 @@ pub fn compute_side_by_side_diff(old_bytes: &[u8], new_bytes: &[u8]) -> SideBySi
             ..SideBySideDiff::default()
         };
     }
+    let old = std::str::from_utf8(old_bytes).unwrap_or("");
+    let new = std::str::from_utf8(new_bytes).unwrap_or("");
 
-    let old_full = std::str::from_utf8(old_bytes).unwrap_or("");
-    let new_full = std::str::from_utf8(new_bytes).unwrap_or("");
-    let (old_text, old_trunc) = floor_utf8_boundary(old_full, MAX_SIDE_BY_SIDE_DIFF_BYTES);
-    let (new_text, new_trunc) = floor_utf8_boundary(new_full, MAX_SIDE_BY_SIDE_DIFF_BYTES);
-    let mut truncated = old_trunc || new_trunc;
-
-    let old_lines = split_clean_lines(old_text);
-    let new_lines = split_clean_lines(new_text);
-    let left_total_lines = old_lines.len();
-    let right_total_lines = new_lines.len();
-
-    let ops = myers_diff_lines(&old_lines, &new_lines);
-    let mut rows = Vec::with_capacity(ops.len().min(MAX_SIDE_BY_SIDE_DIFF_ROWS));
-    let mut l_no = 1usize;
-    let mut r_no = 1usize;
-    let mut added_lines = 0usize;
-    let mut deleted_lines = 0usize;
-    let mut modified_lines = 0usize;
-
-    let mut idx = 0usize;
-    while idx < ops.len() {
-        match ops[idx] {
-            LineEdit::Equal(line) => {
-                if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
-                    rows.push(SideBySideRow {
-                        left_lineno: Some(l_no),
-                        left_text: Some(line.to_owned()),
-                        right_lineno: Some(r_no),
-                        right_text: Some(line.to_owned()),
-                        change_kind: SideBySideChangeKind::Equal,
-                    });
-                } else {
-                    truncated = true;
-                }
-                l_no += 1;
-                r_no += 1;
-                idx += 1;
-            }
-            LineEdit::Delete(_) | LineEdit::Insert(_) => {
-                let mut dels = Vec::new();
-                let mut adds = Vec::new();
-                while idx < ops.len() {
-                    match ops[idx] {
-                        LineEdit::Delete(d) => {
-                            dels.push(d);
-                            idx += 1;
-                        }
-                        LineEdit::Insert(a) => {
-                            adds.push(a);
-                            idx += 1;
-                        }
-                        LineEdit::Equal(_) => break,
-                    }
-                }
-                let span = dels.len().max(adds.len());
-                for k in 0..span {
-                    match (dels.get(k).copied(), adds.get(k).copied()) {
-                        (Some(d), Some(a)) => {
-                            modified_lines += 1;
-                            if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
-                                rows.push(SideBySideRow {
-                                    left_lineno: Some(l_no),
-                                    left_text: Some(d.to_owned()),
-                                    right_lineno: Some(r_no),
-                                    right_text: Some(a.to_owned()),
-                                    change_kind: SideBySideChangeKind::Modify,
-                                });
-                            } else {
-                                truncated = true;
-                            }
-                            l_no += 1;
-                            r_no += 1;
-                        }
-                        (Some(d), None) => {
-                            deleted_lines += 1;
-                            if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
-                                rows.push(SideBySideRow {
-                                    left_lineno: Some(l_no),
-                                    left_text: Some(d.to_owned()),
-                                    right_lineno: None,
-                                    right_text: None,
-                                    change_kind: SideBySideChangeKind::Delete,
-                                });
-                            } else {
-                                truncated = true;
-                            }
-                            l_no += 1;
-                        }
-                        (None, Some(a)) => {
-                            added_lines += 1;
-                            if rows.len() < MAX_SIDE_BY_SIDE_DIFF_ROWS {
-                                rows.push(SideBySideRow {
-                                    left_lineno: None,
-                                    left_text: None,
-                                    right_lineno: Some(r_no),
-                                    right_text: Some(a.to_owned()),
-                                    change_kind: SideBySideChangeKind::Add,
-                                });
-                            } else {
-                                truncated = true;
-                            }
-                            r_no += 1;
-                        }
-                        (None, None) => {}
-                    }
-                }
+    // Only what lies between the first and the last difference has to be compared.
+    let (start, end) = common_ends(old, new);
+    let from = before_last_lines(&old[..start], MAX_SIDE_BY_SIDE_EQUAL_ROWS);
+    let head_lines = old[..from].lines().count();
+    let tail = &old[old.len() - end..];
+    let (tail, rest) = tail.split_at(after_lines(tail, MAX_SIDE_BY_SIDE_EQUAL_ROWS));
+    let cut = |text: &str| {
+        let middle = &text[start..text.len() - end];
+        let mut len = middle.len();
+        if len > MAX_COMPARED_BYTES {
+            len = floor_utf8_boundary(middle, MAX_COMPARED_BYTES).len();
+            if let Some(line_end) = middle[..len].rfind('\n') {
+                len = line_end + 1;
             }
         }
+        len = after_lines(&middle[..len], MAX_COMPARED_LINES);
+        (start + len, text.len() - end - start - len)
+    };
+    let ((old_to, old_unread), (new_to, new_unread)) = (cut(old), cut(new));
+    let old_lines: Vec<&str> = old[from..old_to].lines().collect();
+    let new_lines: Vec<&str> = new[from..new_to].lines().collect();
+    let tail_lines: Vec<&str> = tail.lines().collect();
+    let rest_lines = rest.lines().count();
+    let unread_lines = |text: &str, to: usize| {
+        let unread = &text[to..text.len() - end];
+        // The end of a line that was cut in two is not another line.
+        let cut_line = to > 0 && !unread.is_empty() && !text[..to].ends_with('\n');
+        unread.lines().count() - usize::from(cut_line)
+    };
+    let left_unread = unread_lines(old, old_to);
+    let right_unread = unread_lines(new, new_to);
+
+    let first = head_lines + 1;
+    let left_gap = first + old_lines.len();
+    let right_gap = first + new_lines.len();
+    let mut blocks = Vec::new();
+    push_blocks(&mut blocks, &old_lines, &new_lines, (first, first));
+    let compared = blocks.len();
+    if !tail_lines.is_empty() {
+        blocks.push(Block {
+            equal: true,
+            left_start: left_gap + left_unread,
+            right_start: right_gap + right_unread,
+            left: &tail_lines,
+            right: &tail_lines,
+        });
     }
 
-    SideBySideDiff {
-        is_binary: false,
-        truncated,
-        left_total_lines,
-        right_total_lines,
-        added_lines,
-        deleted_lines,
-        modified_lines,
-        rows,
+    let count = blocks.len();
+    let shown = |i: usize, cap: usize| -> [Range<usize>; 2] {
+        let rows = blocks[i].rows();
+        if rows <= cap {
+            [0..rows, rows..rows]
+        } else if !blocks[i].equal || i + 1 == count {
+            [0..cap, rows..rows]
+        } else if i == 0 {
+            [rows - cap..rows, rows..rows]
+        } else {
+            [0..cap / 2, rows - (cap - cap / 2)..rows]
+        }
+    };
+    let cap_for = |equal: bool, max_rows: usize, min: usize| {
+        let of_kind = || (0..count).filter(|i| blocks[*i].equal == equal);
+        let longest = of_kind().map(|i| blocks[i].rows()).max().unwrap_or(0);
+        let mut cap = fair_cap(of_kind().map(|i| blocks[i].rows()), max_rows).min(longest);
+        cap = cap.max(min);
+        let bytes = |cap: usize| -> usize {
+            of_kind()
+                .flat_map(|i| shown(i, cap).into_iter().map(move |rows| (i, rows)))
+                .map(|(i, rows)| blocks[i].bytes(rows))
+                .sum()
+        };
+        while cap > min && bytes(cap) > MAX_ROW_BYTES {
+            cap /= 2;
+        }
+        cap
+    };
+    let changed_cap = cap_for(false, MAX_SIDE_BY_SIDE_DIFF_ROWS, 1);
+    let equal_cap = cap_for(true, MAX_SIDE_BY_SIDE_EQUAL_ROWS, 0);
+
+    let mut diff = SideBySideDiff {
+        left_total_lines: left_gap - 1 + left_unread + tail_lines.len() + rest_lines,
+        right_total_lines: right_gap - 1 + right_unread + tail_lines.len() + rest_lines,
+        left_unread_bytes: old_unread as u64,
+        right_unread_bytes: new_unread as u64,
+        ..SideBySideDiff::default()
+    };
+    diff.omit(false, 1..first, 1..first);
+    let mut changed_left = MAX_SIDE_BY_SIDE_DIFF_ROWS;
+    for (i, block) in blocks.iter().enumerate() {
+        if i == compared {
+            diff.omit(
+                true,
+                left_gap..left_gap + left_unread,
+                right_gap..right_gap + right_unread,
+            );
+        }
+        if block.equal {
+            diff.push_block(block, &shown(i, equal_cap));
+            continue;
+        }
+        let paired = block.left.len().min(block.right.len());
+        diff.modified_lines += paired;
+        diff.deleted_lines += block.left.len() - paired;
+        diff.added_lines += block.right.len() - paired;
+        let rows = block.rows().min(changed_cap).min(changed_left);
+        changed_left -= rows;
+        diff.omitted_changed_rows += block.rows() - rows;
+        diff.push_block(block, std::slice::from_ref(&(0..rows)));
     }
+    if compared == count {
+        diff.omit(
+            true,
+            left_gap..left_gap + left_unread,
+            right_gap..right_gap + right_unread,
+        );
+    }
+    let left = diff.left_total_lines + 1;
+    let right = diff.right_total_lines + 1;
+    diff.omit(false, left - rest_lines..left, right - rest_lines..right);
+    diff.truncated =
+        diff.omitted_changed_rows > 0 || diff.left_unread_bytes > 0 || diff.right_unread_bytes > 0;
+    diff
 }
 
 /// Result of comparing two revisions side-by-side for a selected file path.
@@ -1227,9 +1436,9 @@ pub fn diff_revisions_side_by_side(
     )?;
 
     let extract_side =
-        |entries: &[TreeEntry], src: &ByteSource<'_>| -> Result<(FileState, Vec<u8>)> {
+        |entries: &[TreeEntry], src: &ByteSource<'_>| -> Result<(FileState, StoredText)> {
             let Some(te) = entries.iter().find(|e| e.rel_path == rel) else {
-                return Ok((FileState::default(), Vec::new()));
+                return Ok((FileState::default(), StoredText::default()));
             };
             let state = FileState {
                 exists: true,
@@ -1239,22 +1448,24 @@ pub fn diff_revisions_side_by_side(
                 content_hash: te.content_hash,
             };
             if te.kind == FileKind::Dir {
-                return Ok((state, Vec::new()));
+                return Ok((state, StoredText::default()));
             }
-            let bytes = match src.read_entry_payload(te)? {
-                EntryPayload::Bytes(b) => b,
-                EntryPayload::Purged => b"[PURGED]\n".to_vec(),
+            let whole = |bytes| StoredText { bytes, unread: 0 };
+            let text = match src.read_entry_payload(te)? {
+                EntryPayload::Bytes(b) => whole(b),
+                EntryPayload::Purged => whole(b"[PURGED]\n".to_vec()),
                 EntryPayload::Large => match te.content_hash {
                     Some(hash) => read_large_prefix_ro(&cas_dir, &hash)?,
-                    None => Vec::new(),
+                    None => StoredText::default(),
                 },
             };
-            Ok((state, bytes))
+            Ok((state, text))
         };
 
-    let (before_state, old_bytes) = extract_side(&left_entries, &left_src)?;
-    let (after_state, new_bytes) = extract_side(&right_entries, &right_src)?;
-    let diff = compute_side_by_side_diff(&old_bytes, &new_bytes);
+    let (before_state, old) = extract_side(&left_entries, &left_src)?;
+    let (after_state, new) = extract_side(&right_entries, &right_src)?;
+    let diff =
+        compute_side_by_side_diff(&old.bytes, &new.bytes).with_unread(old.unread, new.unread);
 
     Ok(RevisionSideBySideDiff {
         from_rev: from_rev.to_owned(),

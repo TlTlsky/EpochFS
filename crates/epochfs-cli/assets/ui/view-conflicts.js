@@ -124,7 +124,7 @@
       $("cfl-diff-title").textContent = `被覆盖保护的冲突副本（左：prev · 会话 ${c.prev_session || "-"}） vs 主文件当前内容（右：curr · 会话 ${c.curr_session}）`;
       $("cfl-diff-container").innerHTML = UI.diff.html({
           is_binary: Boolean(c.is_binary),
-          truncated: false,
+          truncated: Boolean(c.truncated),
           rows: c.sidecar_diff_rows || [],
         }, {
         left: `被覆盖冲突副本 prev (${c.prev_session || "-"})`,

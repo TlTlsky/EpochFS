@@ -250,6 +250,227 @@ fn compute_side_by_side_diff_handles_chinese_utf8_alignment_binary_and_truncatio
     assert_eq!(huge_diff.rows.len(), MAX_SIDE_BY_SIDE_DIFF_ROWS);
 }
 
+/// Checks the promises of the side-by-side diff that hold for every pair of texts: together,
+/// `rows` and `omitted` are each side exactly once and in order, equal rows are equal, no change is
+/// passed off as unchanged, and the numbers add up. Returns the diff.
+fn checked_side_by_side(old: &str, new: &str) -> super::SideBySideDiff {
+    use super::{SideBySideChangeKind as Kind, compute_side_by_side_diff};
+    let diff = compute_side_by_side_diff(old.as_bytes(), new.as_bytes());
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (mut l, mut r) = (0, 0);
+    let mut omitted = diff.omitted.iter().peekable();
+    let (mut missing, mut shown) = (0, 0);
+    for i in 0..=diff.rows.len() {
+        while let Some(o) = omitted.next_if(|o| o.row == i) {
+            assert_eq!((o.left_start, o.right_start), (l + 1, r + 1), "{o:?}");
+            if !o.changed {
+                assert_eq!(a[l..l + o.left_lines], b[r..r + o.right_lines]);
+            }
+            missing += usize::from(o.changed);
+            l += o.left_lines;
+            r += o.right_lines;
+        }
+        let Some(row) = diff.rows.get(i) else { break };
+        if row.left_lineno.is_some() {
+            assert_eq!(row.left_lineno, Some(l + 1));
+            assert!(a[l].starts_with(row.left_text.as_deref().unwrap()));
+            l += 1;
+        }
+        if row.right_lineno.is_some() {
+            assert_eq!(row.right_lineno, Some(r + 1));
+            assert!(b[r].starts_with(row.right_text.as_deref().unwrap()));
+            r += 1;
+        }
+        if row.change_kind == Kind::Equal {
+            assert_eq!(a[l - 1], b[r - 1]);
+        } else {
+            shown += 1;
+        }
+    }
+    assert!(omitted.next().is_none());
+    assert_eq!((l, r), (a.len(), b.len()));
+    assert_eq!(
+        (diff.left_total_lines, diff.right_total_lines),
+        (a.len(), b.len())
+    );
+    let changed = diff.added_lines + diff.deleted_lines + diff.modified_lines;
+    assert_eq!(changed, shown + diff.omitted_changed_rows);
+    let unread = diff.left_unread_bytes + diff.right_unread_bytes;
+    assert_eq!(diff.truncated, diff.omitted_changed_rows > 0 || unread > 0);
+    assert!(diff.truncated || missing == 0);
+    assert!(shown <= super::MAX_SIDE_BY_SIDE_DIFF_ROWS);
+    assert!(diff.rows.len() - shown <= super::MAX_SIDE_BY_SIDE_EQUAL_ROWS);
+    diff
+}
+
+fn numbered(lines: std::ops::Range<usize>) -> String {
+    lines.map(|i| format!("line {i}\n")).collect()
+}
+
+fn shows(diff: &super::SideBySideDiff, text: &str) -> bool {
+    let is = |side: &Option<String>| side.as_deref() == Some(text);
+    diff.rows
+        .iter()
+        .any(|r| is(&r.right_text) || is(&r.left_text))
+}
+
+#[test]
+fn side_by_side_diff_shows_changes_anywhere_in_a_long_file() {
+    // At the end only, far beyond the old limit of 4,000 rows.
+    let old = numbered(0..30_000);
+    let new = old.replace("line 29990\n", "changed\n");
+    let diff = checked_side_by_side(&old, &new);
+    assert!(shows(&diff, "changed"));
+    assert!(!diff.truncated);
+    assert_eq!(diff.omitted.len(), 1);
+    assert!(!diff.omitted[0].changed);
+
+    // At both ends.
+    let both = new.replace("line 3\n", "first\n");
+    let diff = checked_side_by_side(&old, &both);
+    assert!(shows(&diff, "first") && shows(&diff, "changed"));
+    assert!(!diff.truncated);
+
+    // A long insertion is shortened, not what comes after it.
+    let block: String = (0..9_000).map(|i| format!("block {i}\n")).collect();
+    let diff = checked_side_by_side(&old, &(block + &new));
+    assert!(shows(&diff, "block 0") && shows(&diff, "changed"));
+    assert!(diff.truncated);
+    assert_eq!(diff.omitted_changed_rows, 9_001 - 4_000);
+
+    // More edits than the old search could follow, which made it report everything as changed.
+    let scattered: String = (0..30_000)
+        .map(|i| match i % 10 {
+            0 => format!("edit {i}\n"),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    let diff = checked_side_by_side(&old, &scattered);
+    assert_eq!(diff.modified_lines, 3_000);
+    assert!(shows(&diff, "edit 29990") && !diff.truncated);
+
+    // Nothing changed.
+    let diff = checked_side_by_side(&old, &old);
+    assert!(!diff.truncated && diff.rows[0].left_lineno == Some(1));
+}
+
+#[test]
+fn side_by_side_diff_names_what_was_not_compared() {
+    // 14 MB, the changes are in the first and in the last line.
+    let line = "x".repeat(99);
+    let body: String = (0..140_000).map(|i| format!("{i:08}{line}\n")).collect();
+    let diff = checked_side_by_side(&format!("a\n{body}b\n"), &format!("c\n{body}d\n"));
+    assert!(diff.truncated && diff.left_unread_bytes > 0 && diff.right_unread_bytes > 0);
+    assert!(diff.omitted.iter().any(|o| o.changed && o.left_lines > 0));
+
+    // One of them alone is found.
+    let diff = checked_side_by_side(&format!("{body}b\n"), &format!("{body}d\n"));
+    assert!(shows(&diff, "d") && !diff.truncated);
+    let text = |d: &super::SideBySideDiff| -> usize {
+        let len = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+        d.rows
+            .iter()
+            .map(|r| len(&r.left_text) + len(&r.right_text))
+            .sum()
+    };
+    assert!(text(&diff) < 5 << 20);
+
+    // A single line longer than everything that is returned.
+    let (old, new) = ("中".repeat(4_000_000), "文".repeat(4_000_000));
+    let diff = checked_side_by_side(&old, &new);
+    assert!(diff.truncated && diff.rows.len() == 1);
+    assert_eq!(diff.modified_lines, 1);
+}
+
+#[test]
+fn side_by_side_diff_accounts_for_every_line_of_random_texts() {
+    let mut state = 7u64;
+    let mut random = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    };
+    for round in 0..400 {
+        let words = 2 + random(40);
+        let mut lines: Vec<String> = (0..random(60))
+            .map(|_| format!("w{}", random(words)))
+            .collect();
+        let end = |n| ["", "\n", "\r\n"][n];
+        let old = lines.join("\n") + end(random(3));
+        for _ in 0..random(12) {
+            let at = random(lines.len() + 1);
+            if random(2) == 0 || at == lines.len() {
+                lines.insert(at, format!("w{}", random(words)));
+            } else {
+                lines.remove(at);
+            }
+        }
+        let new = lines.join(if round % 5 == 0 { "\r\n" } else { "\n" }) + end(random(3));
+        let diff = checked_side_by_side(&old, &new);
+        assert!(!diff.truncated && diff.omitted.is_empty());
+    }
+}
+
+/// `cargo test --release -p epochfs-core --lib side_by_side_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement"]
+fn side_by_side_cost() {
+    let mut state = 7u64;
+    let mut noise = |lines: usize, words: u64| -> String {
+        (0..lines)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                format!("{:x}\n", (state >> 33) % words)
+            })
+            .collect()
+    };
+    let body = numbered(0..30_000);
+    let huge = numbered(0..5_000_000);
+    let cases = [
+        (
+            "30k lines, last changed",
+            body.clone(),
+            body.clone() + "z\n",
+        ),
+        (
+            "30k lines, all rewritten",
+            body.clone(),
+            noise(30_000, 1 << 30),
+        ),
+        ("60 MB, last changed", huge.clone(), huge + "z\n"),
+        (
+            "1M different lines",
+            noise(1_000_000, 1 << 30),
+            noise(1_000_000, 1 << 30),
+        ),
+        (
+            "1M lines of 16 kinds",
+            noise(1_000_000, 16),
+            noise(1_000_000, 16),
+        ),
+        (
+            "1M lines of 5000 kinds",
+            noise(1_000_000, 5000),
+            noise(1_000_000, 5000),
+        ),
+    ];
+    for (name, old, new) in cases {
+        let start = std::time::Instant::now();
+        let diff = super::compute_side_by_side_diff(old.as_bytes(), new.as_bytes());
+        let took = start.elapsed();
+        let json = serde_json::to_string(&diff).unwrap().len();
+        println!(
+            "{name}: {took:?}, {} rows, {} KiB, truncated {}",
+            diff.rows.len(),
+            json / 1024,
+            diff.truncated
+        );
+    }
+}
+
 #[test]
 fn nul_byte_after_8kib_detected_as_binary_and_compact_myers_backtracks_accurately() {
     use super::{

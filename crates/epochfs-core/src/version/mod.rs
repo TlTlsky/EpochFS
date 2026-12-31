@@ -31,7 +31,10 @@ pub use crate::model::{BranchRecord, CheckpointRecord, RestoreReport};
 use crate::runtime::validate_ws_id;
 use crate::wal_meta::MetaDb;
 
-pub use availability::{ContentAvailability, content_availability, read_cas_or_tombstone_ro};
+pub use availability::{
+    ContentAvailability, StoredText, content_availability, read_cas_or_tombstone_ro,
+    read_stored_text_ro,
+};
 pub use baseline::seed_workspace_baseline;
 pub use checkpoint::{
     CheckpointOptions, create_checkpoint, create_checkpoint_with_journal, validate_checkpoint_name,
@@ -43,9 +46,9 @@ use diff::{
 };
 pub use diff::{
     DiffChangeKind, DiffResult, DiffSummary, FileDiff, MAX_SIDE_BY_SIDE_DIFF_BYTES,
-    MAX_SIDE_BY_SIDE_DIFF_ROWS, RevisionSideBySideDiff, SideBySideChangeKind, SideBySideDiff,
-    SideBySideRow, compute_side_by_side_diff, diff_revisions, diff_revisions_side_by_side,
-    diff_revisions_with_context,
+    MAX_SIDE_BY_SIDE_DIFF_ROWS, MAX_SIDE_BY_SIDE_EQUAL_ROWS, OmittedLines, RevisionSideBySideDiff,
+    SideBySideChangeKind, SideBySideDiff, SideBySideRow, compute_side_by_side_diff, diff_revisions,
+    diff_revisions_side_by_side, diff_revisions_with_context,
 };
 pub use fork::{ForkOptions, fork_branch};
 pub use materialize::materialize_tree_cow_hardlink;

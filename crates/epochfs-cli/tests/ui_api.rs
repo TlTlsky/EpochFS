@@ -361,6 +361,99 @@ fn set(mut value: Value, key: &str, to: impl Into<Value>) -> Value {
     value
 }
 
+fn numbered(lines: usize) -> String {
+    (0..lines).map(|i| format!("line {i}\n")).collect()
+}
+
+/// Whether the rows of a comparison contain `text` as the new version of a line.
+fn shows(diff: &Value, text: &str) -> bool {
+    let rows = diff["rows"]
+        .as_array()
+        .or(diff["sidecar_diff_rows"].as_array());
+    rows.unwrap().iter().any(|r| r["right_text"] == text)
+}
+
+#[test]
+fn changes_far_down_in_a_long_file_are_shown() {
+    for v3 in [false, true] {
+        let old = numbered(20_000);
+        let ws = Ws::new(&[("log.txt", &old)], v3);
+        let before = ws.put(old.as_bytes());
+        let new = old.replace("line 19990\n", "late\n");
+        let (seq, _) = ws.change("s1", "log.txt", &before, new.as_bytes());
+        let ui = Ui::start(&ws, &[]);
+        let revisions = format!("from=@seq:{}&to=@seq:{seq}&path=log.txt", seq - 1);
+        for query in [format!("seq={seq}"), revisions] {
+            let diff = ui.get(&format!("/api/diff?{query}"));
+            assert!(shows(&diff, "late"), "{query}");
+            assert_eq!(diff["truncated"], false);
+            assert_eq!(diff["modified_lines"], 1);
+            assert_eq!(diff["left_total_lines"], 20_000);
+            let omitted = &diff["omitted"][0];
+            assert_eq!(
+                (&omitted["row"], &omitted["changed"]),
+                (&json!(0), &json!(false))
+            );
+            let first = diff["rows"][0]["left_lineno"].as_u64().unwrap();
+            assert_eq!(omitted["left_lines"], first - 1);
+        }
+    }
+}
+
+#[test]
+fn a_file_stored_in_chunks_is_marked_as_not_fully_compared() {
+    let ws = Ws::new(&[("big.txt", "x\n")], true);
+    let cas = CasStore::open(ws.root.join("state"), CasConfig::new(1 << 20)).unwrap();
+    let old = numbered(1_000_000);
+    let new = old.clone() + "late\n";
+    let state = |text: &str| FileState {
+        exists: true,
+        kind: Some(FileKind::File),
+        size: text.len() as u64,
+        mode: 0o644,
+        content_hash: Some(cas.put_bytes(text.as_bytes()).unwrap().hash),
+    };
+    let seq = ws.commit(vec![event("s1", "big.txt", state(&old), state(&new))])[0];
+    let ui = Ui::start(&ws, &[]);
+    let diff = ui.get(&format!("/api/diff?seq={seq}"));
+    assert_eq!(diff["truncated"], true);
+    let unread = |side: &str| diff[side].as_u64().unwrap();
+    assert_eq!(
+        unread("right_unread_bytes"),
+        unread("left_unread_bytes") + 5
+    );
+    assert_eq!(unread("left_unread_bytes"), old.len() as u64 - (8 << 20));
+}
+
+#[test]
+fn a_conflict_shows_what_a_decision_discards_in_long_files() {
+    let ws = Ws::new(&[("a.txt", "zero\n")], true);
+    ws.conflict(&ws.put(b"zero\n"));
+    let curr = ws.put(b"two\n");
+    let ui = Ui::start(&ws, &[]);
+
+    // Small texts are sent whole, and the page compares them.
+    let (_, small) = ws.change("s2", "a.txt", &curr, b"three\n");
+    let shown = ui.conflict();
+    assert_eq!(
+        (&shown["truncated"], &shown["omitted"]),
+        (&json!(false), &json!([]))
+    );
+    assert_eq!(shown["texts_truncated"]["current"], false);
+    assert_eq!(shown["current_diff"], Value::Null);
+
+    // Of a long one the end is not in `current_text`, and the comparison says how much is missing.
+    let long = numbered(300_000) + "late\n";
+    ws.change("s2", "a.txt", &small, long.as_bytes());
+    let shown = ui.conflict();
+    assert_eq!(shown["texts_truncated"]["current"], true);
+    assert_eq!(shown["texts_truncated"]["curr"], false);
+    let diff = &shown["current_diff"];
+    assert_eq!(diff["truncated"], true);
+    assert_eq!(diff["rows"].as_array().unwrap().len(), 4_000);
+    assert_eq!(diff["omitted"][0]["right_lines"], 300_001 - 4_000);
+}
+
 #[test]
 fn a_conflict_is_only_decided_as_it_was_shown() {
     for v3 in [false, true] {
