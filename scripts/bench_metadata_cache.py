@@ -8,7 +8,6 @@ separately, because opening a file refreshes its attributes. In the "busy" cells
 is calling `stat` all the while, so that lookups race with the change. Cells give p50, p99 and n.
 """
 import argparse
-import json
 import os
 import shutil
 import subprocess
@@ -275,13 +274,15 @@ def main():
         if key.startswith("GIT_"):
             del os.environ[key]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    args.scratch.mkdir(exist_ok=True, parents=True)
     args.out.parent.mkdir(exist_ok=True, parents=True)
     results = {
         "files": args.files, "seed": 20261226, "runs": args.runs,
         "planned_rounds": args.runs, "cells": {},
         **eval_lib.binary_fingerprints(args.bin),
     }
+    # An interrupted rerun must not leave an older, complete set of cells here.
+    eval_lib.write_json_atomic(args.out, results)
+    args.scratch.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as temp:
         root = Path(temp)
         eval_lib.check_ext4(root)
@@ -295,7 +296,7 @@ def main():
                     print(f"ttl{ttl} {name:<24} stale {cell['stale_first_look']}/{cell['n']}"
                           f"  visible after ms p50 {cell['p50']:.3f} p99 {cell['p99']:.3f}",
                           flush=True)
-                args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                eval_lib.write_json_atomic(args.out, results)
 
 
 def run_speed(root, results, args):
@@ -321,7 +322,7 @@ def run_speed(root, results, args):
                   cell["stat_ms"]["median"], "git after pause",
                   cell["git_after_pause_ms"]["p50"], "one stat p50/p99 ms",
                   cell["single_stat_ms"]["p50"], cell["single_stat_ms"]["p99"], flush=True)
-            args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+            eval_lib.write_json_atomic(args.out, results)
 
 
 if __name__ == "__main__":

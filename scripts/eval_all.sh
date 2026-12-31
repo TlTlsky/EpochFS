@@ -261,9 +261,6 @@ fi
 run_stage() {
     local stage="$1"
     shift
-    PYTHONPATH="$SCRIPT_DIR" python3 -c \
-        'import sys, eval_lib; eval_lib.record_stage_binary(*sys.argv[1:])' \
-        "$RUN_DIR" "$stage" "$EPOCHFS_BIN" "$BIN_SHA" "${EPOCHFS_MCP_BIN:-}" "$MCP_SHA"
     "$@"
     if [[ "$(sha256sum < "$EPOCHFS_BIN" | cut -d' ' -f1)" != "$BIN_SHA" ]]; then
         echo "error: $EPOCHFS_BIN changed during the run (stage $stage)" >&2
@@ -273,6 +270,11 @@ run_stage() {
         echo "error: $EPOCHFS_MCP_BIN changed during the run (stage $stage)" >&2
         exit 1
     fi
+    # E3/E4 archives the previous samples and ledger at startup. Only append
+    # the new record after the stage has finished and its binaries still match.
+    PYTHONPATH="$SCRIPT_DIR" python3 -c \
+        'import sys, eval_lib; eval_lib.record_stage_binary(*sys.argv[1:])' \
+        "$RUN_DIR" "$stage" "$EPOCHFS_BIN" "$BIN_SHA" "${EPOCHFS_MCP_BIN:-}" "$MCP_SHA"
 }
 
 if stage_enabled e2; then

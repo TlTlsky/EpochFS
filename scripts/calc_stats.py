@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 if __package__:
-    from .eval_lib import verify_env_manifest_binary_consistency
+    from .eval_lib import read_env_manifest, verify_env_manifest_binary_consistency
 else:
-    from eval_lib import verify_env_manifest_binary_consistency
+    from eval_lib import read_env_manifest, verify_env_manifest_binary_consistency
 
 # Student two-sided t_{0.975, df} critical values for 95% confidence interval (df = 1..30).
 T_CRIT_975: dict[int, float] = {
@@ -1025,12 +1025,15 @@ def _extract_mode_rounds(
         if not isinstance(row, dict):
             invalid += 1
             continue
-        if row.get("warmup"):
+        warmup = row.get("warmup", False)
+        if not isinstance(warmup, bool):
+            invalid += 1
             continue
-        idx = row.get("round_idx")
-        if idx is None:
-            idx = row.get("iteration")
-        if type(idx) is not int or idx < 1:
+        if warmup:
+            continue
+        idx = row.get("round_idx", row.get("iteration"))
+        iteration = row.get("iteration", idx)
+        if type(idx) is not int or idx < 1 or type(iteration) is not int or iteration != idx:
             invalid += 1
             continue
         if idx in rounds:
@@ -1057,7 +1060,8 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
     fingerprints = _reported_fingerprints(data)
     if not isinstance(cells, dict) or not cells:
         return {"status": "empty", "path": str(json_path), "modes": {},
-                "comparisons": {}, **fingerprints}
+                "comparisons": {}, "complete": False, "headline_allowed": False,
+                "completion_status": "INCOMPLETE", **fingerprints}
 
     planned = data.get("planned_rounds", data.get("runs"))
     if type(planned) is not int or planned < 1:
@@ -1079,7 +1083,7 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
         completed[mode] = sorted(i for i, r in by_round.items() if len(r) == len(CACHE_METRICS))
         modes[mode] = {
             "label": METADATA_CACHE_MODE_LABELS.get(mode, mode),
-            "warmup_rows_excluded": sum(1 for r in rows if isinstance(r, dict) and r.get("warmup")),
+            "warmup_rows_excluded": sum(1 for r in rows if isinstance(r, dict) and r.get("warmup") is True),
             "completed_rounds": len(completed[mode]),
         }
         for metric in CACHE_METRICS:
@@ -1094,8 +1098,10 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
 
     paired = shared("ttl0", "ttl1000")
     # All IDs are unique positive integers, so N IDs ending at N cover exactly 1..N.
+    runs = data.get("runs", planned)
     complete = (
         planned is not None
+        and type(runs) is int and runs == planned
         and not duplicates
         and not invalid
         and len(paired) == planned
@@ -1313,7 +1319,7 @@ def _check_cross_stage_sha256(summary: dict[str, Any]) -> tuple[bool, str | None
 
 def build_summary(input_dir: Path) -> dict[str, Any]:
     input_dir = Path(input_dir)
-    env_manifest = _read_json_optional(input_dir / "env_manifest.json")
+    env_manifest = read_env_manifest(input_dir / "env_manifest.json")
     bench_params = _read_json_optional(input_dir / "bench_params.json")
 
     stage_binaries_path = input_dir / "stage_binaries.jsonl"
@@ -1343,7 +1349,14 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
     }
     if stage_binaries_path.is_file():
         # A repeated stage replaces its raw data, so only its last record counts.
-        stages = {r["stage"]: r for r in _read_jsonl_rows(stage_binaries_path)}
+        stages = {}
+        for record in _read_jsonl_rows(stage_binaries_path):
+            if not isinstance(record, dict) or not all(
+                isinstance(record.get(key), str) and record[key].strip()
+                for key in ("stage", "path", "sha256")
+            ):
+                raise ValueError(f"Invalid {stage_binaries_path}: expected stage, path and sha256")
+            stages[record["stage"]] = record
         summary["stage_binaries"] = {"stages": stages}
     meta_cache_path = resolve_metadata_cache_path(input_dir)
     if meta_cache_path is not None:

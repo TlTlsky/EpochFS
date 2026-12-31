@@ -167,6 +167,9 @@ def ensure_run_dir(run_id: str) -> Path:
         raise ValueError(f"invalid run_id: {run_id!r}")
     run_dir = EVAL_RAW_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    # E2/E6 remove their previous samples and E3/E4 archive them before
+    # collecting a new manifest. Refuse a damaged run before either operation.
+    read_env_manifest(run_dir / "env_manifest.json")
     return run_dir
 
 
@@ -593,6 +596,38 @@ def collect_env_manifest(
     return manifest
 
 
+def read_env_manifest(path: Path) -> dict[str, Any] | None:
+    """Never treat a damaged prior run as a fresh run."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid {path}: {exc}") from exc
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"Invalid {path}: expected a non-empty manifest object")
+    stages = data.get("stage_snapshots", [])
+    if not isinstance(stages, list) or not all(isinstance(s, dict) and s for s in stages):
+        raise ValueError(f"Invalid {path}: expected a list of stage snapshots")
+    for record in (data, *stages):
+        for key in ("stage", "epochfs_sha256", "epochfs_mcp_sha256"):
+            if record.get(key) is not None and not isinstance(record[key], str):
+                raise ValueError(f"Invalid {path}: expected a string for {key}")
+    if stages:
+        for key in ("epochfs_sha256", "epochfs_mcp_sha256"):
+            if data.get(key) and stages[-1].get(key) and stages[-1][key] != data[key]:
+                raise ValueError(f"Invalid {path}: conflicting {key} for last stage")
+    return data
+
+
+def write_json_atomic(path: Path, data: dict[str, Any], *, sort_keys: bool = False) -> None:
+    """Publish a complete JSON document or leave the previous one intact."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        tmp = Path(scratch) / path.name
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=sort_keys) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+
 def write_env_manifest(
     run_dir: Path,
     workspace_dirs: Sequence[Path] | None = None,
@@ -607,14 +642,7 @@ def write_env_manifest(
     run_dir.mkdir(parents=True, exist_ok=True)
     out_path = run_dir / "env_manifest.json"
 
-    existing: dict[str, Any] | None = None
-    if out_path.is_file():
-        try:
-            loaded = json.loads(out_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except json.JSONDecodeError:
-            existing = None
+    existing = read_env_manifest(out_path)
 
     manifest = collect_env_manifest(
         workspace_dirs=workspace_dirs,
@@ -647,9 +675,13 @@ def write_env_manifest(
 
         prior_snaps = existing.get("stage_snapshots")
         if isinstance(prior_snaps, list) and prior_snaps:
-            # Older manifests kept the last MCP digest only at the top level.
-            if existing.get("epochfs_mcp_sha256"):
-                prior_snaps[-1].setdefault("epochfs_mcp_sha256", existing["epochfs_mcp_sha256"])
+            # The top level describes the last stage. Older snapshots may omit
+            # its CLI or MCP digest or contain an empty placeholder.
+            last = prior_snaps[-1]
+            for key in ("epochfs_sha256", "epochfs_mcp_sha256"):
+                digest = existing.get(key)
+                if digest:
+                    last[key] = digest
             # A named stage replaces its own outputs on rerun. Unnamed legacy
             # snapshots cannot safely be attributed to any particular stage.
             snapshots = [s for s in prior_snaps if not stage or s.get("stage") != stage]
@@ -675,9 +707,7 @@ def write_env_manifest(
     binaries_match, _ = verify_env_manifest_binary_consistency(manifest)
     manifest["provenance_consistent"] = len(commits) <= 1 and binaries_match
 
-    out_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    write_json_atomic(out_path, manifest, sort_keys=True)
     return out_path
 
 

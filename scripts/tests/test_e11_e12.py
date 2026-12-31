@@ -67,7 +67,8 @@ class BenchTests(unittest.TestCase):
         sample = self.root / "storage_metrics.csv"
         sample.write_text("older sample", encoding="utf-8")
         manifest = self.root / "env_manifest.json"
-        manifest.write_text("old build", encoding="utf-8")
+        previous = json.dumps({"git_commit": "old build"})
+        manifest.write_text(previous, encoding="utf-8")
         scaling = self.root / "scaling_raw.csv"
         scaling.touch()
 
@@ -87,8 +88,50 @@ class BenchTests(unittest.TestCase):
         archive, = self.root.glob("previous-e3-e4-*")
         self.assertTrue(scaling.exists())
         self.assertEqual((archive / sample.name).read_text(encoding="utf-8"), "older sample")
-        self.assertEqual((archive / manifest.name).read_text(encoding="utf-8"), "old build")
+        self.assertEqual((archive / manifest.name).read_text(encoding="utf-8"), previous)
         self.assertEqual(manifest.read_text(encoding="utf-8"), "new build")
+
+    def test_archive_reports_prior_storage_after_e2_reran_with_a_different_build(self):
+        # The runner starts E2 before archiving the previous E3/E4 data.
+        manifest = self.root / "env_manifest.json"
+        ledger = self.root / "stage_binaries.jsonl"
+        old = {"stage": "e3_e4", "git_commit": "old", "epochfs_sha256": "A",
+               "epochfs_mcp_sha256": "M"}
+        new = {"stage": "e2", "git_commit": "new", "epochfs_sha256": "B",
+               "epochfs_mcp_sha256": "N"}
+        manifest.write_text(json.dumps({**new, "stage_snapshots": [old, new]}), encoding="utf-8")
+        eval_lib.record_stage_binary(self.root, "e3", "/old", "A", "/mcp", "M")
+        eval_lib.record_stage_binary(self.root, "e2", "/new", "B", "/mcp", "N")
+        originals = {f.name: f.read_bytes() for f in (manifest, ledger)}
+        (self.root / "perf_raw.csv").touch()
+        bench_perf_storage._archive_previous_samples(self.root)
+        archive, = self.root.glob("previous-e3-e4-*")
+        report = calc_stats.build_summary(archive)
+        self.assertEqual(report["env_manifest"]["data"]["git_commit"], "old")
+        self.assertEqual(set(report["stage_binaries"]["stages"]), {"e3"})
+        for name, content in originals.items():
+            self.assertEqual((self.root / name).read_bytes(), content)
+            self.assertEqual((archive / "full-run" / name).read_bytes(), content)
+
+    def test_archive_keeps_storage_mismatches_and_unattributed_records(self):
+        for idx, stage in enumerate(("e3_e4", None, "custom", "ledger")):
+            with self.subTest(stage=stage):
+                run = self.root / str(idx)
+                run.mkdir()
+                snaps = [{"stage": "e3_e4", "epochfs_sha256": "A"}]
+                if stage == "ledger":
+                    eval_lib.record_stage_binary(run, "e3", "/other", "B")
+                    eval_lib.record_stage_binary(run, "e2", "/new", "C")
+                else:
+                    snaps.append({"stage": stage, "epochfs_sha256": "B"})
+                snaps.append({"stage": "e2", "epochfs_sha256": "C"})
+                (run / "env_manifest.json").write_text(
+                    json.dumps({"stage_snapshots": snaps, "epochfs_sha256": "C"}), encoding="utf-8")
+                (run / "perf_raw.csv").touch()
+                bench_perf_storage._archive_previous_samples(run)
+                archive, = run.glob("previous-e3-e4-*")
+                with self.assertRaisesRegex(ValueError, "SHA256"):
+                    calc_stats.build_summary(archive)
 
     def test_mcp_drift_between_named_stages_blocks_reports_until_rerun(self):
         cli = self.executable("epochfs", b"v1")
@@ -124,7 +167,8 @@ class BenchTests(unittest.TestCase):
 
     def test_broken_manifest_cannot_be_overwritten_or_reported(self):
         path = self.root / "env_manifest.json"
-        for invalid in ('{"git_commit":', "null", "[]", '{"stage_snapshots":[null]}'):
+        for invalid in ('{"git_commit":', "null", "[]", '{"stage_snapshots":[null]}',
+                        '{"epochfs_sha256":[]}', '{"stage_snapshots":[{"stage":2}]}'):
             with self.subTest(invalid=invalid):
                 path.write_text(invalid, encoding="utf-8")
                 with (patch.object(eval_lib, "collect_env_manifest") as collect,
@@ -134,6 +178,31 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(path.read_text(encoding="utf-8"), invalid)
                 with self.assertRaises(ValueError):
                     calc_stats.build_summary(self.root)
+
+    def test_invalid_manifest_stops_reruns_before_sample_cleanup(self):
+        import bench_attribution
+        import bench_scaling
+
+        conflict = {"epochfs_sha256": "new", "stage_snapshots": [{"epochfs_sha256": "old"}]}
+        for bench, sample in ((bench_attribution, "attribution_gt.jsonl"),
+                              (bench_perf_storage, "perf_raw.csv"),
+                              (bench_scaling, "scaling_raw.csv")):
+            for i, invalid in enumerate(('{"truncated":', json.dumps(conflict))):
+                with self.subTest(bench=bench.__name__, case=i):
+                    run = self.root / f"{bench.__name__}-{i}"
+                    run.mkdir()
+                    (run / "env_manifest.json").write_text(invalid, encoding="utf-8")
+                    (run / sample).write_bytes(b"original")
+                    with (patch.object(eval_lib, "EVAL_RAW_ROOT", self.root),
+                          patch.object(eval_lib, "isolated_epochfs_env", nullcontext),
+                          patch.object(eval_lib, "ensure_scratch_dir", return_value=self.root),
+                          patch.object(eval_lib, "resolve_epochfs_bin", return_value=self.root / "bin"),
+                          patch.object(eval_lib, "collect_env_manifest") as collect,
+                          self.assertRaisesRegex(ValueError, "env_manifest.json")):
+                        bench.main(["--run-id", run.name, "--quick"])
+                    collect.assert_not_called()
+                    self.assertTrue((run / sample).is_file())
+                    self.assertEqual((run / sample).read_bytes(), b"original")
 
     def test_missing_ledger_digest_blocks_both_reports(self):
         ledger = self.root / "stage_binaries.jsonl"

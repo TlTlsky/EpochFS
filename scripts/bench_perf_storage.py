@@ -1388,6 +1388,42 @@ def main(argv: list[str] | None = None) -> int:
         return _run(args)
 
 
+def _scope_storage_archive(archive: Path) -> None:
+    """Keep a replayable E3/E4 view and the unmodified records of the full run."""
+    manifest_path = archive / "env_manifest.json"
+    ledger = archive / "stage_binaries.jsonl"
+    manifest = eval_lib.read_env_manifest(manifest_path) or {}
+    snapshots = manifest.get("stage_snapshots", [])
+    records = eval_lib.read_jsonl(ledger)
+    # Only exclude stages we know are unrelated. Keep unnamed and unfamiliar
+    # stages so an ambiguous or conflicting fingerprint still blocks reporting.
+    other = ("e2", "e6", "metadata_cache", "shadow_git")
+    if not any(isinstance(r, dict) and r.get("stage") in ("e3", "e4", "e3_e4")
+               for r in snapshots + records):
+        return
+    kept = [s for s in snapshots if s.get("stage") not in other]
+    rows = [r for r in records if not isinstance(r, dict) or r.get("stage") not in other]
+    if kept == snapshots and rows == records:
+        return
+    original = archive / "full-run"
+    original.mkdir()
+    for path in (manifest_path, ledger):
+        if path.is_file():
+            shutil.copyfile(path, original / path.name)
+    if kept != snapshots:
+        # The top level describes the last snapshot. If it belongs to e.g.
+        # a newer E2, only the retained snapshot can describe the old build.
+        if snapshots[-1].get("stage") in other:
+            manifest = dict(kept[-1]) if kept else {}
+        manifest["stage_snapshots"] = kept
+        commits = {str(s.get("git_commit", "")) for s in kept}
+        matched, _ = eval_lib.verify_env_manifest_binary_consistency(manifest)
+        manifest["provenance_consistent"] = len(commits) <= 1 and matched
+        eval_lib.write_json_atomic(manifest_path, manifest)
+    if rows != records:
+        eval_lib.write_jsonl(ledger, rows)
+
+
 def _archive_previous_samples(run_dir: Path) -> None:
     """Keep a partial rerun from relabelling old E3/E4 samples with a new binary."""
     names = ("perf_raw.csv", "storage_metrics.csv", "save_100.jsonl", "sqlite_4k.jsonl")
@@ -1398,6 +1434,7 @@ def _archive_previous_samples(run_dir: Path) -> None:
     for name in ("env_manifest.json", "bench_params.json", "stage_binaries.jsonl"):
         if (run_dir / name).is_file():
             shutil.copyfile(run_dir / name, archive / name)
+    _scope_storage_archive(archive)
     for sample in previous:
         sample.rename(archive / sample.name)
     print(f"Archived earlier E3/E4 samples in {archive}", file=sys.stderr)
