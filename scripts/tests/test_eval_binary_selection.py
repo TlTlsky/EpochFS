@@ -134,6 +134,21 @@ class EvalAllBinaryTests(unittest.TestCase):
         self.assertIn("changed during the run", proc.stderr)
         self.assertEqual(set(self.measured()), {"bench_attribution"})
 
+    def test_rerun_archives_only_prior_binary_records(self) -> None:
+        old_run = self.run_eval("--only", "e3", binary=str(self.old))
+        self.assertEqual(old_run.returncode, 0, old_run.stderr)
+        run = self.repo / "eval/raw_results/t"
+        ledger = run / "stage_binaries.jsonl"
+        previous = ledger.read_bytes()
+        # Stand in for the archive made by bench_perf_storage at stage startup.
+        with (self.repo / "scripts/bench_perf_storage.py").open("a", encoding="utf-8") as fh:
+            fh.write('ledger = eval_lib.REPO_ROOT / "eval/raw_results/t/stage_binaries.jsonl"\n'
+                     'ledger.with_name("prior.jsonl").write_bytes(ledger.read_bytes())\n')
+        rerun = self.run_eval("--only", "e3")
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertEqual((run / "prior.jsonl").read_bytes(), previous)
+        self.assertEqual(eval_lib.read_jsonl(ledger)[-1]["path"], str(self.default))
+
     def test_report_blocks_when_stages_of_one_run_used_different_binaries(self) -> None:
         self.assertEqual(self.run_eval("--only", "e2").returncode, 0)
         proc = self.run_eval("--only", "e3,stats", binary=str(self.old))

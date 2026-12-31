@@ -2981,6 +2981,102 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_flush_seals_a_duplicate_handle_for_the_writer() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-shared");
+        let path = lower_dir.join("duplicate.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let fh = open_as(
+            &mut disp,
+            2001,
+            r"\duplicate.txt",
+            0,
+            access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+        );
+        let writer = WinCallerContext::new(2001);
+        let other = WinCallerContext::new(2002);
+        disp.write(writer, fh, 0, b"new", false, false).unwrap();
+
+        // A close-time flush may be skipped. Both dirty flags must still block a rename.
+        disp.cleanup(other, fh, 0).unwrap();
+        let ctx = &disp.open_handles[&fh];
+        assert!(ctx.dirty);
+        assert_eq!(
+            locks.can_rename_tree_for_view(&ctx.case_key, "view-shared", true),
+            Err(ntstatus::STATUS_SHARING_VIOLATION)
+        );
+
+        // An explicit flush must publish the bytes, even from a different job.
+        disp.flush(other, fh).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let ctx = &disp.open_handles[&fh];
+        assert!(!ctx.dirty);
+        locks
+            .can_rename_tree_for_view(&ctx.case_key, "view-shared", true)
+            .unwrap();
+        disp.close(other, fh).unwrap();
+        drop(disp);
+        shared.shutdown();
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Write, "duplicate.txt"),
+            "s-job-a"
+        );
+    }
+
+    #[test]
+    fn dispatcher_sets_readonly_and_write_time_together() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-a");
+        let caller = WinCallerContext::new(1001);
+        let modified = 133_000_000_000_000_000;
+        for (name, flush_first) in [("clean.txt", true), ("dirty.txt", false)] {
+            let f = disp
+                .create(
+                    caller,
+                    &format!(r"\{name}"),
+                    CreateDisposition::Create,
+                    create_options::FILE_NON_DIRECTORY_FILE,
+                    access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                    create_options::FILE_ATTRIBUTE_NORMAL,
+                    share_mode::FILE_SHARE_ALL,
+                )
+                .unwrap();
+            disp.write(caller, f.fh, 0, b"content", false, false)
+                .unwrap();
+            if flush_first {
+                disp.flush(caller, f.fh).unwrap();
+            }
+            let info = disp
+                .set_basic_info(
+                    caller,
+                    f.fh,
+                    Some(create_options::FILE_ATTRIBUTE_READONLY),
+                    None,
+                    None,
+                    Some(modified),
+                    None,
+                )
+                .unwrap();
+            assert_ne!(
+                info.file_attributes & create_options::FILE_ATTRIBUTE_READONLY,
+                0
+            );
+            assert_eq!(info.last_write_time, modified);
+            disp.close(caller, f.fh).unwrap();
+            let path = lower_dir.join(name);
+            let meta = std::fs::metadata(&path).unwrap();
+            assert!(meta.permissions().readonly());
+            assert_eq!(system_time_to_filetime(meta.modified().unwrap()), modified);
+            assert_eq!(std::fs::read(&path).unwrap(), b"content");
+        }
+        drop(disp);
+        shared.shutdown();
+        for name in ["clean.txt", "dirty.txt"] {
+            assert_eq!(sole_session(&state_dir, OpKind::Chmod, name), "s-a");
+        }
+    }
+
+    #[test]
     fn dispatcher_readonly_file_returns_status_cannot_delete() {
         let (_dir, lower_dir, _state_dir, shared, locks) = setup_test_runtime();
         let mut disp = WinFsDispatcher::with_shared_runtime(

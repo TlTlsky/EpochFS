@@ -9,7 +9,9 @@ fn set_mode(path: &Path, mode: u32) {
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, mode);
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(mode & 0o222 == 0);
+        fs::set_permissions(path, permissions).unwrap();
     }
 }
 
@@ -396,6 +398,60 @@ fn restore_prepare_without_commit_and_half_applied_tree_converges_and_retries() 
     assert_eq!(fs::read(work_dir.join("a.txt")).unwrap(), b"cp0-a");
     assert_eq!(fs::read(work_dir.join("b.txt")).unwrap(), b"cp0-b");
     assert!(!work_dir.join("extra.txt").exists());
+}
+
+#[test]
+fn interrupted_replacement_quarantines_an_independent_undo_file() {
+    let tmp = tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let work = tmp.path().join("lower");
+    fs::create_dir(&work).unwrap();
+    let original = work.join("keep.txt");
+    fs::write(&original, b"hello").unwrap();
+    set_mode(&original, 0o444);
+    let main = BranchId::new("main");
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&work).unwrap();
+    let (mut journal, open) = Journal::open_for_branch(&state, &main).unwrap();
+    journal
+        .ensure_baseline_seeded(&work, &cas, &router, &main)
+        .unwrap();
+
+    // The backup link exists but the replacement has not happened yet.
+    let name = ".epochfs-promote.undo.999999999.1";
+    let undo = work.join(name);
+    fs::hard_link(&original, &undo).unwrap();
+    let report = recover_branch(
+        &mut journal,
+        &open,
+        &state,
+        &work,
+        &main,
+        &cas,
+        &router,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineRepair,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.ok, "{:?}", report.errors);
+    assert_eq!(report.temp.promote_quarantined, 1);
+    assert!(!undo.exists());
+    let root = report.lower_sync.lost_found_dir.unwrap();
+    let saved = Path::new(&root).join("promote").join(name);
+    assert_eq!(fs::read(&saved).unwrap(), b"hello");
+    fs::write(&saved, b"local").unwrap();
+    assert_eq!(fs::read(&original).unwrap(), b"hello");
+    assert!(fs::metadata(&original).unwrap().permissions().readonly());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            fs::metadata(&original).unwrap().ino(),
+            fs::metadata(&saved).unwrap().ino()
+        );
+    }
 }
 
 #[test]

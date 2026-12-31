@@ -1290,6 +1290,28 @@ mod tests {
     }
 
     #[test]
+    fn recovery_moves_a_large_file_over_a_readonly_placeholder() {
+        check(
+            "read-only placeholder",
+            |w| {
+                fs::rename(w.join("big"), w.join("moved")).unwrap();
+                let placeholder = w.join("big");
+                fs::write(&placeholder, b"x").unwrap();
+                fs::hard_link(&placeholder, w.parent().unwrap().join("outside")).unwrap();
+                fsutil::set_path_mode(&placeholder, 0o444).unwrap();
+            },
+            |ws| {
+                assert_eq!(ws.read("big").as_deref(), Some(BIG));
+                assert_eq!(ws.read("moved"), None);
+                assert!(ws.lost_found().contains(&b"x".to_vec()));
+                let outside = ws.work.parent().unwrap().join("outside");
+                assert_eq!(fs::read(&outside).unwrap(), b"x");
+                assert!(fs::metadata(outside).unwrap().permissions().readonly());
+            },
+        );
+    }
+
+    #[test]
     fn unstorable_file_set_aside_by_interrupted_restore_is_put_back() {
         let set_aside = |w: &Path| {
             fs::rename(w.join("d/big"), w.join("d/.epochfs-promote.undo.1")).unwrap();
@@ -1382,17 +1404,19 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn quarantine_does_not_touch_an_inode_shared_with_another_branch() {
-        use std::os::unix::fs::PermissionsExt;
         let ws = Ws::crashed_after(|w| fs::write(w.join("fresh"), NEW).unwrap());
         let sibling = ws.state.join("sibling");
         fs::hard_link(ws.work.join("fresh"), &sibling).unwrap();
-        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(ws.recover().unwrap().ok);
+        fsutil::set_path_mode(&sibling, 0o644).unwrap();
+        let report = ws.recover().unwrap();
+        assert!(report.ok);
         assert_eq!(ws.lost_found(), [NEW]);
         assert_eq!(metadata_mode(&fs::metadata(&sibling).unwrap()), 0o644);
+        let root = report.lower_sync.lost_found_dir.unwrap();
+        fs::write(Path::new(&root).join("lower/fresh"), b"edit").unwrap();
+        assert_eq!(fs::read(sibling).unwrap(), NEW);
     }
 
     #[cfg(unix)]

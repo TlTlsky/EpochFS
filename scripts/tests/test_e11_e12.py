@@ -122,6 +122,46 @@ class BenchTests(unittest.TestCase):
             (self.root / "env_manifest.json").write_text(json.dumps(first), encoding="utf-8")
             self.assertFalse(snapshot("e6")["provenance_consistent"])
 
+    def test_broken_manifest_cannot_be_overwritten_or_reported(self):
+        path = self.root / "env_manifest.json"
+        for invalid in ('{"git_commit":', "null", "[]", '{"stage_snapshots":[null]}'):
+            with self.subTest(invalid=invalid):
+                path.write_text(invalid, encoding="utf-8")
+                with (patch.object(eval_lib, "collect_env_manifest") as collect,
+                      self.assertRaisesRegex(ValueError, "env_manifest.json")):
+                    eval_lib.write_env_manifest(self.root, stage="e6")
+                collect.assert_not_called()
+                self.assertEqual(path.read_text(encoding="utf-8"), invalid)
+                with self.assertRaises(ValueError):
+                    calc_stats.build_summary(self.root)
+
+    def test_missing_ledger_digest_blocks_both_reports(self):
+        ledger = self.root / "stage_binaries.jsonl"
+        ledger.write_text('{"stage":"e3","path":"cli"}\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "stage_binaries.jsonl"):
+            calc_stats.write_reports(self.root, self.root)
+        self.assertFalse((self.root / "summary.json").exists())
+        self.assertFalse((self.root / "summary.md").exists())
+
+    def test_empty_legacy_stage_digests_do_not_erase_top_level_fingerprints(self):
+        cli = self.executable("epochfs", b"new")
+        path = self.root / "env_manifest.json"
+        with (patch.object(eval_lib, "CACHE_EVAL_ROOT", self.root),
+              patch.object(eval_lib, "check_ext4", return_value="ext4"),
+              patch.object(eval_lib, "_cmd_stdout", return_value="test"),
+              patch.object(eval_lib, "collect_git_dirty_status", return_value=(False, [], None))):
+            for key in ("epochfs_sha256", "epochfs_mcp_sha256"):
+                with self.subTest(key=key):
+                    self.executable("epochfs-mcp", b"new companion")
+                    old = {key: "old", "stage_snapshots": [
+                        {"stage": "e2", "git_commit": "test", key: ""}]}
+                    path.write_text(json.dumps(old), encoding="utf-8")
+                    eval_lib.write_env_manifest(self.root, bin_path=cli, stage="e6")
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertFalse(manifest["provenance_consistent"])
+                    with self.assertRaisesRegex(ValueError, "SHA256"):
+                        calc_stats.build_summary(self.root)
+
     def test_metadata_and_stage_ledger_are_checked_even_without_manifest(self):
         ledger = self.root / "stage_binaries.jsonl"
         ledger.write_text(json.dumps({"stage": "e2", "path": "cli", "sha256": "a",
@@ -190,6 +230,36 @@ class BenchTests(unittest.TestCase):
         return (json.loads(out.read_text(encoding="utf-8"))["metadata_cache"],
                 md.read_text(encoding="utf-8"))
 
+    def test_rerun_failing_before_first_sample_drops_previous_complete_result(self):
+        import bench_metadata_cache as cache
+        self.report(self.rows(1), self.rows(1), planned_rounds=1)
+        out = self.root / "metadata_cache.json"
+        cli = self.executable("epochfs", b"new")
+        args = ["cache", "--bin", str(cli), "--only", "speed", "--runs", "2",
+                "--scratch", str(self.root), "--out", str(out)]
+        with (patch.object(sys, "argv", args),
+              patch.object(eval_lib, "check_ext4", return_value="ext4"),
+              patch.object(cache, "run_speed", side_effect=RuntimeError("stopped")),
+              self.assertRaisesRegex(RuntimeError, "stopped")):
+            cache.main()
+        result = calc_stats.analyze_metadata_cache(out)
+        self.assertFalse(result["headline_allowed"])
+        self.assertEqual(result["epochfs_sha256"], eval_lib._sha256_file(cli))
+        self.assertEqual(result["modes"], {})
+
+    def test_conflicting_rounds_and_non_boolean_warmup_withhold_headline(self):
+        for bad in ({"iteration": 2}, {"iteration": True}, {"warmup": "false"},
+                    {"warmup": 1}, {"warmup": None}):
+            with self.subTest(bad=bad):
+                base = [dict(self.rows(1)[0], **bad)]
+                if "warmup" in bad:
+                    base += self.rows(1)
+                mc, md = self.report(base, self.rows(1), planned_rounds=1)
+                self.assertEqual(mc["invalid_rows"], {"ttl0": 1})
+                self.assertEqual(mc["modes"]["ttl0"]["warmup_rows_excluded"], 0)
+                self.assertFalse(mc["headline_allowed"])
+                self.assertNotIn("Speedup (Mean)", md)
+
     def test_duplicate_rounds_on_either_or_both_sides_withhold_headline(self):
         for duplicate_both in (False, True):
             target = self.rows(1, 1, 2) if duplicate_both else self.rows(1, 2)
@@ -210,6 +280,7 @@ class BenchTests(unittest.TestCase):
             (self.rows(1, 2), {"planned_rounds": True}),
             (self.rows(1, 2, 0), {"planned_rounds": 2}),
             (self.rows(1, 2), {"planned_rounds": 5, "runs": 2}),
+            (self.rows(1, 2), {"planned_rounds": 2, "runs": 5}),
             (self.rows(1, 2), {}),
             ([*self.rows(1), {"round_idx": 2, "git_ms": 3}], {"runs": 2}),
             ([*self.rows(1), {"round_idx": 2, "git_ms": 3, "stat_ms": float("nan")}], {"runs": 2}),

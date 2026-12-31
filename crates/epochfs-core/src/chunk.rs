@@ -583,6 +583,54 @@ mod tests {
         chunk_size: 4,
     };
 
+    #[cfg(windows)]
+    #[test]
+    fn dedup_reprotects_chunks_and_manifest_but_read_checks_do_not() {
+        let (dir, cas) = v3();
+        let data = b"aaaabbbbaaaadd";
+        let source = dir.path().join("input");
+        fs::write(&source, data).unwrap();
+        let hash = cas.put_bytes(data).unwrap().hash;
+        let paths = [
+            cas.object_path(&ContentHash::of(b"aaaa")),
+            cas.manifest_path(&hash),
+        ];
+        let readonly = |p: &PathBuf| fs::metadata(p).unwrap().permissions().readonly();
+        for hinted in [false, true] {
+            for p in &paths {
+                assert!(readonly(p));
+                fsutil::set_path_mode(p, 0o644).unwrap();
+            }
+            assert!(cas.is_complete(&hash));
+            assert!(paths.iter().all(|p| !readonly(p)));
+            let out = if hinted {
+                cas.put_file_with_hint(&source, Some((hash, data.len() as u64)))
+                    .unwrap()
+            } else {
+                cas.put_bytes(data).unwrap()
+            };
+            assert!(out.deduped);
+            assert!(paths.iter().all(readonly));
+            assert_eq!(cas.get(&hash).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn repeated_chunks_still_check_the_short_tail_and_missing_parts() {
+        let (_dir, cas) = v3();
+        let data = b"aaaaaaaaaaaaaa";
+        let hash = cas.put_bytes(data).unwrap().hash;
+        assert!(cas.is_complete(&hash));
+        assert_eq!(cas.get(&hash).unwrap(), data);
+        let mut manifest = cas.load_manifest(&hash).unwrap().unwrap();
+        *manifest.chunks.last_mut().unwrap() = manifest.chunks[0];
+        let path = cas.manifest_path(&hash);
+        fsutil::set_path_mode(&path, 0o600).unwrap();
+        fs::write(&path, manifest.encode()).unwrap();
+        assert!(!cas.is_complete(&hash));
+        assert!(cas.get(&hash).is_err());
+    }
+
     fn v3() -> (TempDir, CasStore) {
         let dir = tempfile::tempdir().unwrap();
         MetaDb::open(dir.path().join("meta.db"))

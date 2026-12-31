@@ -1027,6 +1027,21 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preserves_readonly_on_an_external_hardlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cleanup");
+        fs::create_dir(&dir).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        fs::hard_link(&outside, dir.join("link")).unwrap();
+        set_path_mode(&outside, 0o444).unwrap();
+        make_dir_writable_recursive(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert!(fs::metadata(&outside).unwrap().permissions().readonly());
+    }
+
+    #[test]
     fn w1_make_dir_writable_and_atomic_write_cleanup_clear_readonly() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nested");
