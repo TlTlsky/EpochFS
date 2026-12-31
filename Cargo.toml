@@ -20,18 +20,23 @@ epochfs-linux = { path = "crates/epochfs-linux" }
 epochfs-win = { path = "crates/epochfs-win" }
 epochfs-mcp = { path = "crates/epochfs-mcp" }
 
-fuser = { version = "0.15", default-features = false, features = ["abi-7-31"] }
+fuser = { version = "0.18", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 blake3 = "1"
 crc32c = "0.6"
+flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-nix = { version = "0.29", features = ["process", "fs", "signal", "mount"] }
+nix = { version = "0.29", features = ["process", "fs", "signal", "mount", "user"] }
 libc = "0.2"
 thiserror = "2"
 anyhow = "1"
 tempfile = "3"
+
+# Tests hash files of more than 64 MiB; unoptimized, that alone takes minutes.
+[profile.dev.package.blake3]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

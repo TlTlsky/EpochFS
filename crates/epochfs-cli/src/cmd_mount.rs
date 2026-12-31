@@ -105,6 +105,14 @@ fn resolve_mount_auto(state_dir: Option<PathBuf>) -> Result<(PathBuf, PathBuf, b
 }
 
 #[cfg(target_os = "linux")]
+fn mounted_marker_exists(state_dir: &Path, branch_id: &BranchId) -> bool {
+    state_dir
+        .join("recovery")
+        .join(format!("{branch_id}.mounted"))
+        .exists()
+}
+
+#[cfg(target_os = "linux")]
 pub fn run_mount(args: MountArgs) -> Result<()> {
     validate_ws_name(&args.branch)?;
     if args.passthrough {
@@ -251,6 +259,16 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
             recovery_report.errors.join("; ")
         );
     }
+    if !recovery_report.warnings.is_empty() {
+        localized!(
+            eprintln,
+            "epochfs: recovery warnings: {}",
+            "恢复提示：{}",
+            recovery_report.warnings.join("; ")
+        );
+    }
+    // Recovery removes the marker only after it has aligned `lower_dir` with committed history.
+    let still_misaligned = mounted_marker_exists(&state_dir, &branch_id);
     mark_mounted(&state_dir, &branch_id)?;
 
     let seeded = if args.branch == "main" && !recovery_report.incremental_used {
@@ -291,6 +309,8 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         branch_id: branch_id.clone(),
         coalesce_window: Duration::from_millis(args.coalesce_ms),
     };
+    // An error leaves the `mounted` marker behind on purpose: the next mount then realigns
+    // `lower_dir` with committed history instead of trusting it.
     run_mount_multiview_with_ttl_policy(
         &canon_branch_lower,
         &canon_mnt,
@@ -306,7 +326,10 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
         Duration::from_millis(args.attr_ttl_ms),
         ttl_policy,
     )?;
-    clear_mounted(&state_dir, &branch_id)?;
+    if still_misaligned {
+        return Ok(());
+    }
+    clear_mounted(&state_dir, &canon_branch_lower, &branch_id)?;
     let mount_started_clean_or_repaired = recovery_report.ok
         && (recovery_report.lower_sync.triggered || recovery_report.lower_sync.drifted_paths == 0);
     if mount_started_clean_or_repaired

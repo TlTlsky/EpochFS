@@ -7,6 +7,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,13 @@ fn fuse_available() -> bool {
     fuse_ok && fusermount_ok
 }
 
+/// One test at a time. These tests hold branch locks and files on the mounts in this process, and a
+/// child spawned by a parallel test inherits those descriptors until it calls `exec`, which looks
+/// like a lock or a write handle that was never released.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 struct UiTestEnv {
+    _serial: MutexGuard<'static, ()>,
     root: PathBuf,
     lower: PathBuf,
     state_dir: PathBuf,
@@ -52,11 +59,10 @@ struct UiTestEnv {
 
 impl UiTestEnv {
     fn new(tag: &str) -> Self {
+        let serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "epochfs_ui_e2e_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("epochfs_ui_e2e_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let lower = root.join("lower");
         let state_dir = root.join("state");
@@ -65,14 +71,11 @@ impl UiTestEnv {
         fs::create_dir_all(lower.join("src")).unwrap();
         fs::create_dir_all(&xdg_home).unwrap();
         fs::create_dir_all(&runtime_dir).unwrap();
-        fs::write(
-            lower.join("src/calc.py"),
-            b"def limit():\n    return 100\n",
-        )
-        .unwrap();
+        fs::write(lower.join("src/calc.py"), b"def limit():\n    return 100\n").unwrap();
         fs::write(lower.join("src/shared.py"), b"x = 0\n").unwrap();
 
         let env = Self {
+            _serial: serial,
             root,
             lower,
             state_dir,
@@ -118,10 +121,64 @@ impl UiTestEnv {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// Mounts `main` at `<root>/mnt_main` and waits until it is ready.
+    fn mount_main(&mut self) -> PathBuf {
+        let mnt = self.root.join("mnt_main");
+        let ready_file = self.root.join("mount.ready");
+        fs::create_dir_all(&mnt).unwrap();
+
+        let mut mount_child = self
+            .cmd()
+            .args([
+                "mount",
+                "--workspace",
+                "ui-demo",
+                "--mountpoint",
+                mnt.to_str().unwrap(),
+                "--ready-file",
+                ready_file.to_str().unwrap(),
+                "--coalesce-ms",
+                "2500",
+                "--attr-ttl-ms",
+                "1000",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn epochfs mount");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if ready_file.is_file() && fs::metadata(&ready_file).unwrap().len() > 0 {
+                break;
+            }
+            if let Some(st) = mount_child.try_wait().unwrap() {
+                let mut err_out = String::new();
+                if let Some(mut se) = mount_child.stderr.take() {
+                    let _ = se.read_to_string(&mut err_out);
+                }
+                panic!("epochfs mount exited early ({st:?}): {err_out}");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready_file.is_file(), "FUSE mount did not become ready");
+        self.mounts.push(mnt.clone());
+        self.daemons.push(mount_child);
+        mnt
+    }
+
     fn spawn_ui(&self, extra_args: &[&str]) -> RunningUiServer {
         let mut child = self
             .cmd()
-            .args(["ui", "--workspace", "ui-demo", "--host", "127.0.0.1", "--port", "0"])
+            .args([
+                "ui",
+                "--workspace",
+                "ui-demo",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ])
             .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -193,8 +250,12 @@ impl RunningUiServer {
             content_type.starts_with("application/json"),
             "expected JSON content-type for GET {target}, got {content_type}"
         );
-        let val: Value = serde_json::from_slice(&body)
-            .unwrap_or_else(|e| panic!("invalid JSON from GET {target}: {e}; raw={:?}", String::from_utf8_lossy(&body)));
+        let val: Value = serde_json::from_slice(&body).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from GET {target}: {e}; raw={:?}",
+                String::from_utf8_lossy(&body)
+            )
+        });
         (status, val)
     }
 
@@ -313,8 +374,14 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     assert!(ui.startup_html.contains("id=\"workspace-overview-bar\""));
     assert!(ui.startup_html.contains("id=\"disconnect-banner\""));
     assert!(ui.startup_html.contains("id=\"workbench-main\""));
-    assert!(ui.startup_html.contains("class=\"skip-link\" href=\"#workbench-main\""));
-    assert!(ui.startup_html.contains("<meta name=\"color-scheme\" content=\"light\">"));
+    assert!(
+        ui.startup_html
+            .contains("class=\"skip-link\" href=\"#workbench-main\"")
+    );
+    assert!(
+        ui.startup_html
+            .contains("<meta name=\"color-scheme\" content=\"light\">")
+    );
     assert!(ui.startup_html.contains("id=\"btn-tl-load-more\""));
     assert!(ui.startup_html.contains("EpochFS 中文图形工作台"));
     assert!(
@@ -334,7 +401,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     ] {
         let (st, bytes, ct) = http_raw_request(&ui.addr, "GET", asset_path, None, None);
         assert_eq!(st, 200, "GET {asset_path}");
-        assert!(ct.starts_with(expected_ct), "unexpected ct for {asset_path}: {ct}");
+        assert!(
+            ct.starts_with(expected_ct),
+            "unexpected ct for {asset_path}: {ct}"
+        );
         let text = String::from_utf8(bytes).unwrap();
         assert!(
             !text.contains("http://") && !text.contains("https://"),
@@ -399,7 +469,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
         let cas = CasStore::open(&env.state_dir, CasConfig::default()).unwrap();
         let main_branch = BranchId::new("main");
         let calc_rel = RelPath::new("src/calc.py").unwrap();
-        let h_calc_v1 = cas.put_bytes(b"def limit():\n    return 100\n").unwrap().hash;
+        let h_calc_v1 = cas
+            .put_bytes(b"def limit():\n    return 100\n")
+            .unwrap()
+            .hash;
 
         // Session agy-s1 reads src/calc.py with L3 ReadSet v2 attribution.
         journal
@@ -414,6 +487,8 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
                 actor_id: ActorId::new("agent:antigravity"),
                 last_tool_name: "pytest".to_string(),
                 trust_level: TrustLevel::L3,
+                sources: epochfs_core::model::ReadSources::UNKNOWN,
+                first_read_ns: 0,
             }])
             .unwrap();
         drop(journal);
@@ -454,7 +529,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
 
         // Now Session agy-s2 modifies src/calc.py (invalidating agy-s1's claim) AND triggers a write-write conflict on src/shared.py.
         let (mut journal, _) = Journal::open(&env.state_dir).unwrap();
-        let h_calc_v2 = cas.put_bytes(b"def limit():\n    return 200\n").unwrap().hash;
+        let h_calc_v2 = cas
+            .put_bytes(b"def limit():\n    return 200\n")
+            .unwrap()
+            .hash;
         fs::write(
             env.lower.join("src/calc.py"),
             b"def limit():\n    return 200\n",
@@ -655,7 +733,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
 
     let (_, cfl_resolved) = ui.get_json("/api/conflicts?branch=main&status=resolved");
     assert_eq!(cfl_resolved["conflicts"][0]["status"], "Resolved");
-    assert_eq!(cfl_resolved["conflicts"][0]["sidecar_exists_on_disk"], false);
+    assert_eq!(
+        cfl_resolved["conflicts"][0]["sidecar_exists_on_disk"],
+        false
+    );
 
     // 5. Checkpoints: POST create, GET preview_cp affected_files, POST restore, and GET branches.
     let (st_cp, cp_created) = ui.post_json(
@@ -675,7 +756,10 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     {
         let (mut journal, _) = Journal::open(&env.state_dir).unwrap();
         let cas = CasStore::open(&env.state_dir, CasConfig::default()).unwrap();
-        let h_calc_prev = cas.put_bytes(b"def limit():\n    return 200\n").unwrap().hash;
+        let h_calc_prev = cas
+            .put_bytes(b"def limit():\n    return 200\n")
+            .unwrap()
+            .hash;
         let h_calc_9999 = cas
             .put_bytes(b"def limit():\n    return 9999\n")
             .unwrap()
@@ -808,8 +892,9 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     let p1_events = page1["events"].as_array().unwrap();
     assert_eq!(p1_events.len(), 2);
     let oldest_p1 = p1_events.last().unwrap()["seq"].as_u64().unwrap();
-    let (st_page2, page2) =
-        ui.get_json(&format!("/api/history?branch=main&limit=2&before_seq={oldest_p1}"));
+    let (st_page2, page2) = ui.get_json(&format!(
+        "/api/history?branch=main&limit=2&before_seq={oldest_p1}"
+    ));
     assert_eq!(st_page2, 200);
     let p2_events = page2["events"].as_array().unwrap();
     assert!(!p2_events.is_empty());
@@ -822,7 +907,14 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
 
     // Fork a branch and verify /api/branches returns topology.
     env.run_cli(
-        &["fork", "--workspace", "ui-demo", "cp-safe", "--name", "feat-ui"],
+        &[
+            "fork",
+            "--workspace",
+            "ui-demo",
+            "cp-safe",
+            "--name",
+            "feat-ui",
+        ],
         0,
     );
     let (st_br, br_list) = ui.get_json("/api/branches");
@@ -908,49 +1000,9 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         return;
     }
 
-    let mnt = env.root.join("mnt_main");
+    env.mount_main();
     let view_a = env.root.join("view_s1");
     let view_b = env.root.join("view_s2");
-    let ready_file = env.root.join("mount.ready");
-    fs::create_dir_all(&mnt).unwrap();
-
-    let mut mount_child = env
-        .cmd()
-        .args([
-            "mount",
-            "--workspace",
-            "ui-demo",
-            "--mountpoint",
-            mnt.to_str().unwrap(),
-            "--ready-file",
-            ready_file.to_str().unwrap(),
-            "--coalesce-ms",
-            "2500",
-            "--attr-ttl-ms",
-            "1000",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn epochfs mount");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if ready_file.is_file() && fs::metadata(&ready_file).unwrap().len() > 0 {
-            break;
-        }
-        if let Some(st) = mount_child.try_wait().unwrap() {
-            let mut err_out = String::new();
-            if let Some(mut se) = mount_child.stderr.take() {
-                let _ = se.read_to_string(&mut err_out);
-            }
-            panic!("epochfs mount exited early ({st:?}): {err_out}");
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(ready_file.is_file(), "FUSE mount did not become ready");
-    env.mounts.push(mnt.clone());
-    env.daemons.push(mount_child);
 
     env.run_cli(
         &[
@@ -998,11 +1050,7 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
     // Verify 2s `/api/overview` and `/api/readsets` polling uses `FlushReadSets` ONLY and does NOT
     // prematurely drain an active write-coalescing window (`--coalesce-ms 2500`)!
     let _ = fs::read_to_string(view_b.join("src/calc.py")).unwrap();
-    fs::write(
-        view_a.join("src/coalesce_probe.py"),
-        b"probe = 1\n",
-    )
-    .unwrap();
+    fs::write(view_a.join("src/coalesce_probe.py"), b"probe = 1\n").unwrap();
 
     let (st_ov_poll, ov_poll) = ui.get_json("/api/overview?branch=main");
     assert_eq!(st_ov_poll, 200);
@@ -1072,7 +1120,10 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         Some(&ui.csrf_token),
         &json!({ "branch": "main", "rev": "cp-live", "force": false }),
     );
-    assert_eq!(st_409, 409, "expected 409 while writable handle is open: {err_409}");
+    assert_eq!(
+        st_409, 409,
+        "expected 409 while writable handle is open: {err_409}"
+    );
     assert_eq!(err_409["code"], "ACTIVE_WRITABLE_HANDLES");
     assert!(
         err_409["error"]
@@ -1088,7 +1139,10 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         Some(&ui.csrf_token),
         &json!({ "branch": "main", "rev": "cp-live", "force": false }),
     );
-    assert_eq!(st_ok, 200, "online restore failed after closing handle: {rep_ok}");
+    assert_eq!(
+        st_ok, 200,
+        "online restore failed after closing handle: {rep_ok}"
+    );
     assert_eq!(
         fs::read_to_string(view_b.join("src/calc.py")).unwrap(),
         "def limit():\n    return 100\n",
@@ -1158,7 +1212,199 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
             "force": false,
         }),
     );
-    assert_eq!(st_cfl_ok, 200, "conflict resolve after closing handle failed: {rep_cfl_ok}");
+    assert_eq!(
+        st_cfl_ok, 200,
+        "conflict resolve after closing handle failed: {rep_cfl_ok}"
+    );
+}
+
+/// `close()` returns before the daemon has seen the matching `FUSE_RELEASE`. Keeping the view's
+/// queue busy widens that gap; a restore sent right after the close must still succeed.
+#[test]
+fn ui_restore_right_after_close_is_not_refused_while_the_view_is_busy() {
+    use std::sync::atomic::AtomicBool;
+
+    if !fuse_available() {
+        eprintln!("skipped: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+    let mut env = UiTestEnv::new("queued_release");
+    let mnt = env.mount_main();
+    let ui = env.spawn_ui(&[]);
+    let create = json!({ "branch": "main", "name": "cp" });
+    let (status, body) = ui.post_json("/api/checkpoints", Some(&ui.csrf_token), &create);
+    assert_eq!(status, 200, "{body}");
+
+    let restore = json!({ "branch": "main", "rev": "cp", "paths": ["src/calc.py"] });
+    let cli_restore = [
+        "restore",
+        "cp",
+        "--workspace",
+        "ui-demo",
+        "--paths",
+        "src/calc.py",
+    ];
+    let stop = AtomicBool::new(false);
+    let refused = thread::scope(|scope| {
+        for id in 0..4 {
+            let (busy, stop) = (mnt.join(format!("busy{id}")), &stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut file = fs::File::create(&busy).unwrap();
+                    file.write_all(&[id; 256 * 1024]).unwrap();
+                    file.sync_all().unwrap();
+                }
+            });
+        }
+        let mut refused = Vec::new();
+        for _ in 0..40 {
+            match OpenOptions::new().write(true).open(mnt.join("src/calc.py")) {
+                Ok(file) => drop(file),
+                Err(err) => {
+                    refused.push(format!("open: {err}"));
+                    continue;
+                }
+            }
+            let (status, body) = ui.post_json("/api/restore", Some(&ui.csrf_token), &restore);
+            if status != 200 {
+                refused.push(format!("{status}: {body}"));
+            }
+            // The daemon does the waiting, so the command line is covered as well.
+            match OpenOptions::new().write(true).open(mnt.join("src/calc.py")) {
+                Ok(file) => drop(file),
+                Err(err) => {
+                    refused.push(format!("open: {err}"));
+                    continue;
+                }
+            }
+            let out = env.cmd().args(cli_restore).output().unwrap();
+            if !out.status.success() {
+                refused.push(format!("CLI: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        refused
+    });
+    assert!(refused.is_empty(), "{} of 80: {refused:#?}", refused.len());
+
+    // The barrier must not hide a handle that is really open.
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(mnt.join("src/calc.py"))
+        .unwrap();
+    let (status, body) = ui.post_json("/api/restore", Some(&ui.csrf_token), &restore);
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("ACTIVE_WRITABLE_HANDLES"))
+    );
+    env.run_cli(&cli_restore, 1);
+    drop(writer);
+}
+
+fn preview_token(ui: &RunningUiServer, branch: &str, checkpoint: &str) -> String {
+    let (status, preview) = ui.get_json(&format!(
+        "/api/checkpoints?branch={branch}&preview_cp={checkpoint}"
+    ));
+    assert_eq!(status, 200, "{preview}");
+    preview["preview_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("preview without token: {preview}"))
+        .to_string()
+}
+
+/// A checkpoint name inherited from the parent branch can start to mean something else.
+#[test]
+fn ui_restore_is_refused_when_the_previewed_checkpoint_name_resolves_elsewhere() {
+    let env = UiTestEnv::new("preview_target_moved");
+    let ui = env.spawn_ui(&[]);
+    let post = |target: &str, body: &Value| ui.post_json(target, Some(&ui.csrf_token), body);
+
+    let (status, body) = post(
+        "/api/checkpoints",
+        &json!({ "branch": "main", "name": "cp" }),
+    );
+    assert_eq!(status, 200, "{body}");
+    env.run_cli(
+        &["fork", "--name", "feat", "--workspace", "ui-demo", "cp"],
+        0,
+    );
+
+    let token = preview_token(&ui, "feat", "cp");
+    let (status, body) = post(
+        "/api/checkpoints",
+        &json!({ "branch": "feat", "name": "cp" }),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let restore = |token: &str| {
+        let body = json!({ "branch": "feat", "rev": "cp", "preview_token": token });
+        post("/api/restore", &body)
+    };
+    let (status, body) = restore(&token);
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("PREVIEW_STALE")),
+        "{body}"
+    );
+    assert!(body["error"].as_str().unwrap().contains("请重新预览"));
+    let (_, history) = ui.get_json("/api/history?branch=feat&op=Restore");
+    assert_eq!(
+        history["events"],
+        json!([]),
+        "refused restore left an event"
+    );
+
+    let (status, body) = restore(&preview_token(&ui, "feat", "cp"));
+    assert_eq!(status, 200, "a fresh preview must be accepted: {body}");
+}
+
+/// Files written after the preview would be rolled back without the user having seen them.
+#[test]
+fn ui_restore_is_refused_when_files_changed_after_the_preview() {
+    if !fuse_available() {
+        eprintln!("skipped: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+    let mut env = UiTestEnv::new("preview_files_changed");
+    let mnt = env.mount_main();
+    let ui = env.spawn_ui(&[]);
+    let post = |target: &str, body: &Value| ui.post_json(target, Some(&ui.csrf_token), body);
+    let restore = |token: &str| {
+        let body = json!({ "branch": "main", "rev": "cp", "preview_token": token });
+        post("/api/restore", &body)
+    };
+    let (status, body) = post(
+        "/api/checkpoints",
+        &json!({ "branch": "main", "name": "cp" }),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    fs::write(mnt.join("src/calc.py"), "previewed\n").unwrap();
+    let token = preview_token(&ui, "main", "cp");
+    fs::write(mnt.join("src/unseen.py"), "written after the preview\n").unwrap();
+
+    let (status, body) = restore(&token);
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("PREVIEW_STALE")),
+        "{body}"
+    );
+    assert_eq!(
+        fs::read_to_string(mnt.join("src/unseen.py")).unwrap(),
+        "written after the preview\n"
+    );
+    assert_eq!(
+        fs::read_to_string(mnt.join("src/calc.py")).unwrap(),
+        "previewed\n"
+    );
+
+    let (status, body) = restore(&preview_token(&ui, "main", "cp"));
+    assert_eq!(status, 200, "a fresh preview must be accepted: {body}");
+    assert!(!mnt.join("src/unseen.py").exists());
+    assert_eq!(
+        fs::read_to_string(mnt.join("src/calc.py")).unwrap(),
+        "def limit():\n    return 100\n"
+    );
 }
 
 #[test]
@@ -1206,10 +1452,9 @@ fn ui_daemon_socket_barrier_protocol_avoids_ping_and_flush_on_overview_polling()
                         ),
                         DaemonRequest::FlushReadSets => ("FlushReadSets", DaemonResponse::Flushed),
                         DaemonRequest::Flush => ("Flush", DaemonResponse::Flushed),
-                        DaemonRequest::ListViews => (
-                            "ListViews",
-                            DaemonResponse::Views { views: Vec::new() },
-                        ),
+                        DaemonRequest::ListViews => {
+                            ("ListViews", DaemonResponse::Views { views: Vec::new() })
+                        }
                         DaemonRequest::LockMetrics => (
                             "LockMetrics",
                             DaemonResponse::LockMetrics {

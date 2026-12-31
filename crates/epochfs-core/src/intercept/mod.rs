@@ -20,10 +20,11 @@ use crate::concurrency::{
     ConcurrencyManager, commit_prepared_conflict_resolve, prepare_conflict_resolve,
 };
 use crate::git_bridge::{GitHeadTracker, build_git_transition_event, is_linked_worktree_dot_git};
+use crate::merge::commit::{CommitOutcome, PreparedMerge, commit_merge};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictMode, ConflictResolveReport,
     ConflictStatusFilter, ContentHash, EpochError, InFlightHandleInfo, OpKind, RelPath,
-    RestoreReport, Result as CoreResult, SessionId, WorkspaceEvent,
+    RestoreReport, Result as CoreResult, SessionId, TreeItemSnapshot, WorkspaceEvent,
 };
 use crate::platform::{
     AttributedIdentity, AttributionProbe, BackingIo, CacheInvalidationOp, KernelCacheInvalidator,
@@ -35,6 +36,7 @@ use crate::version::{
     restore_with_journal,
 };
 use crate::wal_meta::Journal;
+use backing::commit_errno;
 
 pub(crate) use crate::fsutil::{now_unix_ms, now_unix_ns};
 pub use backing::{
@@ -44,7 +46,7 @@ pub use backing::{
 };
 pub use handles::{
     ActiveHandleEntry, ActiveHandleRegistry, DirEntryInfo, HandleKind, HandleTable, OpenHandle,
-    SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore,
+    SetattrSpec, TrackedOpenMode, TrackedWritableState, ViewSessionCore, WriterPids,
 };
 
 /// Configuration for write-intercepted EpochFS VFS sessions.
@@ -77,6 +79,7 @@ pub struct SharedInterceptRuntime {
     pub(crate) backing: Arc<dyn BackingIo>,
     pub(crate) active_handles: ActiveHandleRegistry,
     pub(crate) session_inode_locks: handles::SessionInodeLocks,
+    pub(crate) sealing_paths: handles::SealingPaths,
     pub(crate) concurrency: Arc<ConcurrencyManager>,
     pub(crate) tracked_hash_cache: backing::TrackedHashCache,
     has_conflict_dirs: AtomicBool,
@@ -166,6 +169,7 @@ impl SharedInterceptRuntime {
             backing,
             active_handles: ActiveHandleRegistry::new(),
             session_inode_locks: handles::SessionInodeLocks::new(),
+            sealing_paths: handles::SealingPaths::default(),
             concurrency: Arc::new(ConcurrencyManager::default()),
             tracked_hash_cache: backing::TrackedHashCache::default(),
             has_conflict_dirs,
@@ -306,10 +310,21 @@ impl SharedInterceptRuntime {
     }
 
     /// Acquires the shared read side of `restore_barrier` for mutating VFS operations.
-    pub fn read_restore_barrier(&self) -> RwLockReadGuard<'_, ()> {
-        self.restore_barrier
+    ///
+    /// Must not be taken twice by one thread: a restore that starts waiting in between would block
+    /// the second time for good.
+    pub fn read_restore_barrier(&self) -> RestoreReadGuard<'_> {
+        #[cfg(debug_assertions)]
+        let _nested = NestedReadCheck::enter(self as *const Self as usize);
+        let guard = self
+            .restore_barrier
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        RestoreReadGuard {
+            _guard: guard,
+            #[cfg(debug_assertions)]
+            _nested,
+        }
     }
 
     /// Acquires the exclusive write side of `restore_barrier`, pausing concurrent mutating VFS ops.
@@ -560,6 +575,101 @@ impl SharedInterceptRuntime {
         Ok(report)
     }
 
+    /// Commits everything that is buffered, and returns the files that are open with changes that no
+    /// event records yet.
+    pub fn settle_for_merge(&self) -> CoreResult<Vec<RelPath>> {
+        let _barrier = self.write_restore_barrier();
+        self.flush_coalescer()?;
+        self.flush_pending_readsets_sync()?;
+        let mut unsaved: Vec<RelPath> = self
+            .snapshot_in_flight_handles()
+            .into_iter()
+            .filter(|h| h.dirty)
+            .map(|h| h.rel_path)
+            .collect();
+        unsaved.dedup();
+        Ok(unsaved)
+    }
+
+    /// Commits a merge into this branch while all views are kept from writing.
+    pub fn merge_live(&self, merge: &PreparedMerge) -> CoreResult<CommitOutcome> {
+        if merge.target != self.branch_id {
+            return Err(EpochError::InvalidArgument(format!(
+                "this merge is for branch '{}', not '{}'",
+                merge.target, self.branch_id
+            )));
+        }
+        let state_dir = self
+            .cas
+            .cas_dir()
+            .parent()
+            .ok_or_else(|| EpochError::Storage("object store has no state directory".into()))?;
+        let paths = merge.paths();
+        let (outcome, entries_to_inval, inos_to_inval) = {
+            let _barrier = self.write_restore_barrier();
+            let overlapping = if paths.is_empty() {
+                Vec::new()
+            } else {
+                self.overlapping_in_flight_handles(&paths)
+            };
+            if !overlapping.is_empty() {
+                return Ok(CommitOutcome::Refused {
+                    reason: format!(
+                        "files to be changed are open for writing: {}",
+                        list_handles(&overlapping)
+                    ),
+                });
+            }
+            if !self.is_linked_worktree_mode() {
+                let _ = self.refresh_linked_worktree_mode();
+            }
+            self.poll_linked_worktree_git_change(None)?;
+            let router = self
+                .router
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let outcome = self.engine.with_journal_mut(true, |journal| {
+                commit_merge(
+                    journal,
+                    state_dir,
+                    &self.lower_dir,
+                    &self.cas,
+                    &router,
+                    merge,
+                )
+            })?;
+            if !matches!(outcome, CommitOutcome::Committed { .. }) || paths.is_empty() {
+                return Ok(outcome);
+            }
+            self.concurrency
+                .clear_tombstones_for_paths(&self.branch_id, &paths);
+            let (entries_to_inval, inos_to_inval) =
+                collect_control_plane_invalidation_targets(&self.inodes, &paths);
+            let replaced: Vec<RelPath> = merge
+                .meta
+                .deltas
+                .iter()
+                .filter(|d| {
+                    let kind = |i: &Option<TreeItemSnapshot>| i.as_ref().map(|i| i.kind);
+                    d.after.is_none() || (d.before.is_some() && kind(&d.before) != kind(&d.after))
+                })
+                .map(|d| d.rel_path.clone())
+                .collect();
+            self.remove_inodes_for_paths(&replaced);
+            self.tracked_hash_cache.clear();
+            self.refresh_conflict_dirs();
+            self.reload_router();
+            (outcome, entries_to_inval, inos_to_inval)
+        };
+        dispatch_control_plane_invalidations(
+            self.cache_invalidator().as_ref(),
+            &entries_to_inval,
+            &inos_to_inval,
+        );
+        Ok(outcome)
+    }
+
     /// Acquires `restore_barrier.write()`, flushes buffered coalescer writes, validates or detaches
     /// overlapping active handles according to `force`, resolves an open conflict on `self.branch_id`,
     /// and prunes invalidated sidecar/deleted path inodes.
@@ -678,10 +788,7 @@ impl SharedInterceptRuntime {
             return false;
         }
         let guard = self.conflict_dirs.read().unwrap_or_else(|e| e.into_inner());
-        guard.contains(rel)
-            || rel
-                .parent()
-                .is_some_and(|parent| guard.contains(parent))
+        guard.contains(rel) || rel.parent().is_some_and(|parent| guard.contains(parent))
     }
 
     /// Resolves caller attribution for `(view_id, pid, uid)`, falling back safely on probe errors.
@@ -690,17 +797,21 @@ impl SharedInterceptRuntime {
         resolve_with_probe(self.probe.as_ref(), view_id, pid, uid)
     }
 
-    /// Commits finalized workspace events to the journal, mapping storage errors to `EIO`.
+    /// Commits finalized workspace events to the journal, mapping errors with `commit_errno`.
     pub fn commit_events_errno(
         &self,
         events: Vec<WorkspaceEvent>,
     ) -> std::result::Result<(), VfsErrno> {
-        self.engine.commit_events(events).map_err(|_| errno::EIO)
+        self.engine
+            .commit_events(events)
+            .map_err(|e| commit_errno(&e))
     }
 
-    /// Submits a write draft to the coalescer, mapping storage errors to `EIO`.
+    /// Submits a write draft to the coalescer, mapping errors with `commit_errno`.
     pub fn submit_write_errno(&self, draft: DraftEvent) -> std::result::Result<(), VfsErrno> {
-        self.engine.submit_write(draft).map_err(|_| errno::EIO)
+        self.engine
+            .submit_write(draft)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Submits an [`OpKind::Unlink`] draft (buffering same-session ephemeral `Create..Unlink` bursts
@@ -712,10 +823,10 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_unlink(draft, allow_ephemeral_buffer)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
-    /// Submits a write draft to the coalescer with `absorb_create_unit`, mapping errors to `EIO`.
+    /// Submits a write draft to the coalescer with `absorb_create_unit`, mapping errors with `commit_errno`.
     pub fn submit_write_with_create_flag_errno(
         &self,
         draft: DraftEvent,
@@ -723,7 +834,7 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_write_with_create_flag(draft, absorb_create_unit)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Submits a write draft carrying an optional [`DeferredCasBlob`] snapshot to the coalescer.
@@ -735,21 +846,21 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .submit_write_deferred(draft, deferred_cas, absorb_create_unit)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
-    /// Flushes any buffered coalescer drafts touching `prefix`, mapping errors to `EIO`.
+    /// Flushes any buffered coalescer drafts touching `prefix`, mapping errors with `commit_errno`.
     pub fn flush_path_or_prefix_errno(
         &self,
         prefix: &RelPath,
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .flush_path_or_prefix(&self.branch_id, prefix)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Flushes any buffered coalescer drafts touching `prefix` and commits `events` in a single
-    /// group commit batch, mapping errors to `EIO`.
+    /// group commit batch, mapping errors with `commit_errno`.
     pub fn flush_prefix_and_commit_errno(
         &self,
         prefix: &RelPath,
@@ -757,7 +868,7 @@ impl SharedInterceptRuntime {
     ) -> std::result::Result<(), VfsErrno> {
         self.engine
             .flush_prefix_and_commit(&self.branch_id, prefix, events)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     #[must_use]
@@ -796,7 +907,7 @@ impl SharedInterceptRuntime {
         fallback_fn: impl FnOnce() -> AttributedIdentity,
     ) -> std::result::Result<(), VfsErrno> {
         self.poll_linked_worktree_git_change_inner(|| Some(fallback_fn()))
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     fn poll_linked_worktree_git_change_inner(
@@ -847,7 +958,7 @@ impl SharedInterceptRuntime {
         fallback_ident: Option<AttributedIdentity>,
     ) -> std::result::Result<(), VfsErrno> {
         self.poll_linked_worktree_git_change(fallback_ident)
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     pub(crate) fn register_git_passthrough(
@@ -969,7 +1080,7 @@ impl SharedInterceptRuntime {
             build_git_transition_event(self.branch_id.clone(), ident, now_unix_ns(), &transition);
         self.engine
             .record_git_transition_event(ev)
-            .map_err(|_| errno::EIO)?;
+            .map_err(|e| commit_errno(&e))?;
         guard.mark_committed(after);
         Ok(())
     }
@@ -1050,7 +1161,7 @@ impl ViewInterceptContext {
                 now_unix_ns(),
                 matched_rule,
             )
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Observes potential `.git` milestone state changes and emits a `GitTransition` event if
@@ -1089,7 +1200,7 @@ impl ViewInterceptContext {
                 &ident.actor_id,
                 &ident.session_id,
             )
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 
     /// Flushes a pending coalesced write on `rel_path` using an already-resolved caller `ident`.
@@ -1113,7 +1224,7 @@ impl ViewInterceptContext {
                 &ident.actor_id,
                 &ident.session_id,
             )
-            .map_err(|_| errno::EIO)
+            .map_err(|e| commit_errno(&e))
     }
 }
 
@@ -1141,7 +1252,12 @@ fn rel_path_overlaps_targets(handle_rel: &RelPath, target_paths: &[RelPath]) -> 
 }
 
 fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
-    let summary = overlapping
+    let summary = list_handles(overlapping);
+    format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
+}
+
+fn list_handles(handles: &[InFlightHandleInfo]) -> String {
+    handles
         .iter()
         .map(|h| {
             format!(
@@ -1150,8 +1266,7 @@ fn format_blocking_handles(overlapping: &[InFlightHandleInfo]) -> String {
             )
         })
         .collect::<Vec<_>>()
-        .join(", ");
-    format!("active in-flight writable handle(s) block restore (pass force to detach): {summary}")
+        .join(", ")
 }
 
 fn collect_control_plane_invalidation_targets(
@@ -1206,4 +1321,41 @@ fn dispatch_control_plane_invalidations(
         });
     }
     invalidator.invalidate_batch(&ops);
+}
+
+/// Read side of the restore barrier.
+pub struct RestoreReadGuard<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+    #[cfg(debug_assertions)]
+    _nested: NestedReadCheck,
+}
+
+/// Panics if a thread takes the read side of one barrier twice.
+#[cfg(debug_assertions)]
+struct NestedReadCheck(usize);
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BARRIERS_READ: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(debug_assertions)]
+impl NestedReadCheck {
+    fn enter(barrier: usize) -> Self {
+        BARRIERS_READ.with_borrow_mut(|held| {
+            assert!(
+                !held.contains(&barrier),
+                "restore barrier taken twice by one thread"
+            );
+            held.push(barrier);
+        });
+        Self(barrier)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for NestedReadCheck {
+    fn drop(&mut self) {
+        BARRIERS_READ.with_borrow_mut(|held| held.retain(|b| *b != self.0));
+    }
 }

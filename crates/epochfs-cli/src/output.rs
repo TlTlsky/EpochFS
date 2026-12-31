@@ -97,6 +97,7 @@ pub fn op_kind_zh(op: OpKind) -> &'static str {
         OpKind::BypassWrite => "旁路写入",
         OpKind::RecoverySync => "崩溃恢复同步",
         OpKind::Purge => "敏感历史清洗",
+        OpKind::Merge => "合并分支",
     }
 }
 
@@ -683,6 +684,14 @@ pub fn print_fsck_report(report: &FsckReport) {
             .recovery_event_seq
             .map_or_else(|| "-".to_string(), |s| s.to_string()),
     );
+    if report.cas.unstored_refs > 0 {
+        localized!(
+            println,
+            "cas: unstored_refs={} (large files kept as a hash only, not lost)",
+            "CAS：只保存哈希的大文件引用={}（按设置或旧格式没有保存内容，不是丢失）",
+            report.cas.unstored_refs
+        );
+    }
     if !report.damaged_checkpoints.is_empty() {
         localized!(
             println,
@@ -728,10 +737,15 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
         .changed_at_seq
         .map_or_else(|| "-".to_string(), |s| format!("@seq:{s}"));
     let op = reason.op.map_or_else(|| "-".to_string(), op_kind_label);
+    let reverted = match (reason.content_reverted, crate::i18n::chinese()) {
+        (false, _) => "",
+        (true, false) => "; content changed back",
+        (true, true) => "；内容已改回",
+    };
     localized!(
         format,
-        "{} ({}: bound={} curr={} by={} {} op={})",
-        "{}（{}：绑定版本={} 当前版本={} 修改者={} {} 操作={}）",
+        "{} ({}: bound={} curr={} by={} {} op={}{})",
+        "{}（{}：绑定版本={} 当前版本={} 修改者={} {} 操作={}{}）",
         reason.path,
         stale_cause_label(reason.reason),
         short_digest(&reason.bound_hash),
@@ -739,6 +753,7 @@ pub fn format_stale_reason(reason: &StaleReason) -> String {
         culprit,
         seq,
         op,
+        reverted,
     )
 }
 
@@ -776,10 +791,21 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
         } else {
             entry.last_tool_name.as_str()
         };
+        // Older workspaces do not record sources; their output stays as it was.
+        let sources = if entry.sources.is_unknown() {
+            String::new()
+        } else {
+            let label = if crate::i18n::chinese() {
+                "读取来源"
+            } else {
+                "sources"
+            };
+            format!(" {label}={}", entry.sources.names().join(","))
+        };
         localized!(
             println,
-            "{} [{}] branch={} session={} actor={} tool={} trust={:?} read={} curr={} first_seq={} last_read_ns={}",
-            "{} [{}] 分支={} 会话={} 主体={} 工具={} 可信等级={:?} 读取版本={} 当前版本={} 首次序号={} 最后读取时间（纳秒）={}",
+            "{} [{}] branch={} session={} actor={} tool={} trust={:?} read={} curr={} first_seq={} last_read_ns={}{}",
+            "{} [{}] 分支={} 会话={} 主体={} 工具={} 可信等级={:?} 读取版本={} 当前版本={} 首次序号={} 最后读取时间（纳秒）={}{}",
             entry.rel_path,
             claim_status(entry.status),
             entry.branch_id,
@@ -791,6 +817,7 @@ pub fn print_readset_status(entries: &[ReadSetStatusEntry]) {
             opt_short_digest(entry.current_hash.as_ref()),
             entry.first_seq,
             entry.last_read_ns,
+            sources,
         );
     }
 }
@@ -1252,6 +1279,7 @@ mod tests {
                 objects_scanned: 3,
                 objects_verified: 3,
                 hash_mismatches: 0,
+                unstored_refs: 0,
             },
             dangling_refs: 1,
             tombstoned_refs: 0,
@@ -1299,6 +1327,7 @@ mod tests {
             changed_by_tool: Some("write_file".to_string()),
             changed_at_seq: Some(9),
             op: Some(OpKind::Write),
+            content_reverted: false,
         };
         let formatted = format_stale_reason(&reason);
         assert!(formatted.contains("src/lib.rs"), "{formatted}");
@@ -1318,6 +1347,8 @@ mod tests {
             actor_id: ActorId::new("agent:antigravity"),
             last_tool_name: "read_file".to_string(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::GIT,
+            first_read_ns: 90,
             current_hash: Some(h2),
             status: ClaimStatus::Stale,
         }];
@@ -1407,7 +1438,10 @@ mod tests {
         print_handoff_verify_report(&hv_rep);
 
         assert_eq!(op_kind_zh(OpKind::Write), "修改写入");
-        assert_eq!(evidence_source_zh(EvidenceSource::MountView), "独立挂载视图");
+        assert_eq!(
+            evidence_source_zh(EvidenceSource::MountView),
+            "独立挂载视图"
+        );
         assert_eq!(claim_kind_zh(ClaimKind::TestResult), "测试结果");
         assert_eq!(conflict_status_zh(&ConflictStatus::None), "无冲突");
         assert_eq!(conflict_record_status_zh("Open"), "待裁决");

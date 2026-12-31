@@ -2,14 +2,17 @@
 
 pub mod attribution;
 pub mod cas;
+mod chunk;
 pub mod coalesce;
 pub mod concurrency;
 pub mod failpoint;
 mod fsutil;
 pub mod git_bridge;
 pub mod intercept;
+pub mod merge;
 pub mod model;
 pub mod platform;
+pub mod read_source;
 pub mod readset;
 pub mod runtime;
 pub mod security_gc;

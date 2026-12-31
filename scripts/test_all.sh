@@ -278,7 +278,16 @@ for m in re.finditer(
     assert status == "ok", f"Rust test suite status not ok: {m.group(0)}"
 
 assert rust_failed == 0, f"expected 0 Rust test failures, got {rust_failed}"
-assert rust_ignored == 0, f"expected 0 ignored Rust tests, got {rust_ignored}"
+# A benchmark and two comparisons that need a repository from outside. Nothing else may be skipped.
+MANUAL_TESTS = {
+    "bench_alternating_commits_by_wal_size",
+    "replay_tests::replay",
+    "text_tests::file_histories_merge_like_git",
+}
+skipped = set(re.findall(r"^test (\S+) \.\.\. ignored", cargo_log, flags=re.MULTILINE))
+assert skipped <= MANUAL_TESTS and rust_ignored == len(skipped), (
+    f"unexpected ignored Rust tests: {sorted(skipped - MANUAL_TESTS)} ({rust_ignored} in total)"
+)
 assert rust_passed >= 332, f"expected >= 332 Rust tests passing, got {rust_passed}"
 
 m_py = re.search(r"^Ran\s+(\d+)\s+tests\s+in\s+([0-9.]+)s", py_log, flags=re.MULTILINE)

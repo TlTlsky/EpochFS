@@ -147,7 +147,7 @@ fn epochfs_mcp_entry_accepts_batches_only_under_2025_03_26() {
     assert_eq!(arr[0]["id"], 2);
     assert_eq!(arr[0]["result"], json!({}));
     assert_eq!(arr[1]["id"], 3);
-    assert_eq!(arr[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(arr[1]["result"]["tools"].as_array().unwrap().len(), 16);
     assert_eq!(resps[2]["error"]["code"], -32600);
     assert_eq!(resps[3]["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(resps[4]["id"], Value::Null);

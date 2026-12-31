@@ -728,6 +728,8 @@ fn test_write_driven_stale_marking_all_ops_main_and_fork_branch() {
             before: Some(snapshot_file(b"rst1")),
             after: Some(snapshot_file(b"rst-restored")),
         }],
+        target_branch: None,
+        skipped_paths: Vec::new(),
     });
     db.insert_tx(11, &[ev_rst]).unwrap();
     let got_rst = &list_claims(
@@ -1511,7 +1513,7 @@ fn test_rdwr_read_handle_captures_readset_only_when_clean() {
         Arc::new(RdwrProbe),
     )
     .unwrap();
-    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-rdwr");
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agy-rdwr");
 
     // 1. Open `clean_rdwr.txt` O_RDWR and read -> captures ReadSet entry!
     let clean_entry = view
@@ -1936,7 +1938,7 @@ fn test_retained_rdonly_fd_across_two_views_rebinds_readset_after_a_b_a() {
     )
     .unwrap();
     let mut writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "writer");
-    let mut reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "reader");
+    let reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "reader");
     let w_ino = writer
         .lookup_op(ROOT_INODE_ID, OsStr::new("versions.txt"))
         .unwrap()
@@ -2085,6 +2087,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new("agent:antigravity"),
             last_tool_name: "python3".to_string(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
         ReadSetEntry {
             session_id: SessionId::new("sess-v1"),
@@ -2096,6 +2100,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new("agent:claude-code"),
             last_tool_name: "rg".to_string(),
             trust_level: TrustLevel::L2,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
     ])
     .unwrap();
@@ -2112,6 +2118,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new(""),
             last_tool_name: String::new(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
         ReadSetEntry {
             session_id: SessionId::new("sess-v1"),
@@ -2123,6 +2131,8 @@ fn test_readset_v2_migration_idempotent_and_batch_upsert_semantics() {
             actor_id: ActorId::new("agent:codex"),
             last_tool_name: "pytest".to_string(),
             trust_level: TrustLevel::L3,
+            sources: epochfs_core::model::ReadSources::UNKNOWN,
+            first_read_ns: 0,
         },
     ])
     .unwrap();
@@ -2495,7 +2505,7 @@ fn test_pending_readset_buffer_preserves_open_rdonly_a_b_a_dynamic_rebinding_wit
         Arc::new(RebindProbe),
     )
     .unwrap();
-    let mut reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "reader-v2");
+    let reader = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "reader-v2");
     let mut writer = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "writer-v2");
 
     let r_ino = reader
@@ -2704,8 +2714,8 @@ fn test_kernel_cache_invalidator_fires_outside_locks_across_all_six_mutation_cla
     });
     shared.set_cache_invalidator(Arc::clone(&recorder) as Arc<dyn KernelCacheInvalidator>);
 
-    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-a");
-    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-b");
+    let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-a");
+    let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "view-b");
 
     // 1. Class: Create / Mkdir / Symlink -> `invalidate_entry(Some("view-a"), parent, name)`
     let dir_attr = view_a
@@ -3149,7 +3159,7 @@ fn test_wave1_cross_feature_deferred_cas_readset_v2_hardlink_cow_and_lock_free_i
     shared.set_cache_invalidator(Arc::clone(&inv) as Arc<dyn KernelCacheInvalidator>);
 
     let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
-    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+    let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
 
     // 1. Session B retains an open O_RDONLY handle `fd_b_initial` on "100\n".
     let limit_b = view_b
@@ -3464,8 +3474,8 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     *inv.runtime.lock().unwrap() = Arc::downgrade(&shared);
     shared.set_cache_invalidator(Arc::clone(&inv) as Arc<dyn KernelCacheInvalidator>);
 
-    let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
-    let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+    let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+    let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
 
     // 1. In-place append on `.git/logs/HEAD` (non-HEAD git file) must invalidate its inode on close.
     let git_dir = view_b.lookup_op(ROOT_INODE_ID, OsStr::new(".git")).unwrap();
@@ -3473,7 +3483,12 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     let reflog = view_b.lookup_op(logs_dir.ino, OsStr::new("HEAD")).unwrap();
     inv.inodes.lock().unwrap().clear();
     let (fh_git, _) = view_b
-        .open_existing(202, 1000, reflog.ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .open_existing(
+            202,
+            1000,
+            reflog.ino,
+            open_flags::O_WRONLY | open_flags::O_APPEND,
+        )
         .unwrap();
     view_b.write_handle(202, fh_git, 9, b"reflog-1\n").unwrap();
     view_b.release_handle(202, 1000, fh_git).unwrap();
@@ -3493,10 +3508,20 @@ fn cache_invalidator_covers_non_head_git_passthrough_and_conflict_sidecar() {
     let item_b = view_b.lookup_op(sub_b.ino, OsStr::new("item.txt")).unwrap();
 
     let (fh_a, _) = view_a
-        .open_existing(101, 1000, item_a.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .open_existing(
+            101,
+            1000,
+            item_a.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
         .unwrap();
     let (fh_b, _) = view_b
-        .open_existing(202, 1000, item_b.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+        .open_existing(
+            202,
+            1000,
+            item_b.ino,
+            open_flags::O_WRONLY | open_flags::O_TRUNC,
+        )
         .unwrap();
     view_a.write_handle(101, fh_a, 0, b"150\n").unwrap();
     view_a.release_handle(101, 1000, fh_a).unwrap();

@@ -251,7 +251,7 @@ fn initialize_ping_notifications_tools_list_and_errors() {
     assert_eq!(responses[2]["id"], 3);
     assert_eq!(responses[2]["result"], json!({}));
 
-    // id 4: tools/list exact 14 tools with inputSchema and MCP annotations
+    // id 4: tools/list exact 16 tools with inputSchema and MCP annotations
     assert_eq!(responses[3]["id"], 4);
     let tools = responses[3]["result"]["tools"]
         .as_array()
@@ -275,6 +275,8 @@ fn initialize_ping_notifications_tools_list_and_errors() {
         "handoff_verify",
         "conflicts_list",
         "conflicts_resolve",
+        "merge_preview",
+        "merge_apply",
     ]
     .into_iter()
     .collect();
@@ -290,12 +292,17 @@ fn initialize_ping_notifications_tools_list_and_errors() {
         let name = tool["name"].as_str().unwrap();
         let is_mutating = matches!(
             name,
-            "workspace_checkpoint" | "claim_register" | "handoff_export" | "conflicts_resolve"
+            "workspace_checkpoint"
+                | "claim_register"
+                | "handoff_export"
+                | "conflicts_resolve"
+                | "merge_preview"
+                | "merge_apply"
         );
         assert_eq!(ann["readOnlyHint"], !is_mutating, "tool {name}");
         assert_eq!(
             ann["destructiveHint"],
-            name == "conflicts_resolve",
+            matches!(name, "conflicts_resolve" | "merge_apply"),
             "tool {name}"
         );
     }
@@ -807,7 +814,7 @@ fn json_rpc_batches_follow_negotiated_protocol_version() {
     assert_eq!(batch[0]["id"], 2);
     assert_eq!(batch[0]["result"], json!({}));
     assert_eq!(batch[1]["id"], 3);
-    assert_eq!(batch[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(batch[1]["result"]["tools"].as_array().unwrap().len(), 16);
     assert_eq!(batch[2]["id"], 4);
     assert_eq!(batch[2]["result"]["isError"], false);
 

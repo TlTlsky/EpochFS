@@ -13,6 +13,7 @@ epochfs-core.workspace = true
 epochfs-mcp.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

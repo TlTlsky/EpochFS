@@ -3,6 +3,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+# A relative EPOCHFS_BIN names a file in the caller's directory, not in the repository.
+if [[ -n "${EPOCHFS_BIN:-}" && "$EPOCHFS_BIN" != /* ]]; then
+    EPOCHFS_BIN="$PWD/$EPOCHFS_BIN"
+fi
 cd "$REPO_ROOT"
 source "$SCRIPT_DIR/mount_paths.sh"
 
@@ -32,6 +36,11 @@ Options:
   --only <stages>   Comma-separated subset of stages to run:
                     build,e2,e3,e6,metadata_cache,shadow_git,stats
   --help, -h        Show this help message and exit.
+
+Environment:
+  EPOCHFS_BIN       Benchmark this epochfs executable in every stage. It must already
+                    exist; the default build is then skipped unless '--only build' asks
+                    for it. Defaults to target/release/epochfs, built on demand.
 EOF
 }
 
@@ -188,8 +197,12 @@ fi
 
 RUN_DIR="eval/raw_results/${RUN_ID}"
 REPORT_DIR="eval/reports/${RUN_ID}"
-mkdir -p "$SCRATCH_BASE" "$RUN_DIR"
-EPOCHFS_BIN="${EPOCHFS_BIN:-$REPO_ROOT/target/release/epochfs}"
+DEFAULT_BIN="$REPO_ROOT/target/release/epochfs"
+EPOCHFS_BIN="${EPOCHFS_BIN:-$DEFAULT_BIN}"
+CUSTOM_BIN=0
+if [[ "$(realpath -m -- "$EPOCHFS_BIN")" != "$(realpath -m -- "$DEFAULT_BIN")" ]]; then
+    CUSTOM_BIN=1
+fi
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 
 NEEDS_BIN=0
@@ -197,16 +210,51 @@ if stage_enabled e2 || stage_enabled e3 || stage_enabled e6 || stage_enabled met
     NEEDS_BIN=1
 fi
 
-if stage_enabled build || { [[ "$NEEDS_BIN" -eq 1 && ! -x "$EPOCHFS_BIN" ]]; }; then
+if [[ "$NEEDS_BIN" -eq 1 && "$CUSTOM_BIN" -eq 1 && ! ( -f "$EPOCHFS_BIN" && -x "$EPOCHFS_BIN" ) ]]; then
+    # Building would only produce the default binary, never the requested one.
+    echo "error: EPOCHFS_BIN is not an executable file: $EPOCHFS_BIN" >&2
+    exit 1
+fi
+mkdir -p "$SCRATCH_BASE" "$RUN_DIR"
+
+BUILD=0
+if stage_enabled build && [[ "$CUSTOM_BIN" -eq 0 || -n "$ONLY" ]]; then
+    BUILD=1
+elif [[ "$NEEDS_BIN" -eq 1 && ! -x "$EPOCHFS_BIN" ]]; then
+    BUILD=1
+fi
+if [[ "$BUILD" -eq 1 ]]; then
     echo "[eval_all] Step 1/7: Building release binaries..."
     cargo build --release --locked -p epochfs-cli -p epochfs-mcp
 else
-    echo "[eval_all] Step 1/7: Skipping cargo build (stage filtered; binary=${EPOCHFS_BIN})."
+    echo "[eval_all] Step 1/7: Skipping cargo build (binary=${EPOCHFS_BIN})."
 fi
+
+# Resolve the binary once. Every stage gets this path (eval_lib reads EPOCHFS_BIN), and
+# its digest is recorded per stage so calc_stats can detect a run that mixed programs.
+if [[ "$NEEDS_BIN" -eq 1 ]]; then
+    EPOCHFS_BIN="$(realpath -e -- "$EPOCHFS_BIN")"
+    export EPOCHFS_BIN
+    BIN_SHA="$(sha256sum < "$EPOCHFS_BIN" | cut -d' ' -f1)"
+    echo "[eval_all] Benchmarking ${EPOCHFS_BIN} (sha256=${BIN_SHA})"
+fi
+
+run_stage() {
+    local stage="$1"
+    shift
+    PYTHONPATH="$SCRIPT_DIR" python3 -c \
+        'import sys, eval_lib; eval_lib.record_stage_binary(*sys.argv[1:])' \
+        "$RUN_DIR" "$stage" "$EPOCHFS_BIN" "$BIN_SHA"
+    "$@"
+    if [[ "$(sha256sum < "$EPOCHFS_BIN" | cut -d' ' -f1)" != "$BIN_SHA" ]]; then
+        echo "error: $EPOCHFS_BIN changed during the run (stage $stage)" >&2
+        exit 1
+    fi
+}
 
 if stage_enabled e2; then
     echo "[eval_all] Step 2/7: Running E2 attribution benchmark..."
-    python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+    run_stage e2 python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled e3; then
@@ -215,18 +263,18 @@ if stage_enabled e3; then
     if [[ "$INCLUDE_PASSTHROUGH" -eq 1 ]]; then
         PERF_ARGS+=(--include-passthrough)
     fi
-    python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
+    run_stage e3 python3 scripts/bench_perf_storage.py --run-id "$RUN_ID" --bin "$EPOCHFS_BIN" "${PERF_ARGS[@]}" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled e6; then
     echo "[eval_all] Step 4/7: Running E6 scaling benchmark..."
-    python3 scripts/bench_scaling.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+    run_stage e6 python3 scripts/bench_scaling.py --run-id "$RUN_ID" --bin "$EPOCHFS_BIN" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled metadata_cache; then
     if [[ "$HOST_OS" == "Linux" ]]; then
         echo "[eval_all] Step 5/7: Running FUSE metadata attribute cache benchmark (--attr-ttl-ms 0 vs 1000)..."
-        python3 scripts/bench_metadata_cache.py \
+        run_stage metadata_cache python3 scripts/bench_metadata_cache.py \
             --bin "$EPOCHFS_BIN" \
             --scratch "$SCRATCH_BASE" \
             --out "${RUN_DIR}/metadata_cache.json" \
@@ -247,7 +295,7 @@ if stage_enabled shadow_git; then
         else
             SHADOW_ARGS+=(--runs 5)
         fi
-        python3 scripts/bench_shadow_git_inotify.py \
+        run_stage shadow_git python3 scripts/bench_shadow_git_inotify.py \
             "${SHADOW_ARGS[@]}" \
             --bin "$EPOCHFS_BIN" \
             --scratch "$SCRATCH_BASE" \

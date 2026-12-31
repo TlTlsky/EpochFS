@@ -271,6 +271,27 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes everything below `dir`, and the rest of its filesystem, to disk.
+///
+/// Files get their final names by rename and, unless the application asked for it, without `fsync`.
+/// ext4 may keep the name and lose the content if the power fails. That is repaired from the stored
+/// content as long as a marker says that `dir` may lag behind, so call this before removing one.
+/// Does nothing where the system has no such call.
+pub(crate) fn sync_filesystem(dir: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let file = File::open(dir)?;
+        // SAFETY: `file` keeps the descriptor open during the call.
+        if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = dir;
+    Ok(())
+}
+
 fn fsync_existing_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -308,6 +329,14 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if OPENED_DIR_COUNT.load(Ordering::Acquire) > 0
+            && with_opened_dir(&fs::symlink_metadata(path)?, |opened| {
+                opened.mode = mode & 0o7777;
+            })
+            .is_some()
+        {
+            return Ok(());
+        }
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
@@ -537,69 +566,261 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
     res.map(|()| true)
 }
 
-/// RAII guard that temporarily enables owner `rwx` (`0o700`) on a read-only parent directory
-/// during internal copy-on-write temp-file creation + atomic rename, restoring original directory
-/// timestamps and mode on drop.
+/// RAII guard that temporarily enables owner `rwx` (`0o700`) on a directory that EpochFS has to
+/// read or change although its mode does not allow it, restoring mode and timestamps when the last
+/// guard on that directory drops.
+///
+/// In the meantime [`crate::staging::metadata_mode`] keeps reporting the real mode to this process,
+/// and [`set_path_mode`] changes what is put back at the end. Guards are counted, so that a second
+/// one neither takes the temporary mode for the real one nor loses access when the first is done.
 pub(crate) struct TempWritableDirGuard {
-    restore: Option<(
-        std::path::PathBuf,
-        u32,
+    #[cfg(unix)]
+    key: Option<DirKey>,
+}
+
+/// Device and inode, so that a directory that is renamed meanwhile is still found.
+#[cfg(unix)]
+type DirKey = (u64, u64);
+
+#[cfg(unix)]
+struct OpenedDir {
+    guards: usize,
+    mode: u32,
+    times: Option<(
         crate::staging::PendingFileTime,
         crate::staging::PendingFileTime,
     )>,
+    dir: File,
 }
 
+/// Directories that are accessible for the moment. Leaf lock.
+#[cfg(unix)]
+static OPENED_DIRS: std::sync::Mutex<std::collections::BTreeMap<DirKey, OpenedDir>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Size of [`OPENED_DIRS`], so that the usual case needs no lock.
+#[cfg(unix)]
+static OPENED_DIR_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+fn with_opened_dir<R>(meta: &fs::Metadata, f: impl FnOnce(&mut OpenedDir) -> R) -> Option<R> {
+    use std::os::unix::fs::MetadataExt;
+    if OPENED_DIR_COUNT.load(Ordering::Acquire) == 0 || !meta.is_dir() {
+        return None;
+    }
+    let mut opened = OPENED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    opened.get_mut(&(meta.dev(), meta.ino())).map(f)
+}
+
+/// The real mode of a directory that a [`TempWritableDirGuard`] holds open.
+#[cfg(unix)]
+pub(crate) fn real_mode_of_opened_dir(meta: &fs::Metadata) -> Option<u32> {
+    with_opened_dir(meta, |opened| opened.mode)
+}
+
+#[cfg(unix)]
 impl TempWritableDirGuard {
     pub(crate) fn acquire(dir: &Path) -> io::Result<Self> {
+        Self::acquire_for(dir, 0o700)
+    }
+
+    /// Like [`Self::acquire`], but does nothing if the owner has the `needed` permissions already.
+    fn acquire_for(dir: &Path, needed: u32) -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let none = Self { key: None };
         let meta = fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Ok(Self { restore: None });
+            return Ok(none);
         }
-        let mode = crate::staging::metadata_mode(&meta) & 0o7777;
-        if (mode & 0o700) == 0o700 {
-            return Ok(Self { restore: None });
+        let key = (meta.dev(), meta.ino());
+        let mut opened = OPENED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = opened.get_mut(&key) {
+            entry.guards += 1;
+            return Ok(Self { key: Some(key) });
         }
-        #[cfg(unix)]
-        let (atime, mtime) = {
-            use std::os::unix::fs::MetadataExt;
-            (
-                crate::staging::PendingFileTime::Exact {
-                    secs: meta.atime(),
-                    nsecs: meta.atime_nsec(),
-                },
-                crate::staging::PendingFileTime::Exact {
-                    secs: meta.mtime(),
-                    nsecs: meta.mtime_nsec(),
-                },
-            )
-        };
-        #[cfg(not(unix))]
-        let (atime, mtime) = (
-            crate::staging::PendingFileTime::Omit,
-            crate::staging::PendingFileTime::Omit,
-        );
-        set_path_mode(dir, mode | 0o700).map_err(crate::staging::epoch_error_to_io)?;
-        Ok(Self {
-            restore: Some((dir.to_path_buf(), mode, atime, mtime)),
-        })
-    }
-}
-
-impl Drop for TempWritableDirGuard {
-    fn drop(&mut self) {
-        if let Some((dir, orig_mode, _atime, _mtime)) = self.restore.take() {
-            #[cfg(unix)]
-            if let Ok(dir_fd) = {
-                use std::os::unix::fs::OpenOptionsExt;
+        // Again, because the last guard may have dropped before the lock was taken.
+        let meta = fs::symlink_metadata(dir)?;
+        let mode = meta.mode() & 0o7777;
+        if (meta.dev(), meta.ino()) != key || !meta.is_dir() || mode & needed == needed {
+            return Ok(none);
+        }
+        OPENED_DIR_COUNT.fetch_add(1, Ordering::AcqRel);
+        let widened =
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700)).and_then(|()| {
                 OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&dir)
-            } {
-                let _ = crate::staging::apply_file_times(&dir_fd, _atime, _mtime);
+                    .open(dir)
+            });
+        let handle = match widened {
+            Ok(handle) => handle,
+            Err(err) => {
+                OPENED_DIR_COUNT.fetch_sub(1, Ordering::AcqRel);
+                return Err(err);
             }
-            let _ = set_path_mode(&dir, orig_mode);
+        };
+        let exact = |secs, nsecs| crate::staging::PendingFileTime::Exact { secs, nsecs };
+        opened.insert(
+            key,
+            OpenedDir {
+                guards: 1,
+                mode,
+                times: (needed == 0o700).then(|| {
+                    (
+                        exact(meta.atime(), meta.atime_nsec()),
+                        exact(meta.mtime(), meta.mtime_nsec()),
+                    )
+                }),
+                dir: handle,
+            },
+        );
+        Ok(Self { key: Some(key) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempWritableDirGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut opened = OPENED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = opened.get_mut(&key) else {
+            return;
+        };
+        entry.guards -= 1;
+        if entry.guards > 0 {
+            return;
         }
+        if let Some((atime, mtime)) = entry.times {
+            let _ = crate::staging::apply_file_times(&entry.dir, atime, mtime);
+        }
+        if let Err(err) = set_file_mode(&entry.dir, entry.mode) {
+            eprintln!(
+                "epochfs: cannot put back mode {:o} of a directory: {err}",
+                entry.mode
+            );
+        }
+        opened.remove(&key);
+        OPENED_DIR_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(unix))]
+impl TempWritableDirGuard {
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn acquire(_dir: &Path) -> io::Result<Self> {
+        Ok(Self {})
+    }
+}
+
+/// Runs `op` on `work_dir`. If it fails because the user has made a directory unreadable or
+/// unsearchable, runs it again while all such directories are accessible to EpochFS. `op` must be
+/// safe to repeat after that error.
+pub(crate) fn with_readable_dirs<T>(
+    work_dir: &Path,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    match op() {
+        #[cfg(unix)]
+        Err(EpochError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let mut guards = Vec::new();
+            open_unreadable_dirs(work_dir, &mut guards);
+            if guards.is_empty() {
+                return Err(EpochError::Io(err));
+            }
+            op()
+        }
+        res => {
+            #[cfg(not(unix))]
+            let _ = work_dir;
+            res
+        }
+    }
+}
+
+/// Best effort: what stays inaccessible is reported by the operation that needs it.
+#[cfg(unix)]
+fn open_unreadable_dirs(dir: &Path, guards: &mut Vec<TempWritableDirGuard>) {
+    if let Ok(guard) = TempWritableDirGuard::acquire_for(dir, 0o500)
+        && guard.key.is_some()
+    {
+        guards.push(guard);
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            open_unreadable_dirs(&entry.path(), guards);
+        }
+    }
+}
+
+/// Makes every directory in the tree at `dir` accessible to EpochFS, as far as the user lets it.
+pub(crate) fn open_unreadable_dirs_below(dir: &Path) -> Vec<TempWritableDirGuard> {
+    #[cfg(unix)]
+    {
+        let mut guards = Vec::new();
+        if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            open_unreadable_dirs(dir, &mut guards);
+        }
+        guards
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+/// Makes the directories between `work_dir` and `work_dir/rel` accessible to EpochFS if `rel` cannot
+/// be reached otherwise. A file that was opened before its directory became unsearchable has to stay
+/// usable through the handle.
+pub(crate) fn open_unsearchable_parents(work_dir: &Path, rel: &Path) -> Vec<TempWritableDirGuard> {
+    #[cfg(unix)]
+    {
+        let blocked = fs::symlink_metadata(work_dir.join(rel))
+            .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied);
+        if !blocked {
+            return Vec::new();
+        }
+        let mut parents: Vec<_> = rel.ancestors().skip(1).collect();
+        parents.reverse();
+        parents
+            .into_iter()
+            .filter_map(|dir| TempWritableDirGuard::acquire_for(&work_dir.join(dir), 0o500).ok())
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (work_dir, rel);
+        Vec::new()
+    }
+}
+
+/// Makes those directories of `branch_id` accessible that are recorded as unreadable or
+/// unsearchable. For operations that cannot simply be repeated.
+pub(crate) fn open_recorded_unreadable_dirs(
+    db: &crate::wal_meta::MetaDb,
+    branch_id: &crate::model::BranchId,
+    work_dir: &Path,
+) -> Result<Vec<TempWritableDirGuard>> {
+    #[cfg(unix)]
+    {
+        // Parents come first.
+        let dirs = db.list_unreadable_dirs(branch_id)?;
+        Ok(dirs
+            .iter()
+            .filter_map(|rel| {
+                TempWritableDirGuard::acquire_for(&work_dir.join(rel.as_str()), 0o500).ok()
+            })
+            .collect())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (db, branch_id, work_dir);
+        Ok(Vec::new())
     }
 }
 

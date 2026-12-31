@@ -42,6 +42,8 @@ Shared Data Contract
   OS, kernel, fs type of every workspace dir (must be `ext2/ext3`; abort if
   `9p`/`v9fs`/`drvfs`), CPU, RAM, `rustc`, `fusermount3` version, git commit,
   `epochfs` binary sha.
+- `stage_binaries.jsonl`:
+  `{stage, path, sha256}`, appended by `eval_all.sh` before each benchmark stage.
 - `bench_params.json`:
   N, seed, coalesce_ms, bypass rules, workload parameters.
 """
@@ -273,8 +275,33 @@ def _cargo_build_release() -> None:
     )
 
 
+def _binary_override() -> Path | None:
+    """Return the resolved `EPOCHFS_BIN`, or None when unset.
+
+    An unusable override is an error: falling back to `target/release` would silently
+    benchmark a different program from the one that was asked for.
+    """
+    raw = os.environ.get("EPOCHFS_BIN")
+    if not raw:
+        return None
+    path = Path(raw).expanduser().resolve()
+    if not (path.is_file() and os.access(path, os.X_OK)):
+        raise FileNotFoundError(f"EPOCHFS_BIN is not an executable file: {path}")
+    return path
+
+
 def find_release_binaries(build_if_missing: bool = True) -> tuple[Path, Path]:
-    """Locate `target/release/epochfs` and `target/release/epochfs-mcp`, building if missing."""
+    """Locate `epochfs` and its sibling `epochfs-mcp`.
+
+    `EPOCHFS_BIN` selects the pair when set and is never built. Otherwise use
+    `target/release`, building if missing.
+    """
+    override = _binary_override()
+    if override is not None:
+        sibling = override.parent / "epochfs-mcp"
+        if not sibling.is_file():
+            raise FileNotFoundError(f"no epochfs-mcp next to EPOCHFS_BIN: {sibling}")
+        return override, sibling
     epochfs_bin = REPO_ROOT / "target" / "release" / "epochfs"
     mcp_bin = REPO_ROOT / "target" / "release" / "epochfs-mcp"
     if not (epochfs_bin.is_file() and mcp_bin.is_file()):
@@ -291,12 +318,15 @@ def find_release_binaries(build_if_missing: bool = True) -> tuple[Path, Path]:
 
 
 def get_epochfs_bin(build_if_missing: bool = True) -> Path:
-    """Return path to `target/release/epochfs`."""
+    """Return `EPOCHFS_BIN` when set, else `target/release/epochfs`."""
+    override = _binary_override()
+    if override is not None:
+        return override
     return find_release_binaries(build_if_missing=build_if_missing)[0]
 
 
 def get_mcp_bin(build_if_missing: bool = True) -> Path:
-    """Return path to `target/release/epochfs-mcp`."""
+    """Return the `epochfs-mcp` belonging to `get_epochfs_bin`."""
     return find_release_binaries(build_if_missing=build_if_missing)[1]
 
 
@@ -490,16 +520,11 @@ def collect_env_manifest(
     effective_repo = Path(repo_root) if repo_root is not None else REPO_ROOT
     if not include_epochfs:
         epochfs_bin = mcp_bin = None
-    elif bin_path is not None:
-        epochfs_bin = Path(bin_path)
-        sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
-        mcp_bin = (
-            sibling_mcp
-            if sibling_mcp.is_file()
-            else REPO_ROOT / "target" / "release" / "epochfs-mcp"
-        )
     else:
-        epochfs_bin, mcp_bin = find_release_binaries(build_if_missing=True)
+        epochfs_bin = Path(bin_path) if bin_path is not None else get_epochfs_bin()
+        # Only a sibling belongs to this build; never report an unrelated MCP server.
+        sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
+        mcp_bin = sibling_mcp if sibling_mcp.is_file() else None
 
     dirs_to_check: list[Path] = [effective_repo, CACHE_EVAL_ROOT]
     CACHE_EVAL_ROOT.mkdir(parents=True, exist_ok=True)
@@ -584,6 +609,7 @@ def write_env_manifest(
         "git_commit": manifest["git_commit"],
         "git_dirty": manifest["git_dirty"],
         "git_dirty_paths": manifest["git_dirty_paths"],
+        "epochfs_bin": manifest["epochfs_bin"],
         "epochfs_sha256": manifest["epochfs_sha256"],
         "workspace_dirs": ws_dirs_resolved,
     }
@@ -620,6 +646,14 @@ def write_env_manifest(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return out_path
+
+
+def record_stage_binary(run_dir: str | Path, stage: str, path: str, sha256: str) -> None:
+    """Append the binary used by one `eval_all.sh` stage to `stage_binaries.jsonl`."""
+    append_jsonl(
+        Path(run_dir) / "stage_binaries.jsonl",
+        {"stage": stage, "path": path, "sha256": sha256},
+    )
 
 
 def write_bench_params(

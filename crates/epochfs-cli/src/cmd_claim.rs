@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use epochfs_core::model::{BranchId, RelPath, SessionId};
 use epochfs_core::readset::{
     ClaimFilter, ClaimKind, ClaimStatus, RegisterClaim, list_claims, parse_claim_id,
-    register_claim, verify_claims,
+    register_claim, require_branch, verify_claims,
 };
 use epochfs_core::wal_meta::MetaDb;
 use serde_json::json;
@@ -158,6 +158,9 @@ fn run_claim_list(
     let branch_id = ws.resolve_branch_filter_and_flush(branch, false, true)?;
 
     let db = MetaDb::open_read_only(ws.state_dir.join("meta.db"))?;
+    if let Some(ref b) = branch_id {
+        require_branch(&db, b)?;
+    }
     let claims = list_claims(
         &db,
         &ClaimFilter {
@@ -204,6 +207,9 @@ fn run_claim_verify(
     let branch_id = ws.resolve_branch_filter_and_flush(branch, false, true)?;
 
     let mut db = MetaDb::open(ws.state_dir.join("meta.db"))?;
+    if let Some(ref b) = branch_id {
+        require_branch(&db, b)?;
+    }
     let reports = verify_claims(
         &mut db,
         &ClaimFilter {

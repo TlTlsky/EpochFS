@@ -13,7 +13,7 @@ import csv
 import json
 import math
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -159,6 +159,32 @@ def compute_sample_stats(values: Sequence[float]) -> dict[str, Any]:
     }
 
 
+def paired_samples(
+    left: Sequence[tuple[Any, float]],
+    right: Sequence[tuple[Any, float]],
+) -> tuple[list[float], list[float]]:
+    """Restrict two `(iteration, value)` samples to the rounds both sides completed.
+
+    Means over different rounds are not comparable: an interrupted run can turn a speedup
+    into a slowdown. Samples covering identical rounds are returned unchanged. Otherwise
+    keep only rounds present exactly once on each side, since a repeated or unlabelled
+    round has no unambiguous partner.
+    """
+    left_rounds = Counter(it for it, _ in left)
+    right_rounds = Counter(it for it, _ in right)
+    if left_rounds == right_rounds:
+        return [v for _, v in left], [v for _, v in right]
+    common = {
+        it
+        for it, n in left_rounds.items()
+        if it not in (None, "") and n == 1 and right_rounds.get(it) == 1
+    }
+    return (
+        [v for it, v in left if it in common],
+        [v for it, v in right if it in common],
+    )
+
+
 # ---------------------------------------------------------------------------
 # File readers
 # ---------------------------------------------------------------------------
@@ -198,7 +224,7 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
         return {"status": "empty", "path": str(csv_path), "groups": []}
 
     warmup_excluded = 0
-    grouped: dict[tuple[str, str, str, str], dict[str, list[float]]] = defaultdict(
+    grouped: dict[tuple[str, str, str, str], dict[str, list[tuple[str, float]]]] = defaultdict(
         lambda: defaultdict(list)
     )
     for row in rows:
@@ -214,7 +240,9 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
         val_str = (row.get("value") or "").strip()
         if not val_str:
             continue
-        grouped[(experiment, workload, metric, unit)][config].append(float(val_str))
+        grouped[(experiment, workload, metric, unit)][config].append(
+            ((row.get("iteration") or "").strip(), float(val_str))
+        )
 
     groups_out: list[dict[str, Any]] = []
     for key in sorted(grouped.keys()):
@@ -224,11 +252,15 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
         for cfg in sorted(
             by_cfg.keys(), key=lambda c: (PERF_CONFIG_ORDER.get(c, 99), c)
         ):
-            cfg_stats[cfg] = compute_sample_stats(by_cfg[cfg])
+            cfg_stats[cfg] = compute_sample_stats([v for _, v in by_cfg[cfg]])
 
-        base_mean = (cfg_stats.get("Baseline-0") or {}).get("mean")
+        base_samples = by_cfg.get("Baseline-0") or []
         for cfg, st in cfg_stats.items():
-            mean = st["mean"]
+            base_vals, cfg_vals = paired_samples(base_samples, by_cfg[cfg])
+            base_mean = compute_sample_stats(base_vals)["mean"]
+            mean = compute_sample_stats(cfg_vals)["mean"]
+            if base_samples and (len(base_vals), len(cfg_vals)) != (len(base_samples), st["n"]):
+                st["paired_n"] = len(cfg_vals)
             if base_mean is not None and base_mean != 0.0 and mean is not None:
                 st["diff_vs_baseline"] = mean - base_mean
                 st["overhead_ratio"] = mean / base_mean
@@ -463,7 +495,14 @@ def _match_gt_pred_bucketed(
     gt_records: Sequence[dict[str, Any]],
     pred_records: Sequence[dict[str, Any]],
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Order-preserving 1-to-1 G<->E matching by (rel_path, op_type, pre_blake3, post_blake3)."""
+    """Order-preserving 1-to-1 G<->E matching by (rel_path, op_type, pre_blake3, post_blake3).
+
+    Reads also match on session. The ReadSet holds one entry per (session, path, content),
+    so another session reading the same content is a separate fact, not a mislabelled copy.
+    A read recorded under the wrong session thus scores as one FN plus one FP_spurious.
+    Mutations stay session-agnostic: each yields one ordered event, so pairing by order
+    is what exposes a wrong session as FP_misattr.
+    """
     gt_sorted = sorted(
         enumerate(gt_records),
         key=lambda item: (_parse_ts_sort_key(item[1].get("issue_ts_ns")), item[0]),
@@ -477,21 +516,23 @@ def _match_gt_pred_bucketed(
         ),
     )
 
-    def _sig(rec: dict[str, Any]) -> tuple[str, str, str, str]:
+    def _sig(rec: dict[str, Any], session_key: str) -> tuple[str, ...]:
+        op = _norm_op(rec.get("op_type"))
         return (
             _norm_path(rec.get("rel_path")),
-            _norm_op(rec.get("op_type")),
+            op,
             _norm_hash(rec.get("pre_blake3")),
             _norm_hash(rec.get("post_blake3")),
+            _norm_label(rec.get(session_key)) if op == "read" else "",
         )
 
-    gt_buckets: dict[tuple[str, str, str, str], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    gt_buckets: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
     for order_idx, (_, g) in enumerate(gt_sorted):
-        gt_buckets[_sig(g)].append((order_idx, g))
+        gt_buckets[_sig(g, "expected_session")].append((order_idx, g))
 
-    pred_buckets: dict[tuple[str, str, str, str], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    pred_buckets: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
     for order_idx, (_, e) in enumerate(pred_sorted):
-        pred_buckets[_sig(e)].append((order_idx, e))
+        pred_buckets[_sig(e, "session")].append((order_idx, e))
 
     matched_with_order: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     fn_records: list[tuple[int, dict[str, Any]]] = []
@@ -978,6 +1019,35 @@ def resolve_shadow_git_path(input_dir: Path) -> Path | None:
     return None
 
 
+def _paired_mode_stats(
+    cells: dict[str, Any],
+    modes: dict[str, Any],
+    base_mode: str,
+    mode: str,
+    metric: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Stats of `base_mode` and `mode` over the measured rounds both completed."""
+    samples = []
+    for name in (base_mode, mode):
+        rows = (cells.get(name) or {}).get("rows")
+        samples.append(
+            [
+                (r.get("iteration"), float(r[metric]))
+                for r in (rows if isinstance(rows, list) else [])
+                if not r.get("warmup") and r.get(metric) is not None
+            ]
+        )
+    if samples[0] and samples[1]:
+        base_vals, mode_vals = paired_samples(*samples)
+        return compute_sample_stats(base_vals), compute_sample_stats(mode_vals)
+    # Pre-aggregated cells carry no rounds: comparable only with equal sample counts.
+    base_st = (modes.get(base_mode) or {}).get(metric) or compute_sample_stats([])
+    mode_st = (modes.get(mode) or {}).get(metric) or compute_sample_stats([])
+    if base_st.get("n") != mode_st.get("n"):
+        return compute_sample_stats([]), compute_sample_stats([])
+    return base_st, mode_st
+
+
 def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
     if not json_path.is_file():
         return {"status": "not_present", "path": str(json_path)}
@@ -1008,16 +1078,17 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
         }
 
     for metric in ("git_ms", "stat_ms"):
-        ext4_mean = ((modes_out.get("ext4") or {}).get(metric) or {}).get("mean")
-        ttl0_mean = ((modes_out.get("ttl0") or {}).get(metric) or {}).get("mean")
-        for mode_entry in modes_out.values():
+        for mode, mode_entry in modes_out.items():
             st = mode_entry[metric]
-            mean = st.get("mean")
+            ext4_st, st_vs_ext4 = _paired_mode_stats(cells, modes_out, "ext4", mode, metric)
+            ext4_mean, mean = ext4_st["mean"], st_vs_ext4["mean"]
             st["overhead_ratio_vs_ext4"] = (
                 (mean / ext4_mean)
                 if (mean is not None and ext4_mean is not None and ext4_mean > 0.0)
                 else None
             )
+            ttl0_st, st_vs_ttl0 = _paired_mode_stats(cells, modes_out, "ttl0", mode, metric)
+            ttl0_mean, mean = ttl0_st["mean"], st_vs_ttl0["mean"]
             st["speedup_vs_ttl0"] = (
                 (ttl0_mean / mean)
                 if (ttl0_mean is not None and mean is not None and mean > 0.0)
@@ -1026,13 +1097,13 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
 
     comparisons: dict[str, Any] = {}
     for metric in ("git_ms", "stat_ms"):
-        ttl0_st = ((modes_out.get("ttl0") or {}).get(metric)) or {}
-        ttl1000_st = ((modes_out.get("ttl1000") or {}).get(metric)) or {}
+        ttl0_st, ttl1000_st = _paired_mode_stats(cells, modes_out, "ttl0", "ttl1000", metric)
         t0_mean = ttl0_st.get("mean")
         t1_mean = ttl1000_st.get("mean")
         t0_med = ttl0_st.get("median")
         t1_med = ttl1000_st.get("median")
         comparisons[metric] = {
+            "paired_runs": min(ttl0_st.get("n") or 0, ttl1000_st.get("n") or 0),
             "ttl0_mean": t0_mean,
             "ttl1000_mean": t1_mean,
             "ttl0_median": t0_med,
@@ -1054,11 +1125,24 @@ def analyze_metadata_cache(json_path: Path) -> dict[str, Any]:
             ),
         }
 
+    completed = {
+        mode: {metric: entry[metric].get("n") or 0 for metric in ("git_ms", "stat_ms")}
+        for mode, entry in modes_out.items()
+    }
+    counts = {n for by_metric in completed.values() for n in by_metric.values()}
+    expected = data.get("runs") if data.get("runs") is not None else max(counts)
+    paired_counts = {c["paired_runs"] for c in comparisons.values()}
+    complete = counts == {expected} and (
+        not {"ttl0", "ttl1000"} <= modes_out.keys() or paired_counts == {expected}
+    )
+
     return {
         "status": "present",
         "path": str(json_path),
         "files": data.get("files"),
         "runs": data.get("runs"),
+        "completed_runs": completed,
+        "complete": complete,
         "seed": data.get("seed"),
         "modes": modes_out,
         "comparisons": comparisons,
@@ -1148,6 +1232,10 @@ def analyze_shadow_git(json_path: Path) -> dict[str, Any]:
 
     sh = systems_out.get("shadow") or {}
     ep = systems_out.get("epochfs") or {}
+    # Aggregated statistics carry no rounds, so unequal counts are not comparable.
+    def _comparable(key: str) -> bool:
+        return (sh.get(key) or {}).get("n") == (ep.get(key) or {}).get("n")
+
     sh_cp = (sh.get("checkpoint_ms") or {}).get("mean")
     ep_cp = (ep.get("checkpoint_ms") or {}).get("mean")
     sh_save = (sh.get("save_ms") or {}).get("mean")
@@ -1164,14 +1252,14 @@ def analyze_shadow_git(json_path: Path) -> dict[str, Any]:
     comparison = {
         "checkpoint_speedup": (
             (sh_cp / ep_cp)
-            if (sh_cp is not None and ep_cp is not None and ep_cp > 0.0)
+            if (_comparable("checkpoint_ms") and sh_cp is not None and ep_cp is not None and ep_cp > 0.0)
             else None
         ),
         "shadow_save_plus_drain_mean_ms": sh_save_total,
         "epochfs_save_mean_ms": ep_save,
         "save_total_speedup": (
             (sh_save_total / ep_save)
-            if (sh_save_total is not None and ep_save is not None and ep_save > 0.0)
+            if (_comparable("save_ms") and sh_save_total is not None and ep_save is not None and ep_save > 0.0)
             else None
         ),
         "false_fresh_rate_delta_pct": (
@@ -1202,6 +1290,8 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
     env_manifest = _read_json_optional(input_dir / "env_manifest.json")
     bench_params = _read_json_optional(input_dir / "bench_params.json")
 
+    stage_binaries_path = input_dir / "stage_binaries.jsonl"
+
     summary: dict[str, Any] = {
         "run_id": input_dir.name,
         "input_dir": str(input_dir),
@@ -1225,6 +1315,13 @@ def build_summary(input_dir: Path) -> dict[str, Any]:
         "e4_storage": analyze_storage(input_dir / "storage_metrics.csv"),
         "e6_scaling": analyze_scaling(input_dir / "scaling_raw.csv"),
     }
+    if stage_binaries_path.is_file():
+        # A repeated stage replaces its raw data, so only its last record counts.
+        stages = {r["stage"]: r for r in _read_jsonl_rows(stage_binaries_path)}
+        summary["stage_binaries"] = {
+            "stages": stages,
+            "consistent": len({r["sha256"] for r in stages.values()}) <= 1,
+        }
     meta_cache_path = resolve_metadata_cache_path(input_dir)
     if meta_cache_path is not None:
         summary["metadata_cache"] = analyze_metadata_cache(meta_cache_path)
@@ -1275,6 +1372,15 @@ def render_markdown(summary: dict[str, Any]) -> str:
         )
     else:
         lines.append("- `bench_params.json`: not present")
+    stage_bins = summary.get("stage_binaries")
+    if stage_bins:
+        if not stage_bins["consistent"]:
+            lines.append(
+                "- **WARNING: stages benchmarked different epochfs binaries; "
+                "do not compare results across stages.**"
+            )
+        for stage, rec in stage_bins["stages"].items():
+            lines.append(f"- Stage `{stage}` binary: `{rec['path']}` (sha256 `{rec['sha256']}`)")
     lines.append("")
 
     # E2 Attribution
@@ -1363,6 +1469,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
                     if st.get("overhead_ratio") is not None
                     else "N/A"
                 )
+                if st.get("paired_n") is not None:
+                    ratio_s += f" (paired rounds n={st['paired_n']})"
                 ret_s = (
                     f"{st['retention_pct']:.2f}%"
                     if st.get("retention_pct") is not None
@@ -1438,6 +1546,20 @@ def render_markdown(summary: dict[str, Any]) -> str:
             files_desc = meta_sec.get("files") if meta_sec.get("files") is not None else "N/A"
             runs_desc = meta_sec.get("runs") if meta_sec.get("runs") is not None else "N/A"
             lines.append(f"- Tracked Files: `{files_desc}`, Measured Runs: `{runs_desc}`")
+            if meta_sec.get("complete") is False:
+                done = ", ".join(
+                    f"`{mode}`=" + "/".join(str(n) for n in by_metric.values())
+                    for mode, by_metric in meta_sec["completed_runs"].items()
+                )
+                paired = "/".join(
+                    str(c["paired_runs"]) for c in meta_sec["comparisons"].values()
+                )
+                lines[-1] = f"- Tracked Files: `{files_desc}`, Planned Runs: `{runs_desc}`"
+                lines.append(
+                    f"- **INCOMPLETE DATA**: measured `git`/`stat` samples: {done}; "
+                    f"rounds shared by TTL 0 and 1000: {paired}. Ratios use shared rounds "
+                    "only and are not a performance conclusion."
+                )
             cmp_git = (meta_sec.get("comparisons") or {}).get("git_ms") or {}
             cmp_stat = (meta_sec.get("comparisons") or {}).get("stat_ms") or {}
             if cmp_git.get("speedup_mean") is not None or cmp_stat.get("speedup_mean") is not None:

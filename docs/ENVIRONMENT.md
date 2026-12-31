@@ -4,6 +4,8 @@
 > **基准分支**：`feat/v2-restart`  
 > **对应基线**：`Cargo.lock`（共锁定 81 个 package，含 5 个工作区 crate：`epochfs-core`、`epochfs-linux`、`epochfs-cli`、`epochfs-mcp`、`epochfs-win`，以及 76 个外部依赖）及 [方案规划书.md](方案规划书.md) §3.2、§6.1.2、§8.2、§8.3.1、§9.2
 
+> **2026-12-30 补充**：第 1–5 节是上述日期在 WSL2 上的实测记录，没有在当前代码上重新采集。自动测试（`.github/workflows/ci.yml`）使用 `ubuntu-24.04` 与固定的 Rust `1.100.1`；从 Ubuntu 25.04 起 AppArmor 限制 `fusermount3` 的挂载位置，本项目未在其上验证。macOS 不能构建 `epochfs-core`（缺少 `O_NOATIME`）。
+
 ---
 
 ## 1. 宿主平台与底层存储边界
@@ -43,13 +45,13 @@
 
 | Crate 名称 | `Cargo.lock` 锁定版本 | SPDX 许可证 | §8.3.1 规划口径 | 漂移与核对说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`fuser`** | `0.15.1` | `MIT` | `0.15.x`（`MIT`，禁用 `libfuse`） | **一致**；`default-features = false, features = ["abi-7-31"]` |
+| **`fuser`** | `0.18.0` | `MIT` | `0.18.x`（`MIT`，禁用 `libfuse`） | **一致**；`default-features = false`。0.15 只能单线程处理请求，2026-12 升级到 0.18 |
 | **`rusqlite`** | `0.43.0` | `MIT` | `0.43.x`（`MIT`，`bundled`） | **一致**；已从镜像源解析 `0.43.0`（非旧缓存 `0.32.1`），启用 `bundled` 特性 |
 | **`libsqlite3-sys`** | `0.40.0` | `MIT` | （随 `rusqlite` 内置 SQLite Public Domain） | `rusqlite 0.43.0` 传递依赖，内置 SQLite C 源码由 `cc` 编译 |
 | **`blake3`** | `1.8.8` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | `1.5.x` / `1.8.x`（`CC0-1.0 OR Apache-2.0`） | **版本一致，许可证字段补充**：`1.8.8` 元数据附带 `OR Apache-2.0 WITH LLVM-exception` 宽松选项 |
 | **`crc32c`** | `0.6.9` | `MIT OR Apache-2.0` | §8.3.1 表格未单列（§5.6/§9.1 指定用于 `wal.log` 校验） | **增补记录**：用于 `wal_meta.rs` CRC32C 帧校验 |
 | **`clap`** | `4.6.10` | `MIT OR Apache-2.0` | `4.6.x`（`MIT OR Apache-2.0`） | **一致**（`features = ["derive"]`） |
-| **`tokio`** | 未引入（`0` 异步运行时开销） | — | `1.4x.x`（`MIT`，规划用于 `epochfs-mcp`） | **精简优化**：`epochfs-mcp` 采用标准库同步 `std::io` 实现完整 Stdio JSON-RPC 2.0 8 工具服务，省去异步运行时依赖 |
+| **`tokio`** | 未引入（`0` 异步运行时开销） | — | `1.4x.x`（`MIT`，规划用于 `epochfs-mcp`） | **精简优化**：`epochfs-mcp` 采用标准库同步 `std::io` 实现完整 Stdio JSON-RPC 2.0 服务（14 项工具），省去异步运行时依赖 |
 | **`serde`** | `1.0.229` | `MIT OR Apache-2.0` | `1.0.x`（`MIT OR Apache-2.0`） | **一致**（`features = ["derive"]`） |
 | **`serde_json`** | `1.0.154` | `MIT OR Apache-2.0` | `1.0.x`（`MIT OR Apache-2.0`） | **一致** |
 | **`nix`** | `0.29.0` | `MIT` | `0.29.x+`（`MIT`） | **一致**（`features = ["process", "fs", "signal", "mount"]`） |
@@ -137,12 +139,22 @@ epochfs unmount --mountpoint ~/ws
 - **状态目录互斥锁**：`epochfs mount` 在整个挂载生命周期内对 `<state_dir>/lock` 持有排他非阻塞 `flock`；同一工作区的第二次 `mount` 会在建立 FUSE 会话前立即返回冲突错误。在 Windows 端（`epochfs-win`），`epochfs-core::wal_meta::acquire_commit_lock` 通过标准库 `File::lock()`（Win32 `LockFileEx`）锁定 `<state_dir>/wal/commit.lock` 保障多线程与跨进程 WAL 提交互斥。
 - **只读状态查询**：`epochfs status` 仅执行只读检查（`Journal::inspect`），不获取状态目录锁，不截断或重放 WAL，也不创建或修改目录/文件权限，并输出 `locked`、`unmaterialized_txs`、`tail` 与 `wal_file_len` 等字段。
 
+- **离线命令会先对齐受控目录**：没有挂载时执行 `restore`、`rollback` 或 `conflicts resolve`，会先做一次与挂载相同的恢复，把未记录的改动写入历史，再替换文件。
+- **离线 `checkpoint create` 也先对齐**：没有挂载时的改动先写入历史，再进检查点。如果守护进程曾被强杀，未提交的内容会按崩溃恢复规则回滚；这时命令会失败，不建检查点，并给出回滚的文件数和副本位置（`lost+found`）。核对文件后重新执行即可。
+- **守护进程已退出的挂载点无法识别分支**：工作区有派生分支时，对这种挂载点执行以单个分支为目标的命令，要加 `--branch`，否则报错。
+- **修复损坏的日志**：挂载报 `WAL corrupt at offset …` 时，先卸载所有分支，再运行 `epochfs fsck --lower ~/ws_lower`（不带 `--check-only`）。原日志备份在 `<state_dir>/recovery/wal-backup-<时间戳>/`，不会自动清理。
+
+运行测试的要求：
+- 使用普通用户，`umask 022`，`/dev/fuse` 可读写，已安装 `fuse3`；`known_defects` 中有 1 项需要 `node`。
+- FUSE 不可用时，多数集成测试会直接返回并算作通过；用 `-- --show-output` 检查输出里有没有 `unavailable`。
+- `scripts/test_all.sh` 请带 `--output-dir <目录>`，否则会覆盖仓库里归档的评测证据。
+
 ### 6.4 全量回归、评测复现与端到端验收一键命令
 
 ```bash
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 bash scripts/build.sh --release
-bash scripts/test_all.sh --full
+bash scripts/test_all.sh --full --output-dir /tmp/epochfs-regression
 bash scripts/demo_e2e.sh --agent replay
 bash scripts/eval_all.sh --run-id full_eval_run
 bash scripts/build_win.sh --check --test --demo

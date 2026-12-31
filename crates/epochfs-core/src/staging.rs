@@ -222,7 +222,7 @@ impl DeferredCasBlob {
     /// removes `.pending`.
     pub fn solidify(&self, cas: &CasStore) -> Result<PutOutcome> {
         if self.inner.solidified.load(Ordering::Acquire) {
-            let stored = self.inner.expected_size <= cas.config().large_file_threshold;
+            let stored = cas.stores_size(self.inner.expected_size)?;
             return Ok(PutOutcome {
                 hash: self.inner.expected_hash,
                 size: self.inner.expected_size,
@@ -887,6 +887,9 @@ impl StagedFile {
         let seq = mgr.next_promote_seq();
         let tmp_path = lower_parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
 
+        // Saving a writable file needs no write permission on its directory; only this way of
+        // replacing it does.
+        let _dir_guard = fsutil::TempWritableDirGuard::acquire(lower_parent)?;
         let mut tmp_guard = PromoteTmpGuard {
             path: Some(tmp_path.clone()),
         };
@@ -962,7 +965,7 @@ pub(crate) fn metadata_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        meta.mode() & 0o7777
+        fsutil::real_mode_of_opened_dir(meta).unwrap_or(meta.mode() & 0o7777)
     }
     #[cfg(not(unix))]
     {

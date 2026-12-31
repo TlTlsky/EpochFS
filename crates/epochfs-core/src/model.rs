@@ -206,7 +206,7 @@ pub enum EvidenceSource {
     OpenHandle,
 }
 
-/// All 17 structured workspace operation kinds.
+/// All 18 structured workspace operation kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpKind {
     Create,
@@ -226,6 +226,17 @@ pub enum OpKind {
     BypassWrite,
     RecoverySync,
     Purge,
+    /// Another branch merged into `branch_id`. Exists only in v3 workspaces: older programs cannot
+    /// decode it, see [`OpKind::requires_v3`].
+    Merge,
+}
+
+impl OpKind {
+    /// Whether events of this kind may only be written to a v3 workspace.
+    #[must_use]
+    pub const fn requires_v3(self) -> bool {
+        matches!(self, Self::Merge)
+    }
 }
 
 /// Filesystem object kind recorded in before/after state snapshots.
@@ -522,6 +533,96 @@ pub struct ReadSetEntry {
     pub last_tool_name: String,
     #[serde(default = "default_readset_trust_level")]
     pub trust_level: TrustLevel,
+    /// Ways in which this content was read. Always empty in v2 workspaces.
+    #[serde(default, skip_serializing_if = "ReadSources::is_unknown_ref")]
+    pub sources: ReadSources,
+    /// When this content was first read, or 0 if it was read before v3 recorded it.
+    #[serde(default, skip_serializing_if = "is_zero_ns")]
+    pub first_read_ns: i64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
+pub(crate) const fn is_zero_ns(ns: &i64) -> bool {
+    *ns == 0
+}
+
+/// Set of ways in which a file was read, stored as bits in `readsets.sources` (v3 only).
+///
+/// Derived from the reading process and its ancestors, so it is evidence and not proof. The empty set
+/// means "unknown" (for example rows migrated from v2) and must not be shown as "not read".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReadSources(pub u32);
+
+impl ReadSources {
+    pub const UNKNOWN: Self = Self(0);
+    /// Editors, agent file-read tools, `cat`.
+    pub const DIRECT: Self = Self(1);
+    /// `grep`, `rg`, and similar.
+    pub const SEARCH: Self = Self(2);
+    pub const GIT: Self = Self(4);
+    /// Compilers and test runners.
+    pub const BUILD: Self = Self(8);
+    pub const EPOCHFS: Self = Self(16);
+    pub const OTHER: Self = Self(32);
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[must_use]
+    pub const fn is_unknown(self) -> bool {
+        self.0 == 0
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
+    pub(crate) const fn is_unknown_ref(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Names of the sources in the set, in bit order; empty when unknown.
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (Self::DIRECT, "direct"),
+            (Self::SEARCH, "search"),
+            (Self::GIT, "git"),
+            (Self::BUILD, "build"),
+            (Self::EPOCHFS, "epochfs"),
+            (Self::OTHER, "other"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| self.contains(*bit))
+        .map(|(_, name)| name)
+        .collect()
+    }
+}
+
+/// What a lookup recorded in `readset_lookups` learned (v3 only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupKind {
+    /// The names in a directory.
+    List,
+    /// That a path does not exist.
+    Missing,
+}
+
+/// A directory listing, or a query for a path that did not exist (`readset_lookups`, v3 only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadLookup {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub rel_path: RelPath,
+    pub kind: LookupKind,
+    pub first_seq: Seq,
+    pub sources: ReadSources,
 }
 
 /// In-flight open writable file handle captured when creating a checkpoint.
@@ -569,6 +670,97 @@ pub struct RestoreEventMeta {
     pub paths: Vec<RelPath>,
     pub restored_files: u64,
     pub deleted_files: u64,
+    pub deltas: Vec<TreeDeltaEntry>,
+    /// Branch that `target_rev` resolved to. Checkpoint names are looked up through ancestor
+    /// branches, so resolving the name again later can give another answer. `None` in older events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<BranchId>,
+    /// Paths left as they were because their content had been collected or purged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_paths: Vec<RelPath>,
+}
+
+/// Highest [`MergeEventMeta::version`] this program understands.
+pub const MERGE_META_VERSION: u32 = 1;
+
+/// How a path that needed a decision was resolved in a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeResolution {
+    pub rel_path: RelPath,
+    /// `source`, `target`, `base`, or `file`.
+    pub choice: String,
+}
+
+/// Test command that ran on the merge result before it was committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTestResult {
+    pub command: String,
+    pub exit_code: i32,
+    /// Tree the command ran on; equal to [`MergeEventMeta::result_root`] for a committed merge.
+    pub tree_root: ContentHash,
+}
+
+/// One non-blocking warning shown when the merge was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeAlert {
+    /// Identifier that one side removed and the other side's new code uses.
+    pub name: String,
+    /// `true` if the source branch removed the name, `false` if the target branch did.
+    pub removed_by_source: bool,
+    pub removed_in: RelPath,
+    pub used_in: RelPath,
+}
+
+/// Whether the ReadSet evidence behind the alerts was complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadsetCoverage {
+    Complete,
+    Incomplete,
+    #[default]
+    Unknown,
+}
+
+/// Entry whose path was not the same on all sides of a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeMove {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<RelPath>,
+    pub result_path: RelPath,
+}
+
+/// Merge metadata attached to an [`OpKind::Merge`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeEventMeta {
+    /// Encoding version; events above [`MERGE_META_VERSION`] are rejected when decoded.
+    pub version: u32,
+    pub merge_id: String,
+    pub source_branch: BranchId,
+    pub source_seq: Seq,
+    /// Head of the target branch when the merge was checked.
+    pub target_seq: Seq,
+    pub base_branch: BranchId,
+    pub base_seq: Seq,
+    pub base_root: ContentHash,
+    pub source_root: ContentHash,
+    pub target_root: ContentHash,
+    pub result_root: ContentHash,
+    pub strategy_version: u32,
+    #[serde(default)]
+    pub text_merged: Vec<RelPath>,
+    #[serde(default)]
+    pub resolved: Vec<MergeResolution>,
+    /// `None` means that no test was run.
+    #[serde(default)]
+    pub test: Option<MergeTestResult>,
+    #[serde(default)]
+    pub alerts: Vec<MergeAlert>,
+    #[serde(default)]
+    pub readset_coverage: ReadsetCoverage,
+    #[serde(default)]
+    pub moves: Vec<MergeMove>,
     pub deltas: Vec<TreeDeltaEntry>,
 }
 
@@ -702,6 +894,35 @@ pub struct EventMeta {
     pub concurrency: Option<ConcurrencyEventMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryEventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeEventMeta>,
+    /// Set when only the hash of `after_state` was recorded (format v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstored: Option<UnstoredReason>,
+}
+
+/// Why the content of a file is not in CAS although nothing was lost (`unstored_content.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnstoredReason {
+    /// The file was larger than the configured `large_file_limit`.
+    SizeLimit,
+    /// Written before the migration from v2, which kept only the hash of large files.
+    FormatV2,
+}
+
+impl EventMeta {
+    /// Per-path tree changes of a whole-workspace event (`Restore` or `Merge`), `None` for other ops.
+    ///
+    /// Both are applied, unwound, and scanned for content references in the same way.
+    #[must_use]
+    pub fn tree_deltas(&self, op: OpKind) -> Option<&[TreeDeltaEntry]> {
+        match op {
+            OpKind::Restore => self.restore.as_ref().map(|m| m.deltas.as_slice()),
+            OpKind::Merge => self.merge.as_ref().map(|m| m.deltas.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 /// Immutable structured workspace event.

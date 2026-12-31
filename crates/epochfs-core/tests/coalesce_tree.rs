@@ -2050,7 +2050,7 @@ mod wht02_deferred_cas_tests {
             ],
         );
         let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
-        let mut view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
+        let view_b = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-b");
 
         // B1. Cross-session read mid-window solidifies Session A's deferred write before Session B records ReadSet.
         {
@@ -2397,7 +2397,7 @@ mod wht02_deferred_cas_tests {
         let tmp = tempdir().unwrap();
         let (_lower_dir, state_dir, _cas, shared) =
             setup_intercept(tmp.path(), Duration::from_millis(30), &[]);
-        let mut view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
+        let view_a = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "sess-a");
 
         // 1. `open(O_CREAT)` held open longer than `coalesce_window` (80ms > 30ms) before
         //    `write` + `close` must NOT split into `[Create(0B), Write(payload)]`.
@@ -2474,4 +2474,33 @@ mod wht02_deferred_cas_tests {
         drop(view_a);
         shared.shutdown();
     }
+}
+
+#[test]
+fn unlink_never_overtakes_the_create_of_the_same_path() {
+    // An `O_CREAT` handle is still open on a file that was renamed away from `c`, which is why the
+    // path is pinned. Then another `c` is created and deleted.
+    let win = Duration::from_millis(25);
+    let t0 = Instant::now();
+    let (branch, path) = (BranchId::new("main"), RelPath::new("c").unwrap());
+    let mut coal = WriteCoalescer::new(win);
+    coal.pin_open_create(branch, path, t0);
+    let created = file_state(b"new", 0o644);
+    let draft = |op, before, after, ts| make_draft(op, "c", "agent:a", "s1", before, after, ts);
+    assert!(
+        coal.submit_write(
+            draft(OpKind::Create, FileState::default(), created.clone(), 1),
+            t0,
+        )
+        .is_empty()
+    );
+    assert!(
+        coal.try_buffer_ephemeral_unlink(
+            draft(OpKind::Unlink, created, FileState::default(), 2),
+            t0,
+        )
+        .is_none()
+    );
+    let ops: Vec<OpKind> = coal.drain_expired(t0 + win).iter().map(|e| e.op).collect();
+    assert_eq!(ops, [OpKind::Create, OpKind::Unlink]);
 }

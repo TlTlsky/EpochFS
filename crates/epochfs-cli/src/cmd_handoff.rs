@@ -12,8 +12,8 @@ use epochfs_core::wal_meta::MetaDb;
 use serde_json::json;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, detect_mounted_branch, resolve_required_session, resolve_workspace,
-    try_flush_branch_daemon, validate_ws_name, write_output_file_atomic,
+    WorkspaceLocator, resolve_required_session, resolve_workspace, try_flush_branch_daemon,
+    validate_ws_name, write_output_file_atomic,
 };
 use crate::output::{print_handoff_export_summary, print_handoff_verify_report};
 
@@ -39,6 +39,7 @@ pub enum HandoffCommand {
     Verify {
         #[command(flatten)]
         locator: WorkspaceLocator,
+        /// Branch to verify against (defaults to the mounted branch, else the bundle's own)
         #[arg(long)]
         branch: Option<String>,
         #[arg(value_name = "BUNDLE")]
@@ -156,16 +157,15 @@ fn run_handoff_verify(
             try_flush_branch_daemon(&ws.state_dir, &b)?;
             Some(BranchId::new(b))
         }
+        // A mounted view is what the receiver works on, so it wins over the bundle's branch.
+        None if ws.mount.is_some() => {
+            let mounted = ws.target_branch(None)?;
+            try_flush_branch_daemon(&ws.state_dir, &mounted)?;
+            Some(BranchId::new(mounted))
+        }
         None => {
             if validate_ws_name(bundle.branch_id.as_str()).is_ok() {
                 try_flush_branch_daemon(&ws.state_dir, bundle.branch_id.as_str())?;
-            }
-            if let Some(ref mnt) = ws.mount
-                && let Some(mounted) = detect_mounted_branch(&ws.state_dir, mnt)
-                && mounted != bundle.branch_id.as_str()
-                && validate_ws_name(&mounted).is_ok()
-            {
-                try_flush_branch_daemon(&ws.state_dir, &mounted)?;
             }
             None
         }

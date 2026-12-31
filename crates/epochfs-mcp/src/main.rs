@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Parser};
-use epochfs_mcp::{build_locator_args, resolve_epochfs_bin, serve_stdio};
+use epochfs_mcp::{MergeTest, build_locator_args, resolve_epochfs_bin, serve_stdio};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +38,15 @@ struct Cli {
     /// Explicit path to the `epochfs` CLI binary
     #[arg(long)]
     epochfs_bin: Option<PathBuf>,
+
+    /// Shell command that must succeed before `merge_apply` commits. MCP clients cannot choose or
+    /// skip it
+    #[arg(long, value_name = "COMMAND")]
+    merge_test: Option<String>,
+
+    /// Seconds after which the merge test counts as failed
+    #[arg(long, value_name = "SECS", default_value_t = 1800)]
+    merge_test_timeout: u64,
 }
 
 fn main() -> ExitCode {
@@ -50,7 +59,12 @@ fn main() -> ExitCode {
         cli.mount.as_deref(),
     );
 
-    if let Err(err) = serve_stdio(epochfs_bin, locator_args) {
+    let merge_test = cli.merge_test.map(|command| MergeTest {
+        command,
+        timeout_secs: cli.merge_test_timeout,
+    });
+
+    if let Err(err) = serve_stdio(epochfs_bin, locator_args, merge_test) {
         eprintln!("epochfs-mcp error: {err}");
         return ExitCode::from(1);
     }

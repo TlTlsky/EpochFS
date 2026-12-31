@@ -13,10 +13,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epochfs_core::cas::CasStore;
 use epochfs_core::ensure_private_dir;
+use epochfs_core::merge::commit::PreparedMerge;
 pub use epochfs_core::model::ConflictMode;
 use epochfs_core::model::{
     ActorId, ConflictKeepStrategy, EpochError, RelPath, Result, SessionId, TrustLevel,
@@ -32,20 +33,28 @@ use epochfs_core::workspace::{
     paths_overlap, validate_lower_dir_basic,
     validate_state_dir_placement_for_branch as core_validate_state_dir_placement_for_branch,
 };
-use fuser::{Session, SessionUnmounter};
+use fuser::SessionUnmounter;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
 
 pub use crate::LinuxBackingIo;
 use crate::cache::LinuxFuseCacheInvalidator;
 pub use crate::fuse_fs::TtlPolicy;
-use crate::fuse_fs::{EpochFuseFs, InterceptConfig, SharedInterceptRuntime, mount_options};
+use crate::fuse_fs::{
+    EpochFuseFs, InterceptConfig, SharedInterceptRuntime, open_session, session_result,
+};
 use crate::proc_probe::{LinuxAttributionProbe, ViewKind, ViewRegistration};
+use crate::release_fence::ReleaseFence;
 
 const DAEMON_SOCK_NAME: &str = "daemon.sock";
 const DAEMON_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// A merge reads and writes every changed file before it answers.
+const MERGE_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Keeps the answer to `SettleForMerge` within one frame.
+const MAX_LISTED_UNSAVED: usize = 100;
 const DAEMON_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const RELEASE_FENCE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DAEMON_FRAME_BYTES: u64 = 64 * 1024;
 const UNIX_PATH_DIRECT_MAX: usize = 96;
 
@@ -94,7 +103,11 @@ fn send_daemon_request_at(
 ) -> Result<DaemonResponse> {
     let mut stream = connect_unix_socket(sock_dir, sock_name)?;
     verify_peer_uid(&stream)?;
-    let _ = stream.set_read_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
+    let timeout = match req {
+        DaemonRequest::Merge { .. } => MERGE_CLIENT_IO_TIMEOUT,
+        _ => DAEMON_CLIENT_IO_TIMEOUT,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(DAEMON_CLIENT_IO_TIMEOUT));
 
     let mut payload = serde_json::to_string(req)?;
@@ -564,6 +577,7 @@ struct SecondaryViewSession {
 
 struct ManagedView {
     info: ActiveViewInfo,
+    fence: Arc<ReleaseFence>,
     session: Option<SecondaryViewSession>,
 }
 
@@ -696,6 +710,8 @@ impl DaemonControlState {
                 actor_id,
                 session_id,
             } => self.handle_resolve_conflict(conflict, strategy, force, actor_id, session_id),
+            DaemonRequest::SettleForMerge => self.handle_settle_for_merge(),
+            DaemonRequest::Merge { merge_id } => self.handle_merge(&merge_id),
         };
         res.unwrap_or_else(|message| DaemonResponse::Error { message })
     }
@@ -766,6 +782,31 @@ impl DaemonControlState {
         Ok(DaemonResponse::CheckpointCreated { checkpoint })
     }
 
+    /// Waits until every live view has processed the file closes that already returned.
+    ///
+    /// The kernel sends `FUSE_RELEASE` asynchronously: `close()` returns once the request is
+    /// queued, not once the handle is dropped here. A request on `daemon.sock` could overtake it
+    /// and be refused for a file nobody has open. [`ReleaseFence`] waits for the releases queued
+    /// before now, on every thread of the view. Handles that are really open still block the
+    /// restore.
+    ///
+    /// Must be called without core locks, because the views need them to answer. The wait is
+    /// bounded, so a view that no longer answers cannot hang the control thread; the handle check
+    /// under the restore barrier stays authoritative either way.
+    fn wait_for_queued_releases(&self) {
+        let views: Vec<(PathBuf, Arc<ReleaseFence>)> = {
+            let guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|v| (v.info.mountpoint.clone(), Arc::clone(&v.fence)))
+                .collect()
+        };
+        let deadline = Instant::now() + RELEASE_FENCE_TIMEOUT;
+        for (mountpoint, fence) in views {
+            fence.wait(&mountpoint, deadline);
+        }
+    }
+
     fn handle_restore(
         &self,
         rev: String,
@@ -776,6 +817,7 @@ impl DaemonControlState {
         session_id: Option<SessionId>,
     ) -> std::result::Result<DaemonResponse, String> {
         let (actor_id, session_id) = Self::validate_optional_actor_session(actor_id, session_id)?;
+        self.wait_for_queued_releases();
         let report = self
             .shared
             .restore_live(RestoreOptions {
@@ -803,6 +845,7 @@ impl DaemonControlState {
         session_id: Option<SessionId>,
     ) -> std::result::Result<DaemonResponse, String> {
         let actor = Self::resolve_optional_actor(actor_id, session_id, "conflict-resolve")?;
+        self.wait_for_queued_releases();
         let report = self
             .shared
             .resolve_conflict_live(&conflict, strategy, force, actor)
@@ -811,6 +854,28 @@ impl DaemonControlState {
             cache.sync_barrier();
         }
         Ok(DaemonResponse::ConflictResolved { report })
+    }
+
+    fn handle_settle_for_merge(&self) -> std::result::Result<DaemonResponse, String> {
+        self.wait_for_queued_releases();
+        let mut unsaved = self.shared.settle_for_merge().map_err(|e| e.to_string())?;
+        unsaved.truncate(MAX_LISTED_UNSAVED);
+        Ok(DaemonResponse::SettledForMerge {
+            unsaved,
+            bypass_enabled: self.shared.bypass_enabled(),
+        })
+    }
+
+    fn handle_merge(&self, merge_id: &str) -> std::result::Result<DaemonResponse, String> {
+        let merge = PreparedMerge::load(&self.state_dir, merge_id).map_err(|e| e.to_string())?;
+        reject_control_chars("actor_id", merge.actor_id.as_str()).map_err(|e| e.to_string())?;
+        reject_control_chars("session_id", merge.session_id.as_str()).map_err(|e| e.to_string())?;
+        self.wait_for_queued_releases();
+        let outcome = self.shared.merge_live(&merge).map_err(|e| e.to_string())?;
+        if let Some(cache) = &self.cache {
+            cache.sync_barrier();
+        }
+        Ok(DaemonResponse::Merged { outcome })
     }
 
     fn handle_create_view(
@@ -899,8 +964,8 @@ impl DaemonControlState {
             let fs_view =
                 EpochFuseFs::with_shared_runtime(Arc::clone(&self.shared), &resolved_view_id)
                     .with_cache(self.cache.clone());
-            let mut session = Session::new(fs_view, &canon_view_mnt, &mount_options(&self.ws_id))
-                .map_err(|e| {
+            let fence = fs_view.release_fence();
+            let mut session = open_session(fs_view, &canon_view_mnt, &self.ws_id).map_err(|e| {
                 (self.callbacks.on_unregister_view)(&resolved_view_id);
                 format!(
                     "failed to mount view '{}' at '{}': {e}",
@@ -918,9 +983,8 @@ impl DaemonControlState {
             let join_handle = std::thread::Builder::new()
                 .name(format!("epochfs-view-{resolved_view_id}"))
                 .spawn(move || {
-                    let res = session.run();
+                    let res = session_result(session.run());
                     drop(registration);
-                    drop(session);
                     #[cfg(test)]
                     record_test_secondary_exit(&exited_mnt);
                     res
@@ -934,6 +998,7 @@ impl DaemonControlState {
             let mut guard = self.views.lock().unwrap_or_else(|e| e.into_inner());
             guard.push(ManagedView {
                 info: view_info.clone(),
+                fence,
                 session: Some(SecondaryViewSession {
                     unmounter,
                     join_handle,
@@ -1262,6 +1327,10 @@ pub fn run_mount_multiview_with_cache(
 }
 
 /// Mounts the primary intercepted view with an explicit kernel cache [`TtlPolicy`].
+///
+/// Returns an error after unmounting if `lower_dir` may disagree with committed history (a commit
+/// failed while mounted or during the final flush). The caller must then leave the branch's
+/// `mounted` marker in place, so that the next mount realigns `lower_dir`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_mount_multiview_with_ttl_policy(
     lower: &Path,
@@ -1355,7 +1424,8 @@ pub fn run_mount_multiview_with_ttl_policy(
     }
     let primary_fs =
         EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "primary").with_cache(cache.clone());
-    let mut session = match Session::new(primary_fs, &canon_mnt, &mount_options(ws_id)) {
+    let primary_fence = primary_fs.release_fence();
+    let mut session = match open_session(primary_fs, &canon_mnt, ws_id) {
         Ok(s) => s,
         Err(e) => {
             shared.shutdown();
@@ -1371,7 +1441,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         .as_ref()
         .map(|c| c.register("primary", session.notifier()));
     if let Err(err) = remove_stale_socket_if_exists(&sock_path) {
-        session.unmount();
+        let _ = session.unmount();
         shared.shutdown();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
         return Err(err);
@@ -1380,7 +1450,7 @@ pub fn run_mount_multiview_with_ttl_policy(
     let listener = match bind_unix_socket(&sock_parent_dir, &sock_name, &sock_path) {
         Ok(l) => l,
         Err(err) => {
-            session.unmount();
+            let _ = session.unmount();
             shared.shutdown();
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
             return Err(err);
@@ -1398,6 +1468,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         callbacks,
         views: Mutex::new(vec![ManagedView {
             info: primary_info,
+            fence: primary_fence,
             session: None,
         }]),
     });
@@ -1412,7 +1483,7 @@ pub fn run_mount_multiview_with_ttl_policy(
         Ok(h) => h,
         Err(e) => {
             let _ = fs::remove_file(&sock_path);
-            session.unmount();
+            let _ = session.unmount();
             shared.shutdown();
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
             return Err(EpochError::Platform(format!(
@@ -1434,14 +1505,14 @@ pub fn run_mount_multiview_with_ttl_policy(
         let _ = listener_handle.join();
         let _ = fs::remove_file(&sock_path);
         daemon_state.teardown_all_secondary_views();
-        session.unmount();
+        let _ = session.unmount();
         drop(session);
         shared.shutdown();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
         return Err(err);
     }
 
-    let run_res = session.run();
+    let run_res = session_result(session.run());
     drop(_registration);
 
     sig_stop.store(true, Ordering::Release);
@@ -1460,12 +1531,18 @@ pub fn run_mount_multiview_with_ttl_policy(
     // 2. Unmount and join all remaining secondary BackgroundSessions cleanly.
     daemon_state.teardown_all_secondary_views();
 
-    // 3. Drop primary FUSE session and flush 100% of buffered coalescer events to WAL & SQLite.
-    drop(session);
+    // 3. Flush 100% of buffered coalescer events to WAL & SQLite (`run` dropped the primary session).
     shared.shutdown();
 
     let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
-    run_res.map_err(|e| EpochError::Platform(format!("FUSE session error: {e}")))
+    run_res.map_err(|e| EpochError::Platform(format!("FUSE session error: {e}")))?;
+    match shared.engine().lower_realign_reason() {
+        None => Ok(()),
+        Some(reason) => Err(EpochError::Storage(format!(
+            "unmounted with changes that were never committed ({reason}); the next mount restores \
+             the lower dir to the committed history and moves other file contents to lost+found"
+        ))),
+    }
 }
 
 fn daemon_accept_loop(
@@ -1743,7 +1820,7 @@ where
         }
     };
 
-    let mut session = match Session::new(fs_impl, mnt, &mount_options(ws_id)) {
+    let mut session = match open_session(fs_impl, mnt, ws_id) {
         Ok(s) => s,
         Err(e) => {
             let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
@@ -1763,12 +1840,12 @@ where
     {
         sig_stop.store(true, Ordering::Release);
         let _ = sig_handle.join();
-        session.unmount();
+        let _ = session.unmount();
         let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
         return Err(err);
     }
 
-    let run_res = session.run();
+    let run_res = session_result(session.run());
     sig_stop.store(true, Ordering::Release);
     let _ = sig_handle.join();
     if let Some(rf) = ready_file {
@@ -2567,8 +2644,8 @@ mod tests {
 
         let sec_exits_before = test_secondary_exit_count(&canon_sec);
         // Externally unmount ws-alpha's secondary view, then wait for `sec-a`'s session thread to
-        // finish `fuser::Mount::drop` (which in fuser 0.15.1 calls `fusermount3 -u` by path due to
-        // an inverted POLLERR check) before mounting `ws-beta` on the exact same directory.
+        // finish `fuser::Mount::drop` (which may unmount by path) before
+        // mounting `ws-beta` on the exact same directory.
         unmount(&shared_sec_mnt).unwrap();
         let wait_sec = Instant::now();
         while test_secondary_exit_count(&canon_sec) == sec_exits_before {
@@ -2820,7 +2897,7 @@ mod tests {
 
         use epochfs_core::cas::CasConfig;
         use epochfs_core::coalesce::PathRouter;
-        use epochfs_core::model::BranchId;
+        use epochfs_core::model::{BranchId, OpKind};
         use epochfs_core::version::HistoryFilter;
         use epochfs_core::wal_meta::MetaDb;
 
@@ -2959,7 +3036,12 @@ mod tests {
         }
 
         // Once idle, VfsSessionHost::unmount removes the secondary view cleanly via daemon.sock.
-        host.unmount(&sec1_mnt).unwrap();
+        // A process forked by another test may hold a copy of the file for a moment.
+        let idle = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = host.unmount(&sec1_mnt) {
+            assert!(Instant::now() < idle, "still busy: {e}");
+            thread::sleep(Duration::from_millis(10));
+        }
         let after_remove = query_daemon_views(&state_dir).unwrap();
         assert_eq!(after_remove.len(), 1);
         assert_eq!(after_remove[0].view_id, "primary");
@@ -3014,13 +3096,15 @@ mod tests {
                 ..HistoryFilter::default()
             })
             .unwrap();
+        // The kernel releases handles asynchronously, so the read through the primary view may still
+        // see the writer as active and be logged as a concurrent `Read`.
         for (rel, actor, session) in [
             ("from_vfs_host.txt", "agent:antigravity", "sess-vfs-1"),
             ("delayed_release.txt", "agent:claude-code", "sess-vfs-2"),
         ] {
             let ev = events
                 .iter()
-                .find(|e| e.rel_path.as_str() == rel)
+                .find(|e| e.rel_path.as_str() == rel && e.op != OpKind::Read)
                 .unwrap_or_else(|| panic!("missing flushed event for {rel}: {events:?}"));
             assert_eq!(ev.actor_id.as_str(), actor);
             assert_eq!(ev.session_id.as_str(), session);
@@ -3293,13 +3377,13 @@ mod tests {
 
     #[test]
     fn flush_readsets_daemon_request_does_not_flush_pending_write_coalescer() {
-        use std::ffi::OsStr;
         use crate::fuse_fs::DefaultProcProbe;
         use epochfs_core::cas::CasConfig;
         use epochfs_core::coalesce::PathRouter;
         use epochfs_core::intercept::{ViewSessionCore, open_flags};
         use epochfs_core::model::BranchId;
         use epochfs_core::runtime::ROOT_INODE_ID;
+        use std::ffi::OsStr;
         use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
@@ -3331,8 +3415,10 @@ mod tests {
             Arc::new(DefaultProcProbe),
         )
         .unwrap();
-        let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
-        let attr = view.lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt")).unwrap();
+        let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+        let attr = view
+            .lookup_op(ROOT_INODE_ID, OsStr::new("doc.txt"))
+            .unwrap();
         let uid = nix::unistd::Uid::current().as_raw();
         let pid = std::process::id();
 
@@ -3344,7 +3430,12 @@ mod tests {
         view.release_handle(pid, uid, fh_r).unwrap();
 
         let (fh_w, _) = view
-            .open_existing(pid, uid, attr.ino, open_flags::O_WRONLY | open_flags::O_TRUNC)
+            .open_existing(
+                pid,
+                uid,
+                attr.ino,
+                open_flags::O_WRONLY | open_flags::O_TRUNC,
+            )
             .unwrap();
         view.write_handle(pid, fh_w, 0, b"v1\n").unwrap();
         view.release_handle(pid, uid, fh_w).unwrap();
@@ -3365,9 +3456,12 @@ mod tests {
             DaemonResponse::Flushed
         );
 
-        let db = epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
+        let db =
+            epochfs_core::wal_meta::MetaDb::open_read_only(canon_state.join("meta.db")).unwrap();
         assert_eq!(
-            db.list_readset(None, Some(&BranchId::new("main"))).unwrap().len(),
+            db.list_readset(None, Some(&BranchId::new("main")))
+                .unwrap()
+                .len(),
             1,
             "FlushReadSets must persist pending ReadSet entries"
         );

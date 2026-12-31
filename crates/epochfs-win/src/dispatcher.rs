@@ -13,6 +13,7 @@ use epochfs_core::intercept::{
     open_flags,
 };
 use epochfs_core::model::RelPath;
+use epochfs_core::platform::AttributedIdentity;
 use epochfs_core::runtime::ROOT_INODE_ID;
 use epochfs_core::staging::PendingFileTime;
 
@@ -48,6 +49,8 @@ pub mod ntstatus {
     pub const STATUS_DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101_u32 as i32;
     pub const STATUS_CANNOT_DELETE: NtStatus = 0xC000_0121_u32 as i32;
     pub const STATUS_FILE_CLOSED: NtStatus = 0xC000_0128_u32 as i32;
+    pub const STATUS_DISK_FULL: NtStatus = 0xC000_007F_u32 as i32;
+    pub const STATUS_MEDIA_WRITE_PROTECTED: NtStatus = 0xC000_00A2_u32 as i32;
     pub const STATUS_IO_DEVICE_ERROR: NtStatus = 0xC000_0185_u32 as i32;
     pub const STATUS_RETRY: NtStatus = 0xC000_022D_u32 as i32;
 }
@@ -183,6 +186,10 @@ pub fn errno_to_ntstatus(err: VfsErrno) -> NtStatus {
         ntstatus::STATUS_FILE_CLOSED
     } else if err == errno::ENOSYS || err == errno::EOPNOTSUPP {
         ntstatus::STATUS_NOT_SUPPORTED
+    } else if err == errno::EROFS {
+        ntstatus::STATUS_MEDIA_WRITE_PROTECTED
+    } else if err == errno::ENOSPC || err == errno::EDQUOT {
+        ntstatus::STATUS_DISK_FULL
     } else {
         ntstatus::STATUS_IO_DEVICE_ERROR
     }
@@ -322,6 +329,8 @@ struct LockHandleSlot {
     access: AccessRequested,
     share: SharePolicy,
     file_delete_on_close: bool,
+    /// Opener identity, recorded for `file_delete_on_close` slots.
+    delete_identity: Option<AttributedIdentity>,
     dirty: bool,
 }
 
@@ -329,6 +338,17 @@ struct LockHandleSlot {
 struct PathLockEntry {
     handles: Vec<LockHandleSlot>,
     delete_pending: bool,
+    /// Who made the entry delete-pending; `None` when not pending or not intercepted.
+    delete_requester: Option<AttributedIdentity>,
+}
+
+/// Outcome of dropping one handle from the lock table.
+#[derive(Debug, Default)]
+struct ReleasedLock {
+    is_last: bool,
+    should_delete: bool,
+    /// Requester to attribute the delete to; set only when `is_last && should_delete`.
+    delete_requester: Option<AttributedIdentity>,
 }
 
 #[derive(Debug, Default)]
@@ -452,6 +472,7 @@ impl WinLockTable {
             access: stored_req,
             share: new_share,
             file_delete_on_close: spec.file_delete_on_close,
+            delete_identity: None,
             dirty: spec.dirty,
         });
         guard.id_to_key.insert(lock_id, spec.case_key.to_string());
@@ -533,7 +554,17 @@ impl WinLockTable {
         Ok(())
     }
 
-    fn set_delete_pending_by_id(&self, lock_id: u64, delete: bool) -> WinResult<()> {
+    /// Marks (`delete`) or clears delete-pending state through handle `lock_id`.
+    ///
+    /// The request that makes the entry pending owns the delete: repeated requests, including the
+    /// `FspCleanupDelete` WinFsp raises on whichever handle is cleaned up last, keep the original
+    /// requester. Clearing forgets it unless a delete-on-close handle keeps the entry pending.
+    fn set_delete_pending_by_id(
+        &self,
+        lock_id: u64,
+        delete: bool,
+        requester: Option<AttributedIdentity>,
+    ) -> WinResult<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(case_key) = guard.id_to_key.get(&lock_id).cloned() else {
             return Err(ntstatus::STATUS_INVALID_HANDLE);
@@ -547,28 +578,52 @@ impl WinLockTable {
                     return Err(ntstatus::STATUS_SHARING_VIOLATION);
                 }
             }
-            entry.delete_pending = true;
+            if let Some(slot) = entry.handles.iter_mut().find(|h| h.id == lock_id)
+                && slot.file_delete_on_close
+                && slot.delete_identity.is_none()
+            {
+                slot.delete_identity.clone_from(&requester);
+            }
+            if !entry.delete_pending {
+                entry.delete_pending = true;
+                entry.delete_requester = requester;
+            }
         } else {
-            entry.delete_pending = entry.handles.iter().any(|h| h.file_delete_on_close);
+            let doc_slot = entry.handles.iter().find(|h| h.file_delete_on_close);
+            entry.delete_pending = doc_slot.is_some();
+            entry.delete_requester = doc_slot.and_then(|h| h.delete_identity.clone());
         }
         Ok(())
     }
 
-    fn release_handle_by_id(&self, lock_id: u64) -> (bool, bool) {
+    fn release_handle_by_id(&self, lock_id: u64) -> ReleasedLock {
+        let orphan = ReleasedLock {
+            is_last: true,
+            ..ReleasedLock::default()
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(case_key) = guard.id_to_key.remove(&lock_id) else {
-            return (true, false);
+            return orphan;
         };
         let Some(entry) = guard.by_case_key.get_mut(&case_key) else {
-            return (true, false);
+            return orphan;
         };
         entry.handles.retain(|h| h.id != lock_id);
         let is_last = entry.handles.is_empty();
         let should_delete = entry.delete_pending;
-        if is_last {
-            guard.by_case_key.remove(&case_key);
+        let delete_requester = if is_last {
+            guard
+                .by_case_key
+                .remove(&case_key)
+                .and_then(|e| e.delete_requester)
+        } else {
+            None
+        };
+        ReleasedLock {
+            is_last,
+            should_delete,
+            delete_requester,
         }
-        (is_last, should_delete)
     }
 
     /// Migrates lock entries and handle-ID mappings for `old_key` and all subtree keys
@@ -601,6 +656,9 @@ impl WinLockTable {
             }
             let target = guard.by_case_key.entry(mapped_key).or_default();
             target.handles.extend(old_entry.handles);
+            if !target.delete_pending {
+                target.delete_requester = old_entry.delete_requester;
+            }
             target.delete_pending |= old_entry.delete_pending;
         }
     }
@@ -617,8 +675,9 @@ struct WinOpenHandleState {
     dirty: bool,
     #[cfg(windows)]
     posix_flags: i32,
-    #[cfg(windows)]
     open_caller: WinCallerContext,
+    /// Opener identity, captured at open for handles able to request a delete.
+    delete_identity: Option<AttributedIdentity>,
     pending_readonly: bool,
 }
 
@@ -851,6 +910,29 @@ impl WinFsDispatcher {
         RelPath::new(&joined).unwrap_or_else(|_| fallback.clone())
     }
 
+    fn resolve_identity(&self, caller: WinCallerContext) -> Option<AttributedIdentity> {
+        self.core
+            .intercept
+            .as_ref()
+            .map(|ctx| ctx.resolve_caller(caller.pid, caller.uid))
+    }
+
+    /// Captures the opener's identity for a handle that may later request a delete.
+    ///
+    /// WinFsp reports the originating PID only for Create, Open and Rename, not for `SetDelete`,
+    /// `Cleanup` or `Close`, and the opener may have exited by then. Handles without `DELETE`
+    /// access cannot request a delete, so they skip the process probe.
+    fn delete_identity_at_open(
+        &self,
+        caller: WinCallerContext,
+        granted_access: u32,
+        delete_on_close: bool,
+    ) -> Option<AttributedIdentity> {
+        (delete_on_close || AccessRequested::from_mask(granted_access).delete)
+            .then(|| self.resolve_identity(caller))
+            .flatten()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_resolved_existing(
         &mut self,
@@ -915,7 +997,12 @@ impl WinFsDispatcher {
             }
         };
 
-        if delete_on_close && let Err(status) = self.locks.set_delete_pending_by_id(lock_id, true) {
+        let delete_identity = self.delete_identity_at_open(caller, granted_access, delete_on_close);
+        if delete_on_close
+            && let Err(status) =
+                self.locks
+                    .set_delete_pending_by_id(lock_id, true, delete_identity.clone())
+        {
             if is_dir {
                 self.core.releasedir_op(core_fh);
             } else {
@@ -943,8 +1030,8 @@ impl WinFsDispatcher {
                 dirty: truncate,
                 #[cfg(windows)]
                 posix_flags,
-                #[cfg(windows)]
                 open_caller: caller,
+                delete_identity,
                 pending_readonly: false,
             },
         );
@@ -1134,8 +1221,14 @@ impl WinFsDispatcher {
                             return Err(errno_to_ntstatus(e));
                         }
                     };
+                    let delete_identity =
+                        self.delete_identity_at_open(caller, granted_access, delete_on_close);
                     if delete_on_close
-                        && let Err(status) = self.locks.set_delete_pending_by_id(lock_id, true)
+                        && let Err(status) = self.locks.set_delete_pending_by_id(
+                            lock_id,
+                            true,
+                            delete_identity.clone(),
+                        )
                     {
                         self.core.releasedir_op(core_fh);
                         let _ = self.locks.release_handle_by_id(lock_id);
@@ -1155,8 +1248,8 @@ impl WinFsDispatcher {
                             dirty: false,
                             #[cfg(windows)]
                             posix_flags: open_flags::O_RDONLY,
-                            #[cfg(windows)]
                             open_caller: caller,
+                            delete_identity,
                             pending_readonly: false,
                         },
                     );
@@ -1209,8 +1302,12 @@ impl WinFsDispatcher {
                     attr = updated;
                 }
                 let pending_readonly = want_readonly && (attr.perm & 0o200) != 0;
+                let delete_identity =
+                    self.delete_identity_at_open(caller, granted_access, delete_on_close);
                 if delete_on_close
-                    && let Err(status) = self.locks.set_delete_pending_by_id(lock_id, true)
+                    && let Err(status) =
+                        self.locks
+                            .set_delete_pending_by_id(lock_id, true, delete_identity.clone())
                 {
                     let _ = self.core.release_handle(caller.pid, caller.uid, core_fh);
                     let _ = self.locks.release_handle_by_id(lock_id);
@@ -1235,8 +1332,8 @@ impl WinFsDispatcher {
                         dirty: false,
                         #[cfg(windows)]
                         posix_flags,
-                        #[cfg(windows)]
                         open_caller: caller,
+                        delete_identity,
                         pending_readonly,
                     },
                 );
@@ -1866,6 +1963,8 @@ impl WinFsDispatcher {
     }
 
     /// WinFsp `SetDelete` callback: marks or clears delete-pending state on `fh`.
+    ///
+    /// The eventual unlink is attributed to the process and view that opened `fh`.
     pub fn set_delete(&mut self, fh: u64, delete_file: bool) -> WinResult<()> {
         let ctx = self
             .open_handles
@@ -1897,8 +1996,14 @@ impl WinFsDispatcher {
                 }
             }
         }
+        let requester = if delete_file {
+            ctx.delete_identity
+                .or_else(|| self.resolve_identity(ctx.open_caller))
+        } else {
+            None
+        };
         self.locks
-            .set_delete_pending_by_id(ctx.lock_id, delete_file)
+            .set_delete_pending_by_id(ctx.lock_id, delete_file, requester)
     }
 
     fn perform_delete_unlink(
@@ -1906,16 +2011,18 @@ impl WinFsDispatcher {
         caller: WinCallerContext,
         rel_path: &RelPath,
         is_dir: bool,
+        requester: Option<&AttributedIdentity>,
     ) -> WinResult<()> {
         let (parent_ino, leaf) = self.resolve_parent_and_leaf(rel_path)?;
         let res = self
             .core
-            .remove_entry_op(
+            .remove_entry_op_as(
                 caller.pid,
                 caller.uid,
                 parent_ino,
                 OsStr::new(&leaf),
                 is_dir,
+                requester,
             )
             .map_err(errno_to_ntstatus);
         self.release_ino_pin(parent_ino);
@@ -1949,7 +2056,8 @@ impl WinFsDispatcher {
     }
 
     /// WinFsp `Close` callback: releases core handles, lock-table slots, `nlookup` pins, and
-    /// unlinks the file when the last handle closes with delete-pending active.
+    /// unlinks the file when the last handle closes with delete-pending active, attributing the
+    /// unlink to the delete's requester rather than to `caller`.
     pub fn close(&mut self, caller: WinCallerContext, fh: u64) -> WinResult<()> {
         let Some(ctx) = self.open_handles.remove(&fh) else {
             return Err(ntstatus::STATUS_INVALID_HANDLE);
@@ -1963,8 +2071,8 @@ impl WinFsDispatcher {
                 .map_err(errno_to_ntstatus)
         };
         let live_rel = self.live_rel_path_or(ctx.ino, &ctx.rel_path);
-        let (is_last, should_delete) = self.locks.release_handle_by_id(ctx.lock_id);
-        if core_res.is_ok() && !ctx.is_dir && ctx.pending_readonly && !should_delete {
+        let released = self.locks.release_handle_by_id(ctx.lock_id);
+        if core_res.is_ok() && !ctx.is_dir && ctx.pending_readonly && !released.should_delete {
             let _ = self.core.setattr_op(
                 caller.pid,
                 caller.uid,
@@ -1976,8 +2084,13 @@ impl WinFsDispatcher {
                 },
             );
         }
-        let unlink_res = if is_last && should_delete {
-            self.perform_delete_unlink(caller, &live_rel, ctx.is_dir)
+        let unlink_res = if released.is_last && released.should_delete {
+            self.perform_delete_unlink(
+                caller,
+                &live_rel,
+                ctx.is_dir,
+                released.delete_requester.as_ref(),
+            )
         } else {
             Ok(())
         };
@@ -1991,16 +2104,20 @@ impl WinFsDispatcher {
 mod tests {
     use super::*;
     use crate::attribution::{
-        FakeProcessEntry, FakeProcessInspector, WinAttributionProbe, WinJobRegistry,
+        FakeProcessEntry, FakeProcessInspector, WinAttributionProbe, WinJobRegistration,
+        WinJobRegistry,
     };
     use epochfs_core::cas::CasStore;
     use epochfs_core::coalesce::PathRouter;
     use epochfs_core::intercept::InterceptConfig;
-    use epochfs_core::model::{ActorId, BranchId, OpKind, SessionId};
+    use epochfs_core::model::{ActorId, BranchId, EvidenceSource, OpKind, SessionId, TrustLevel};
     use epochfs_core::runtime::{ViewKind, ViewRegistration};
     use epochfs_core::version::HistoryFilter;
     use epochfs_core::wal_meta::{Journal, MetaDb};
     use std::collections::HashSet;
+
+    const JOB_A: usize = 0xA;
+    const JOB_B: usize = 0xB;
 
     fn setup_test_runtime() -> (
         tempfile::TempDir,
@@ -2008,6 +2125,20 @@ mod tests {
         PathBuf,
         Arc<SharedInterceptRuntime>,
         Arc<WinLockTable>,
+    ) {
+        let (dir, lower_dir, state_dir, shared, locks, _inspector) =
+            setup_test_runtime_with_inspector();
+        (dir, lower_dir, state_dir, shared, locks)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn setup_test_runtime_with_inspector() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        Arc<SharedInterceptRuntime>,
+        Arc<WinLockTable>,
+        Arc<FakeProcessInspector>,
     ) {
         let dir = tempfile::TempDir::new().unwrap();
         let lower_dir = dir.path().join("lower");
@@ -2033,7 +2164,37 @@ mod tests {
             },
         );
         let jobs = Arc::new(WinJobRegistry::new());
-        let probe = Arc::new(WinAttributionProbe::new(inspector, jobs));
+        jobs.register(WinJobRegistration::synthetic(
+            JOB_A,
+            2001,
+            ActorId::new("agent:job-a"),
+            SessionId::new("s-job-a"),
+        ));
+        jobs.register(WinJobRegistration::synthetic(
+            JOB_B,
+            2002,
+            ActorId::new("agent:job-b"),
+            SessionId::new("s-job-b"),
+        ));
+        for (pid, exe, job) in [(2001, "del-a.exe", JOB_A), (2002, "hold-b.exe", JOB_B)] {
+            inspector.insert(
+                pid,
+                FakeProcessEntry {
+                    ppid: 100,
+                    image_path: None,
+                    exe_name: Some(exe.into()),
+                    job_handles: HashSet::from([job]),
+                },
+            );
+        }
+        let probe = Arc::new(WinAttributionProbe::new(Arc::clone(&inspector), jobs));
+        probe.register_view(ViewRegistration {
+            view_id: "view-shared".into(),
+            mount_point: PathBuf::from(r"W:\"),
+            kind: ViewKind::PrimaryShared,
+            default_actor: ActorId::new("user:local"),
+            default_session: SessionId::new("local"),
+        });
         probe.register_view(ViewRegistration {
             view_id: "view-a".into(),
             mount_point: PathBuf::from(r"X:\"),
@@ -2068,6 +2229,7 @@ mod tests {
             state_dir,
             shared,
             Arc::new(WinLockTable::new()),
+            inspector,
         )
     }
 
@@ -3034,5 +3196,292 @@ mod tests {
         drop(disp_a);
         drop(disp_b);
         shared.shutdown();
+    }
+
+    const DEL_ACCESS: u32 = access_mask::GENERIC_READ | access_mask::DELETE;
+
+    fn view(
+        shared: &Arc<SharedInterceptRuntime>,
+        locks: &Arc<WinLockTable>,
+        view_id: &str,
+    ) -> WinFsDispatcher {
+        WinFsDispatcher::with_shared_runtime(
+            Arc::clone(shared),
+            view_id,
+            WinPathOptions::default(),
+            Arc::clone(locks),
+        )
+    }
+
+    /// Creates `name` through `disp` and closes it, leaving no open handle behind.
+    fn seed(disp: &mut WinFsDispatcher, name: &str, is_dir: bool) {
+        let caller = WinCallerContext::new(1001);
+        let created = disp
+            .create(
+                caller,
+                name,
+                CreateDisposition::Create,
+                if is_dir {
+                    create_options::FILE_DIRECTORY_FILE
+                } else {
+                    create_options::FILE_NON_DIRECTORY_FILE
+                },
+                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
+                0,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        if !is_dir {
+            disp.write(caller, created.fh, 0, b"x", false, false)
+                .unwrap();
+        }
+        disp.cleanup(caller, created.fh, 0).unwrap();
+        disp.close(caller, created.fh).unwrap();
+    }
+
+    fn open_as(disp: &mut WinFsDispatcher, pid: u32, name: &str, options: u32, access: u32) -> u64 {
+        disp.open(
+            WinCallerContext::new(pid),
+            name,
+            options,
+            access,
+            share_mode::FILE_SHARE_ALL,
+        )
+        .unwrap()
+        .fh
+    }
+
+    fn finish(disp: &mut WinFsDispatcher, pid: u32, fh: u64, cleanup_flags: u32) {
+        let caller = WinCallerContext::new(pid);
+        disp.cleanup(caller, fh, cleanup_flags).unwrap();
+        disp.close(caller, fh).unwrap();
+    }
+
+    /// Returns `(session_id, trust_level, evidence, tool_name)` of the only `op` event on `path`.
+    fn sole_event(
+        state_dir: &std::path::Path,
+        op: OpKind,
+        path: &str,
+    ) -> (String, TrustLevel, EvidenceSource, String) {
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events: Vec<_> = db
+            .query_history(&HistoryFilter {
+                limit: 200,
+                ..HistoryFilter::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.op == op && e.rel_path.as_str() == path)
+            .collect();
+        assert_eq!(events.len(), 1, "{op:?} {path}: {events:?}");
+        let e = &events[0];
+        (
+            e.session_id.as_str().to_string(),
+            e.trust_level,
+            e.evidence,
+            e.tool.tool_name.clone(),
+        )
+    }
+
+    fn sole_session(state_dir: &std::path::Path, op: OpKind, path: &str) -> String {
+        sole_event(state_dir, op, path).0
+    }
+
+    /// E07: whichever handle closes last, the delete belongs to the view that requested it.
+    #[test]
+    fn delete_is_attributed_to_requester_for_every_close_order() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut a = view(&shared, &locks, "view-a");
+        let mut b = view(&shared, &locks, "view-b");
+
+        let mut expected = Vec::new();
+        for is_dir in [false, true] {
+            for a_requests in [true, false] {
+                for requester_closes_last in [true, false] {
+                    let name = format!("f-{is_dir}-{a_requests}-{requester_closes_last}");
+                    let win_name = format!(r"\{name}");
+                    seed(&mut a, &win_name, is_dir);
+                    let (req, other) = if a_requests {
+                        (&mut a, &mut b)
+                    } else {
+                        (&mut b, &mut a)
+                    };
+                    let req_fh = open_as(req, 1001, &win_name, 0, DEL_ACCESS);
+                    let other_fh = open_as(other, 1001, &win_name, 0, access_mask::GENERIC_READ);
+                    req.set_delete(req_fh, true).unwrap();
+                    // WinFsp raises `FspCleanupDelete` on the *last* cleanup of the file node,
+                    // which may well be the bystander's handle.
+                    let del = create_options::FSP_CLEANUP_DELETE;
+                    if requester_closes_last {
+                        finish(other, 1001, other_fh, 0);
+                        assert!(lower_dir.join(&name).exists());
+                        finish(req, 1001, req_fh, del);
+                    } else {
+                        finish(req, 1001, req_fh, 0);
+                        assert!(lower_dir.join(&name).exists());
+                        finish(other, 1001, other_fh, del);
+                    }
+                    assert!(!lower_dir.join(&name).exists());
+                    let op = if is_dir {
+                        OpKind::Rmdir
+                    } else {
+                        OpKind::Unlink
+                    };
+                    expected.push((op, name, if a_requests { "s-a" } else { "s-b" }));
+                }
+            }
+        }
+
+        drop((a, b));
+        shared.shutdown();
+        for (op, name, session) in expected {
+            assert_eq!(sole_session(&state_dir, op, &name), session, "{name}");
+        }
+    }
+
+    #[test]
+    fn delete_on_close_is_attributed_to_its_opener() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut a = view(&shared, &locks, "view-a");
+        let mut b = view(&shared, &locks, "view-b");
+        let doc = create_options::FILE_DELETE_ON_CLOSE;
+
+        // Bystander view-b closes last.
+        seed(&mut b, r"\last-b.txt", false);
+        let b_fh = open_as(&mut b, 1001, r"\last-b.txt", 0, access_mask::GENERIC_READ);
+        let a_fh = open_as(&mut a, 1001, r"\last-b.txt", doc, DEL_ACCESS);
+        finish(&mut a, 1001, a_fh, 0);
+        finish(&mut b, 1001, b_fh, create_options::FSP_CLEANUP_DELETE);
+
+        // Clearing the disposition does not cancel delete-on-close, nor change its owner, even
+        // when a later explicit request came from the other view.
+        seed(&mut b, r"\kept-doc.txt", false);
+        let b_fh = open_as(&mut b, 1001, r"\kept-doc.txt", 0, DEL_ACCESS);
+        let a_fh = open_as(&mut a, 1001, r"\kept-doc.txt", doc, DEL_ACCESS);
+        b.set_delete(b_fh, true).unwrap();
+        b.set_delete(b_fh, false).unwrap();
+        finish(&mut a, 1001, a_fh, 0);
+        finish(&mut b, 1001, b_fh, 0);
+
+        // Newly created delete-on-close file with a single handle.
+        let created = a
+            .create(
+                WinCallerContext::new(1001),
+                r"\temp.txt",
+                CreateDisposition::Create,
+                create_options::FILE_NON_DIRECTORY_FILE | doc,
+                DEL_ACCESS | access_mask::GENERIC_WRITE,
+                0,
+                share_mode::FILE_SHARE_ALL,
+            )
+            .unwrap();
+        a.flush(WinCallerContext::new(1001), created.fh).unwrap();
+        finish(&mut a, 1001, created.fh, 0);
+        assert_eq!(std::fs::read_dir(&lower_dir).unwrap().count(), 0);
+
+        drop((a, b));
+        shared.shutdown();
+        for name in ["last-b.txt", "kept-doc.txt"] {
+            assert_eq!(sole_session(&state_dir, OpKind::Unlink, name), "s-a");
+        }
+    }
+
+    #[test]
+    fn cancelled_delete_forgets_requester_and_rerequest_wins() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut a = view(&shared, &locks, "view-a");
+        let mut b = view(&shared, &locks, "view-b");
+
+        // A requests, B cancels, B requests again, A closes last: B owns the delete.
+        seed(&mut a, r"\again.txt", false);
+        let a_fh = open_as(&mut a, 1001, r"\again.txt", 0, DEL_ACCESS);
+        let b_fh = open_as(&mut b, 1001, r"\again.txt", 0, DEL_ACCESS);
+        a.set_delete(a_fh, true).unwrap();
+        b.set_delete(b_fh, false).unwrap();
+        b.set_delete(b_fh, true).unwrap();
+        finish(&mut b, 1001, b_fh, 0);
+        finish(&mut a, 1001, a_fh, 0);
+
+        // Both request without cancelling: the request that made the file pending keeps it.
+        seed(&mut a, r"\both.txt", false);
+        let a_fh = open_as(&mut a, 1001, r"\both.txt", 0, DEL_ACCESS);
+        let b_fh = open_as(&mut b, 1001, r"\both.txt", 0, DEL_ACCESS);
+        a.set_delete(a_fh, true).unwrap();
+        b.set_delete(b_fh, true).unwrap();
+        finish(&mut a, 1001, a_fh, 0);
+        finish(&mut b, 1001, b_fh, 0);
+
+        // A cancelled request with no follow-up deletes nothing.
+        seed(&mut a, r"\keep.txt", false);
+        let a_fh = open_as(&mut a, 1001, r"\keep.txt", 0, DEL_ACCESS);
+        let b_fh = open_as(&mut b, 1001, r"\keep.txt", 0, DEL_ACCESS);
+        a.set_delete(a_fh, true).unwrap();
+        b.set_delete(b_fh, false).unwrap();
+        finish(&mut a, 1001, a_fh, 0);
+        finish(&mut b, 1001, b_fh, 0);
+        assert!(lower_dir.join("keep.txt").exists());
+
+        drop((a, b));
+        shared.shutdown();
+        assert_eq!(sole_session(&state_dir, OpKind::Unlink, "again.txt"), "s-b");
+        assert_eq!(sole_session(&state_dir, OpKind::Unlink, "both.txt"), "s-a");
+    }
+
+    /// On a shared view the requesting process has typically exited by the time a bystander drops
+    /// the last handle, so its identity cannot be probed at `Close`.
+    #[test]
+    fn shared_view_delete_keeps_identity_of_exited_requester() {
+        let (_dir, lower_dir, state_dir, shared, locks, inspector) =
+            setup_test_runtime_with_inspector();
+        let mut disp = view(&shared, &locks, "view-shared");
+
+        for (name, options) in [
+            ("explicit.txt", 0),
+            ("doc.txt", create_options::FILE_DELETE_ON_CLOSE),
+            // Default-bypassed path: recorded as a bypass summary instead of an `Unlink`.
+            ("node_modules/dep.js", 0),
+        ] {
+            let win_name = format!(r"\{}", name.replace('/', r"\"));
+            // Seeded on disk so the only event per path is the delete.
+            std::fs::create_dir_all(lower_dir.join(name).parent().unwrap()).unwrap();
+            std::fs::write(lower_dir.join(name), b"x").unwrap();
+            inspector.insert(
+                2001,
+                FakeProcessEntry {
+                    ppid: 100,
+                    image_path: None,
+                    exe_name: Some("del-a.exe".into()),
+                    job_handles: HashSet::from([JOB_A]),
+                },
+            );
+            let b_fh = open_as(&mut disp, 2002, &win_name, 0, access_mask::GENERIC_READ);
+            let a_fh = open_as(&mut disp, 2001, &win_name, options, DEL_ACCESS);
+            if options == 0 {
+                disp.set_delete(a_fh, true).unwrap();
+            }
+            finish(&mut disp, 2001, a_fh, 0);
+            inspector.remove(2001);
+            finish(&mut disp, 2002, b_fh, create_options::FSP_CLEANUP_DELETE);
+            assert!(!lower_dir.join(name).exists());
+        }
+
+        drop(disp);
+        shared.shutdown();
+        for name in ["explicit.txt", "doc.txt"] {
+            assert_eq!(
+                sole_event(&state_dir, OpKind::Unlink, name),
+                (
+                    "s-job-a".to_string(),
+                    TrustLevel::L3,
+                    EvidenceSource::CgroupScope,
+                    "del-a".to_string()
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            sole_session(&state_dir, OpKind::BypassWrite, "node_modules"),
+            "s-job-a"
+        );
     }
 }

@@ -1,11 +1,12 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use epochfs_core::cas::{CasConfig, CasStore};
 use epochfs_core::coalesce::PathRouter;
 use epochfs_core::model::{BranchId, EpochError};
 use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::{
-    FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions,
-    check_offline_read_only_with_options, read_fsck_watermark, recover_branch, verify_online,
+    FsckMode, FsckReport, Journal, MetaDb, RecoveryOptions, WalRebuildReport,
+    check_offline_read_only_with_options, read_fsck_watermark, rebuild_damaged_meta_db,
+    rebuild_damaged_wal, recover_branch, verify_online,
 };
 
 use crate::cmd_workspace::{
@@ -145,6 +146,103 @@ pub(crate) fn execute_fsck_with_options(
         return Ok((report, false));
     }
 
+    let mut rebuild_note = match rebuild_damaged_wal(state_dir) {
+        Ok(rep) if rep.rebuilt => Some(rebuild_note(&rep)),
+        Ok(rep) if rep.damage.is_none() => None,
+        // Stop here: opening the journal could truncate a damaged last frame.
+        Ok(rep) => {
+            let reasons = rep.gaps.iter().map(|gap| {
+                localized!(
+                    format,
+                    "wal.log cannot be rebuilt from meta.db: {gap}",
+                    "无法用 meta.db 重建 wal.log：{gap}"
+                )
+            });
+            let reasons = reasons.collect();
+            return damaged_wal_report(state_dir, work_dir, branch_id, verify_content, reasons);
+        }
+        Err(EpochError::Conflict(reason)) => {
+            let reasons = vec![reason];
+            return damaged_wal_report(state_dir, work_dir, branch_id, verify_content, reasons);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if rebuild_note.is_none() {
+        match rebuild_damaged_meta_db(state_dir) {
+            Ok(problem) => rebuild_note = problem.map(|p| meta_db_note(&p)),
+            // Another branch is mounted; the check below reports what is wrong.
+            Err(EpochError::Conflict(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let (mut report, online) =
+        repair_offline(state_dir, work_dir, branch_id, verify_content, incremental)?;
+    if let Some(note) = rebuild_note {
+        report.warnings.insert(0, note);
+    }
+    Ok((report, online))
+}
+
+fn meta_db_note(problem: &str) -> String {
+    localized!(
+        format,
+        "meta.db was damaged ({problem}) and has been rebuilt from the snapshot and the log; ReadSet records and claims made since that snapshot are lost, the old file is in recovery/",
+        "meta.db 损坏（{problem}），已用快照和日志重建；该快照之后的读取记录和 claim 已丢失，原文件在 recovery/"
+    )
+}
+
+fn rebuild_note(rep: &WalRebuildReport) -> String {
+    let backup = rep.backup_dir.as_deref().unwrap_or("-");
+    if let Some(damage) = rep.damage.as_ref().filter(|d| d.file.is_some()) {
+        return localized!(
+            format,
+            "the log was damaged ({damage}) and has been rebuilt from meta.db ({} transactions, {} events); the original is in {backup}",
+            "日志损坏（{damage}），已用 meta.db 重建（事务 {} 个，事件 {} 个）；原文件保存在 {backup}",
+            rep.rebuilt_txs,
+            rep.rebuilt_events,
+        );
+    }
+    let offset = rep.damage.as_ref().map_or(0, |d| d.offset);
+    localized!(
+        format,
+        "wal.log was corrupt at offset {offset} and has been rebuilt from meta.db ({} transactions, {} events); the original is in {backup}",
+        "wal.log 在偏移 {offset} 处损坏，已用 meta.db 重建（事务 {} 个，事件 {} 个）；原文件保存在 {backup}",
+        rep.rebuilt_txs,
+        rep.rebuilt_events,
+    )
+}
+
+/// Read-only report for a workspace whose damaged WAL was left as it is for `reasons`.
+fn damaged_wal_report(
+    state_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    branch_id: &BranchId,
+    verify_content: bool,
+    reasons: Vec<String>,
+) -> Result<(FsckReport, bool)> {
+    let mut report = check_offline_read_only_with_options(
+        state_dir,
+        work_dir,
+        branch_id,
+        &RecoveryOptions {
+            mode: FsckMode::OfflineCheck,
+            verify_content,
+            incremental: false,
+        },
+    )
+    .with_context(|| reasons.join("; "))?;
+    report.errors.extend(reasons);
+    report.ok = false;
+    Ok((report, false))
+}
+
+fn repair_offline(
+    state_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    branch_id: &BranchId,
+    verify_content: bool,
+    incremental: bool,
+) -> Result<(FsckReport, bool)> {
     let wm_cursor = if incremental {
         read_fsck_watermark(state_dir, branch_id).map(|wm| wm.wal_cursor())
     } else {
@@ -296,6 +394,63 @@ mod tests {
         assert_eq!(fs::metadata(&wal_path).unwrap().len(), 3);
         assert_eq!(fs::read(&wal_path).unwrap(), b"EPO");
         assert_eq!(fs::read(&db_path).unwrap(), db_before);
+    }
+
+    #[test]
+    fn offline_fsck_rebuilds_damaged_wal_or_explains_why_not() {
+        use epochfs_core::version::{CheckpointOptions, create_checkpoint_with_journal};
+
+        let dir = TestDir::new("rebuild");
+        let lower = dir.0.join("lower");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("a.txt"), b"hello\n").unwrap();
+        let branch_id = BranchId::new("main");
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+            .unwrap();
+        for name in ["cp1", "cp2"] {
+            let opts = CheckpointOptions {
+                name: name.into(),
+                ..Default::default()
+            };
+            create_checkpoint_with_journal(&mut journal, &branch_id, &opts).unwrap();
+        }
+        let wal = state.join("wal").join("wal.log");
+        let mut bytes = fs::read(&wal).unwrap();
+        bytes[40] ^= 0xff;
+        fs::write(&wal, &bytes).unwrap();
+
+        // `journal` still holds the lock of `main`.
+        let (rep, _) = execute_fsck(&state, &lower, &branch_id, false, false).unwrap();
+        assert!(!rep.ok);
+        assert!(
+            rep.errors.iter().any(|e| e.contains("still mounted")),
+            "{rep:?}"
+        );
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
+        drop(journal);
+
+        let (rep, _) = execute_fsck(&state, &lower, &branch_id, false, false).unwrap();
+        assert!(rep.ok, "{rep:?}");
+        assert!(rep.warnings[0].contains("wal-backup-"), "{rep:?}");
+
+        fs::write(&wal, &bytes).unwrap();
+        for name in ["meta.db", "meta.db-wal", "meta.db-shm"] {
+            let _ = fs::remove_file(state.join(name));
+        }
+        let (rep, _) = execute_fsck(&state, &lower, &branch_id, false, false).unwrap();
+        assert!(!rep.ok);
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("meta.db cannot be opened")),
+            "{rep:?}"
+        );
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
     }
 
     #[cfg(unix)]

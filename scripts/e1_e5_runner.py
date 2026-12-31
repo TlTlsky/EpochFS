@@ -1142,8 +1142,12 @@ def _run_e1_boundary_probes(
                 bin_path=bin_path,
                 env=env,
                 parse_json=True,
+                check=False,
             )
-            assert fsck_offline["ok"] is True and fsck_offline["dangling_refs"] == 0, fsck_offline
+            # Unmounted drift is an inconsistency (ok=false, exit 1) without any damaged reference.
+            assert fsck_offline["ok"] is False and not fsck_offline["errors"], fsck_offline
+            assert fsck_offline["lower_sync"]["drifted_paths"] >= 1, fsck_offline
+            assert fsck_offline["dangling_refs"] == 0, fsck_offline
         finally:
             eval_lib.assert_no_stale_mounts(box)
             shutil.rmtree(box, ignore_errors=True)
@@ -1155,6 +1159,7 @@ def _run_e1_boundary_probes(
         "online_fsck_drifted_paths_detected": fsck_online["lower_sync"]["drifted_paths"],
         "online_fsck_warnings": fsck_online.get("warnings", []),
         "offline_fsck_ok": fsck_offline["ok"],
+        "offline_fsck_drifted_paths_detected": fsck_offline["lower_sync"]["drifted_paths"],
         "offline_fsck_dangling_refs": fsck_offline["dangling_refs"],
     }
 
@@ -1229,7 +1234,13 @@ def _run_e1_boundary_probes(
 
     return (
         {
-            "pass": bool(mmap_probe["post_blake3_matches"] and oob_probe["offline_fsck_ok"]),
+            # Drift must be reported (ok=false) while every reference stays intact.
+            "pass": bool(
+                mmap_probe["post_blake3_matches"]
+                and not oob_probe["offline_fsck_ok"]
+                and oob_probe["offline_fsck_drifted_paths_detected"] >= 1
+                and oob_probe["offline_fsck_dangling_refs"] == 0
+            ),
             "elapsed_ms": round(timer.elapsed_ms, 3),
             "mmap_shared_probe": mmap_probe,
             "direct_lower_bypass_probe": oob_probe,

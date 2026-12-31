@@ -59,6 +59,15 @@ fn print_purge_report(report: &PurgeReport) {
         cps,
         seq_str,
     );
+    if report.purged_chunks > 0 || report.shared_chunks_kept > 0 {
+        localized!(
+            println,
+            "purge: purged_chunks={} shared_chunks_kept={}",
+            "彻底清除：清除大文件块={} 共享保留块={}",
+            report.purged_chunks,
+            report.shared_chunks_kept,
+        );
+    }
 }
 
 #[cfg(test)]

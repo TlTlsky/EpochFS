@@ -1,6 +1,7 @@
 //! Five concurrency scenario policies, refcounted dual-key locks,
 //! conflict sidecar materialization, path tombstones, readset deduplication, and conflict resolution.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -12,16 +13,20 @@ use crate::cas::CasStore;
 use crate::fsutil;
 use crate::model::{
     ActorId, BranchId, ConflictKeepStrategy, ConflictMode, ConflictResolutionMeta,
-    ConflictResolveReport, ContentHash, EpochError, EventMeta, EvidenceSource, FileKind, FileState,
-    InodeId, OpKind, RelPath, RestoreEventMeta, Result, Seq, SessionId, ToolContext,
-    TreeDeltaEntry, TreeItemSnapshot, TrustLevel, WorkspaceEvent,
+    ConflictResolveReport, ConflictStatusFilter, ContentHash, EpochError, EventMeta,
+    EvidenceSource, FileKind, FileState, InodeId, LookupKind, OpKind, ReadSources, RelPath,
+    RestoreEventMeta, Result, Seq, SessionId, ToolContext, TreeDeltaEntry, TreeItemSnapshot,
+    TrustLevel, WorkspaceEvent,
 };
 use crate::staging::metadata_mode;
-use crate::wal_meta::{Journal, MetaDb, RestoreIntent};
+use crate::wal_meta::{Journal, MetaDb, PrepareIntent, RestoreIntent};
 
 const CONFLICT_SIDECAR_MARKER: &str = ".epochfs-conflict.";
 const CONFLICT_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.conflict.";
 const RESOLVE_PROMOTE_SUBPREFIX: &str = ".epochfs-promote.resolve.";
+
+/// Entries kept to skip repeated lookups; paths that never existed are otherwise unbounded.
+const LOOKUP_SEEN_CAPACITY: usize = 65_536;
 
 static PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -38,6 +43,8 @@ pub enum LockMode {
     Shared,
     Exclusive,
 }
+
+type ReadsetSeenKey = (SessionId, BranchId, RelPath);
 
 type AcquiredLockSlot = (LockKey, LockMode, Arc<RwLock<()>>);
 
@@ -65,7 +72,10 @@ pub struct ConcurrencyManager {
     locks: Mutex<HashMap<LockKey, LockEntry>>,
     conflict_mode: AtomicU8,
     tombstones: Mutex<HashMap<(BranchId, RelPath), TombstoneRecord>>,
-    readset_seen: Mutex<HashMap<(SessionId, BranchId, RelPath), ContentHash>>,
+    /// Latest recorded hash and the sources recorded for it. A source that is not in the set yet still
+    /// has to be recorded, or the first reader would hide every later one.
+    readset_seen: Mutex<HashMap<ReadsetSeenKey, (ContentHash, ReadSources)>>,
+    lookup_seen: Mutex<HashMap<(SessionId, BranchId, RelPath, LookupKind), ReadSources>>,
     readset_gen: AtomicU64,
     concurrent_read_seen: Mutex<HashSet<(SessionId, BranchId, RelPath, ContentHash)>>,
 }
@@ -85,6 +95,7 @@ impl ConcurrencyManager {
             conflict_mode: AtomicU8::new(encode_conflict_mode(conflict_mode)),
             tombstones: Mutex::new(HashMap::new()),
             readset_seen: Mutex::new(HashMap::new()),
+            lookup_seen: Mutex::new(HashMap::new()),
             readset_gen: AtomicU64::new(1),
             concurrent_read_seen: Mutex::new(HashSet::new()),
         }
@@ -148,12 +159,16 @@ impl ConcurrencyManager {
                     // SAFETY: `guard.entries` is a heap-allocated boxed slice that does not move or
                     // drop while `guard.guards` exists, and `MultiLockGuard::drop` clears
                     // `guard.guards` before dropping `guard.entries` or decrementing refcounts.
-                    HeldLockGuard::Read(unsafe { std::mem::transmute::<RwLockReadGuard<'_, ()>, RwLockReadGuard<'a, ()>>(g) })
+                    HeldLockGuard::Read(unsafe {
+                        std::mem::transmute::<RwLockReadGuard<'_, ()>, RwLockReadGuard<'a, ()>>(g)
+                    })
                 }
                 LockMode::Exclusive => {
                     let g = rw.write().unwrap_or_else(|e| e.into_inner());
                     // SAFETY: Same lifetime invariant as `Read` above.
-                    HeldLockGuard::Write(unsafe { std::mem::transmute::<RwLockWriteGuard<'_, ()>, RwLockWriteGuard<'a, ()>>(g) })
+                    HeldLockGuard::Write(unsafe {
+                        std::mem::transmute::<RwLockWriteGuard<'_, ()>, RwLockWriteGuard<'a, ()>>(g)
+                    })
                 }
             };
             guard.guards.push(held);
@@ -213,7 +228,8 @@ impl ConcurrencyManager {
     }
 
     /// Atomically checks whether `content_hash` is the most recently recorded `readsets` hash
-    /// for `(session_id, branch_id, rel_path)` and returns `(is_recorded, generation)`.
+    /// for `(session_id, branch_id, rel_path)` and was recorded with `sources`, and returns
+    /// `(is_recorded, generation)`. [`ReadSources::UNKNOWN`] checks the hash alone.
     #[must_use]
     pub fn check_readset_recorded(
         &self,
@@ -221,65 +237,84 @@ impl ConcurrencyManager {
         branch_id: &BranchId,
         rel_path: &RelPath,
         content_hash: ContentHash,
+        sources: ReadSources,
     ) -> (bool, u64) {
         let seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let recorded = seen.get(&(session_id.clone(), branch_id.clone(), rel_path.clone()))
-            == Some(&content_hash);
+        let recorded = seen
+            .get(&(session_id.clone(), branch_id.clone(), rel_path.clone()))
+            .is_some_and(|(hash, known)| *hash == content_hash && known.contains(sources));
         let generation = self.readset_gen.load(Ordering::Relaxed);
         (recorded, generation)
     }
 
-    /// Returns `true` if `content_hash` is the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
-    #[must_use]
-    pub fn is_readset_recorded(
-        &self,
-        session_id: &SessionId,
-        branch_id: &BranchId,
-        rel_path: &RelPath,
-        content_hash: ContentHash,
-    ) -> bool {
-        self.check_readset_recorded(session_id, branch_id, rel_path, content_hash)
-            .0
-    }
-
     /// Records `content_hash` as the most recently recorded `readsets` hash for
-    /// `(session_id, branch_id, rel_path)`, advancing and returning the settled generation.
+    /// `(session_id, branch_id, rel_path)`, adding `sources` to those already recorded for it.
+    /// Returns the settled generation, which advances only when the hash changed: a new source for
+    /// known content does not make other handles check again.
     pub fn mark_readset_recorded(
         &self,
         session_id: &SessionId,
         branch_id: &BranchId,
         rel_path: &RelPath,
         content_hash: ContentHash,
+        sources: ReadSources,
     ) -> u64 {
         let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = seen.insert(
-            (session_id.clone(), branch_id.clone(), rel_path.clone()),
-            content_hash,
-        ) != Some(content_hash);
-        if changed {
-            self.readset_gen.fetch_add(1, Ordering::Release) + 1
-        } else {
+        let key = (session_id.clone(), branch_id.clone(), rel_path.clone());
+        let same_hash = match seen.entry(key) {
+            Entry::Occupied(mut occ) if occ.get().0 == content_hash => {
+                let known = &mut occ.get_mut().1;
+                *known = known.union(sources);
+                true
+            }
+            Entry::Occupied(mut occ) => {
+                occ.insert((content_hash, sources));
+                false
+            }
+            Entry::Vacant(vac) => {
+                vac.insert((content_hash, sources));
+                false
+            }
+        };
+        if same_hash {
             self.readset_gen.load(Ordering::Relaxed)
+        } else {
+            self.readset_gen.fetch_add(1, Ordering::Release) + 1
         }
     }
 
-    /// Updates and returns `true` when `content_hash` differs from the most recently recorded `readsets` hash for `(session_id, branch_id, rel_path)`.
-    pub fn should_record_readset(
+    /// Returns `true` when this lookup, from these `sources`, was not marked before.
+    pub fn should_record_lookup(
         &self,
         session_id: &SessionId,
         branch_id: &BranchId,
         rel_path: &RelPath,
-        content_hash: ContentHash,
+        kind: LookupKind,
+        sources: ReadSources,
     ) -> bool {
-        let mut seen = self.readset_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = seen.insert(
-            (session_id.clone(), branch_id.clone(), rel_path.clone()),
-            content_hash,
-        ) != Some(content_hash);
-        if changed {
-            self.readset_gen.fetch_add(1, Ordering::Release);
+        let mut seen = self.lookup_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= LOOKUP_SEEN_CAPACITY {
+            // Recording a lookup twice is harmless, so forgetting is safe.
+            seen.clear();
         }
-        changed
+        let key = (
+            session_id.clone(),
+            branch_id.clone(),
+            rel_path.clone(),
+            kind,
+        );
+        match seen.entry(key) {
+            Entry::Occupied(occ) if occ.get().contains(sources) => false,
+            Entry::Occupied(mut occ) => {
+                let known = occ.get_mut();
+                *known = known.union(sources);
+                true
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(sources);
+                true
+            }
+        }
     }
 
     /// Clears cached `readset_seen` entries matching `paths` (or all paths on `branch_id` when `paths` is empty).
@@ -645,7 +680,7 @@ pub struct PreparedConflictResolve {
     deltas: Vec<TreeDeltaEntry>,
     restored_files: u64,
     deleted_files: u64,
-    intent: RestoreIntent,
+    intent: PrepareIntent,
 }
 
 /// Validates and prepares an open conflict resolution against read-only [`MetaDb`], [`CasStore`],
@@ -772,12 +807,12 @@ pub fn prepare_conflict_resolve(
     let restored_files = u64::from(after_snap.is_some() && before_snap != after_snap);
     let deleted_files = u64::from(after_snap.is_none() && before_snap.is_some());
 
-    let intent = RestoreIntent {
+    let intent = PrepareIntent::ConflictResolve(RestoreIntent {
         branch_id: branch_id.clone(),
         target_rev: format!("conflict:{}", conflict.conflict_id),
         target_seq: conflict.event_seq,
         paths: vec![conflict.rel_path.clone()],
-    };
+    });
 
     let (actor_id, session_id) = actor.unwrap_or_else(|| {
         (
@@ -786,7 +821,7 @@ pub fn prepare_conflict_resolve(
         )
     });
 
-    // Preflight validation BEFORE `commit_restore_with_prepare` so invalid workspace paths
+    // Preflight validation BEFORE `commit_with_prepare` so invalid workspace paths
     // (symlinked/non-directory ancestors, directory targets, or directory sidecars) fail cleanly
     // with zero WAL or `meta.db` mutations.
     preflight_resolve_paths(
@@ -830,9 +865,13 @@ pub fn commit_prepared_conflict_resolve(
         .zip(prepared.after_snap.as_ref())
         .is_some_and(|(b, a)| b.kind != a.kind);
     let deleted_target = prepared.target_bytes.is_none();
-    let mut removed_sidecar = None;
+    // Recovery rolls back `rel_path` only: sidecars are not tracked. So the sidecar must survive
+    // until the resolution is committed; `remove_resolved_sidecars` finishes an interrupted removal.
+    let mut removed_sidecar = prepared.sidecar_path.clone().filter(|rel| {
+        fs::symlink_metadata(work_dir.join(rel.as_str())).is_ok_and(|meta| meta.is_file())
+    });
 
-    let receipt = journal.commit_restore_with_prepare(&prepared.intent, |_db, audit_seq| {
+    let receipt = journal.commit_with_prepare(&prepared.intent, |_db, audit_seq| {
         let mut dir_guard = DirModeRestoreGuard::default();
         let target_abs = work_dir.join(prepared.rel_path.as_str());
         if let Some(ref bytes) = prepared.target_bytes {
@@ -849,18 +888,6 @@ pub fn commit_prepared_conflict_resolve(
             remove_non_dir_if_exists(&target_abs)?;
         }
 
-        if let Some(ref sidecar_rel) = prepared.sidecar_path {
-            let sidecar_abs = work_dir.join(sidecar_rel.as_str());
-            if let Ok(meta) = fs::symlink_metadata(&sidecar_abs)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                ensure_existing_parent_writable(work_dir, sidecar_rel, &mut dir_guard.0)?;
-            }
-            if remove_regular_nonsymlink_if_exists(&sidecar_abs)? {
-                removed_sidecar = Some(sidecar_rel.clone());
-            }
-        }
         dir_guard.restore_all()?;
 
         let before_state = prepared
@@ -920,6 +947,8 @@ pub fn commit_prepared_conflict_resolve(
                     restored_files: prepared.restored_files,
                     deleted_files: prepared.deleted_files,
                     deltas: prepared.deltas,
+                    target_branch: Some(prepared.branch_id.clone()),
+                    skipped_paths: Vec::new(),
                 }),
                 conflict_resolution: Some(ConflictResolutionMeta {
                     conflict_id: prepared.conflict_id.clone(),
@@ -933,6 +962,12 @@ pub fn commit_prepared_conflict_resolve(
             },
         })
     })?;
+    if let Some(rel) = &removed_sidecar
+        && let Err(err) = remove_sidecar(work_dir, rel)
+    {
+        eprintln!("warning: cannot remove '{rel}' of a resolved conflict: {err}");
+        removed_sidecar = None;
+    }
 
     Ok((
         ConflictResolveReport {
@@ -951,6 +986,41 @@ pub fn commit_prepared_conflict_resolve(
     ))
 }
 
+fn remove_sidecar(work_dir: &Path, rel: &RelPath) -> Result<bool> {
+    let mut dir_guard = DirModeRestoreGuard::default();
+    ensure_existing_parent_writable(work_dir, rel, &mut dir_guard.0)?;
+    let removed = remove_regular_nonsymlink_if_exists(&work_dir.join(rel.as_str()))?;
+    dir_guard.restore_all()?;
+    Ok(removed)
+}
+
+/// Removes sidecars left behind when a resolution was interrupted after its commit. A sidecar that
+/// no longer holds the recorded content was edited since and is kept.
+pub(crate) fn remove_resolved_sidecars(
+    db: &MetaDb,
+    work_dir: &Path,
+    branch_id: &BranchId,
+) -> Result<()> {
+    let resolved = db.list_conflicts(Some(branch_id), ConflictStatusFilter::Resolved, None)?;
+    for conflict in resolved {
+        let (Some(rel), Some(hash)) = (conflict.sidecar_path, conflict.prev_hash) else {
+            continue;
+        };
+        if !is_conflict_sidecar_name(rel.as_str())
+            || validate_existing_ancestors_under_work_dir(work_dir, &rel).is_err()
+        {
+            continue;
+        }
+        let path = work_dir.join(rel.as_str());
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && ContentHash::of(&fs::read(&path)?) == hash
+        {
+            remove_sidecar(work_dir, &rel)?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolves an open conflict on `branch_id` (by `conflict_id`, `@seq:<n>`, or `event_seq`),
 /// validates the selected CAS payload, materializes or unlinks `work_dir/<rel_path>`, safely
 /// unlinks any regular non-symlink sidecar, and commits an append-only `OpKind::Restore` audit event.
@@ -963,6 +1033,7 @@ pub fn resolve_conflict_with_journal(
     strategy: ConflictKeepStrategy,
     actor: Option<(ActorId, SessionId)>,
 ) -> Result<ConflictResolveReport> {
+    let _dirs = fsutil::open_recorded_unreadable_dirs(journal.db(), branch_id, work_dir)?;
     let prepared = prepare_conflict_resolve(
         journal.db(),
         work_dir,

@@ -197,8 +197,7 @@ impl PathRouter {
                         sensitive_rules.push(pat.to_owned());
                     }
                     Some(IgnoreLine::Bypass(pat))
-                        if self.bypass_enabled
-                            && !rules.iter().any(|existing| existing == pat) =>
+                        if self.bypass_enabled && !rules.iter().any(|existing| existing == pat) =>
                     {
                         rules.push(pat.to_owned());
                     }
@@ -553,6 +552,15 @@ impl WriteCoalescer {
         {
             return None;
         }
+        // The pin can belong to a file that was renamed away from this path. If the file here is
+        // deleted again already, holding back its `Create` would commit it after its `Unlink`.
+        if self.entries.iter().any(|e| {
+            e.kind == EntryKind::Unlink
+                && e.event.branch_id == entry.event.branch_id
+                && e.event.rel_path == entry.event.rel_path
+        }) {
+            return None;
+        }
         self.open_creates
             .iter()
             .find(|(b, p, count, _)| {
@@ -722,7 +730,11 @@ impl WriteCoalescer {
     /// `(branch_id, rel_path, actor_id, session_id)` within the coalesce window (`window > 0`),
     /// returning `None` if buffered or `Some(draft)` when the file was already committed (or has
     /// a different session) and must be flushed & committed synchronously.
-    pub fn try_buffer_ephemeral_unlink(&mut self, draft: DraftEvent, now: Instant) -> Option<DraftEvent> {
+    pub fn try_buffer_ephemeral_unlink(
+        &mut self,
+        draft: DraftEvent,
+        now: Instant,
+    ) -> Option<DraftEvent> {
         if self.window.is_zero() {
             return Some(draft);
         }
@@ -927,10 +939,15 @@ impl WriteCoalescer {
         if self.open_creates.is_empty() {
             return self.drain_matching_commits(|e| e.deadline <= now);
         }
+        let expired: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| self.effective_deadline(entry) <= now)
+            .collect();
         let mut drained = Vec::new();
         let mut kept = Vec::with_capacity(self.entries.len());
-        for entry in std::mem::take(&mut self.entries) {
-            if self.effective_deadline(&entry) <= now {
+        for (entry, expired) in std::mem::take(&mut self.entries).into_iter().zip(expired) {
+            if expired {
                 drained.push(CoalescedCommit {
                     event: entry.event,
                     deferred_cas: entry.deferred_cas,

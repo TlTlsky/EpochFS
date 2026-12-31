@@ -296,12 +296,7 @@ fn apply_snapshot_delta_via_vfs(
             .get(&packed_key)
             .is_none_or(|old| old.is_dir || old.bytes != packed_entry.bytes);
         if should_write_packed {
-            vfs_atomic_write_via_lock(
-                view,
-                pid,
-                &packed_key,
-                &packed_entry.bytes,
-            );
+            vfs_atomic_write_via_lock(view, pid, &packed_key, &packed_entry.bytes);
         }
     }
 
@@ -1074,7 +1069,7 @@ fn git_worktree_file_pointer_transitions_restore_protection_and_claim_invalidati
     )
     .unwrap();
 
-    let mut view_agent = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agent-view");
+    let view_agent = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "agent-view");
     let mut view_git = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "user-view");
 
     // Create baseline checkpoint `cp-wt-base` while `config.toml` has `limit = 100`.

@@ -1126,6 +1126,102 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   border-color: #fca5a5;
 }
 
+/* === 模块 H：安全合并 === */
+.restore-confirm-bar[hidden] {
+  display: none;
+}
+
+.merge-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  flex-basis: 100%;
+}
+
+.inline-alert-ok {
+  background: var(--color-fresh-bg);
+  color: var(--color-fresh-fg);
+  border: 1px solid var(--color-fresh-border);
+}
+
+.inline-alert-warn {
+  background: var(--color-warn-bg);
+  color: var(--color-warn-fg);
+  border: 1px solid var(--color-warn-border);
+}
+
+.merge-block {
+  margin-top: 16px;
+}
+
+.merge-block h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.merge-item {
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  overflow-wrap: anywhere;
+}
+
+.merge-item p {
+  margin: 6px 0 0;
+}
+
+.merge-list {
+  margin: 0;
+  padding-left: 20px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.merge-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 10px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.merge-text {
+  margin: 10px 0 0;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.merge-text span {
+  display: block;
+  min-width: max-content;
+  padding: 0 10px;
+  white-space: pre;
+}
+
+.merge-text .merge-line-mark {
+  background: var(--color-warn-bg);
+  color: var(--color-warn-fg);
+  font-weight: 600;
+}
+
+.merge-text .merge-line-target {
+  background: var(--diff-del-bg);
+}
+
+.merge-text .merge-line-source {
+  background: var(--diff-add-bg);
+}
+
 @media (max-width: 1180px) {
   .whl-metrics-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1176,6 +1272,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   .inline-controls,
   .conflict-actions-bar,
   .cp-create-form,
+  .merge-choices,
   .fsck-actions-row,
   .restore-confirm-bar,
   .timeline-more-bar,
@@ -1194,6 +1291,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     grid-template-columns: 1fr;
   }
   .timeline-list,
+  .merge-list,
+  .merge-text,
   .sbs-diff-container {
     max-height: none;
     overflow: visible;

@@ -16,10 +16,11 @@ use epochfs_core::runtime::{
 use epochfs_core::security_gc::{
     policy::active_sensitive_rules_or_default, redact::RULE_NAMES as REDACTION_RULE_NAMES,
 };
-use epochfs_core::wal_meta::{Journal, JournalStatus};
+use epochfs_core::wal_meta::recovery::LowerSyncReport;
+use epochfs_core::wal_meta::{Journal, JournalStatus, open_and_recover_branch_for_mount};
 use epochfs_core::workspace as ws_core;
-#[cfg(target_os = "linux")]
-pub use epochfs_core::workspace::{discover_state_dir, register_workspace};
+#[cfg(not(target_os = "linux"))]
+use epochfs_core::workspace::validate_lower_dir_basic;
 pub use epochfs_core::workspace::{
     WorkspaceMeta, load_workspace_meta, validate_ws_name, verify_workspace_lower,
 };
@@ -28,8 +29,8 @@ use epochfs_core::workspace::{
     register_workspace_in, resolve_init_ws_id, state_base_dir, validate_state_dir_placement,
     verify_reinit_ws_name, write_workspace_json,
 };
-#[cfg(not(target_os = "linux"))]
-use epochfs_core::workspace::validate_lower_dir_basic;
+#[cfg(target_os = "linux")]
+pub use epochfs_core::workspace::{discover_state_dir, register_workspace};
 #[cfg(target_os = "linux")]
 use epochfs_linux::mount::{
     daemon_socket_for_branch, discover_mounted_branch_for_mountpoint, query_daemon_views,
@@ -82,10 +83,19 @@ impl ResolvedWorkspace {
             validate_ws_name(&b)?;
             return Ok(b);
         }
-        if let Some(ref mnt) = self.mount
-            && let Some(detected) = detect_mounted_branch(&self.state_dir, mnt)
-        {
+        let Some(ref mnt) = self.mount else {
+            return Ok("main".to_string());
+        };
+        if let Some(detected) = detect_mounted_branch(&self.state_dir, mnt) {
             return Ok(detected);
+        }
+        // Only a live daemon knows which branch a mountpoint shows. Assuming `main` here would run
+        // the command against the wrong files.
+        if !list_fork_branches(&self.state_dir)?.is_empty() {
+            bail!(
+                "no running daemon answers for mountpoint '{}', so its branch is unknown; pass --branch",
+                mnt.display()
+            );
         }
         Ok("main".to_string())
     }
@@ -639,33 +649,110 @@ pub fn try_flush_all_reachable_daemons(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn open_offline_branch_journal(state_dir: &Path, branch_id: &BranchId) -> Result<Journal> {
-    match Journal::open_for_branch(state_dir, branch_id) {
-        Ok((journal, _)) => Ok(journal),
-        Err(EpochError::Conflict(msg)) => {
-            #[cfg(target_os = "linux")]
-            let sock_hint = format!(
-                " at '{}'",
-                daemon_socket_for_branch(state_dir, branch_id.as_str()).display()
-            );
-            #[cfg(not(target_os = "linux"))]
-            let sock_hint = String::new();
-            Err(EpochError::Conflict(format!(
-                "branch '{}' lock is held without a reachable daemon socket{sock_hint}: {msg}",
-                branch_id
-            ))
-            .into())
-        }
-        Err(err) => Err(err.into()),
+/// What an offline command does with the files in a branch's work directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineUse {
+    /// Overwrites them (restore, conflict resolution).
+    ReplaceFiles,
+    /// Reports success for having recorded them as they are (checkpoint).
+    RecordFiles,
+}
+
+/// Opens an unmounted branch after running mount recovery on its work directory.
+///
+/// Files there can differ from committed history: they were edited while nothing was mounted, or a
+/// killed daemon had not committed them yet. As on the next mount, offline edits are committed to
+/// history (a restore would otherwise overwrite the only copy, and a checkpoint would miss them),
+/// and uncommitted leftovers of a crash are rolled back.
+pub fn open_settled_branch_journal(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    work_dir: &Path,
+    offline_use: OfflineUse,
+) -> Result<Journal> {
+    let cas = CasStore::open(state_dir, CasConfig::default())?;
+    let router = PathRouter::load(work_dir)?;
+    let (journal, _, report) =
+        open_and_recover_branch_for_mount(state_dir, work_dir, branch_id, &cas, &router)
+            .map_err(|err| explain_offline_lock_conflict(state_dir, branch_id, err))?;
+    for warning in &report.warnings {
+        eprintln!("epochfs: {warning}");
     }
+    let rolled_back = rolled_back_notice(branch_id, &report.lower_sync);
+    if offline_use == OfflineUse::ReplaceFiles {
+        if let Some(notice) = rolled_back {
+            eprintln!("epochfs: {notice}");
+        }
+        return Ok(journal);
+    }
+    // Success has to mean that the files the caller sees are the files that were recorded.
+    if let Some(notice) = rolled_back {
+        bail!("{notice}. Nothing was recorded; check the files, then run the command again");
+    }
+    let sync = &report.lower_sync;
+    if sync.drifted_paths > 0 && (!sync.triggered || !report.errors.is_empty()) {
+        let mut reasons = report.errors;
+        reasons.extend(report.warnings);
+        bail!(
+            "{} path(s) of branch '{branch_id}' differ from committed history and could not be reconciled, so nothing was recorded; run `epochfs fsck`: {}",
+            sync.drifted_paths,
+            reasons.join("; ")
+        );
+    }
+    Ok(journal)
+}
+
+fn rolled_back_notice(branch_id: &BranchId, sync: &LowerSyncReport) -> Option<String> {
+    if sync.reverted_paths == 0 {
+        return None;
+    }
+    let copies = sync
+        .lost_found_dir
+        .as_ref()
+        .filter(|_| sync.quarantined_paths > 0)
+        .map(|dir| format!("; the replaced files were kept in {dir}"))
+        .unwrap_or_default();
+    Some(format!(
+        "branch '{branch_id}' was not unmounted cleanly: {} path(s) with uncommitted changes were rolled back to the last committed version{copies}",
+        sync.reverted_paths
+    ))
+}
+
+fn explain_offline_lock_conflict(
+    state_dir: &Path,
+    branch_id: &BranchId,
+    err: EpochError,
+) -> anyhow::Error {
+    let EpochError::Conflict(msg) = err else {
+        return err.into();
+    };
+    #[cfg(target_os = "linux")]
+    let sock_hint = format!(
+        " at '{}'",
+        daemon_socket_for_branch(state_dir, branch_id.as_str()).display()
+    );
+    #[cfg(not(target_os = "linux"))]
+    let sock_hint = {
+        let _ = state_dir;
+        String::new()
+    };
+    EpochError::Conflict(format!(
+        "branch '{branch_id}' lock is held without a reachable daemon socket{sock_hint}: {msg}"
+    ))
+    .into()
 }
 
 /// Sends `req` to the live branch daemon if reachable, falling back to an offline [`Journal`]
 /// (verifying non-`main` branches exist in `meta.db`) when the daemon socket is unreachable.
+///
+/// The offline path first runs mount recovery on `work_dir`; see [`OfflineUse`] for what happens
+/// when that changes files.
 pub fn run_branch_daemon_or_offline<T, E, F>(
     state_dir: &Path,
     branch_id: &BranchId,
     req: &DaemonRequest,
+    work_dir: &Path,
+    offline_use: OfflineUse,
     extract: E,
     offline: F,
 ) -> Result<T>
@@ -677,9 +764,15 @@ where
         BranchDaemonCall::Responded(DaemonResponse::Error { message }) => bail!("{message}"),
         BranchDaemonCall::Responded(resp) => extract(resp),
         BranchDaemonCall::Unreachable => {
-            let mut journal = open_offline_branch_journal(state_dir, branch_id)?;
+            let missing =
+                || anyhow::anyhow!("branch '{branch_id}' does not exist; run `epochfs fork` first");
+            if branch_id.as_str() != "main" && !work_dir.is_dir() {
+                return Err(missing());
+            }
+            let mut journal =
+                open_settled_branch_journal(state_dir, branch_id, work_dir, offline_use)?;
             if branch_id.as_str() != "main" && journal.db().get_branch(branch_id)?.is_none() {
-                bail!("branch '{branch_id}' does not exist; run `epochfs fork` first");
+                return Err(missing());
             }
             offline(&mut journal)
         }
@@ -1705,7 +1798,10 @@ mod tests {
 
         let branch = BranchId::new("branch-a");
         let _held = Journal::open_for_branch(&state, &branch).unwrap();
-        let Err(err) = open_offline_branch_journal(&state, &branch) else {
+        let work_dir = branch_work_dir(&state, &meta, "branch-a").unwrap();
+        let Err(err) =
+            open_settled_branch_journal(&state, &branch, &work_dir, OfflineUse::RecordFiles)
+        else {
             panic!("expected lock conflict error");
         };
         let msg = err.to_string();

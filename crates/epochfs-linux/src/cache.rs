@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use epochfs_core::intercept::CacheTier;
 use epochfs_core::platform::{CacheInvalidationOp, KernelCacheInvalidator};
-use fuser::Notifier;
+use fuser::{INodeNo, Notifier};
 
 use crate::fuse_fs::TtlPolicy;
 
@@ -110,9 +110,9 @@ impl LinuxFuseCacheInvalidator {
                         for target in group.targets {
                             for change in &group.changes {
                                 let res = match change {
-                                    Change::Inode(ino) => target.inval_inode(*ino, 0, -1),
+                                    Change::Inode(ino) => target.inval_inode(INodeNo(*ino), 0, -1),
                                     Change::Entry(parent, name) => {
-                                        target.inval_entry(*parent, name)
+                                        target.inval_entry(INodeNo(*parent), name)
                                     }
                                 };
                                 if let Err(e) = res
@@ -135,7 +135,7 @@ impl LinuxFuseCacheInvalidator {
             .spawn(move || {
                 for item in self_rx {
                     if let Some(target) = item.target
-                        && let Err(e) = target.inval_inode(item.ino, 0, -1)
+                        && let Err(e) = target.inval_inode(INodeNo(item.ino), 0, -1)
                         && !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTCONN))
                     {
                         eprintln!("epochfs: self page-cache invalidation failed: {e}");
@@ -392,9 +392,7 @@ impl LinuxFuseCacheInvalidator {
                     let sole = sole_reg
                         .as_deref()
                         .or_else(|| epochs.per_view.keys().next().map(String::as_str));
-                    raw_groups
-                        .iter()
-                        .all(|(ex, _)| ex.is_some() && *ex == sole)
+                    raw_groups.iter().all(|(ex, _)| ex.is_some() && *ex == sole)
                 }
             };
             if skip_all {
@@ -632,9 +630,8 @@ mod tests {
             .count();
         assert_eq!(entry_count, 1001);
 
-        let cache =
-            LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
-                .unwrap();
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
         cache.ensure_view("primary");
         cache.invalidate_batch(&ops);
         cache.sync_barrier();

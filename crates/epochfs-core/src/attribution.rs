@@ -14,9 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fsutil;
 use crate::model::{
-    ActorId, EpochError, EvidenceSource, Result, SessionId, ToolContext, TrustLevel,
+    ActorId, EpochError, EvidenceSource, ReadSources, Result, SessionId, ToolContext, TrustLevel,
 };
 use crate::platform::{AttributedIdentity, AttributionProbe};
+use crate::read_source::ReadSourceClassifier;
 use crate::runtime::{
     CachedPidEntry, CachedPidResolution, ControlledSessionRecord, DEFAULT_PID_CACHE_CAPACITY,
     DEFAULT_PID_CACHE_TTL, PidLruCache, ViewKind, ViewRegistration, is_valid_session_token,
@@ -1657,6 +1658,7 @@ pub struct CoreAttributionResolver<I: ProcessInspector> {
     registry: SessionRegistry,
     views: RwLock<HashMap<String, ViewRegistration>>,
     cache: Mutex<ResolverCacheState>,
+    read_sources: ReadSourceClassifier,
 }
 
 impl<I: ProcessInspector> fmt::Debug for CoreAttributionResolver<I> {
@@ -1709,6 +1711,7 @@ impl<I: ProcessInspector + 'static> CoreAttributionResolver<I> {
                 lru: PidLruCache::new(capacity, ttl),
                 last_registry_gen: initial_gen,
             }),
+            read_sources: ReadSourceClassifier::default(),
         }
     }
 }
@@ -1989,6 +1992,15 @@ impl<I: ProcessInspector> CoreAttributionResolver<I> {
 }
 
 impl<I: ProcessInspector> AttributionProbe for CoreAttributionResolver<I> {
+    fn read_sources(&self, caller: &AttributedIdentity) -> ReadSources {
+        // `resolve` has just checked this start time against the live process.
+        let live = self
+            .lookup_exited_cached(caller.tool.pid)
+            .map(|hit| hit.starttime);
+        self.read_sources
+            .classify(self.inspector.as_ref(), &caller.tool, live)
+    }
+
     fn resolve(&self, view_id: &str, pid: u32, _uid: u32) -> Result<AttributedIdentity> {
         let view = self.get_view(view_id);
 

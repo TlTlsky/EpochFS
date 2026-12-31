@@ -155,6 +155,8 @@ fn event_meta_version_serde_backwards_compat_and_roundtrip() {
                     content_hash: Some(ContentHash::of(b"old")),
                 }),
             }],
+            target_branch: None,
+            skipped_paths: Vec::new(),
         }),
         fork: Some(ForkEventMeta {
             parent_branch: BranchId::new("main"),
@@ -711,7 +713,7 @@ fn restore_preflight_0555_dirs_git_bypass_subset_and_two_phase_abort() {
         };
         let err = journal
             .commit_restore_with_prepare(&intent, |_db, _seq| {
-                Err(EpochError::Storage("simulated materializer failure".into()))
+                Err(EpochError::Storage("simulated materializer failure".into()).into())
             })
             .unwrap_err();
         assert!(matches!(err, EpochError::Storage(_)));
@@ -1156,6 +1158,8 @@ fn wal_replay_reconstructs_checkpoint_restore_and_fork_into_fresh_meta_db() {
                 content_hash: Some(ContentHash::of(b"hello")),
             }),
         }],
+        target_branch: None,
+        skipped_paths: Vec::new(),
     });
     writer.append_tx(&[encode_event(&ev4).unwrap()]).unwrap();
 
@@ -3476,7 +3480,7 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
         Arc::new(FixedProbe),
     )
     .unwrap();
-    let mut core_main = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_main), "main-v");
+    let core_main = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_main), "main-v");
 
     let child_id = BranchId::new("child");
     let (j_child, _) = Journal::open_for_branch(&state, &child_id).unwrap();
@@ -3492,7 +3496,7 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
         Arc::new(FixedProbe),
     )
     .unwrap();
-    let mut core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "child-v");
+    let core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "child-v");
 
     let uid = fs::symlink_metadata(&lower_main).unwrap().uid();
 
@@ -4012,7 +4016,7 @@ fn fork_break_link_cow_succeeds_inside_readonly_parent_dir() {
         Arc::new(FixedProbe),
     )
     .unwrap();
-    let mut core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "ro-v");
+    let core_child = ViewSessionCore::with_shared_runtime(Arc::clone(&rt_child), "ro-v");
     let uid = fs::symlink_metadata(&lower_main).unwrap().uid();
 
     let ro_dir_attr = core_child

@@ -6,8 +6,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::coalesce::PathRoute;
 use crate::model::{ActorId, ContentHash, FileState, InFlightHandleInfo, RelPath, SessionId};
@@ -24,6 +24,26 @@ use super::backing::{
     open_with_raw_flags,
 };
 use super::{SharedInterceptRuntime, ViewInterceptContext};
+
+/// PIDs that wrote through one `TrackedWritable` handle. Clones share the list, so the handle table
+/// can match a caller against it without locking the handle, which a seal holds for as long as it
+/// takes to hash the file.
+#[derive(Debug, Clone, Default)]
+pub struct WriterPids(Arc<Mutex<Vec<u32>>>);
+
+impl WriterPids {
+    fn lock(&self) -> MutexGuard<'_, Vec<u32>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn contains(&self, pid: u32) -> bool {
+        self.lock().contains(&pid)
+    }
+
+    pub(crate) fn record(&self, pid: u32) {
+        record_writer_pid(&mut self.lock(), pid);
+    }
+}
 
 /// Per-handle mutable state for an open `TrackedWritable` VFS file descriptor.
 #[derive(Debug)]
@@ -56,7 +76,7 @@ pub struct TrackedWritableState {
     pub unlinked: bool,
     pub wrote_after_unlink: bool,
     pub owner_pid: u32,
-    pub writer_pids: Vec<u32>,
+    pub writer_pids: WriterPids,
     pub open_identity: AttributedIdentity,
 }
 
@@ -232,7 +252,7 @@ impl HandleKind {
     #[must_use]
     pub fn should_flush(&self, pid: u32) -> bool {
         match self {
-            HandleKind::TrackedWritable(tw) => pid == tw.owner_pid || tw.writer_pids.contains(&pid),
+            HandleKind::TrackedWritable(tw) => pid == tw.owner_pid || tw.writer_pids.contains(pid),
             HandleKind::Bypassed {
                 owner_pid,
                 writer_pids,
@@ -371,23 +391,150 @@ impl Drop for SessionInodeGuard<'_> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum HandleEntry {
-    Local(Box<OpenHandle>),
-    SharedWritable {
-        ino: u64,
-        actor_id: ActorId,
-        session_id: SessionId,
-        slot: SharedWritableSlot,
-    },
+/// Tracked paths whose content is being sealed right now, with their inode.
+///
+/// A seal holds the path and inode locks for as long as it takes to hash and copy the file, yet
+/// changes neither the name nor the inode, and swaps the content in with one `rename`. A `LOOKUP`
+/// may therefore answer from the current file instead of waiting. An entry exists only while the
+/// sealing thread holds those locks, so nothing can rename or unlink the path while
+/// [`Self::with_sealing_ino`] runs.
+///
+/// The lock is taken under path/inode locks and before the `nlookup` lock.
+#[derive(Debug, Default)]
+pub(crate) struct SealingPaths {
+    count: AtomicUsize,
+    paths: Mutex<HashMap<RelPath, u64>>,
 }
 
-/// Per-view open file-handle table storing local handles directly and `TrackedWritable` handles
-/// in shared slots coordinated across views via [`ActiveHandleRegistry`].
+pub(crate) struct SealingGuard<'a> {
+    table: &'a SealingPaths,
+    rel_path: RelPath,
+}
+
+impl SealingPaths {
+    fn lock(&self) -> MutexGuard<'_, HashMap<RelPath, u64>> {
+        self.paths.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks `rel_path` until the guard drops. The caller holds its exclusive path and inode locks
+    /// for longer than the guard.
+    pub(crate) fn enter(&self, rel_path: &RelPath, ino: u64) -> SealingGuard<'_> {
+        self.lock().insert(rel_path.clone(), ino);
+        self.count.fetch_add(1, Ordering::Release);
+        SealingGuard {
+            table: self,
+            rel_path: rel_path.clone(),
+        }
+    }
+
+    /// Runs `f` with the inode of `rel_path` if that path is being sealed; the seal cannot finish
+    /// before `f` returns.
+    pub(crate) fn with_sealing_ino<R>(
+        &self,
+        rel_path: &RelPath,
+        f: impl FnOnce(u64) -> R,
+    ) -> Option<R> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let paths = self.lock();
+        paths.get(rel_path).map(|&ino| f(ino))
+    }
+}
+
+impl Drop for SealingGuard<'_> {
+    fn drop(&mut self) {
+        self.table.lock().remove(&self.rel_path);
+        self.table.count.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// A read-only, bypassed or passthrough handle.
+///
+/// Reads share `state`; writes, `setattr`, `flush` and `fsync` hold it exclusively, which keeps the
+/// operations of one handle in order. Lock order: `state` comes after the restore barrier and
+/// before [`crate::concurrency::ConcurrencyManager`] locks.
+#[derive(Debug)]
+pub(crate) struct LocalHandle {
+    pub(crate) ino: u64,
+    /// Content hash a `TrackedReadOnly` handle was opened on; `None` for the other kinds.
+    pub(crate) read_only_hash: Option<Option<ContentHash>>,
+    state: RwLock<OpenHandle>,
+}
+
+impl LocalHandle {
+    fn new(handle: OpenHandle) -> Self {
+        let read_only_hash = match &handle.kind {
+            HandleKind::TrackedReadOnly {
+                committed_state, ..
+            } => Some(committed_state.content_hash),
+            _ => None,
+        };
+        Self {
+            ino: handle.ino,
+            read_only_hash,
+            state: RwLock::new(handle),
+        }
+    }
+
+    pub(crate) fn is_tracked_read_only(&self) -> bool {
+        self.read_only_hash.is_some()
+    }
+
+    pub(crate) fn read(&self) -> RwLockReadGuard<'_, OpenHandle> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, OpenHandle> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A tracked writable handle. Everything outside `slot` can be read without locking the handle.
+#[derive(Debug)]
+pub(crate) struct SharedWritableHandle {
+    pub(crate) ino: u64,
+    actor_id: ActorId,
+    session_id: SessionId,
+    owner_pid: u32,
+    writer_pids: WriterPids,
+    dirty: Arc<AtomicBool>,
+    pub(crate) slot: SharedWritableSlot,
+}
+
+impl SharedWritableHandle {
+    pub(crate) fn lock_slot(&self) -> MutexGuard<'_, Option<Box<TrackedWritableState>>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `flush()` from `pid` seals this handle: `pid` opened it or wrote through it.
+    pub(crate) fn belongs_to(&self, pid: u32) -> bool {
+        pid == self.owner_pid || self.writer_pids.contains(pid)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum HandleEntry {
+    Local(Arc<LocalHandle>),
+    SharedWritable(Arc<SharedWritableHandle>),
+}
+
+impl HandleEntry {
+    pub(crate) fn ino(&self) -> u64 {
+        match self {
+            HandleEntry::Local(h) => h.ino,
+            HandleEntry::SharedWritable(h) => h.ino,
+        }
+    }
+}
+
+/// Per-view open file-handle table.
+///
+/// The table lock is a leaf held only for map operations. Callers clone the entry out and lock the
+/// handle afterwards, so one busy handle never blocks operations on another.
 #[derive(Debug, Default)]
 pub struct HandleTable {
-    pub(crate) entries: HashMap<u64, HandleEntry>,
-    pub(crate) checked_out: Option<(u64, OpenHandle)>,
+    entries: Mutex<HashMap<u64, HandleEntry>>,
 }
 
 impl HandleTable {
@@ -397,74 +544,101 @@ impl HandleTable {
         Self::default()
     }
 
-    pub(crate) fn check_in(&mut self) {
-        let Some((fh, open_handle)) = self.checked_out.take() else {
-            return;
-        };
-        match (self.entries.get_mut(&fh), open_handle.kind) {
-            (Some(HandleEntry::SharedWritable { slot, .. }), HandleKind::TrackedWritable(tw)) => {
-                tw.dirty_flag.store(tw.dirty, Ordering::Release);
-                if tw.unlinked {
-                    tw.unlinked_flag.store(true, Ordering::Release);
-                }
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(tw);
-            }
-            (Some(entry @ HandleEntry::Local(_)), kind) => {
-                *entry = HandleEntry::Local(Box::new(OpenHandle {
-                    ino: open_handle.ino,
-                    kind,
-                }));
-            }
-            _ => {}
-        }
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, HandleEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns `true` when `fh` is present in this view's handle table.
     #[must_use]
     pub fn contains_key(&self, fh: &u64) -> bool {
-        self.entries.contains_key(fh)
+        self.lock().contains_key(fh)
     }
 
-    /// Mutably borrows the [`OpenHandle`] for `fh` (checking out shared `TrackedWritable` state
-    /// until the next mutable operation on this table).
-    pub fn get_mut(&mut self, fh: &u64) -> Option<&mut OpenHandle> {
-        self.check_in();
-        match self.entries.get_mut(fh)? {
-            HandleEntry::Local(h) => Some(h.as_mut()),
-            HandleEntry::SharedWritable { ino, slot, .. } => {
-                let tw = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-                self.checked_out = Some((
-                    *fh,
-                    OpenHandle {
-                        ino: *ino,
-                        kind: HandleKind::TrackedWritable(tw),
-                    },
-                ));
-                self.checked_out.as_mut().map(|(_, h)| h)
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    pub(crate) fn has_ino(&self, ino: u64) -> bool {
+        self.lock().values().any(|e| e.ino() == ino)
+    }
+
+    /// Runs `f` on the exclusively locked handle `fh`, or returns `None` when it is not open.
+    pub fn with_handle_mut<R>(&self, fh: u64, f: impl FnOnce(&mut OpenHandle) -> R) -> Option<R> {
+        match self.get(fh)? {
+            HandleEntry::Local(h) => Some(f(&mut h.write())),
+            HandleEntry::SharedWritable(h) => {
+                let mut slot = h.lock_slot();
+                let mut open = OpenHandle {
+                    ino: h.ino,
+                    kind: HandleKind::TrackedWritable(slot.take()?),
+                };
+                let out = f(&mut open);
+                if let HandleKind::TrackedWritable(tw) = open.kind {
+                    tw.dirty_flag.store(tw.dirty, Ordering::Release);
+                    if tw.unlinked {
+                        tw.unlinked_flag.store(true, Ordering::Release);
+                    }
+                    *slot = Some(tw);
+                }
+                Some(out)
             }
         }
     }
 
     pub(crate) fn shared_writable_session_key(&self, fh: u64) -> Option<(u64, ActorId, SessionId)> {
-        match self.entries.get(&fh)? {
-            HandleEntry::SharedWritable {
-                ino,
-                actor_id,
-                session_id,
-                ..
-            } => Some((*ino, actor_id.clone(), session_id.clone())),
+        match self.lock().get(&fh)? {
+            HandleEntry::SharedWritable(h) => {
+                Some((h.ino, h.actor_id.clone(), h.session_id.clone()))
+            }
             HandleEntry::Local(_) => None,
         }
     }
 
-    pub(crate) fn get_entry(&self, fh: u64) -> Option<&HandleEntry> {
-        self.entries.get(&fh)
+    pub(crate) fn get(&self, fh: u64) -> Option<HandleEntry> {
+        self.lock().get(&fh).cloned()
     }
 
-    pub(crate) fn get_entry_mut(&mut self, fh: u64) -> Option<&mut HandleEntry> {
-        self.check_in();
-        self.entries.get_mut(&fh)
+    pub(crate) fn get_local(&self, fh: u64) -> Option<Arc<LocalHandle>> {
+        match self.lock().get(&fh)? {
+            HandleEntry::Local(h) => Some(Arc::clone(h)),
+            HandleEntry::SharedWritable(_) => None,
+        }
+    }
+
+    fn writable_ids(&self) -> Vec<u64> {
+        let handles = self.lock();
+        let writable = handles.iter().filter(|(_, entry)| match entry {
+            HandleEntry::SharedWritable(_) => true,
+            HandleEntry::Local(h) => !h.is_tracked_read_only(),
+        });
+        writable.map(|(fh, _)| *fh).collect()
+    }
+
+    /// Whether `fh` still is `handle`; it can become a tracked writable handle instead. The answer
+    /// stays true for as long as the caller has `handle` locked.
+    pub(crate) fn is_local(&self, fh: u64, handle: &Arc<LocalHandle>) -> bool {
+        self.get_local(fh)
+            .is_some_and(|now| Arc::ptr_eq(&now, handle))
+    }
+
+    pub(crate) fn get_shared_writable(&self, fh: u64) -> Option<Arc<SharedWritableHandle>> {
+        match self.lock().get(&fh)? {
+            HandleEntry::SharedWritable(h) => Some(Arc::clone(h)),
+            HandleEntry::Local(_) => None,
+        }
+    }
+
+    fn shared_writables(
+        &self,
+        mut keep: impl FnMut(&SharedWritableHandle) -> bool,
+    ) -> Vec<Arc<SharedWritableHandle>> {
+        self.lock()
+            .values()
+            .filter_map(|e| match e {
+                HandleEntry::SharedWritable(h) if keep(h) => Some(Arc::clone(h)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -595,8 +769,8 @@ pub enum TrackedOpenMode {
     CreatedEmpty,
 }
 
-pub(crate) enum SetattrTarget<'a> {
-    Handle(&'a File),
+pub(crate) enum SetattrTarget {
+    Handle(Arc<LocalHandle>),
     Path(PathBuf),
 }
 
@@ -655,15 +829,23 @@ fn validate_child_name(name: &OsStr) -> std::result::Result<(), VfsErrno> {
 
 /// Platform-independent per-view VFS state machine managing `nlookup` pins, open file/directory
 /// handles, isolated staging promotion, and write-coalescer / journal commits.
+///
+/// Every operation takes `&self` and may run on several threads of the same view at once. Lock
+/// order: restore barrier, session-inode lock, [`LocalHandle`] state, path/inode locks, writable
+/// handle slot, then the engine locks. The handle table, `nlookup` and directory-handle locks are
+/// held only around map operations.
 #[derive(Debug)]
 pub struct ViewSessionCore {
     pub(crate) view_id: String,
     pub(crate) lower_dir: PathBuf,
     pub inodes: Arc<SharedInodeTable>,
-    pub(crate) nlookup: HashMap<u64, u64>,
+    /// Lock order: before `SharedInodeTable`'s lock, so pin and count change together; no other
+    /// lock is taken under it.
+    nlookup: Mutex<HashMap<u64, u64>>,
     pub handles: HandleTable,
-    pub(crate) dir_handles: HashMap<u64, Vec<DirEntryInfo>>,
-    next_fh: u64,
+    /// Leaf lock.
+    dir_handles: Mutex<HashMap<u64, Arc<Vec<DirEntryInfo>>>>,
+    next_fh: AtomicU64,
     pub intercept: Option<ViewInterceptContext>,
 }
 
@@ -681,10 +863,10 @@ impl ViewSessionCore {
             view_id: "primary".to_string(),
             lower_dir,
             inodes: Arc::new(SharedInodeTable::new()),
-            nlookup: HashMap::new(),
+            nlookup: Mutex::default(),
             handles: HandleTable::new(),
-            dir_handles: HashMap::new(),
-            next_fh: 1,
+            dir_handles: Mutex::default(),
+            next_fh: AtomicU64::new(1),
             intercept: None,
         }
     }
@@ -702,10 +884,10 @@ impl ViewSessionCore {
             view_id: view_id.clone(),
             lower_dir,
             inodes,
-            nlookup: HashMap::new(),
+            nlookup: Mutex::default(),
             handles: HandleTable::new(),
-            dir_handles: HashMap::new(),
-            next_fh: 1,
+            dir_handles: Mutex::default(),
+            next_fh: AtomicU64::new(1),
             intercept: Some(ViewInterceptContext { view_id, shared }),
         }
     }
@@ -723,7 +905,7 @@ impl ViewSessionCore {
     }
 
     /// Releases all per-view inode pins and flushes or shuts down the shared interception runtime.
-    pub fn destroy(&mut self) {
+    pub fn destroy(&self) {
         self.release_all_view_pins();
         if let Some(ctx) = &self.intercept {
             if Arc::strong_count(&ctx.shared) == 1 {
@@ -734,20 +916,47 @@ impl ViewSessionCore {
         }
     }
 
-    /// Allocates a file-handle ID (globally unique across all views when intercepted).
-    pub fn alloc_fh(&mut self) -> u64 {
-        if let Some(ctx) = &self.intercept {
-            ctx.shared.staging.alloc_fh()
-        } else {
-            let fh = self.next_fh;
-            self.next_fh += 1;
-            fh
+    /// Saves what was written through handles that the kernel never released, because the connection
+    /// ended first. Call when no more requests can come.
+    pub fn release_remaining_handles(&self) {
+        for fh in self.handles.writable_ids() {
+            if let Err(err) = self.release_handle(0, 0, fh) {
+                eprintln!(
+                    "epochfs: warning: could not save the changes of a file that was still open: {}",
+                    std::io::Error::from_raw_os_error(err)
+                );
+            }
         }
     }
 
+    /// Allocates a file-handle ID (globally unique across all views when intercepted).
+    pub fn alloc_fh(&self) -> u64 {
+        if let Some(ctx) = &self.intercept {
+            ctx.shared.staging.alloc_fh()
+        } else {
+            self.next_fh.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    fn lock_nlookup(&self) -> MutexGuard<'_, HashMap<u64, u64>> {
+        self.nlookup.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the kernel `nlookup` reference count held on `ino`.
+    #[must_use]
+    pub fn nlookup_count(&self, ino: u64) -> u64 {
+        self.lock_nlookup().get(&ino).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nlookup_snapshot(&self) -> HashMap<u64, u64> {
+        self.lock_nlookup().clone()
+    }
+
     /// Increments kernel `nlookup` reference count for `ino`, pinning `ino` on `0 -> 1`.
-    pub fn bump_nlookup(&mut self, ino: u64) {
-        let entry = self.nlookup.entry(ino).or_insert(0);
+    pub fn bump_nlookup(&self, ino: u64) {
+        let mut counts = self.lock_nlookup();
+        let entry = counts.entry(ino).or_insert(0);
         let was_zero = *entry == 0;
         *entry = entry.saturating_add(1);
         if was_zero {
@@ -756,32 +965,61 @@ impl ViewSessionCore {
     }
 
     /// Decrements kernel `nlookup` reference count for `ino` by `delta`, unpinning `ino` on `-> 0`.
-    pub fn release_nlookup(&mut self, ino: u64, delta: u64) {
+    pub fn release_nlookup(&self, ino: u64, delta: u64) {
         if delta == 0 {
             return;
         }
-        if let Some(count) = self.nlookup.get_mut(&ino) {
+        let mut counts = self.lock_nlookup();
+        if let Some(count) = counts.get_mut(&ino) {
             *count = count.saturating_sub(delta);
             if *count == 0 {
-                self.nlookup.remove(&ino);
+                counts.remove(&ino);
                 self.inodes.unpin(ino);
             }
         }
     }
 
-    pub(crate) fn undo_lookup(&mut self, ino: u64) {
+    pub(crate) fn insert_dir_handle(&self, fh: u64, entries: Vec<DirEntryInfo>) {
+        self.dir_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fh, Arc::new(entries));
+    }
+
+    pub(crate) fn dir_handle(&self, fh: u64) -> Option<Arc<Vec<DirEntryInfo>>> {
+        self.dir_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&fh)
+            .cloned()
+    }
+
+    pub(crate) fn remove_dir_handle(&self, fh: u64) {
+        self.dir_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fh);
+    }
+
+    pub(crate) fn undo_lookup(&self, ino: u64) {
         self.release_nlookup(ino, 1);
     }
 
-    pub(crate) fn rollback_created_lookup(&mut self, ino: u64) {
+    pub(crate) fn rollback_created_lookup(&self, ino: u64) {
         self.undo_lookup(ino);
         self.inodes.remove_ino_if_unpinned(ino);
     }
 
     /// Inserts `handle` at `fh`, pinning its inode in `SharedInodeTable` and registering
     /// `TrackedWritable` handles in [`ActiveHandleRegistry`].
-    pub fn insert_handle(&mut self, fh: u64, handle: OpenHandle) {
-        self.handles.check_in();
+    pub fn insert_handle(&self, fh: u64, handle: OpenHandle) {
+        self.insert_handle_checked(fh, handle);
+    }
+
+    /// Like [`Self::insert_handle`]; additionally reports whether this view already holds a
+    /// `TrackedReadOnly` handle on the same inode opened on different content. Checking and
+    /// inserting are one step, so of two concurrent opens at least the later one sees the other.
+    pub(crate) fn insert_handle_checked(&self, fh: u64, handle: OpenHandle) -> bool {
         let ino = handle.ino;
         self.inodes.pin(ino);
         let (table_entry, reg_entry) = match handle.kind {
@@ -790,143 +1028,101 @@ impl ViewSessionCore {
                 if tw.unlinked {
                     tw.unlinked_flag.store(true, Ordering::Release);
                 }
-                let actor_id = tw.open_identity.actor_id.clone();
-                let session_id = tw.open_identity.session_id.clone();
                 let slot: SharedWritableSlot = Arc::new(Mutex::new(None));
                 let active = tw.active_entry(fh, ino, self.view_id.clone(), Arc::clone(&slot));
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tw);
-                (
-                    HandleEntry::SharedWritable {
-                        ino,
-                        actor_id,
-                        session_id,
-                        slot,
-                    },
-                    Some(active),
-                )
+                let shared = SharedWritableHandle {
+                    ino,
+                    actor_id: tw.open_identity.actor_id.clone(),
+                    session_id: tw.open_identity.session_id.clone(),
+                    owner_pid: tw.owner_pid,
+                    writer_pids: tw.writer_pids.clone(),
+                    dirty: Arc::clone(&tw.dirty_flag),
+                    slot,
+                };
+                *shared.lock_slot() = Some(tw);
+                (HandleEntry::SharedWritable(Arc::new(shared)), Some(active))
             }
-            other => (
-                HandleEntry::Local(Box::new(OpenHandle { ino, kind: other })),
+            kind => (
+                HandleEntry::Local(Arc::new(LocalHandle::new(OpenHandle { ino, kind }))),
                 None,
             ),
         };
-        if let Some(prev) = self.handles.entries.insert(fh, table_entry) {
-            match prev {
-                HandleEntry::SharedWritable { ino: prev_ino, .. } => {
-                    if let Some(ctx) = &self.intercept {
-                        ctx.shared.active_handles.unregister(fh);
-                    }
-                    self.inodes.unpin(prev_ino);
+        let (prev, diverges) = {
+            let mut entries = self.handles.lock();
+            let diverges = match &table_entry {
+                HandleEntry::Local(new) if new.is_tracked_read_only() => {
+                    entries.values().any(|e| {
+                        matches!(e, HandleEntry::Local(h)
+                            if h.ino == ino
+                                && h.is_tracked_read_only()
+                                && h.read_only_hash != new.read_only_hash)
+                    })
                 }
-                HandleEntry::Local(prev_h) => {
-                    self.inodes.unpin(prev_h.ino);
-                }
-            }
+                _ => false,
+            };
+            (entries.insert(fh, table_entry), diverges)
+        };
+        if let Some(prev) = prev {
+            self.release_entry(fh, &prev);
         }
         if let Some(entry) = reg_entry
             && let Some(ctx) = &self.intercept
         {
             ctx.shared.active_handles.register(entry);
         }
+        diverges
+    }
+
+    fn release_entry(&self, fh: u64, entry: &HandleEntry) {
+        if matches!(entry, HandleEntry::SharedWritable(_))
+            && let Some(ctx) = &self.intercept
+        {
+            ctx.shared.active_handles.unregister(fh);
+        }
+        self.inodes.unpin(entry.ino());
     }
 
     /// Removes `fh` from the handle table, unpinning its inode in `SharedInodeTable` and
-    /// unregistering any `TrackedWritable` entry from [`ActiveHandleRegistry`].
-    pub fn remove_handle(&mut self, fh: u64) -> Option<OpenHandle> {
-        self.handles.check_in();
-        let removed = self.handles.entries.remove(&fh)?;
+    /// unregistering any `TrackedWritable` entry from [`ActiveHandleRegistry`]. Returns the state
+    /// of a `TrackedWritable` handle, whose staged file the caller may have to discard.
+    pub fn remove_handle(&self, fh: u64) -> Option<Box<TrackedWritableState>> {
+        let removed = self.handles.lock().remove(&fh)?;
+        self.release_entry(fh, &removed);
         match removed {
-            HandleEntry::SharedWritable { ino, slot, .. } => {
-                if let Some(ctx) = &self.intercept {
-                    ctx.shared.active_handles.unregister(fh);
-                }
-                self.inodes.unpin(ino);
-                let tw = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-                Some(OpenHandle {
-                    ino,
-                    kind: HandleKind::TrackedWritable(tw),
-                })
-            }
-            HandleEntry::Local(h) => {
-                self.inodes.unpin(h.ino);
-                Some(*h)
-            }
+            HandleEntry::SharedWritable(h) => h.lock_slot().take(),
+            HandleEntry::Local(_) => None,
         }
     }
 
     /// Releases all open handles, `nlookup` pins, and cached directory handles held by this view.
-    pub fn release_all_view_pins(&mut self) {
-        self.handles.check_in();
-        for (fh, entry) in self.handles.entries.drain() {
-            match entry {
-                HandleEntry::SharedWritable { ino, .. } => {
-                    if let Some(ctx) = &self.intercept {
-                        ctx.shared.active_handles.unregister(fh);
-                    }
-                    self.inodes.unpin(ino);
-                }
-                HandleEntry::Local(h) => {
-                    self.inodes.unpin(h.ino);
-                }
-            }
+    pub fn release_all_view_pins(&self) {
+        let entries = std::mem::take(&mut *self.handles.lock());
+        for (fh, entry) in entries {
+            self.release_entry(fh, &entry);
         }
-        for (ino, count) in self.nlookup.drain() {
+        for (ino, count) in self.lock_nlookup().drain() {
             if count > 0 {
                 self.inodes.unpin(ino);
             }
         }
-        self.dir_handles.clear();
-    }
-
-    /// Finds a local open handle for `ino` (or a currently checked-out handle).
-    #[must_use]
-    pub fn find_open_handle(&self, ino: u64) -> Option<&OpenHandle> {
-        if let Some((_, ref co_h)) = self.handles.checked_out
-            && co_h.ino == ino
-            && matches!(co_h.kind, HandleKind::TrackedWritable(_))
-        {
-            return Some(co_h);
-        }
-        let mut fallback = None;
-        if let Some((_, ref co_h)) = self.handles.checked_out
-            && co_h.ino == ino
-        {
-            fallback = Some(co_h);
-        }
-        for entry in self.handles.entries.values() {
-            if let HandleEntry::Local(h) = entry
-                && h.ino == ino
-            {
-                if matches!(h.kind, HandleKind::TrackedWritable(_)) {
-                    return Some(h);
-                }
-                if fallback.is_none() {
-                    fallback = Some(h);
-                }
-            }
-        }
-        fallback
+        self.dir_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Finds an open handle ID for `ino`, preferring `TrackedWritable` over read-only/passthrough handles.
     #[must_use]
     pub fn find_open_handle_id(&self, ino: u64) -> Option<u64> {
         let mut fallback = None;
-        for (&id, entry) in &self.handles.entries {
-            match entry {
-                HandleEntry::SharedWritable { ino: entry_ino, .. } if *entry_ino == ino => {
-                    return Some(id);
-                }
-                HandleEntry::Local(h) if h.ino == ino => {
-                    if matches!(h.kind, HandleKind::TrackedWritable(_)) {
-                        return Some(id);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(id);
-                    }
-                }
-                _ => {}
+        for (&id, entry) in self.handles.lock().iter() {
+            if entry.ino() != ino {
+                continue;
             }
+            if matches!(entry, HandleEntry::SharedWritable(_)) {
+                return Some(id);
+            }
+            fallback.get_or_insert(id);
         }
         fallback
     }
@@ -936,63 +1132,23 @@ impl ViewSessionCore {
         ino: u64,
         pid: u32,
     ) -> Option<std::result::Result<VfsAttr, VfsErrno>> {
-        if let Some((_, ref co_h)) = self.handles.checked_out
-            && co_h.ino == ino
-            && let HandleKind::TrackedWritable(tw) = &co_h.kind
-            && tw.staged.is_some()
-            && tw.dirty
-            && !tw.is_detached()
-            && !tw.is_unlinked()
-            && co_h.kind.should_flush(pid)
-        {
-            return Some(self.stat_tracked_writable(ino, tw));
-        }
-        for (&fh, entry) in &self.handles.entries {
-            if self
-                .handles
-                .checked_out
-                .as_ref()
-                .is_some_and(|(co_fh, _)| *co_fh == fh)
-            {
-                continue;
-            }
-            if let HandleEntry::SharedWritable {
-                ino: entry_ino,
-                slot,
-                ..
-            } = entry
-                && *entry_ino == ino
-            {
-                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(tw) = guard.as_deref()
-                    && tw.staged.is_some()
-                    && tw.dirty
-                    && !tw.is_detached()
-                    && !tw.is_unlinked()
-                    && (pid == tw.owner_pid || tw.writer_pids.contains(&pid))
-                {
-                    return Some(self.stat_tracked_writable(ino, tw));
-                }
-            }
-        }
-        None
+        // Match on the lock-free fields first: `slot` is held for a whole seal, and another
+        // process's `stat` must not wait for that.
+        let candidates = self.handles.shared_writables(|h| {
+            h.ino == ino && h.dirty.load(Ordering::Acquire) && h.belongs_to(pid)
+        });
+        candidates.iter().find_map(|h| {
+            let guard = h.lock_slot();
+            let tw = guard.as_deref()?;
+            (tw.staged.is_some() && tw.dirty && !tw.is_detached() && !tw.is_unlinked())
+                .then(|| self.stat_tracked_writable(ino, tw))
+        })
     }
 
     /// Marks any open `TrackedWritable` handles for `ino` in this view as unlinked.
-    pub fn mark_unlinked_handles(&mut self, ino: u64) {
-        self.handles.check_in();
-        for entry in self.handles.entries.values() {
-            if let HandleEntry::SharedWritable {
-                ino: entry_ino,
-                slot,
-                ..
-            } = entry
-                && *entry_ino == ino
-                && let Some(tw) = slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_deref_mut()
-            {
+    pub fn mark_unlinked_handles(&self, ino: u64) {
+        for h in self.handles.shared_writables(|h| h.ino == ino) {
+            if let Some(tw) = h.lock_slot().as_deref_mut() {
                 tw.mark_unlinked();
             }
         }
@@ -1110,17 +1266,11 @@ impl ViewSessionCore {
         ino: u64,
         id: u64,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
-        if let Some((co_fh, ref co_h)) = self.handles.checked_out
-            && co_fh == id
-        {
-            return self.stat_handle(ino, co_h);
-        }
-        match self.handles.get_entry(id).ok_or(errno::EBADF)? {
-            HandleEntry::Local(h) => self.stat_handle(ino, h),
-            HandleEntry::SharedWritable { slot, .. } => {
-                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                let tw = guard.as_deref().ok_or(errno::EBADF)?;
-                self.stat_tracked_writable(ino, tw)
+        match self.handles.get(id).ok_or(errno::EBADF)? {
+            HandleEntry::Local(h) => self.stat_handle(ino, &h.read()),
+            HandleEntry::SharedWritable(h) => {
+                let guard = h.lock_slot();
+                self.stat_tracked_writable(ino, guard.as_deref().ok_or(errno::EBADF)?)
             }
         }
     }
@@ -1155,35 +1305,24 @@ impl ViewSessionCore {
         &self,
         ino: u64,
         fh: Option<u64>,
-    ) -> std::result::Result<SetattrTarget<'_>, VfsErrno> {
+    ) -> std::result::Result<SetattrTarget, VfsErrno> {
         if let Some(id) = fh {
-            if let Some((co_fh, ref co_h)) = self.handles.checked_out
-                && co_fh == id
-            {
-                let file = co_h.raw_lower_file().ok_or(errno::EBADF)?;
-                return Ok(SetattrTarget::Handle(file));
-            }
-            let HandleEntry::Local(handle) = self.handles.get_entry(id).ok_or(errno::EBADF)? else {
-                return Err(errno::EBADF);
-            };
-            let file = handle.raw_lower_file().ok_or(errno::EBADF)?;
-            return Ok(SetattrTarget::Handle(file));
+            let handle = self.handles.get_local(id).ok_or(errno::EBADF)?;
+            return Ok(SetattrTarget::Handle(handle));
         }
+        let open_handle = || {
+            self.find_open_handle_id(ino)
+                .and_then(|id| self.handles.get_local(id))
+                .map(SetattrTarget::Handle)
+                .ok_or(errno::ENOENT)
+        };
         match self.resolve_abs(ino) {
             Ok((_, abs)) => match fs::symlink_metadata(&abs) {
                 Ok(_) => Ok(SetattrTarget::Path(abs)),
-                Err(e) if io_errno(&e) == errno::ENOENT => self
-                    .find_open_handle(ino)
-                    .and_then(OpenHandle::raw_lower_file)
-                    .map(SetattrTarget::Handle)
-                    .ok_or(errno::ENOENT),
+                Err(e) if io_errno(&e) == errno::ENOENT => open_handle(),
                 Err(e) => Err(io_errno(&e)),
             },
-            Err(e) if e == errno::ENOENT => self
-                .find_open_handle(ino)
-                .and_then(OpenHandle::raw_lower_file)
-                .map(SetattrTarget::Handle)
-                .ok_or(errno::ENOENT),
+            Err(e) if e == errno::ENOENT => open_handle(),
             Err(err) => Err(err),
         }
     }

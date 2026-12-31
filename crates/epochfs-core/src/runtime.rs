@@ -21,13 +21,16 @@ use crate::cas::CasStore;
 use crate::coalesce::{CoalescedCommit, DraftEvent, WriteCoalescer};
 use crate::model::{
     ActorId, BranchId, CheckpointRecord, ConflictKeepStrategy, ConflictResolveReport, ContentHash,
-    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, OpKind,
-    ReadSetEntry, RelPath, RestoreReport, Result, Seq, SessionId, ToolContext, TrustLevel,
-    WorkspaceEvent,
+    EpochError, EvidenceSource, FileState, InFlightHandleInfo, JournalLockStats, LookupKind,
+    OpKind, ReadLookup, ReadSetEntry, ReadSources, RelPath, RestoreReport, Result, Seq, SessionId,
+    ToolContext, TrustLevel, WorkspaceEvent,
 };
 use crate::platform::{AttributedIdentity, KernelCacheInvalidator, NoopCacheInvalidator};
 use crate::staging::DeferredCasBlob;
-use crate::wal_meta::{Journal, JournalLockMetrics, MetaDb};
+use crate::wal_meta::{
+    FormatVersion, Journal, JournalLockMetrics, MetaDb, ReadBatch, ReadsetGap, ReadsetGapReason,
+    SnapshotJob,
+};
 
 /// Root logical inode identifier (`1`, matching `FUSE_ROOT_ID = 1`) mapped to `PathBuf::new()`.
 pub const ROOT_INODE_ID: u64 = 1;
@@ -209,6 +212,14 @@ impl SharedInodeTable {
         ino
     }
 
+    /// Returns an inode number that belongs to no path and never will.
+    pub(crate) fn alloc_unnamed(&self) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ino = guard.next_ino;
+        guard.next_ino += 1;
+        ino
+    }
+
     /// Increments the active reference count for `ino` (e.g. when a view's `nlookup` transitions
     /// `0 -> 1` or opens a file handle).
     pub fn pin(&self, ino: u64) {
@@ -371,12 +382,23 @@ pub struct PendingReadSetValue {
     pub actor_id: ActorId,
     pub last_tool_name: String,
     pub trust_level: TrustLevel,
+    pub sources: ReadSources,
+    pub first_read_ns: i64,
+}
+
+/// First of the reads that a failed flush lost on one branch, until it is stored as a gap.
+#[derive(Debug, Clone, Copy)]
+struct LostReads {
+    seq: Seq,
+    ns: i64,
 }
 
 /// Lightweight in-memory buffer coalescing ReadSet registrations off the `Journal` I/O mutex.
 #[derive(Debug)]
 pub struct PendingReadSetBuffer {
     entries: HashMap<ReadSetKey, PendingReadSetValue>,
+    lookups: HashMap<(SessionId, BranchId, RelPath, LookupKind), (Seq, ReadSources)>,
+    lost: HashMap<BranchId, LostReads>,
     first_buffered_at: Option<Instant>,
     last_assigned_ns: i64,
     generation: u64,
@@ -388,6 +410,8 @@ impl PendingReadSetBuffer {
     pub fn new(initial_last_ns: i64) -> Self {
         Self {
             entries: HashMap::new(),
+            lookups: HashMap::new(),
+            lost: HashMap::new(),
             first_buffered_at: None,
             last_assigned_ns: initial_last_ns,
             generation: 0,
@@ -400,10 +424,39 @@ impl PendingReadSetBuffer {
         self.entries.len()
     }
 
-    /// Returns `true` when no pending ReadSet items are buffered.
+    /// Returns `true` when no pending ReadSet items or lookups are buffered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.lookups.is_empty()
+    }
+
+    fn buffered(&self) -> usize {
+        self.entries.len() + self.lookups.len()
+    }
+
+    /// Buffers a directory listing or a missing path, like [`Self::record`].
+    fn record_lookup(&mut self, lookup: ReadLookup, now_instant: Instant) -> (u64, bool) {
+        let was_empty = self.is_empty();
+        if was_empty {
+            self.first_buffered_at = Some(now_instant);
+        }
+        let key = (
+            lookup.session_id,
+            lookup.branch_id,
+            lookup.rel_path,
+            lookup.kind,
+        );
+        let value = self
+            .lookups
+            .entry(key)
+            .or_insert((lookup.first_seq, ReadSources::UNKNOWN));
+        value.0 = value.0.min(lookup.first_seq);
+        value.1 = value.1.union(lookup.sources);
+        self.generation = self.generation.saturating_add(1);
+        (
+            self.generation,
+            was_empty || self.buffered() >= READSET_BATCH_CAP,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,9 +468,10 @@ impl PendingReadSetBuffer {
         actor_id: ActorId,
         last_tool_name: String,
         trust_level: TrustLevel,
+        sources: ReadSources,
         now_instant: Instant,
     ) -> (u64, bool) {
-        let was_empty = self.entries.is_empty();
+        let was_empty = self.is_empty();
         if was_empty {
             self.first_buffered_at = Some(now_instant);
         }
@@ -436,6 +490,7 @@ impl PendingReadSetBuffer {
                     existing.last_tool_name = last_tool_name;
                 }
                 existing.trust_level = trust_level;
+                existing.sources = existing.sources.union(sources);
             }
             Entry::Vacant(vac) => {
                 vac.insert(PendingReadSetValue {
@@ -444,20 +499,22 @@ impl PendingReadSetBuffer {
                     actor_id,
                     last_tool_name,
                     trust_level,
+                    sources,
+                    first_read_ns: effective_ns,
                 });
             }
         }
 
         self.generation = self.generation.saturating_add(1);
-        let should_wake = was_empty || self.entries.len() >= READSET_BATCH_CAP;
+        let should_wake = was_empty || self.buffered() >= READSET_BATCH_CAP;
         (self.generation, should_wake)
     }
 
-    fn drain(&mut self) -> (Vec<ReadSetEntry>, u64) {
+    fn drain(&mut self) -> (ReadBatch, u64) {
         let raw = std::mem::take(&mut self.entries);
         self.first_buffered_at = None;
         let generation = self.generation;
-        let mut batch: Vec<ReadSetEntry> = raw
+        let mut entries: Vec<ReadSetEntry> = raw
             .into_iter()
             .map(|(k, v)| ReadSetEntry {
                 session_id: k.session_id,
@@ -469,16 +526,72 @@ impl PendingReadSetBuffer {
                 actor_id: v.actor_id,
                 last_tool_name: v.last_tool_name,
                 trust_level: v.trust_level,
+                sources: v.sources,
+                first_read_ns: v.first_read_ns,
             })
             .collect();
-        batch.sort_by_key(|e| (e.last_read_ns, e.first_seq));
-        (batch, generation)
+        entries.sort_by_key(|e| (e.last_read_ns, e.first_seq));
+        let lookups = std::mem::take(&mut self.lookups)
+            .into_iter()
+            .map(
+                |((session_id, branch_id, rel_path, kind), (first_seq, sources))| ReadLookup {
+                    session_id,
+                    branch_id,
+                    rel_path,
+                    kind,
+                    first_seq,
+                    sources,
+                },
+            )
+            .collect();
+        let gaps = self
+            .lost
+            .iter()
+            .map(|(branch_id, lost)| ReadsetGap {
+                branch_id: branch_id.clone(),
+                start_seq: lost.seq,
+                end_seq: None,
+                start_ns: lost.ns,
+                end_ns: None,
+                reason: ReadsetGapReason::FlushFailed,
+            })
+            .collect();
+        (
+            ReadBatch {
+                entries,
+                lookups,
+                gaps,
+            },
+            generation,
+        )
+    }
+
+    /// Remembers that `batch` could not be stored. The next batch that is stored carries a gap, so
+    /// the records that follow are not taken for the complete history.
+    fn note_lost(&mut self, batch: &ReadBatch) {
+        // Lookups have no time of their own; they were buffered together with the reads.
+        let ns = batch
+            .entries
+            .iter()
+            .map(|e| e.first_read_ns)
+            .min()
+            .unwrap_or(self.last_assigned_ns);
+        let reads = batch.entries.iter().map(|e| (&e.branch_id, e.first_seq));
+        let lookups = batch.lookups.iter().map(|l| (&l.branch_id, l.first_seq));
+        for (branch, seq) in reads.chain(lookups) {
+            let lost = self
+                .lost
+                .entry(branch.clone())
+                .or_insert(LostReads { seq, ns });
+            lost.seq = lost.seq.min(seq);
+            lost.ns = lost.ns.min(ns);
+        }
     }
 
     fn next_deadline(&self, interval: Duration, now: Instant) -> Option<Instant> {
-        if self.entries.is_empty() {
+        if self.is_empty() {
             None
-        } else if self.entries.len() >= READSET_BATCH_CAP {
+        } else if self.buffered() >= READSET_BATCH_CAP {
             Some(now)
         } else {
             self.first_buffered_at.map(|t| t + interval)
@@ -586,8 +699,49 @@ impl EngineInner {
     }
 }
 
-/// Solidified ticket payload: one inner `Vec` per WAL tx, or the failure message.
-type PreparedTicket = std::result::Result<Vec<Vec<WorkspaceEvent>>, String>;
+/// Cloneable commit failure shared by every ticket of a failed group commit.
+#[derive(Debug, Clone)]
+struct CommitFailure {
+    msg: String,
+    /// The disk or quota is full. Users can cause this, so callers report it as such, not as `EIO`.
+    out_of_space: Option<std::io::ErrorKind>,
+}
+
+impl CommitFailure {
+    /// Failure of a ticket that was refused because an earlier commit already halted the engine.
+    fn halted(prior: &str) -> Self {
+        Self {
+            msg: halted_msg(prior),
+            out_of_space: None,
+        }
+    }
+}
+
+impl From<EpochError> for CommitFailure {
+    fn from(err: EpochError) -> Self {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        let out_of_space = match &err {
+            EpochError::Io(e) if matches!(e.kind(), StorageFull | QuotaExceeded) => Some(e.kind()),
+            _ => None,
+        };
+        Self {
+            msg: err.to_string(),
+            out_of_space,
+        }
+    }
+}
+
+impl From<CommitFailure> for EpochError {
+    fn from(failure: CommitFailure) -> Self {
+        match failure.out_of_space {
+            Some(kind) => Self::Io(std::io::Error::new(kind, failure.msg)),
+            None => Self::Storage(failure.msg),
+        }
+    }
+}
+
+/// Solidified ticket payload: one inner `Vec` per WAL tx, or the failure.
+type PreparedTicket = std::result::Result<Vec<Vec<WorkspaceEvent>>, CommitFailure>;
 
 /// Leader/follower group-commit state. Tickets are issued under `EngineState::inner` in coalescer
 /// drain order, solidified with no lock held, and committed strictly in ticket order.
@@ -601,13 +755,18 @@ struct GroupCommitQueue {
     leader_active: bool,
     in_flight_solidifying: usize,
     ready: BTreeMap<u64, PreparedTicket>,
-    done: HashMap<u64, std::result::Result<(), String>>,
+    done: HashMap<u64, std::result::Result<(), CommitFailure>>,
     /// Active `(branch, rel_path)` write paths currently in flight across tickets/expired flushes.
     in_flight_paths: HashMap<(BranchId, RelPath), usize>,
     ticket_paths: HashMap<u64, Vec<(BranchId, RelPath)>>,
 }
 
 impl GroupCommitQueue {
+    /// Returns `true` while any issued ticket has no published result yet.
+    fn has_open_tickets(&self) -> bool {
+        self.completed < self.next_ticket
+    }
+
     fn track_paths(&mut self, paths: &[(BranchId, RelPath)]) {
         for key in paths {
             *self.in_flight_paths.entry(key.clone()).or_insert(0) += 1;
@@ -681,10 +840,12 @@ fn prepare_ticket(cas: Option<&CasStore>, batches: Vec<Vec<CoalescedCommit>>) ->
         for item in batch {
             if let Some(deferred) = item.deferred_cas {
                 let cas = cas.ok_or_else(|| {
-                    "deferred CAS solidification requested on EngineState without CasStore"
-                        .to_string()
+                    EpochError::Storage(
+                        "deferred CAS solidification requested on EngineState without CasStore"
+                            .to_string(),
+                    )
                 })?;
-                solidify_deferred(cas, &deferred).map_err(|e| e.to_string())?;
+                solidify_deferred(cas, &deferred)?;
             }
             events.push(redact_event(item.event));
         }
@@ -752,7 +913,8 @@ pub struct OpenCreatePin {
 
 impl Drop for OpenCreatePin {
     fn drop(&mut self) {
-        self.engine.unpin_open_create(&self.branch_id, &self.rel_path);
+        self.engine
+            .unpin_open_create(&self.branch_id, &self.rel_path);
     }
 }
 
@@ -769,11 +931,15 @@ pub struct EngineState {
     cv: Condvar,
     gc_cv: Condvar,
     halted: AtomicBool,
+    /// First known case of `lower_dir` holding a change that has no committed event.
+    lower_divergence: OnceLock<String>,
     wal_batches: AtomicU64,
     pending_readsets: Mutex<PendingReadSetBuffer>,
     enqueued_readset_gen: AtomicU64,
     flushed_readset_gen: AtomicU64,
     readset_flush_interval: Duration,
+    /// The workspace is v3, so read sources, lookups, and gaps are recorded.
+    records_read_sources: bool,
     branch_seqs: RwLock<HashMap<BranchId, Seq>>,
     cache_invalidator: RwLock<Arc<dyn KernelCacheInvalidator>>,
     meta_db_path: Option<PathBuf>,
@@ -782,6 +948,30 @@ pub struct EngineState {
 impl fmt::Debug for EngineState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineState").finish_non_exhaustive()
+    }
+}
+
+/// Finishes a snapshot without holding up commits. Failure leaves the log as it was, so it is only
+/// reported; a process that exits meanwhile leaves files that the next one deletes.
+fn snapshot_in_background(begun: Result<Option<SnapshotJob>>) {
+    let failed = |err: &dyn std::fmt::Display| {
+        eprintln!("epochfs: warning: no snapshot was taken, the log keeps growing: {err}");
+    };
+    match begun {
+        Ok(None) => {}
+        Ok(Some(job)) => {
+            let spawned = thread::Builder::new()
+                .name("epochfs-snapshot".into())
+                .spawn(move || {
+                    if let Err(err) = job.run() {
+                        failed(&err);
+                    }
+                });
+            if let Err(err) = spawned {
+                failed(&err);
+            }
+        }
+        Err(err) => failed(&err),
     }
 }
 
@@ -802,6 +992,7 @@ impl EngineState {
         let initial_last_ns = journal.db().max_readset_last_read_ns().unwrap_or(0);
         let initial_branch_seqs = journal.db().branch_max_seqs().unwrap_or_default();
         let meta_db_path = journal.db().db_path().map(Path::to_path_buf);
+        let records_read_sources = matches!(journal.db().format(), Ok(FormatVersion::V3));
         let lock_metrics = Arc::clone(journal.lock_metrics());
         let readset_flush_interval = if coalesce_window.is_zero() {
             DEFAULT_READSET_FLUSH_INTERVAL
@@ -823,11 +1014,13 @@ impl EngineState {
             cv: Condvar::new(),
             gc_cv: Condvar::new(),
             halted: AtomicBool::new(false),
+            lower_divergence: OnceLock::new(),
             wal_batches: AtomicU64::new(0),
             pending_readsets: Mutex::new(PendingReadSetBuffer::new(initial_last_ns)),
             enqueued_readset_gen: AtomicU64::new(0),
             flushed_readset_gen: AtomicU64::new(0),
             readset_flush_interval,
+            records_read_sources,
             branch_seqs: RwLock::new(initial_branch_seqs),
             cache_invalidator: RwLock::new(Arc::new(NoopCacheInvalidator)),
             meta_db_path,
@@ -900,10 +1093,7 @@ impl EngineState {
             guard.gc.track_paths(&paths);
             guard.gc.ticket_paths.insert(ticket, paths);
         }
-        let has_deferred_cas = batches
-            .iter()
-            .flatten()
-            .any(|c| c.deferred_cas.is_some());
+        let has_deferred_cas = batches.iter().flatten().any(|c| c.deferred_cas.is_some());
         if has_deferred_cas {
             guard.gc.in_flight_solidifying += 1;
         }
@@ -922,7 +1112,7 @@ impl EngineState {
         }
         loop {
             if let Some(res) = guard.gc.done.remove(&ticket) {
-                return res.map_err(EpochError::Storage);
+                return res.map_err(EpochError::from);
             }
             let head = guard.gc.next_commit;
             if !guard.gc.leader_active && guard.gc.ready.contains_key(&head) {
@@ -998,7 +1188,11 @@ impl EngineState {
         let mut results = Vec::with_capacity(taken.len());
         let mut new_error = None;
         if let Some(msg) = prior_error {
-            results.extend(taken.into_iter().map(|(t, _)| (t, Err(halted_msg(&msg)))));
+            results.extend(
+                taken
+                    .into_iter()
+                    .map(|(t, _)| (t, Err(CommitFailure::halted(&msg)))),
+            );
         } else {
             // Commit the ready prefix up to the first solidification failure, like sequential commits.
             let mut prefix = Vec::new();
@@ -1029,30 +1223,32 @@ impl EngineState {
                 }
             }
             let commit_res = self.commit_ticket_batches(all_batches);
-            if let Err(ref msg) = commit_res {
+            if let Err(ref failure) = commit_res {
+                let msg = &failure.msg;
                 eprintln!("epochfs: background WAL/SQLite commit error: {msg}");
                 new_error = Some(msg.clone());
             }
             results.extend(tickets.into_iter().map(|t| (t, commit_res.clone())));
-            if let Some((t, msg)) = failed {
+            if let Some((t, failure)) = failed {
                 let res = match new_error {
-                    Some(ref prev) => halted_msg(prev),
+                    Some(ref prev) => CommitFailure::halted(prev),
                     None => {
+                        let msg = &failure.msg;
                         eprintln!("epochfs: deferred CAS solidification error: {msg}");
                         new_error = Some(msg.clone());
-                        msg
+                        failure
                     }
                 };
                 results.push((t, Err(res)));
             }
-            if let Some(msg) = expired_err
+            if let Some(CommitFailure { msg, .. }) = expired_err
                 && new_error.is_none()
             {
                 eprintln!("epochfs: deferred CAS solidification error: {msg}");
                 new_error = Some(msg);
             }
             if let Some(ref msg) = new_error {
-                results.extend(tail.map(|(t, _)| (t, Err(halted_msg(msg)))));
+                results.extend(tail.map(|(t, _)| (t, Err(CommitFailure::halted(msg)))));
             }
         }
 
@@ -1077,12 +1273,12 @@ impl EngineState {
     fn commit_ticket_batches(
         &self,
         batches: Vec<Vec<WorkspaceEvent>>,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), CommitFailure> {
         if batches.is_empty() {
             return Ok(());
         }
         if let Some(ref cas) = self.cas {
-            cas.sync_dirty_shards().map_err(|e| e.to_string())?;
+            cas.sync_dirty_shards()?;
         }
         let branches: Vec<BranchId> = batches
             .iter()
@@ -1092,8 +1288,14 @@ impl EngineState {
         let mut journal = self.lock_journal();
         let _held = HeldEngineGuard::enter(self);
         self.wal_batches.fetch_add(1, Ordering::Relaxed);
-        let receipts = journal.commit_batch(batches).map_err(|e| e.to_string())?;
+        let receipts = journal.commit_batch(batches)?;
+        let snapshot = if journal.snapshot_due() {
+            journal.begin_snapshot()
+        } else {
+            Ok(None)
+        };
         drop(journal);
+        snapshot_in_background(snapshot);
         let mut map = self.branch_seqs.write().unwrap_or_else(|e| e.into_inner());
         for (branch_id, &seq) in branches
             .into_iter()
@@ -1249,6 +1451,7 @@ impl EngineState {
         actor_id: &ActorId,
         last_tool_name: &str,
         trust_level: TrustLevel,
+        sources: ReadSources,
     ) {
         let now_ns = crate::fsutil::now_unix_ns();
         let now_instant = Instant::now();
@@ -1269,8 +1472,35 @@ impl EngineState {
                 actor_id.clone(),
                 last_tool_name.to_owned(),
                 trust_level,
+                sources,
                 now_instant,
             );
+            self.enqueued_readset_gen
+                .store(generation, Ordering::Release);
+            wake
+        };
+        if should_wake {
+            self.cv.notify_one();
+        }
+    }
+
+    /// Whether this workspace records read sources, lookups, and gaps (v3).
+    #[must_use]
+    pub const fn records_read_sources(&self) -> bool {
+        self.records_read_sources
+    }
+
+    /// Buffers a directory listing or a query for a missing path. Does nothing in v2 workspaces.
+    pub fn record_pending_lookup(&self, lookup: ReadLookup) {
+        if !self.records_read_sources {
+            return;
+        }
+        let should_wake = {
+            let mut buf = self
+                .pending_readsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (generation, wake) = buf.record_lookup(lookup, Instant::now());
             self.enqueued_readset_gen
                 .store(generation, Ordering::Release);
             wake
@@ -1309,12 +1539,19 @@ impl EngineState {
             }
             buf.drain()
         };
-        if !batch.is_empty()
-            && let Err(err) = self
-                .lock_journal()
-                .db()
-                .batch_upsert_readset_entries(&batch)
-        {
+        let stored = self.lock_journal().db().store_read_batch(&batch);
+        if self.records_read_sources && (stored.is_err() || !batch.gaps.is_empty()) {
+            let mut buf = self
+                .pending_readsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if stored.is_ok() {
+                buf.lost.clear();
+            } else {
+                buf.note_lost(&batch);
+            }
+        }
+        if let Err(err) = stored {
             if should_trip_circuit_breaker(&err) {
                 let msg = err.to_string();
                 eprintln!("epochfs: readset batch upsert error: {msg}");
@@ -1346,6 +1583,28 @@ impl EngineState {
     pub fn last_error(&self) -> Option<String> {
         let guard = self.lock_inner_raw();
         guard.last_error.clone()
+    }
+
+    /// Records that `lower_dir` may hold a change without a committed event although the engine
+    /// itself is healthy (e.g. an operation failed between changing `lower_dir` and committing).
+    /// Writes stay enabled; [`Self::lower_realign_reason`] keeps the next mount from trusting
+    /// `lower_dir`.
+    pub fn mark_lower_diverged(&self, reason: &str) {
+        if self.lower_divergence.set(reason.to_string()).is_ok() {
+            eprintln!("epochfs: lower dir may differ from committed history: {reason}");
+        }
+    }
+
+    /// Returns why `lower_dir` may disagree with committed history, or `None` when they agree.
+    ///
+    /// The durable side is the `recovery/<branch>.mounted` marker written before the mount starts
+    /// serving: whoever unmounts must leave it in place while this returns `Some`, so the next
+    /// mount realigns `lower_dir`. Relying on a marker that already exists keeps this correct when
+    /// the failure is a full disk, where writing a new marker would fail as well.
+    #[must_use]
+    pub fn lower_realign_reason(&self) -> Option<String> {
+        self.last_error()
+            .or_else(|| self.lower_divergence.get().cloned())
     }
 
     /// Synchronously commits `events` through the underlying [`Journal`].
@@ -1622,7 +1881,10 @@ impl EngineState {
     {
         let _held = HeldEngineGuard::enter(self);
         // Drain coalescer and wait for all in-flight tickets until `inner` stays held with zero
-        // pending drafts or tickets.
+        // pending drafts or tickets. `lock_inner` alone is not enough: it releases `inner` while
+        // waiting, and the flusher can then move expired drafts out of the coalescer into a newer
+        // ticket. Those writes are in neither the coalescer nor the journal yet, so a checkpoint
+        // taken now would silently miss them.
         let mut guard = loop {
             let mut guard = self.lock_inner();
             guard.check_healthy()?;
@@ -1630,6 +1892,9 @@ impl EngineState {
                 let remaining = guard.coalescer.drain_all_commits();
                 if !remaining.is_empty() {
                     self.run_pipeline(guard, coalescer_txs(remaining))?;
+                    continue;
+                }
+                if guard.gc.has_open_tickets() {
                     continue;
                 }
             }
@@ -1670,12 +1935,14 @@ impl EngineState {
         rel_path: &RelPath,
         expected_size: u64,
     ) -> Option<ContentHash> {
-        let mut guard = self.lock_inner();
+        // Check buffered and in-flight writes under one lock hold, before any wait: a write that
+        // moves from the coalescer into a ticket during a wait would otherwise be missed.
+        let mut guard = self.lock_inner_raw();
         let _held = HeldEngineGuard::enter(self);
         let flushed = guard
             .coalescer
             .flush_path_or_prefix_commits(branch_id, rel_path);
-        if !flushed.is_empty() {
+        if !flushed.is_empty() || guard.gc.has_open_tickets() {
             if guard.check_healthy().is_err()
                 || self.run_pipeline(guard, coalescer_txs(flushed)).is_err()
             {
@@ -2230,6 +2497,14 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<SessionId>,
     },
+    /// Commits everything that is buffered, including ReadSets, ahead of a merge.
+    SettleForMerge,
+    /// Commits a merge into this branch.
+    Merge {
+        /// Names a stored [`PreparedMerge`](crate::merge::commit::PreparedMerge), which can be larger
+        /// than a request.
+        merge_id: String,
+    },
 }
 
 /// Control response returned over `<state_dir>/daemon.sock`.
@@ -2263,6 +2538,15 @@ pub enum DaemonResponse {
     },
     ConflictResolved {
         report: ConflictResolveReport,
+    },
+    SettledForMerge {
+        /// Files that are open and have changes that are in no event yet. The list may be cut short.
+        unsaved: Vec<RelPath>,
+        /// Whether the mount ignores build directories and the like.
+        bypass_enabled: bool,
+    },
+    Merged {
+        outcome: crate::merge::commit::CommitOutcome,
     },
     Error {
         message: String,
@@ -2589,10 +2873,16 @@ mod tests {
                 "**/target/**",
             )
             .unwrap();
-        thread::sleep(Duration::from_millis(120));
-
+        // The flusher commits it shortly after the 60 ms deadline; a busy disk can take longer.
         let db = MetaDb::open(state_dir.join("meta.db")).unwrap();
-        let events = db.query_history(&HistoryFilter::default()).unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        let events = loop {
+            let events = db.query_history(&HistoryFilter::default()).unwrap();
+            if events.len() >= 3 || Instant::now() > give_up {
+                break events;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(events.len(), 3);
         // History is returned newest-first (`seq DESC`).
         assert_eq!(events[0].op, OpKind::BypassWrite);
@@ -3315,6 +3605,25 @@ mod tests {
         assert_eq!(committed_events_raw(&engine).len(), 1);
     }
 
+    #[test]
+    fn full_disk_keeps_its_errno_through_a_failed_group_commit() {
+        use crate::intercept::backing::commit_errno;
+        use crate::intercept::errno;
+        use std::io::{Error, ErrorKind};
+
+        let through_pipeline =
+            |err: EpochError| commit_errno(&EpochError::from(CommitFailure::from(err)));
+        for (kind, expected) in [
+            (ErrorKind::StorageFull, errno::ENOSPC),
+            (ErrorKind::QuotaExceeded, errno::EDQUOT),
+            (ErrorKind::Other, errno::EIO),
+        ] {
+            assert_eq!(through_pipeline(Error::from(kind).into()), expected);
+        }
+        let storage = EpochError::Storage("bad frame".into());
+        assert_eq!(through_pipeline(storage), errno::EIO);
+    }
+
     fn committed_events_raw(engine: &EngineState) -> Vec<WorkspaceEvent> {
         engine
             .journal
@@ -3489,5 +3798,75 @@ mod tests {
         // Sibling prefix `dir2` must stay completely intact.
         assert_eq!(table.get_ino(Path::new("dir2/keep.txt")), Some(ino_sibling));
         assert!(table.is_live(ino_sibling));
+    }
+
+    /// Runs `op` on another thread while group commit goes through the interleaving behind N5:
+    /// `op` starts waiting for ticket 0, and ticket 1 (carrying `late`) is already issued by the
+    /// time ticket 0 completes. Ticket 1 is only committed afterwards. Returns what `op` returned.
+    fn run_across_late_ticket<T: Send + 'static>(
+        engine: &Arc<EngineState>,
+        late: WorkspaceEvent,
+        op: impl FnOnce(&EngineState) -> T + Send + 'static,
+    ) -> T {
+        engine.lock_inner_raw().gc.next_ticket = 1;
+        let waiter = {
+            let engine = Arc::clone(engine);
+            thread::spawn(move || op(&engine))
+        };
+        // The pauses only give `op` time to reach its wait (and, if the wait is wrong, to finish
+        // too early). Slow scheduling can hide a defect here but never fail correct code.
+        thread::sleep(Duration::from_millis(100));
+        {
+            let paths = vec![(late.branch_id.clone(), late.rel_path.clone())];
+            let mut guard = engine.lock_inner_raw();
+            guard.gc.next_ticket = 2;
+            guard.gc.track_paths(&paths);
+            guard.gc.ticket_paths.insert(1, paths);
+            guard.gc.next_commit = 1;
+            guard.gc.completed = 1;
+            engine.gc_cv.notify_all();
+        }
+        thread::sleep(Duration::from_millis(100));
+        {
+            let mut guard = engine.lock_inner_raw();
+            guard.gc.ready.insert(1, Ok(vec![vec![late]]));
+            let mut guard = engine.lead_group_commit(guard);
+            assert!(guard.gc.done.remove(&1).unwrap().is_ok());
+        }
+        waiter.join().unwrap()
+    }
+
+    #[test]
+    fn flushing_journal_access_waits_for_tickets_issued_while_it_was_waiting() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(10));
+
+        let late = write_event("late.txt", "s1", b"late", 7);
+        let seen = run_across_late_ticket(&engine, late, |e| {
+            e.with_journal_mut(true, |j| j.db().max_seq())
+        });
+        assert_eq!(
+            seen.unwrap(),
+            Some(1),
+            "journal was handed out before late.txt"
+        );
+    }
+
+    #[test]
+    fn lookup_tree_hash_waits_for_path_ticket_issued_while_it_was_waiting() {
+        let dir = TempDir::new().unwrap();
+        let (journal, _) = Journal::open(dir.path().join("state")).unwrap();
+        let engine = EngineState::new(journal, Duration::from_secs(10));
+
+        let late = write_event("late.txt", "s1", b"late", 7);
+        let hash = run_across_late_ticket(&engine, late, |e| {
+            e.lookup_tree_hash(
+                &BranchId::new("main"),
+                &RelPath::new("late.txt").unwrap(),
+                4,
+            )
+        });
+        assert_eq!(hash, Some(ContentHash::of(b"late")));
     }
 }

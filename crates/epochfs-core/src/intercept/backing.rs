@@ -78,6 +78,21 @@ pub mod errno {
     pub const EISDIR: VfsErrno = 21;
 
     #[cfg(unix)]
+    pub const EROFS: VfsErrno = libc::EROFS;
+    #[cfg(not(unix))]
+    pub const EROFS: VfsErrno = 30;
+
+    #[cfg(unix)]
+    pub const ENOSPC: VfsErrno = libc::ENOSPC;
+    #[cfg(not(unix))]
+    pub const ENOSPC: VfsErrno = 28;
+
+    #[cfg(unix)]
+    pub const EDQUOT: VfsErrno = libc::EDQUOT;
+    #[cfg(not(unix))]
+    pub const EDQUOT: VfsErrno = 122;
+
+    #[cfg(unix)]
     pub const EINVAL: VfsErrno = libc::EINVAL;
     #[cfg(not(unix))]
     pub const EINVAL: VfsErrno = 22;
@@ -247,11 +262,7 @@ fn io_error_kind_errno(kind: io::ErrorKind) -> VfsErrno {
 
 /// Flushes file data/metadata to disk, transparently handling read-only handles on Windows
 /// where Win32 `FlushFileBuffers` requires `GENERIC_WRITE` (`ERROR_ACCESS_DENIED`).
-pub(crate) fn sync_file_compat(
-    file: &File,
-    abs: Option<&Path>,
-    datasync: bool,
-) -> io::Result<()> {
+pub(crate) fn sync_file_compat(file: &File, abs: Option<&Path>, datasync: bool) -> io::Result<()> {
     let res = if datasync {
         file.sync_data()
     } else {
@@ -280,6 +291,16 @@ pub(crate) fn sync_file_compat(
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+/// Maps a failed commit or CAS store to an errno: a full disk or quota is the user's to fix and
+/// keeps its own code; everything else is a storage fault (`EIO`).
+pub(crate) fn commit_errno(err: &EpochError) -> VfsErrno {
+    match err {
+        EpochError::Io(e) if e.kind() == io::ErrorKind::StorageFull => errno::ENOSPC,
+        EpochError::Io(e) if e.kind() == io::ErrorKind::QuotaExceeded => errno::EDQUOT,
+        _ => errno::EIO,
     }
 }
 
@@ -493,7 +514,9 @@ impl BackingIo for LocalBackingIo {
                     #[cfg(unix)]
                     return Err(EpochError::Io(io::Error::from_raw_os_error(errno::EEXIST)));
                     #[cfg(not(unix))]
-                    return Err(EpochError::Io(io::Error::from(io::ErrorKind::AlreadyExists)));
+                    return Err(EpochError::Io(io::Error::from(
+                        io::ErrorKind::AlreadyExists,
+                    )));
                 }
                 Ok(())
             }
@@ -868,7 +891,8 @@ pub(crate) fn advise_sequential_read(file: &File, size: u64) {
         use std::os::unix::io::AsRawFd;
         if size >= 1024 * 1024 {
             // SAFETY: valid open file descriptor; advisory hint only.
-            let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+            let _ =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1230,8 +1254,8 @@ fn capture_state_inner(
                     .filter(|st| st.kind == Some(FileKind::File) && st.size == meta.len())
                     .and_then(|st| st.content_hash);
                 let can_use_hash_cache = open_file.is_some() || (mode & 0o400) != 0;
-                // TrackedHashCache only records hashes already verified in `cas/` (or pending /
-                // > large_file_threshold), and workspace GC cannot run while `state.lock` is held.
+                // TrackedHashCache only records hashes already verified in `cas/` (or pending, or
+                // of a size that is not stored), and workspace GC cannot run while `state.lock` is held.
                 let cached = can_use_hash_cache
                     .then(|| hash_cache.and_then(|cache| cache.get(abs, &meta)))
                     .flatten();
@@ -1250,7 +1274,7 @@ fn capture_state_inner(
                         Ok((hash, size, head)) => {
                             inline_head = head;
                             let final_state = if pending_hash == Some(hash)
-                                || size > cas.config().large_file_threshold
+                                || !cas.stores_size(size).map_err(epoch_error_to_io)?
                                 || cas.contains(&hash)
                             {
                                 (size, Some(hash))
@@ -1320,7 +1344,10 @@ mod tests {
             assert_eq!(io_errno(&io::Error::from_raw_os_error(5)), errno::EACCES);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(32)), errno::EACCES);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(33)), errno::EACCES);
-            assert_eq!(io_errno(&io::Error::from_raw_os_error(145)), errno::ENOTEMPTY);
+            assert_eq!(
+                io_errno(&io::Error::from_raw_os_error(145)),
+                errno::ENOTEMPTY
+            );
             assert_eq!(io_errno(&io::Error::from_raw_os_error(183)), errno::EEXIST);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(267)), errno::ENOTDIR);
             assert_eq!(io_errno(&io::Error::from_raw_os_error(1314)), errno::EPERM);

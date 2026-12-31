@@ -9,8 +9,8 @@ use epochfs_core::runtime::{DaemonRequest, DaemonResponse};
 use epochfs_core::wal_meta::MetaDb;
 
 use crate::cmd_workspace::{
-    WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline, try_flush_branch_daemon,
-    validate_identity_pair,
+    OfflineUse, WorkspaceLocator, resolve_workspace, run_branch_daemon_or_offline,
+    try_flush_branch_daemon, validate_identity_pair,
 };
 use crate::output::{print_conflict_record, print_conflict_resolve_report, print_conflicts_list};
 
@@ -129,16 +129,18 @@ fn resolve_conflict_for_args(args: &ConflictResolveArgs) -> Result<ConflictResol
         actor_id,
         session_id,
     };
+    let work_dir = ws.work_dir(&target_branch)?;
     run_branch_daemon_or_offline(
         &ws.state_dir,
         &branch_id,
         &req,
+        &work_dir,
+        OfflineUse::ReplaceFiles,
         |resp| match resp {
             DaemonResponse::ConflictResolved { report } => Ok(report),
             other => bail!("unexpected daemon response to ResolveConflict: {other:?}"),
         },
         |journal| {
-            let work_dir = ws.work_dir(&target_branch)?;
             let cas = CasStore::open(&ws.state_dir, CasConfig::default())?;
             Ok(resolve_conflict_with_journal(
                 journal,
@@ -341,6 +343,56 @@ mod tests {
             h_curr,
             sidecar_rel,
         )
+    }
+
+    #[test]
+    fn interrupted_resolution_keeps_or_finishes_removing_the_sidecar() {
+        let (_dir, state_dir, lower_dir, .., sidecar_rel) = seed_conflict_workspace("interrupted");
+        let sidecar = lower_dir.join(sidecar_rel.as_str());
+        let main = BranchId::new("main");
+        let resolve = |actor: &str| {
+            let (mut journal, _) = Journal::open(&state_dir).unwrap();
+            let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+            let actor = (ActorId::new(actor), SessionId::new("s"));
+            let keep = ConflictKeepStrategy::Prev;
+            resolve_conflict_with_journal(
+                &mut journal,
+                &lower_dir,
+                &main,
+                &cas,
+                "cfl-1",
+                keep,
+                Some(actor),
+            )
+        };
+        let settle = || {
+            crate::cmd_workspace::open_settled_branch_journal(
+                &state_dir,
+                &main,
+                &lower_dir,
+                crate::cmd_workspace::OfflineUse::ReplaceFiles,
+            )
+            .unwrap()
+        };
+
+        // The event exceeds the WAL payload limit, which is noticed after the disk was changed.
+        resolve(&"x".repeat(epochfs_core::wal_meta::MAX_PAYLOAD_LEN)).unwrap_err();
+        settle();
+        assert_eq!(fs::read(&sidecar).unwrap(), b"prev-v1");
+        assert_eq!(
+            fs::read(lower_dir.join("src/shared.rs")).unwrap(),
+            b"curr-v2"
+        );
+
+        resolve("user:local").unwrap();
+        assert!(!sidecar.exists());
+        // Killed between the commit and the removal; then a file the user has edited since.
+        fs::write(&sidecar, b"prev-v1").unwrap();
+        settle();
+        assert!(!sidecar.exists());
+        fs::write(&sidecar, b"edited").unwrap();
+        settle();
+        assert_eq!(fs::read(&sidecar).unwrap(), b"edited");
     }
 
     #[test]

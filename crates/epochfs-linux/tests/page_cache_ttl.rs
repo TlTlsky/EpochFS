@@ -168,8 +168,16 @@ impl Drop for Env {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -180,7 +188,11 @@ fn read_all(path: &Path) -> Vec<u8> {
 }
 
 fn overwrite(path: &Path, bytes: &[u8]) {
-    let mut f = OpenOptions::new().write(true).truncate(true).open(path).unwrap();
+    let mut f = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
     f.write_all(bytes).unwrap();
 }
 
@@ -209,7 +221,9 @@ fn resident_pages(path: &Path) -> (usize, usize) {
 }
 
 fn blob(tag: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|i| tag.wrapping_add((i % 251) as u8)).collect()
+    (0..len)
+        .map(|i| tag.wrapping_add((i % 251) as u8))
+        .collect()
 }
 
 #[test]
@@ -249,23 +263,43 @@ fn same_view_and_cross_view_overwrites_never_serve_stale_page_cache() {
     if !fuse_available() {
         return;
     }
-    let (a, b, c) = (blob(b'a', 64 * 1024), blob(b'b', 64 * 1024), blob(b'c', 64 * 1024));
+    let (a, b, c) = (
+        blob(b'a', 64 * 1024),
+        blob(b'b', 64 * 1024),
+        blob(b'c', 64 * 1024),
+    );
     for (ttl, policy) in POLICIES {
         let env = Env::start(&[("f.bin", &a)], ttl, policy, false);
         let r = env.view("rd");
         let w = env.view("wr");
         let f = r.join("f.bin");
         assert_eq!(read_all(&f), a);
-        assert_eq!(resident_pages(&f).0, 16, "{policy:?}/{ttl}: A must be page-cached");
+        assert_eq!(
+            resident_pages(&f).0,
+            16,
+            "{policy:?}/{ttl}: A must be page-cached"
+        );
 
         // Same view: same-size overwrite immediately followed by a re-read.
         overwrite(&f, &b);
-        assert_eq!(read_all(&f), b, "{policy:?}/{ttl}: same-view stale page cache");
-        assert_eq!(read_all(&env.mnt.join("f.bin")), b, "{policy:?}/{ttl}: primary stale");
+        assert_eq!(
+            read_all(&f),
+            b,
+            "{policy:?}/{ttl}: same-view stale page cache"
+        );
+        assert_eq!(
+            read_all(&env.mnt.join("f.bin")),
+            b,
+            "{policy:?}/{ttl}: primary stale"
+        );
 
         // Cross view: the sibling seal must evict the reader view's pages.
         overwrite(&w.join("f.bin"), &c);
-        assert_eq!(read_all(&f), c, "{policy:?}/{ttl}: cross-view stale page cache");
+        assert_eq!(
+            read_all(&f),
+            c,
+            "{policy:?}/{ttl}: cross-view stale page cache"
+        );
         assert_eq!(read_all(&env.mnt.join("f.bin")), c);
         assert_eq!(fs::read(env.lower.join("f.bin")).unwrap(), c);
     }
@@ -294,8 +328,15 @@ fn retained_rdonly_fd_keeps_snapshot_across_a_b_a_and_rebinds_readset() {
         overwrite(&w.join("limit.conf"), &b);
         assert_eq!(read_all(&path), b, "{policy:?}/{ttl}: fdB must observe B");
         fd_a.read_exact_at(&mut buf, 0).unwrap();
-        assert_eq!(buf, a, "{policy:?}/{ttl}: fdA snapshot polluted by fdB page cache");
-        assert_eq!(read_all(&path), b, "{policy:?}/{ttl}: fdA pages polluted fdB");
+        assert_eq!(
+            buf, a,
+            "{policy:?}/{ttl}: fdA snapshot polluted by fdB page cache"
+        );
+        assert_eq!(
+            read_all(&path),
+            b,
+            "{policy:?}/{ttl}: fdA pages polluted fdB"
+        );
 
         // Cross-view B -> A: re-reading retained fdA rebinds the ReadSet to Fresh A.
         overwrite(&w.join("limit.conf"), &a);
@@ -326,16 +367,33 @@ fn retained_rdonly_fd_keeps_snapshot_across_a_b_a_and_rebinds_readset() {
             "{policy:?}/{ttl}: fdC read stale A left in page cache after closing retained fdA2"
         );
         // Also verify fsync on dirty O_WRONLY and O_RDWR handles evicts cleanly without deadlock.
-        let mut wf = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        let mut wf = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
         wf.write_all(&a).unwrap();
         wf.sync_all().unwrap();
         drop(wf);
-        assert_eq!(read_all(&path), a, "{policy:?}/{ttl}: stale after O_WRONLY fsync");
-        let mut rwf = OpenOptions::new().read(true).write(true).truncate(true).open(&path).unwrap();
+        assert_eq!(
+            read_all(&path),
+            a,
+            "{policy:?}/{ttl}: stale after O_WRONLY fsync"
+        );
+        let mut rwf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
         rwf.write_all(&b).unwrap();
         rwf.sync_all().unwrap();
         drop(rwf);
-        assert_eq!(read_all(&path), b, "{policy:?}/{ttl}: stale after O_RDWR fsync");
+        assert_eq!(
+            read_all(&path),
+            b,
+            "{policy:?}/{ttl}: stale after O_RDWR fsync"
+        );
     }
 }
 
@@ -346,7 +404,9 @@ fn readdirplus_large_directory_listing_and_git_status_stay_accurate() {
         return;
     }
     let names: Vec<String> = (0..2000).map(|i| format!("big/f_{i:05}.txt")).collect();
-    let bodies: Vec<Vec<u8>> = (0..2000).map(|i| format!("body-{i}\n").into_bytes()).collect();
+    let bodies: Vec<Vec<u8>> = (0..2000)
+        .map(|i| format!("body-{i}\n").into_bytes())
+        .collect();
     let seed: Vec<(&str, &[u8])> = names
         .iter()
         .zip(&bodies)
@@ -359,15 +419,19 @@ fn readdirplus_large_directory_listing_and_git_status_stay_accurate() {
             for entry in fs::read_dir(env.mnt.join("big")).unwrap() {
                 let entry = entry.unwrap();
                 let meta = fs::symlink_metadata(entry.path()).unwrap();
-                let lower_meta = fs::symlink_metadata(env.lower.join("big").join(entry.file_name()))
-                    .unwrap();
+                let lower_meta =
+                    fs::symlink_metadata(env.lower.join("big").join(entry.file_name())).unwrap();
                 assert_eq!(meta.len(), lower_meta.len());
                 assert!(meta.is_file());
                 listed += 1;
             }
             assert_eq!(listed, 2000, "{policy:?}/{ttl}");
         }
-        assert_eq!(run_git(&env.mnt, &["status", "--porcelain"]), "", "{policy:?}/{ttl}");
+        assert_eq!(
+            run_git(&env.mnt, &["status", "--porcelain"]),
+            "",
+            "{policy:?}/{ttl}"
+        );
         for name in names.iter().take(10) {
             fs::remove_file(env.mnt.join(name)).unwrap();
         }

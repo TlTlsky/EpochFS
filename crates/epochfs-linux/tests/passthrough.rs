@@ -7,7 +7,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::process::Command;
 
-use epochfs_linux::fuse_fs::{EpochFuseFs, mount_options};
+use epochfs_linux::fuse_fs::{EpochFuseFs, spawn_view};
 use nix::fcntl::{RenameFlags, renameat2};
 
 fn fuse_available() -> bool {
@@ -52,12 +52,7 @@ fn passthrough_posix_roundtrip() {
     fs::create_dir_all(lower.join("sub")).unwrap();
     fs::write(lower.join("sub/nested.txt"), b"nested-data").unwrap();
 
-    let session = fuser::spawn_mount2(
-        EpochFuseFs::new(lower.clone()),
-        &mnt,
-        &mount_options("test"),
-    )
-    .expect("spawn_mount2");
+    let session = spawn_view(EpochFuseFs::new(lower.clone()), &mnt, "test").expect("spawn_view");
     assert!(
         is_mounted(&mnt),
         "mountpoint should appear in /proc/self/mounts"
@@ -193,12 +188,8 @@ fn passthrough_edge_cases_and_errnos() {
     fs::create_dir_all(&lower).unwrap();
     fs::create_dir_all(&mnt).unwrap();
 
-    let session = fuser::spawn_mount2(
-        EpochFuseFs::new(lower.clone()),
-        &mnt,
-        &mount_options("test-edge"),
-    )
-    .expect("spawn_mount2");
+    let session =
+        spawn_view(EpochFuseFs::new(lower.clone()), &mnt, "test-edge").expect("spawn_view");
 
     // 1. New file O_WRONLY|O_CREAT|O_APPEND|O_TRUNC succeeds and appends.
     let append_path = mnt.join("append_trunc.txt");

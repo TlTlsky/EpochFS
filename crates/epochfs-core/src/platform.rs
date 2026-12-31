@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ActorId, EvidenceSource, FileState, Result, SessionId, ToolContext, TrustLevel,
+    ActorId, EvidenceSource, FileState, ReadSources, Result, SessionId, ToolContext, TrustLevel,
 };
+use crate::read_source::sources_from_tool_name;
 
 /// Parameters describing a per-session VFS mount view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +85,12 @@ pub trait BackingIo: Send + Sync {
 pub trait AttributionProbe: Send + Sync {
     /// Resolves the caller identity and objective [`TrustLevel`] for a VFS request.
     fn resolve(&self, view_id: &str, pid: u32, uid: u32) -> Result<AttributedIdentity>;
+
+    /// Classifies how `caller` reads files. Without access to the process table only the tool name
+    /// is known, which leaves scripts and shells [`ReadSources::UNKNOWN`].
+    fn read_sources(&self, caller: &AttributedIdentity) -> ReadSources {
+        sources_from_tool_name(&caller.tool)
+    }
 }
 
 /// Spawns controlled agent or tool sessions bound to an attribution context.
