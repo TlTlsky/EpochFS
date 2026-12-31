@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -227,26 +228,41 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
     if not rows:
         return {"status": "empty", "path": str(csv_path), "groups": []}
 
+    params = _read_json_optional(csv_path.parent / "bench_params.json") or {}
+    plan = params.get("e3_e4", {}) if isinstance(params, dict) else None
+    if not isinstance(plan, dict):
+        raise ValueError(f"{csv_path}: invalid e3_e4 plan in bench_params.json")
+    run_id = rows[0].get("run_id")
     warmup_excluded = 0
-    grouped: dict[tuple[str, str, str, str], dict[str, list[tuple[str, float]]]] = defaultdict(
+    grouped: dict[tuple[str, str, str, str], dict[str, list[tuple[int, float]]]] = defaultdict(
         lambda: defaultdict(list)
     )
-    for row in rows:
-        warmup_raw = str(row.get("warmup", "0")).strip()
-        if warmup_raw in {"1", "true", "True", "yes"}:
+    for line, row in enumerate(rows, start=2):
+        # Archives can be renamed. Require one run within the CSV, independent
+        # of its directory name, and validate warmups before excluding them.
+        if not run_id or not run_id.strip() or row.get("run_id") != run_id:
+            raise ValueError(f"{csv_path}:{line}: missing or inconsistent run_id")
+        raw_iteration = row.get("iteration") or ""
+        if not re.fullmatch(r"0|[1-9][0-9]*", raw_iteration):
+            raise ValueError(f"{csv_path}:{line}: invalid iteration {raw_iteration!r}")
+        iteration = int(raw_iteration)
+        if row.get("warmup") != ("1" if iteration == 0 else "0"):
+            raise ValueError(f"{csv_path}:{line}: invalid warmup for iteration {iteration}")
+        if iteration == 0:
             warmup_excluded += 1
             continue
         experiment = (row.get("experiment") or "").strip()
         workload = (row.get("workload") or "").strip()
+        limit = plan.get("ma2_runs" if workload == "MA-2" else "runs")
+        if limit is not None and (type(limit) is not int or iteration > limit):
+            raise ValueError(f"{csv_path}:{line}: iteration {iteration} outside {workload} plan")
         config = (row.get("config") or "").strip()
         metric = (row.get("metric") or "").strip()
         unit = (row.get("unit") or "").strip()
         val_str = (row.get("value") or "").strip()
         if not val_str:
             continue
-        grouped[(experiment, workload, metric, unit)][config].append(
-            ((row.get("iteration") or "").strip(), float(val_str))
-        )
+        grouped[(experiment, workload, metric, unit)][config].append((iteration, float(val_str)))
 
     groups_out: list[dict[str, Any]] = []
     for key in sorted(grouped.keys()):

@@ -60,6 +60,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -167,8 +168,7 @@ def ensure_run_dir(run_id: str) -> Path:
         raise ValueError(f"invalid run_id: {run_id!r}")
     run_dir = EVAL_RAW_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    # E2/E6 remove their previous samples and E3/E4 archive them before
-    # collecting a new manifest. Refuse a damaged run before either operation.
+    # Refuse a damaged run before archiving or replacing any samples.
     read_env_manifest(run_dir / "env_manifest.json")
     return run_dir
 
@@ -636,8 +636,9 @@ def write_env_manifest(
     *,
     include_epochfs: bool = True,
     stage: str | None = None,
+    output_dir: Path | None = None,
 ) -> Path:
-    """Validate ext4 on workspace dirs and write/merge `env_manifest.json` in `run_dir`."""
+    """Merge the run's manifest, optionally staging the result before publication."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     out_path = run_dir / "env_manifest.json"
@@ -707,8 +708,57 @@ def write_env_manifest(
     binaries_match, _ = verify_env_manifest_binary_consistency(manifest)
     manifest["provenance_consistent"] = len(commits) <= 1 and binaries_match
 
+    if output_dir is not None:
+        out_path = output_dir / out_path.name
     write_json_atomic(out_path, manifest, sort_keys=True)
     return out_path
+
+
+def prepare_sample_stage(
+    run_dir: Path,
+    params: dict[str, Any],
+    *,
+    stage: str,
+    samples: Sequence[Path],
+    scratch_root: Path,
+    bin_path: Path,
+) -> None:
+    """Validate an append-based stage before retiring its previous samples."""
+    with tempfile.TemporaryDirectory(dir=run_dir) as temp:
+        pending = Path(temp)
+        # Collect against the real run directory so Git excludes all its outputs.
+        write_env_manifest(run_dir, workspace_dirs=[scratch_root], bin_path=bin_path,
+                           stage=stage, output_dir=pending)
+        old_params = run_dir / "bench_params.json"
+        if old_params.is_file():
+            if not isinstance(json.loads(old_params.read_text(encoding="utf-8")), dict):
+                raise ValueError(f"Invalid {old_params}: expected a parameter object")
+            shutil.copyfile(old_params, pending / old_params.name)
+        write_bench_params(pending, params, merge=True)
+
+        previous = [sample for sample in samples if sample.is_file()]
+        if previous:
+            ledger = run_dir / "stage_binaries.jsonl"
+            records = read_jsonl(ledger)
+            # The shell runner records the new binary after success. Standalone
+            # runs use the new manifest and must not inherit the old stage hash.
+            kept = [r for r in records if not isinstance(r, dict) or r.get("stage") != stage]
+            if kept != records:
+                write_jsonl(pending / ledger.name, kept)
+
+            # Finish the entire backup before removing even the first original.
+            backup = pending / "backup"
+            backup.mkdir()
+            for path in (*previous, run_dir / "env_manifest.json", old_params, ledger):
+                if path.is_file():
+                    shutil.copyfile(path, backup / path.name)
+            archive = run_dir / f"previous-{stage}-{pending.name}"
+            backup.rename(archive)
+            print(f"Archived earlier {stage.upper()} samples in {archive}", file=sys.stderr)
+            for sample in previous:
+                sample.unlink()
+        for metadata in sorted(pending.iterdir()):
+            metadata.replace(run_dir / metadata.name)
 
 
 def record_stage_binary(

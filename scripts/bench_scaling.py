@@ -1000,14 +1000,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir = eval_lib.ensure_run_dir(args.run_id)
     scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e6_scaling")
     csv_path = run_dir / "scaling_raw.csv"
-    if csv_path.exists():
-        csv_path.unlink()
-
     tiers = _tier_configs(args.quick)
-    eval_lib.write_env_manifest(
-        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, stage="e6"
-    )
-    eval_lib.write_bench_params(
+    eval_lib.prepare_sample_stage(
         run_dir,
         {
             "seed": args.seed,
@@ -1036,7 +1030,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "tiers": tiers,
             },
         },
-        merge=True,
+        stage="e6",
+        samples=(csv_path,),
+        scratch_root=scratch_root,
+        bin_path=bin_path,
     )
 
     try:

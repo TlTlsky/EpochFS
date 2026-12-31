@@ -1235,14 +1235,8 @@ def _run(args: argparse.Namespace) -> int:
     gt_path = run_dir / "attribution_gt.jsonl"
     pred_path = run_dir / "attribution_pred.jsonl"
     probes_path = run_dir / "readset_probes.jsonl"
-    for p in (gt_path, pred_path, probes_path):
-        if p.exists():
-            p.unlink()
-
-    eval_lib.write_env_manifest(
-        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, stage="e2"
-    )
-    eval_lib.write_bench_params(
+    patcher_bin = compile_static_patcher(scratch_root)
+    eval_lib.prepare_sample_stage(
         run_dir,
         {
             "e2": {
@@ -1276,10 +1270,12 @@ def _run(args: argparse.Namespace) -> int:
                 "op_types": ["create", "write", "delete", "rename", "read"],
             }
         },
-        merge=True,
+        stage="e2",
+        samples=(gt_path, pred_path, probes_path),
+        scratch_root=scratch_root,
+        bin_path=bin_path,
     )
 
-    patcher_bin = compile_static_patcher(scratch_root)
     all_probe_failures: list[str] = []
 
     try:
