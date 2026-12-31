@@ -61,7 +61,7 @@ impl ViewSessionCore {
         meta: &fs::Metadata,
         op: OpKind,
     ) -> std::result::Result<VfsAttr, VfsErrno> {
-        let ino = self.inodes.get_or_alloc(rel.clone());
+        let ino = self.inodes.get_or_alloc_ref(&rel);
         self.bump_nlookup(ino);
 
         if let Some(ctx) = self.intercept.as_ref() {

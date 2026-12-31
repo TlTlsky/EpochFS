@@ -211,7 +211,9 @@ fn apply(
                     same_kind && delta.before.as_ref().and_then(|b| b.content_hash) == Some(hash);
                 if mode_only {
                     converge_file_mode(&abs, parent, after.mode, &hash, log)?;
-                    // Makes the new mode durable.
+                    // Non-Unix always flushes the private copy through its writable
+                    // descriptor in converge_file_mode, before it becomes visible.
+                    #[cfg(unix)]
                     if let Ok(file) = fs::File::open(&abs) {
                         file.sync_all()?;
                     }
@@ -349,4 +351,41 @@ fn check_kept(log: &MutationLog, abs: &Path, delta: &TreeDeltaEntry) -> Result<(
 
 fn changed_meanwhile(path: &RelPath, reason: &str) -> EpochError {
     EpochError::Conflict(format!("'{path}' changed during the merge: it {reason}"))
+}
+
+#[test]
+fn w1_mode_only_merge_preserves_mtime_and_hardlink_across_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path().join("state"), Default::default()).unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let file = work.join("item");
+    let alias = dir.path().join("alias");
+    let bytes = b"same";
+    fs::write(&file, bytes).unwrap();
+    fsutil::set_path_mode(&file, 0o644).unwrap();
+    fs::hard_link(&file, &alias).unwrap();
+    let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+    let entry = |mode| {
+        Some(TreeItemSnapshot {
+            kind: FileKind::File,
+            mode,
+            size: bytes.len() as u64,
+            content_hash: Some(ContentHash::of(bytes)),
+        })
+    };
+    let delta = TreeDeltaEntry {
+        rel_path: RelPath::new("item").unwrap(),
+        before: entry(0o644),
+        after: entry(0o444),
+    };
+    let applied = apply_deltas(&work, &cas, &[delta]).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    assert!(fs::metadata(&file).unwrap().permissions().readonly());
+    assert!(!fs::metadata(&alias).unwrap().permissions().readonly());
+    applied.rollback().unwrap();
+    assert!(!fs::metadata(&file).unwrap().permissions().readonly());
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    assert_eq!(fs::read_dir(work).unwrap().count(), 1);
 }

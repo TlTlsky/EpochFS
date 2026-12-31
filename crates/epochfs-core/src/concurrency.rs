@@ -614,18 +614,6 @@ fn read_prev_bytes(
     Ok(buf)
 }
 
-struct TempPromoteGuard {
-    path: Option<PathBuf>,
-}
-
-impl Drop for TempPromoteGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 fn atomic_write_promote_file(
     dst: &Path,
     bytes: &[u8],
@@ -636,10 +624,6 @@ fn atomic_write_promote_file(
     let parent = dst.parent().unwrap_or(fallback_dir);
     let seq = PROMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{prefix}{}.{seq}", std::process::id()));
-    let mut guard = TempPromoteGuard {
-        path: Some(tmp_path.clone()),
-    };
-
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -649,12 +633,15 @@ fn atomic_write_promote_file(
     }
     fsutil::open_nofollow(&mut opts);
     let mut tmp_file = opts.open(&tmp_path)?;
+    let mut guard = crate::staging::PromoteTmpGuard {
+        path: Some(tmp_path.clone()),
+    };
     tmp_file.write_all(bytes)?;
-    tmp_file.sync_all()?;
     fsutil::set_file_mode(&tmp_file, mode & 0o7777)?;
+    tmp_file.sync_all()?;
     drop(tmp_file);
 
-    fs::rename(&tmp_path, dst)?;
+    crate::staging::replace_file_atomic(&tmp_path, dst)?;
     guard.path = None;
     fsutil::fsync_dir(parent)?;
     Ok(())
@@ -1257,7 +1244,7 @@ fn remove_non_dir_if_exists(path: &Path) -> Result<()> {
                     path.display()
                 )));
             }
-            fs::remove_file(path)?;
+            crate::staging::remove_file_clearing_readonly(path)?;
             if let Some(parent) = path.parent() {
                 fsutil::fsync_dir(parent)?;
             }
@@ -1274,7 +1261,7 @@ fn remove_regular_nonsymlink_if_exists(path: &Path) -> Result<bool> {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Ok(false);
             }
-            match fs::remove_file(path) {
+            match crate::staging::remove_file_clearing_readonly(path) {
                 Ok(()) => {
                     if let Some(parent) = path.parent() {
                         fsutil::fsync_dir(parent)?;
@@ -1293,6 +1280,20 @@ fn remove_regular_nonsymlink_if_exists(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w1_replace_and_remove_readonly_conflict_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidecar");
+        for bytes in [b"one", b"two"] {
+            atomic_write_promote_file(&path, bytes, 0o444, CONFLICT_PROMOTE_SUBPREFIX, dir.path())
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        }
+        assert!(remove_regular_nonsymlink_if_exists(&path).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn sidecar_name_detection_and_sanitization() {

@@ -8,7 +8,11 @@ fn set_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        let mut perms = fs::symlink_metadata(path).unwrap().permissions();
+        perms.set_readonly(mode & 0o222 == 0);
+        fs::set_permissions(path, perms).unwrap();
+    }
 }
 
 use epochfs_core::cas::{CasConfig, CasStore};
@@ -3828,6 +3832,129 @@ fn setattr_op_and_content_write_break_hardlink_cow_with_zero_cross_branch_leakag
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
+}
+
+#[test]
+fn w1_restore_and_fork_roundtrip_0444_0644_same_and_different_content() {
+    let _no_fork = SUBPROCESS_SPAWN_LOCK.read().unwrap();
+    let tmp = tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&lower).unwrap();
+
+    let v1 = b"ro-v1-bytes\n";
+    let v2 = b"rw-v2-bytes\n";
+    fs::write(lower.join("ro_same.txt"), v1).unwrap();
+    fs::write(lower.join("rw_diff.txt"), v1).unwrap();
+    set_mode(&lower.join("ro_same.txt"), 0o444);
+    set_mode(&lower.join("rw_diff.txt"), 0o444);
+
+    let cas = CasStore::open(&state, CasConfig::default()).unwrap();
+    let router = PathRouter::load(&lower).unwrap();
+    let main = BranchId::new("main");
+    {
+        let (mut journal, _) = Journal::open(&state).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &main)
+            .unwrap();
+        create_checkpoint_with_journal(
+            &mut journal,
+            &main,
+            &CheckpointOptions {
+                name: "cp-ro".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        set_mode(&lower.join("ro_same.txt"), 0o644);
+        set_mode(&lower.join("rw_diff.txt"), 0o644);
+        fs::write(lower.join("rw_diff.txt"), v2).unwrap();
+        cas.put_bytes(v2).unwrap();
+        journal
+            .commit(vec![
+                make_event(
+                    OpKind::Chmod,
+                    "main",
+                    "ro_same.txt",
+                    None,
+                    file_state(v1, 0o444),
+                    file_state(v1, 0o644),
+                ),
+                make_event(
+                    OpKind::Write,
+                    "main",
+                    "rw_diff.txt",
+                    None,
+                    file_state(v1, 0o444),
+                    file_state(v2, 0o644),
+                ),
+            ])
+            .unwrap();
+    }
+
+    let check = |dir: &Path, readonly, content: &[u8]| {
+        for name in ["ro_same.txt", "rw_diff.txt"] {
+            let path = dir.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().readonly(),
+                readonly
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                if name == "ro_same.txt" { v1 } else { content }
+            );
+        }
+        assert!(fs::read_dir(dir).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".epochfs-promote.")
+        }));
+    };
+    for (name, source, target, readonly) in [
+        ("child-rw", "@head", "main@cp:cp-ro", false),
+        ("child-ro", "@cp:cp-ro", "main@head", true),
+    ] {
+        fork_branch(
+            &state,
+            &lower,
+            &main,
+            &ForkOptions {
+                new_branch: name.into(),
+                source_rev: source.into(),
+                actor_id: None,
+                session_id: None,
+                tool: None,
+                trust_level: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+        let child = BranchId::new(name);
+        let dir = branch_work_dir(&state, &lower, &child);
+        check(&dir, readonly, if readonly { v1 } else { v2 });
+        restore_workspace(
+            &state,
+            &dir,
+            &child,
+            &RestoreOptions {
+                rev: target.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        check(&dir, !readonly, if readonly { v2 } else { v1 });
+        check(&lower, false, v2);
+        let db = MetaDb::open_read_only(state.join("meta.db")).unwrap();
+        let entries = db.list_tree_entries(&child).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.mode == if readonly { 0o644 } else { 0o444 })
+        );
+    }
 }
 
 #[test]

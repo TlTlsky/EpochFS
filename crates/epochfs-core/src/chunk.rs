@@ -601,7 +601,7 @@ mod tests {
     }
 
     fn overwrite(path: &Path, bytes: &[u8]) {
-        fs::remove_file(path).unwrap();
+        fsutil::remove_if_exists(path).unwrap();
         fs::write(path, bytes).unwrap();
     }
 
@@ -684,6 +684,9 @@ mod tests {
         let hash = cas.put_bytes(data).unwrap().hash;
         let chunk = cas.object_path(&ContentHash::of(b"bbbb"));
         let manifest = cas.manifest_path(&hash);
+        for path in [&chunk, &manifest] {
+            assert!(fs::metadata(path).unwrap().permissions().readonly());
+        }
         let good = fs::read(&manifest).unwrap();
         let storage_error = |cas: &CasStore| {
             assert!(cas.contains(&hash), "a broken file is not an absent one");
@@ -720,9 +723,11 @@ mod tests {
             assert!(ChunkManifest::decode(&good[..at], &hash).is_err());
         }
         overwrite(&manifest, &good[..40]);
+        fsutil::set_path_mode(&manifest, 0o400).unwrap();
         assert!(!cas.is_complete(&hash));
         storage_error(&cas);
         assert!(!cas.put_bytes(data).unwrap().deduped);
+        assert!(fs::metadata(&manifest).unwrap().permissions().readonly());
         assert_eq!(cas.get(&hash).unwrap(), data);
         assert_eq!(fs::read(&manifest).unwrap(), good);
     }

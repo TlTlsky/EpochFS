@@ -720,7 +720,7 @@ pub(super) fn back_up_originals(
         };
         let dst = dir.join(name);
         fs::copy(src, &dst)?;
-        File::open(&dst)?.sync_all()?;
+        fsutil::sync_existing_file(&dst)?;
         if fsutil::hash_path_blake3(src)? != fsutil::hash_path_blake3(&dst)? {
             return Err(EpochError::Storage(format!(
                 "backup of {} does not match the original; wal.log was left unchanged",

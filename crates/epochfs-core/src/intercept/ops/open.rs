@@ -69,12 +69,14 @@ impl ViewSessionCore {
         let file = open_with_raw_flags(abs, flags, None, 0).map_err(|e| io_errno(&e))?;
         let dirty = (flags & open_flags::O_TRUNC) != 0;
         let fh = self.alloc_fh();
-        self.insert_handle(
+        self.insert_handle_with_access(
             fh,
             OpenHandle {
                 ino,
                 kind: HandleKind::Passthrough { file, dirty },
             },
+            false,
+            (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY,
         );
         Ok(fh)
     }
@@ -92,12 +94,14 @@ impl ViewSessionCore {
         let ino = self.inodes.get_or_alloc(rel);
         self.bump_nlookup(ino);
         let fh = self.alloc_fh();
-        self.insert_handle(
+        self.insert_handle_with_access(
             fh,
             OpenHandle {
                 ino,
                 kind: HandleKind::Passthrough { file, dirty },
             },
+            false,
+            (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY,
         );
         Ok((metadata_to_vfs_attr(ino, &meta), fh, did_create))
     }
@@ -636,7 +640,7 @@ impl ViewSessionCore {
                         None
                     };
                     let fh = self.alloc_fh();
-                    self.insert_handle(
+                    self.insert_handle_with_access(
                         fh,
                         OpenHandle {
                             ino,
@@ -650,6 +654,8 @@ impl ViewSessionCore {
                                 open_identity,
                             },
                         },
+                        false,
+                        (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY,
                     );
                     let reply_flags = if is_ro {
                         open_flags::VFS_FOPEN_KEEP_CACHE
@@ -789,7 +795,7 @@ impl ViewSessionCore {
                                 None
                             };
                         let fh = self.alloc_fh();
-                        self.insert_handle(
+                        self.insert_handle_with_access(
                             fh,
                             OpenHandle {
                                 ino,
@@ -803,6 +809,8 @@ impl ViewSessionCore {
                                     open_identity,
                                 },
                             },
+                            false,
+                            (flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY,
                         );
                         drop(conc_lock);
                         return Ok((metadata_to_vfs_attr(ino, &meta), fh, 0));
@@ -916,7 +924,7 @@ impl ViewSessionCore {
                                     && (flags & open_flags::O_EXCL) == 0 =>
                             {
                                 drop(conc_lock);
-                                let ino = self.inodes.get_or_alloc(rel.clone());
+                                let ino = self.inodes.get_or_alloc_ref(&rel);
                                 self.bump_nlookup(ino);
                                 let truncated = if truncates_read_only(flags) {
                                     self.truncate_for_read_only_open(

@@ -822,14 +822,25 @@ fn converge_file_mode(
     if metadata_mode(&meta) == (mode & 0o7777) {
         return Ok(false);
     }
-    if fsutil::metadata_nlink(&meta) > 1 {
-        let tmp = stage_verified_copy(abs, parent, mode, hash)?.ok_or_else(|| {
+    // Windows cannot report the link count here. A verified private copy also
+    // protects hardlinks created outside EpochFS when changing the read-only bit.
+    if cfg!(not(unix)) || fsutil::metadata_nlink(&meta) > 1 {
+        let tmp = stage_verified_copy(abs, parent, 0o600, hash)?.ok_or_else(|| {
             EpochError::Storage(format!("'{}' changed during restore", abs.display()))
         })?;
-        // Only the mode changes, so build tools must not see newer content.
-        if let (Ok(copy), Ok(mtime)) = (fs::File::open(&tmp.0), meta.modified()) {
+        // Preserve the old mtime before applying readonly, then flush through the
+        // original write access. A Windows read handle cannot flush the new mode.
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        fsutil::open_nofollow(&mut opts);
+        let copy = opts.open(&tmp.0)?;
+        if let Ok(mtime) = meta.modified() {
             let _ = copy.set_modified(mtime);
         }
+        fsutil::set_file_mode(&copy, mode & 0o7777)?;
+        #[cfg(not(unix))]
+        copy.sync_all()?;
+        drop(copy);
         promote(tmp, abs, parent, log)?;
     } else {
         log.set_mode(abs, mode)?;
@@ -890,7 +901,7 @@ struct StagedFile(PathBuf);
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = crate::staging::remove_file_clearing_readonly(&self.0);
     }
 }
 
@@ -945,8 +956,8 @@ fn stage_file(mut src: impl io::Read, parent: &Path, mode: u32) -> Result<Staged
     let mut tmp_file = opts.open(&tmp_path)?;
     let staged = StagedFile(tmp_path);
     io::copy(&mut src, &mut tmp_file)?;
-    tmp_file.sync_all()?;
     fsutil::set_file_mode(&tmp_file, mode & 0o7777)?;
+    tmp_file.sync_all()?;
     Ok(staged)
 }
 

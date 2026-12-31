@@ -20,7 +20,8 @@ use crate::staging::system_time_from_unix;
 use crate::staging::{
     PROMOTE_PREFIX, PendingFileTime, PromoteTmpGuard, STAGE_COPY_BUF, apply_file_times,
     epoch_error_to_io, file_read_at, file_write_at, metadata_mode, open_new_nofollow,
-    open_readonly_nofollow, set_file_permissions_io,
+    open_readonly_nofollow, remove_file_clearing_readonly, replace_file_atomic,
+    set_file_permissions_io,
 };
 
 static BACKING_PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -260,37 +261,97 @@ fn io_error_kind_errno(kind: io::ErrorKind) -> VfsErrno {
     }
 }
 
+#[cfg(any(not(unix), test))]
+fn is_readonly_sync_permission_denied(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+    }
+    #[cfg(not(windows))]
+    {
+        err.kind() == io::ErrorKind::PermissionDenied
+    }
+}
+
+/// Platform-independent retry helper wired to `#[cfg(not(unix))]` [`sync_file_compat`].
+///
+/// Only attempts writable-reopen fallback when `is_readonly_handle` is `true` AND the initial
+/// sync failed with `PermissionDenied` (`ERROR_ACCESS_DENIED = 5` on Windows). Immediately
+/// propagates any non-permission initial sync error, any sync error on a writable handle,
+/// writable-reopen failures when `sync_required` is `true` (or non-permission reopen errors),
+/// and any second-sync failure.
+#[cfg(any(not(unix), test))]
+fn sync_with_readonly_fallback<H, FSyncInitial, FReopenWritable, FSyncReopened>(
+    is_readonly_handle: bool,
+    sync_required: bool,
+    has_reopen_path: bool,
+    sync_initial: FSyncInitial,
+    reopen_writable: FReopenWritable,
+    sync_reopened: FSyncReopened,
+) -> io::Result<()>
+where
+    FSyncInitial: FnOnce() -> io::Result<()>,
+    FReopenWritable: FnOnce() -> io::Result<H>,
+    FSyncReopened: FnOnce(&H) -> io::Result<()>,
+{
+    match sync_initial() {
+        Ok(()) => Ok(()),
+        Err(initial_err) => {
+            if !is_readonly_handle || !is_readonly_sync_permission_denied(&initial_err) {
+                return Err(initial_err);
+            }
+            if !has_reopen_path {
+                return if sync_required {
+                    Err(initial_err)
+                } else {
+                    Ok(())
+                };
+            }
+            match reopen_writable() {
+                Ok(rw_handle) => sync_reopened(&rw_handle),
+                Err(reopen_err) => {
+                    if sync_required || !is_readonly_sync_permission_denied(&reopen_err) {
+                        Err(reopen_err)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Flushes file data/metadata to disk, transparently handling read-only handles on Windows
 /// where Win32 `FlushFileBuffers` requires `GENERIC_WRITE` (`ERROR_ACCESS_DENIED`).
-pub(crate) fn sync_file_compat(file: &File, abs: Option<&Path>, datasync: bool) -> io::Result<()> {
-    let res = if datasync {
-        file.sync_data()
-    } else {
-        file.sync_all()
+pub(crate) fn sync_file_compat(
+    file: &File,
+    abs: Option<&Path>,
+    datasync: bool,
+    is_readonly: bool,
+    sync_required: bool,
+) -> io::Result<()> {
+    let sync_fd = |f: &File| {
+        if datasync {
+            f.sync_data()
+        } else {
+            f.sync_all()
+        }
     };
     #[cfg(unix)]
     {
-        let _ = abs;
-        res
+        let _ = (abs, is_readonly, sync_required);
+        sync_fd(file)
     }
     #[cfg(not(unix))]
     {
-        match res {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                if let Some(path) = abs
-                    && let Ok(rw) = OpenOptions::new().write(true).open(path)
-                {
-                    let _ = if datasync {
-                        rw.sync_data()
-                    } else {
-                        rw.sync_all()
-                    };
-                }
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+        sync_with_readonly_fallback(
+            is_readonly,
+            sync_required,
+            abs.is_some(),
+            || sync_fd(file),
+            || OpenOptions::new().write(true).open(abs.expect("checked")),
+            sync_fd,
+        )
     }
 }
 
@@ -426,26 +487,28 @@ impl BackingIo for LocalBackingIo {
         let target_mode = mode & 0o7777;
         let seq = BACKING_PROMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
         let mut guard = PromoteTmpGuard {
             path: Some(tmp_path.clone()),
         };
-
-        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
         tmp_file.write_all(data)?;
+        #[cfg(not(unix))]
+        set_file_permissions_io(&tmp_file, target_mode)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
 
-        fs::rename(&tmp_path, path)?;
+        replace_file_atomic(&tmp_path, path)?;
         guard.path = None;
         fsutil::fsync_dir(parent)?;
         Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        fs::rename(from, to).map_err(EpochError::Io)
+        replace_file_atomic(from, to).map_err(EpochError::Io)
     }
 
     fn promote_staged(&self, staged: &Path, target: &Path) -> Result<()> {
@@ -456,11 +519,11 @@ impl BackingIo for LocalBackingIo {
         let target_mode = metadata_mode(&src.metadata()?);
         let seq = BACKING_PROMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
         let mut guard = PromoteTmpGuard {
             path: Some(tmp_path.clone()),
         };
-
-        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
+        #[cfg(unix)]
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
@@ -478,11 +541,13 @@ impl BackingIo for LocalBackingIo {
                 Err(err) => return Err(EpochError::Io(err)),
             }
         }
+        #[cfg(not(unix))]
+        set_file_permissions_io(&tmp_file, target_mode)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
         drop(src);
 
-        fs::rename(&tmp_path, target)?;
+        replace_file_atomic(&tmp_path, target)?;
         guard.path = None;
         fsutil::fsync_dir(parent)?;
         Ok(())
@@ -496,7 +561,7 @@ impl BackingIo for LocalBackingIo {
             #[cfg(not(unix))]
             return Err(EpochError::Io(io::Error::from(io::ErrorKind::IsADirectory)));
         }
-        fs::remove_file(path).map_err(EpochError::Io)
+        remove_file_clearing_readonly(path).map_err(EpochError::Io)
     }
 
     fn mkdir_all(&self, path: &Path, mode: u32) -> Result<()> {
@@ -633,21 +698,21 @@ pub(crate) fn create_exclusive_with_mode(
         Ok(m) => m,
         Err(e) => {
             drop(f);
-            let _ = fs::remove_file(abs);
+            let _ = remove_file_clearing_readonly(abs);
             return Err(e);
         }
     };
     if metadata_mode(&meta) != eff_mode {
         if let Err(e) = set_file_permissions_io(&f, eff_mode) {
             drop(f);
-            let _ = fs::remove_file(abs);
+            let _ = remove_file_clearing_readonly(abs);
             return Err(e);
         }
         meta = match f.metadata() {
             Ok(m) => m,
             Err(e) => {
                 drop(f);
-                let _ = fs::remove_file(abs);
+                let _ = remove_file_clearing_readonly(abs);
                 return Err(e);
             }
         };
@@ -728,7 +793,7 @@ pub(crate) fn remove_lower_entry(
     } else if let Some(b) = backing {
         b.remove_file(abs).map_err(|e| epoch_err_errno(&e))
     } else {
-        fs::remove_file(abs).map_err(|e| io_errno(&e))
+        remove_file_clearing_readonly(abs).map_err(|e| io_errno(&e))
     }
 }
 
@@ -749,7 +814,7 @@ pub fn set_non_symlink_permissions(abs: &Path, mode: u32) -> io::Result<()> {
     #[cfg(not(unix))]
     {
         let mut perms = meta.permissions();
-        perms.set_readonly((mode & 0o200) == 0);
+        perms.set_readonly(fsutil::non_unix_readonly_from_mode(mode));
         fs::set_permissions(abs, perms)
     }
 }
@@ -956,7 +1021,7 @@ pub(crate) fn execute_lower_rename(
             b.rename(old_abs, new_abs)
                 .map_err(|e| epoch_err_errno(&e))?;
         } else {
-            fs::rename(old_abs, new_abs).map_err(|e| io_errno(&e))?;
+            replace_file_atomic(old_abs, new_abs).map_err(|e| io_errno(&e))?;
         }
         return Ok(false);
     }
@@ -1459,5 +1524,66 @@ mod tests {
         assert!(backing.remove_file(&nested_dir).is_err());
         backing.remove_file(&file_b).unwrap();
         assert!(!backing.metadata(&file_b).unwrap().exists);
+    }
+
+    #[test]
+    fn sync_with_readonly_fallback_propagates_writable_reopen_and_second_sync_errors() {
+        use io::ErrorKind::{Other, PermissionDenied};
+        let denied = || Err(io::Error::from(PermissionDenied));
+        let unexpected = || -> io::Result<()> { panic!("unexpected writable reopen") };
+        let success = |_: &()| Ok(());
+        sync_with_readonly_fallback(true, true, true, || Ok(()), unexpected, success).unwrap();
+        for (readonly, error) in [(false, PermissionDenied), (true, Other)] {
+            let result = sync_with_readonly_fallback(
+                readonly,
+                true,
+                true,
+                || Err(error.into()),
+                unexpected,
+                success,
+            );
+            assert_eq!(result.unwrap_err().kind(), error);
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            sync_with_readonly_fallback(
+                true,
+                true,
+                true,
+                || Err(io::Error::from_raw_os_error(libc::EIO)),
+                unexpected,
+                success,
+            )
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EIO)
+        );
+        sync_with_readonly_fallback(true, true, true, denied, || Ok(()), success).unwrap();
+        for required in [true, false] {
+            let absent =
+                sync_with_readonly_fallback(true, required, false, denied, unexpected, success);
+            assert_eq!(absent.is_err(), required);
+            let refused =
+                sync_with_readonly_fallback(true, required, true, denied, denied, success);
+            assert_eq!(refused.is_err(), required);
+            let failed = sync_with_readonly_fallback(
+                true,
+                required,
+                true,
+                denied,
+                || Err(io::Error::other("reopen")),
+                success,
+            );
+            assert_eq!(failed.unwrap_err().to_string(), "reopen");
+            let second = sync_with_readonly_fallback(
+                true,
+                required,
+                true,
+                denied,
+                || Ok(()),
+                |()| Err(io::Error::other("sync")),
+            );
+            assert_eq!(second.unwrap_err().to_string(), "sync");
+        }
     }
 }

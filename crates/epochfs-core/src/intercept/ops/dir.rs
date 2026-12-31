@@ -224,7 +224,7 @@ impl ViewSessionCore {
                     }
                     Err(e) => return Err(io_errno(&e)),
                 };
-                let child_ino = self.inodes.get_or_alloc(child_rel.clone());
+                let child_ino = self.inodes.get_or_alloc_ref(&child_rel);
                 let mut attr = if has_writers
                     && let Some(staged_res) =
                         self.stat_open_staged_handle_for_pid(child_ino, caller_pid)

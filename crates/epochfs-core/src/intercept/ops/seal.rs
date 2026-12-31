@@ -135,6 +135,7 @@ impl ViewSessionCore {
         let shared = &ctx.shared;
         let inodes = Arc::clone(&self.inodes);
         let ino = handle.ino;
+        let read_only = handle.read_only;
         let mut handle = handle.write();
 
         let live_abs = inodes
@@ -155,7 +156,8 @@ impl ViewSessionCore {
             && tracked_name(&ctx, ino).is_some()
         {
             if fsync_requested {
-                sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
+                sync_file_compat(file, live_abs.as_deref(), false, read_only, true)
+                    .map_err(|e| io_errno(&e))?;
             }
             let identity = ctx.resolve_with_handle(caller_pid, caller_uid, open_identity);
             record_in_place_change(&ctx, ino, file, &identity)?;
@@ -167,7 +169,8 @@ impl ViewSessionCore {
         let action = match &mut handle.kind {
             HandleKind::Passthrough { file, dirty } => {
                 if fsync_requested {
-                    sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
+                    sync_file_compat(file, live_abs.as_deref(), false, read_only, true)
+                        .map_err(|e| io_errno(&e))?;
                 }
                 let was_dirty = std::mem::take(dirty);
                 if let Some(open_identity) = shared.take_dirty_git_passthrough(fh) {
@@ -182,7 +185,8 @@ impl ViewSessionCore {
             }
             HandleKind::TrackedReadOnly { file, .. } => {
                 if fsync_requested {
-                    sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
+                    sync_file_compat(file, live_abs.as_deref(), false, read_only, true)
+                        .map_err(|e| io_errno(&e))?;
                     if let Some(rel) = inodes.get_live_rel(ino)
                         && let Ok(rel_path) = path_to_relpath(&rel)
                     {
@@ -193,7 +197,8 @@ impl ViewSessionCore {
                             None,
                             open_flags::O_NOFOLLOW,
                         ) {
-                            let _ = sync_file_compat(&live_f, Some(&live_abs), false);
+                            sync_file_compat(&live_f, Some(&live_abs), false, true, false)
+                                .map_err(|e| io_errno(&e))?;
                         }
                         if let Some(parent) = live_abs.parent() {
                             let _ = crate::fsutil::fsync_dir(parent);
@@ -215,7 +220,8 @@ impl ViewSessionCore {
                 ..
             } => {
                 if fsync_requested {
-                    sync_file_compat(file, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
+                    sync_file_compat(file, live_abs.as_deref(), false, read_only, true)
+                        .map_err(|e| io_errno(&e))?;
                 }
                 if *dirty {
                     *dirty = false;
@@ -465,7 +471,8 @@ fn seal_clean_tracked_handle(
         tw.explicit_fsynced = true;
         if let Some(ref lf) = tw.lower_file {
             let live_abs = rel_opt.as_ref().map(|r| lower_dir.join(r));
-            sync_file_compat(lf, live_abs.as_deref(), false).map_err(|e| io_errno(&e))?;
+            sync_file_compat(lf, live_abs.as_deref(), false, true, true)
+                .map_err(|e| io_errno(&e))?;
         }
         if tw.pending_parent_fsync {
             if let Some(ref rel) = rel_opt
@@ -751,7 +758,6 @@ fn resolve_tracked_write_conflict(
     rel_path: &RelPath,
     ident: &AttributedIdentity,
     prev_state: &FileState,
-    (curr_hash, curr_mode, curr_size): (ContentHash, u32, u64),
 ) -> std::result::Result<(ConflictStatus, Option<ConflictEventMeta>, Option<String>), VfsErrno> {
     if prev_state.exists == tw.base_exists && prev_state.content_hash == tw.base_hash {
         return Ok((ConflictStatus::None, None, None));
@@ -768,7 +774,14 @@ fn resolve_tracked_write_conflict(
         .is_none_or(|(prev_actor, prev_sess, _)| {
             (prev_actor, prev_sess) != (&ident.actor_id, &ident.session_id)
         });
-    if !is_cross_session || (prev_state.exists && prev_state.content_hash == Some(curr_hash)) {
+    if !is_cross_session {
+        return Ok((ConflictStatus::None, None, None));
+    }
+    // Only a possible cross-session conflict needs the digest before storage or promotion.
+    let staged = tw.staged.as_ref().ok_or(errno::EIO)?;
+    let (curr_hash, curr_size) = hash_file_blake3(staged.file()).map_err(|e| io_errno(&e))?;
+    let curr_mode = staged.mode();
+    if prev_state.exists && prev_state.content_hash == Some(curr_hash) {
         return Ok((ConflictStatus::None, None, None));
     }
 
@@ -943,57 +956,56 @@ fn seal_live_tracked_route(
         tw.explicit_fsynced = true;
     }
 
-    let (curr_hash, curr_mode, curr_size) = {
-        let st = tw.staged.as_ref().ok_or(errno::EIO)?;
-        let (h, _) = hash_file_blake3(st.file()).map_err(|e| io_errno(&e))?;
-        (h, st.mode(), st.len())
-    };
-
-    let (conflict_status, conflict_meta, conflict_reason) = resolve_tracked_write_conflict(
-        tw,
-        lower_dir,
-        shared,
-        rel_path,
-        &ident,
-        &prev_state,
-        (curr_hash, curr_mode, curr_size),
-    )?;
+    let (conflict_status, conflict_meta, conflict_reason) =
+        resolve_tracked_write_conflict(tw, lower_dir, shared, rel_path, &ident, &prev_state)?;
 
     let was_moved = !tw.opened_rel_path.is_root() && tw.opened_rel_path != *rel_path;
     let can_defer_cas =
         !fsync_requested && !tw.explicit_fsynced && conflict_meta.is_none() && !was_moved;
 
-    let (after_hash, after_size, deferred_cas) = if can_defer_cas {
-        let deferred = if curr_size == 0 {
+    let st = tw.staged.as_mut().ok_or(errno::EIO)?;
+    let (curr_mode, after_size) = (st.mode(), st.len());
+    let (after_hash, deferred_cas, dir_sync_res) = if can_defer_cas {
+        let pending = if after_size == 0 {
             shared.cas.put_bytes(b"").map_err(|e| commit_errno(&e))?;
             None
         } else if !shared
             .cas
-            .stores_size(curr_size)
+            .stores_size(after_size)
             .map_err(|e| commit_errno(&e))?
         {
             None
         } else {
-            let st = tw.staged.as_mut().ok_or(errno::EIO)?;
             Some(
                 shared
                     .staging
-                    .create_deferred_snapshot(st, rel_path, curr_hash, curr_size)
+                    .prepare_deferred_snapshot(st, rel_path)
                     .map_err(|e| io_errno(&e))?,
             )
         };
-        (curr_hash, curr_size, deferred)
+        // Hash the exact bytes copied to the new lower file. The deferred writer still
+        // checks the digest of the pending snapshot before committing the WAL batch.
+        let mut hasher = blake3::Hasher::new();
+        shared.ensure_accepts_changes()?;
+        let sync = tw.promote_staged_and_refresh_lower(
+            &shared.staging,
+            abs,
+            fsync_requested,
+            Some(&mut hasher),
+        )?;
+        let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+        (hash, pending.map(|p| p.bind(hash, after_size)), sync)
     } else {
-        let outcome = tw
-            .staged
-            .as_ref()
-            .ok_or(errno::EIO)?
-            .store_in_cas(&shared.cas)
-            .map_err(|e| commit_errno(&e))?;
-        (outcome.hash, outcome.size, None)
+        // Immediate ingestion already hashes its input, including chunked and hash-only files.
+        let outcome = st.store_in_cas(&shared.cas).map_err(|e| commit_errno(&e))?;
+        if outcome.size != after_size {
+            return Err(errno::EIO);
+        }
+        shared.ensure_accepts_changes()?;
+        let sync =
+            tw.promote_staged_and_refresh_lower(&shared.staging, abs, fsync_requested, None)?;
+        (outcome.hash, None, sync)
     };
-    let dir_sync_res =
-        tw.promote_staged_and_refresh_lower(&shared.staging, abs, fsync_requested)?;
     if tw.lower_file.is_some()
         && after_size >= 1024 * 1024
         && let Some(st) = tw.staged.take()

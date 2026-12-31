@@ -140,6 +140,10 @@ impl Ws {
 
     /// Records the current disk state of `branch` as committed, like writes through a mount.
     fn commit_disk(&self, branch: &str) {
+        self.commit_disk_with_modes(branch, &[]);
+    }
+
+    fn commit_disk_with_modes(&self, branch: &str, modes: &[(&str, u32)]) {
         let id = BranchId::new(branch);
         let dir = self.dir(branch);
         let snapshot = |entries: Vec<TreeEntry>| -> BTreeMap<RelPath, TreeItemSnapshot> {
@@ -158,7 +162,12 @@ impl Ws {
         };
         let old = snapshot(self.tree(branch));
         let router = PathRouter::load(&dir).unwrap();
-        let new = snapshot(seed_workspace_baseline(&dir, &self.cas(), &router, &id).unwrap());
+        // Record the bytes while still readable, then apply any restrictive chmod.
+        let mut new = snapshot(seed_workspace_baseline(&dir, &self.cas(), &router, &id).unwrap());
+        for &(name, mode) in modes {
+            chmod(&dir.join(name), mode);
+            new.get_mut(&RelPath::new(name).unwrap()).unwrap().mode = mode;
+        }
         let paths: BTreeSet<_> = old.keys().chain(new.keys()).cloned().collect();
         let deltas = paths
             .into_iter()
@@ -540,6 +549,58 @@ fn e03_mode_restored_on_a_child_does_not_reach_the_parent() {
     let before = ino(&parent);
     ws.restore("main", "c1", &[]).unwrap();
     assert_eq!((mode(&parent), ino(&parent)), (0o644, before));
+}
+
+#[test]
+fn e03_restoring_unreadable_hardlinks_keeps_parent_permissions_and_bytes() {
+    let modes = [("same", 0o000), ("changed", 0o000), ("write-only", 0o200)];
+    let ws = Ws::new(|l| {
+        for (name, _) in modes {
+            put(&l.join(name), "original");
+        }
+    });
+    ws.checkpoint("main", "readable");
+    put(&ws.lower.join("changed"), "modified");
+    ws.commit_disk_with_modes("main", &modes);
+    fork(&ws, "@head", "kid").unwrap();
+    let kid = ws.dir("kid");
+    let main_tree = ws.tree("main");
+    let mut parents = Vec::new();
+    for (name, mode) in modes {
+        let parent = fs::metadata(ws.lower.join(name)).unwrap();
+        let child = fs::metadata(kid.join(name)).unwrap();
+        assert_eq!(parent.nlink(), 2, "{name}");
+        assert_eq!((parent.dev(), parent.ino()), (child.dev(), child.ino()));
+        assert_eq!(parent.mode() & 0o7777, mode);
+        parents.push((name, mode, parent.ino()));
+    }
+
+    ws.restore("kid", "readable", &[]).unwrap();
+    assert_eq!(ws.tree("main"), main_tree);
+    for (name, mode, ino) in parents {
+        let path = ws.lower.join(name);
+        let parent = fs::metadata(&path).unwrap();
+        let child = fs::metadata(kid.join(name)).unwrap();
+        assert_eq!(
+            (parent.ino(), parent.mode() & 0o7777),
+            (ino, mode),
+            "{name}"
+        );
+        assert_eq!((parent.nlink(), child.nlink()), (1, 1), "{name}");
+        assert_ne!(child.ino(), ino);
+        assert_eq!(child.mode() & 0o7777, 0o644);
+        assert_eq!(fs::read(kid.join(name)).unwrap(), b"original");
+        // Inspect the parent's bytes only after checking both modes and inode identities.
+        chmod(&path, 0o600);
+        let expected = if name == "changed" {
+            b"modified"
+        } else {
+            b"original"
+        };
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        chmod(&path, mode);
+    }
+    ws.assert_consistent("kid");
 }
 
 #[test]

@@ -338,7 +338,7 @@ fn back_up_v2(state_dir: &Path, db: &MetaDb) -> Result<V2Backup> {
     }
     fsutil::set_path_mode(&log_copy, FILE_MODE)?;
     for path in [&db_copy, &log_copy] {
-        File::open(path)?.sync_all()?;
+        fsutil::sync_existing_file(path)?;
     }
     let backup = V2Backup {
         dir: format!("recovery/{BACKUP_DIR}"),
@@ -838,7 +838,7 @@ fn copy_durably(src: &Path, dst: &Path) -> Result<()> {
     remove_any(dst)?;
     fs::copy(src, dst)?;
     fsutil::set_path_mode(dst, FILE_MODE)?;
-    Ok(File::open(dst)?.sync_all()?)
+    Ok(fsutil::sync_existing_file(dst)?)
 }
 
 /// Moves the work directories of branches that `backup_db` does not know to `recovery/`.
