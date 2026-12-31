@@ -213,7 +213,10 @@ def _read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
 def _read_json_optional(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -229,11 +232,15 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
         return {"status": "empty", "path": str(csv_path), "groups": []}
 
     params = _read_json_optional(csv_path.parent / "bench_params.json") or {}
-    plan = params.get("e3_e4", {}) if isinstance(params, dict) else None
+    plan = params.get("e3_e4", {})
     if not isinstance(plan, dict):
         raise ValueError(f"{csv_path}: invalid e3_e4 plan in bench_params.json")
+    for key in ("runs", "ma2_runs"):
+        if key in plan and (type(plan[key]) is not int or plan[key] < 1):
+            raise ValueError(f"{csv_path}: invalid {key} in bench_params.json")
     run_id = rows[0].get("run_id")
     warmup_excluded = 0
+    seen: set[tuple[str, str, str, str, str, int]] = set()
     grouped: dict[tuple[str, str, str, str], dict[str, list[tuple[int, float]]]] = defaultdict(
         lambda: defaultdict(list)
     )
@@ -248,21 +255,32 @@ def analyze_perf(csv_path: Path) -> dict[str, Any]:
         iteration = int(raw_iteration)
         if row.get("warmup") != ("1" if iteration == 0 else "0"):
             raise ValueError(f"{csv_path}:{line}: invalid warmup for iteration {iteration}")
-        if iteration == 0:
-            warmup_excluded += 1
-            continue
         experiment = (row.get("experiment") or "").strip()
         workload = (row.get("workload") or "").strip()
-        limit = plan.get("ma2_runs" if workload == "MA-2" else "runs")
-        if limit is not None and (type(limit) is not int or iteration > limit):
-            raise ValueError(f"{csv_path}:{line}: iteration {iteration} outside {workload} plan")
         config = (row.get("config") or "").strip()
         metric = (row.get("metric") or "").strip()
         unit = (row.get("unit") or "").strip()
+        if not all((experiment, workload, config, metric, unit)):
+            raise ValueError(f"{csv_path}:{line}: missing experiment, workload, config, metric or unit")
+        limit = plan.get("ma2_runs" if workload == "MA-2" else "runs")
+        if limit is not None and iteration > limit:
+            raise ValueError(f"{csv_path}:{line}: iteration {iteration} outside {workload} plan")
         val_str = (row.get("value") or "").strip()
-        if not val_str:
+        try:
+            value = float(val_str)
+        except ValueError as exc:
+            raise ValueError(f"{csv_path}:{line}: invalid value {val_str!r}") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{csv_path}:{line}: non-finite value {val_str!r}")
+        # Pairing alone cannot protect the per-configuration mean and sample count.
+        sample = (experiment, workload, config, metric, unit, iteration)
+        if sample in seen:
+            raise ValueError(f"{csv_path}:{line}: duplicate sample {sample!r}")
+        seen.add(sample)
+        if iteration == 0:
+            warmup_excluded += 1
             continue
-        grouped[(experiment, workload, metric, unit)][config].append((iteration, float(val_str)))
+        grouped[(experiment, workload, metric, unit)][config].append((iteration, value))
 
     groups_out: list[dict[str, Any]] = []
     for key in sorted(grouped.keys()):
