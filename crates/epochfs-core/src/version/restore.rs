@@ -56,7 +56,8 @@ pub fn restore_with_journal(
     restore_with_journal_checked(journal, work_dir, branch_id, cas, router, opts, None)
 }
 
-pub(crate) fn restore_with_journal_checked(
+/// Apply only the revision and changes in the confirmed preview, if supplied.
+pub fn restore_with_journal_checked(
     journal: &mut Journal,
     work_dir: &Path,
     branch_id: &BranchId,
@@ -94,6 +95,22 @@ pub(crate) fn restore_with_journal_checked(
         )?;
         if preview.token != expected {
             return Err(EpochError::Conflict(super::preview::PREVIEW_STALE.into()));
+        }
+        // Whole-tree materialization also removes extra files from disk. A direct edit to
+        // lower_dir may have no event. Never remove it on the strength of a DB-only preview.
+        if opts.paths.is_empty() || opts.paths.iter().any(RelPath::is_root) {
+            let disk = fsutil::with_readable_dirs(work_dir, || {
+                super::diff::read_routed_work_tree(work_dir, branch_id, router)
+            })
+            .map_err(|e| EpochError::Conflict(format!("cannot verify working tree: {e}")))?;
+            let same = disk.len() == current_all.len()
+                && disk
+                    .iter()
+                    .zip(&current_all)
+                    .all(|(a, b)| a.rel_path == b.rel_path && snapshot_of(a) == snapshot_of(b));
+            if !same {
+                return Err(EpochError::Conflict(super::preview::PREVIEW_STALE.into()));
+            }
         }
     }
 

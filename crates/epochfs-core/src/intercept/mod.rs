@@ -717,7 +717,7 @@ impl SharedInterceptRuntime {
                                 .as_ref()
                                 .filter(|r| r.status == "Open")
                                 .ok_or_else(stale)?;
-                            if conflict_preview(db, open)?.token != expected {
+                            if conflict_preview(db, &self.lower_dir, open)?.token != expected {
                                 return Err(stale());
                             }
                         }

@@ -332,8 +332,16 @@ pub(super) fn read_work_tree(work_dir: &Path, target_branch: &BranchId) -> Resul
         )));
     }
     let router = PathRouter::load(work_dir)?;
+    read_routed_work_tree(work_dir, target_branch, &router)
+}
+
+pub(super) fn read_routed_work_tree(
+    work_dir: &Path,
+    target_branch: &BranchId,
+    router: &PathRouter,
+) -> Result<Vec<TreeEntry>> {
     let mut entries = Vec::new();
-    walk_work_dir_ro(work_dir, "", &router, target_branch, &mut entries)?;
+    walk_work_dir_ro(work_dir, "", router, target_branch, &mut entries)?;
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(entries)
 }

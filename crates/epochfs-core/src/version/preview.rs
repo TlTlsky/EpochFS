@@ -6,7 +6,8 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::model::{
-    BranchId, ConflictRecord, ContentHash, RelPath, Result, Seq, TreeDeltaEntry, TreeItemSnapshot,
+    BranchId, ConflictRecord, ContentHash, EpochError, FileKind, FileState, RelPath, Result, Seq,
+    TreeDeltaEntry, TreeItemSnapshot,
 };
 use crate::wal_meta::MetaDb;
 
@@ -18,22 +19,81 @@ pub const PREVIEW_STALE: &str = "PREVIEW_STALE";
 
 pub struct ConflictPreview {
     pub current: Option<TreeItemSnapshot>,
+    pub sidecar_exists: bool,
     pub token: String,
 }
 
-pub fn conflict_preview(db: &MetaDb, rec: &ConflictRecord) -> Result<ConflictPreview> {
-    db.read_consistently(|db| {
-        let entry = |path: &RelPath| {
-            db.get_tree_entry(&rec.branch_id, path)
-                .map(|e| e.as_ref().map(snapshot_of))
-        };
-        let current = entry(&rec.rel_path)?;
-        let sidecar = rec.sidecar_path.as_ref().map(entry).transpose()?.flatten();
-        let identity = json!(["conflict", rec, current, sidecar]);
-        Ok(ConflictPreview {
-            current,
-            token: ContentHash::of(identity.to_string().as_bytes()).to_hex(),
-        })
+/// A conflict sidecar is deliberately bypassed, even on a --no-bypass mount. Its bytes are
+/// not represented by a tree entry. Inspect the leaf itself, including a possible symlink.
+fn sidecar_state(work_dir: &Path, rel: &RelPath) -> Result<FileState> {
+    let path = Path::new(rel.as_str());
+    let name = path
+        .file_name()
+        .ok_or_else(|| EpochError::InvalidArgument("empty sidecar path".into()))?;
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let mut dir = work_dir.to_path_buf();
+    // Keep a descriptor for each descent on Linux. A concurrent rename cannot turn a checked
+    // ancestor into a link to a different directory between validation and the final read.
+    #[cfg(target_os = "linux")]
+    let mut _pinned;
+    for component in std::iter::once(std::ffi::OsStr::new("")).chain(parent.iter()) {
+        if !component.is_empty() {
+            dir.push(component);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            _pinned = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&dir)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(FileState::default());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Err(EpochError::Conflict(PREVIEW_STALE.into()));
+                }
+                Err(err) => return Err(err.into()),
+            };
+            dir = format!("/proc/self/fd/{}", _pinned.as_raw_fd()).into();
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !crate::fsutil::is_real_dir(&dir)? {
+            return Err(EpochError::Conflict(PREVIEW_STALE.into()));
+        }
+    }
+    let abs = dir.join(name);
+    let mut state = crate::intercept::capture_state_from_path(&abs, None)?;
+    if state.kind == Some(FileKind::File) {
+        let (hash, size) = crate::fsutil::hash_path_blake3(&abs)?;
+        state.content_hash = Some(hash);
+        state.size = size;
+    }
+    Ok(state)
+}
+
+pub fn conflict_preview(
+    db: &MetaDb,
+    work_dir: &Path,
+    rec: &ConflictRecord,
+) -> Result<ConflictPreview> {
+    let current = db
+        .get_tree_entry(&rec.branch_id, &rec.rel_path)?
+        .as_ref()
+        .map(snapshot_of);
+    let sidecar = rec
+        .sidecar_path
+        .as_ref()
+        .map(|path| sidecar_state(work_dir, path))
+        .transpose()?;
+    let identity = json!(["conflict", rec, current, sidecar]);
+    Ok(ConflictPreview {
+        current,
+        sidecar_exists: sidecar.is_some_and(|s| s.exists),
+        token: ContentHash::of(identity.to_string().as_bytes()).to_hex(),
     })
 }
 

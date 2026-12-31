@@ -27,13 +27,15 @@ use epochfs_core::readset::{
 };
 use epochfs_core::runtime::{ActiveViewInfo, DaemonRequest, DaemonResponse};
 use epochfs_core::security_gc::redact::redact_str;
-use epochfs_core::version::preview::{RestorePreview, conflict_preview, restore_preview};
+use epochfs_core::version::preview::{
+    PREVIEW_STALE, RestorePreview, conflict_preview, restore_preview,
+};
 use epochfs_core::version::{
     CheckpointOptions, ContentAvailability, HistoryFilterExt, MAX_SIDE_BY_SIDE_DIFF_BYTES,
     RestoreOptions, RevisionSpec, RevisionTarget, SideBySideDiff, StoredText, TreeEntry,
     collect_workspace_stats, compute_side_by_side_diff, content_availability,
     create_checkpoint_with_journal, diff_revisions_side_by_side, read_stored_text_ro,
-    restore_with_journal, validate_checkpoint_name,
+    restore_with_journal_checked, validate_checkpoint_name,
 };
 use epochfs_core::wal_meta::{FormatVersion, MetaDb};
 use epochfs_core::workspace::WorkspaceMeta;
@@ -794,6 +796,18 @@ fn classify_anyhow_error(err: anyhow::Error, is_restore: bool) -> ApiError {
 
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
+    if is_restore
+        && raw.starts_with("invalid daemon request JSON: unknown variant ")
+        && (raw.contains("`RestorePreviewed`") || raw.contains("`ResolveConflictPreviewed`"))
+    {
+        return ApiError {
+            status: 409,
+            code: Some("DAEMON_OUTDATED"),
+            message:
+                "当前挂载版本不支持执行前核对，未执行操作。请使用新版 EpochFS 重新挂载后再预览。"
+                    .into(),
+        };
+    }
     if lower.starts_with("conflict:")
         || lower.contains("writable handle")
         || lower.contains("already exists")
@@ -1736,11 +1750,6 @@ fn api_conflicts(
         {
             continue;
         }
-        let sidecar_exists_on_disk = rec
-            .sidecar_path
-            .as_ref()
-            .is_some_and(|sp| fs::symlink_metadata(work_dir.join(sp.as_str())).is_ok());
-
         let read = |hash: Option<&ContentHash>| {
             read_stored_text_ro(&app.state_dir, &db, hash.filter(|_| with_texts))
                 .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))
@@ -1773,7 +1782,8 @@ fn api_conflicts(
         );
 
         let is_open = rec.status == "Open";
-        let state = conflict_preview(&db, &rec).map_err(|e| ApiError::from_anyhow(e.into()))?;
+        let state =
+            conflict_preview(&db, &work_dir, &rec).map_err(|e| ApiError::from_anyhow(e.into()))?;
         let mut current_cut = false;
         let mut current_diff = None;
         let (current_is, current_text) = match &state.current {
@@ -1813,7 +1823,7 @@ fn api_conflicts(
             "prev_hash": rec.prev_hash.map(|h| h.to_hex()),
             "curr_hash": rec.curr_hash.map(|h| h.to_hex()),
             "sidecar_path": rec.sidecar_path,
-            "sidecar_exists_on_disk": sidecar_exists_on_disk,
+            "sidecar_exists_on_disk": state.sidecar_exists,
             "created_ns": rec.created_ns,
             "resolved_seq": rec.resolved_seq,
             "resolved_strategy": rec.resolved_strategy,
@@ -1958,7 +1968,10 @@ fn ensure_conflict_is_current(
         .ok_or_else(|| {
             ApiError::not_found(format!("未找到冲突 '{selector}'（分支 '{branch}'）"))
         })?;
-    let current = conflict_preview(&db, &rec).map_err(|e| ApiError::from_anyhow(e.into()))?;
+    let work_dir =
+        branch_work_dir(&app.state_dir, &app.meta, branch).map_err(ApiError::from_anyhow)?;
+    let current =
+        conflict_preview(&db, &work_dir, &rec).map_err(|e| ApiError::from_anyhow(e.into()))?;
     if current.token != token {
         return Err(ApiError {
             status: 409,
@@ -1989,7 +2002,9 @@ fn compute_restore_preview(
     if spec.target == RevisionTarget::Work {
         return Err(ApiError::bad_request("不能将工作目录恢复到 @work 自身"));
     }
-    let work_dir = if mounted && !paths.is_empty() {
+    // The live router can track files that the default offline policy would skip (--no-bypass).
+    // Query its flushed tree for whole-branch and selected-path previews alike.
+    let work_dir = if mounted {
         None
     } else {
         Some(
@@ -2162,7 +2177,8 @@ fn api_checkpoints_get(
     query: &BTreeMap<String, String>,
 ) -> std::result::Result<Value, ApiError> {
     let branch = resolve_query_branch(app, query)?;
-    flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
+    let mounted =
+        flush_branch_online_barriers(&app.state_dir, &branch).map_err(ApiError::from_anyhow)?;
     let db = open_meta_db_ro(&app.state_dir)?;
     let branch_id = BranchId::new(&branch);
 
@@ -2186,7 +2202,7 @@ fn api_checkpoints_get(
     if let Some(cp_name) = preview_cp {
         validate_checkpoint_name(cp_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
         let rev = format!("@cp:{cp_name}");
-        let preview = compute_restore_preview(app, &db, &branch_id, &rev, &[], false)?;
+        let preview = compute_restore_preview(app, &db, &branch_id, &rev, &[], mounted)?;
         preview_token = Some(preview.token);
         affected_files = affected_files_json(app, &db, &branch_id, preview.files)?;
     }
@@ -2351,9 +2367,20 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
                 session_id: None,
                 ..Default::default()
             };
-            Ok(Some(restore_with_journal(
-                journal, &work_dir, &branch_id, &cas, &router, &opts,
-            )?))
+            // The target may be a different, still mounted branch. Check it in the very
+            // snapshot used by the restore, even though this branch is offline.
+            match restore_with_journal_checked(
+                journal,
+                &work_dir,
+                &branch_id,
+                &cas,
+                &router,
+                &opts,
+                Some(preview_token),
+            ) {
+                Err(EpochError::Conflict(msg)) if msg == PREVIEW_STALE => Ok(None),
+                result => Ok(Some(result?)),
+            }
         },
     );
     if let Some(err) = stale_preview {
