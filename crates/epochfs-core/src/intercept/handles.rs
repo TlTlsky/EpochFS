@@ -76,6 +76,8 @@ pub struct TrackedWritableState {
     pub unlinked: bool,
     pub wrote_after_unlink: bool,
     pub owner_pid: u32,
+    /// Last nonempty write or truncate in this dirty interval, for seals triggered by a sibling.
+    pub last_write_pid: Option<u32>,
     pub writer_pids: WriterPids,
     pub open_identity: AttributedIdentity,
 }
@@ -107,6 +109,7 @@ impl TrackedWritableState {
         self.create_count_pending = false;
         self.had_trunc = false;
         self.write_ops = 0;
+        self.last_write_pid = None;
     }
 
     pub(crate) fn reset_seal_state(&mut self) {

@@ -502,6 +502,7 @@ impl ViewSessionCore {
                     unlinked: false,
                     wrote_after_unlink: false,
                     owner_pid,
+                    last_write_pid: None,
                     writer_pids: WriterPids::default(),
                     open_identity,
                 })),

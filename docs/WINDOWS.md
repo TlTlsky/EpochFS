@@ -14,7 +14,7 @@
 | `create` / `mkdir` / `open(O_TRUNC)` | `create(file_name, create_disposition, create_options, granted_access, file_attributes, share_access)` | Implements `Create`, `Open`, `OpenIf`, `Overwrite`, `OverwriteIf`, `Supersede` and `FILE_DIRECTORY_FILE` / `FILE_NON_DIRECTORY_FILE` / `FILE_DELETE_ON_CLOSE` via `mkdir_op`, `create_file`, and `open_existing`. |
 | `read` | `read(fh, offset, length)` | Calls `read_handle`; returns `STATUS_END_OF_FILE` when reading 0 bytes at or past EOF. |
 | `write` | `write(fh, offset, data, write_to_eof, constrained_io)` | Supports `write_to_eof` (`offset == u64::MAX`), `constrained_io` (cannot extend EOF beyond current file size), and normal offset writes via `write_handle`. |
-| `flush` / `fsync` | `flush(fh)` | Calls `flush_handle` to seal dirty staged/bypassed writes to CAS, `lower_dir`, and WAL coalescer. |
+| `flush` / `fsync` | `flush(fh)` | Calls `fsync_handle` to seal and sync dirty staged/bypassed writes to CAS, `lower_dir`, and WAL coalescer. |
 | `getattr` | `get_file_info(fh)` | Calls `getattr_op(pid, ino, Some(fh))` and converts `VfsAttr` -> `WinFileInfo` (attributes, allocation size, FILETIME). |
 | `setattr` (times/mode) | `set_basic_info(fh, attrs, crtime, atime, mtime, ctime)` | Maps `FILE_ATTRIBUTE_READONLY` (persisted on NTFS backing files) and Windows FILETIMEs (`0` = omit, `u64::MAX` = now) into `SetattrSpec` -> `setattr_op`. |
 | `setattr` (size) | `set_file_size(fh, new_size, set_allocation_size)` | Calls `setattr_op` with `size: Some(new_size)` for EOF changes (or truncates allocation if smaller than EOF). |

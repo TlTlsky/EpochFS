@@ -59,6 +59,7 @@ impl ViewSessionCore {
                         tw.mark_dirty();
                         tw.write_ops = tw.write_ops.saturating_add(1);
                         if written > 0 {
+                            tw.last_write_pid = Some(caller_pid);
                             tw.pending_mtime = PendingFileTime::Omit;
                         }
                         return Ok(written as u32);

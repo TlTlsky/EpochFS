@@ -244,13 +244,14 @@ impl ViewSessionCore {
                             .collect();
                         dirty_entries.sort_by_key(|e| e.fh);
                         for entry in dirty_entries {
-                            let is_dirty = entry
+                            let writer = entry
                                 .state
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .as_deref()
-                                .is_some_and(|tw| tw.dirty && !tw.is_detached());
-                            if is_dirty {
+                                .filter(|tw| tw.dirty && !tw.is_detached())
+                                .map(|tw| tw.last_write_pid.unwrap_or(caller_pid));
+                            if let Some(writer_pid) = writer {
                                 // `_conc_lock` is already held on `[Path(rel_path), Inode(ino)]`,
                                 // so skip `concurrency.acquire` to avoid same-thread deadlock.
                                 let entry_ctx = ViewInterceptContext {
@@ -260,7 +261,7 @@ impl ViewSessionCore {
                                 seal_shared_tracked_slot(
                                     &entry.state,
                                     &entry_ctx,
-                                    (caller_pid, caller_uid),
+                                    (writer_pid, caller_uid),
                                     (entry.fh, entry.ino),
                                     (false, false, false),
                                     inval,
@@ -510,21 +511,27 @@ impl ViewSessionCore {
         let mut stat_by_path_after_break = false;
         if let HandleEntry::SharedWritable(h) = &entry {
             let slot = &h.slot;
-            let mut broke_utimens_on_path = false;
+            let mut updated_times_by_path = false;
             if mode.is_none() && size.is_none() && has_any_time {
-                let needs_break = slot
+                // A retained clean stage is a cache only. Change the committed file,
+                // not the cache. On Windows the read descriptor lacks WRITE_ATTRIBUTES.
+                let needs_path = slot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_deref()
                     .is_some_and(|tw| {
-                        tw.staged.is_none()
-                            && tw
-                                .lower_file
-                                .as_ref()
-                                .and_then(|lf| lf.metadata().ok())
-                                .is_some_and(|m| crate::fsutil::metadata_nlink(&m) > 1)
+                        !tw.is_unlinked()
+                            && !tw.dirty
+                            && !tw.is_new_file
+                            && (cfg!(windows)
+                                || tw.staged.is_some()
+                                || tw
+                                    .lower_file
+                                    .as_ref()
+                                    .and_then(|lf| lf.metadata().ok())
+                                    .is_some_and(|m| crate::fsutil::metadata_nlink(&m) > 1))
                     });
-                if needs_break {
+                if needs_path {
                     for _attempt in 0..MAX_CREATE_RETRIES {
                         let Some(rel) = self.inodes.get_live_rel(ino) else {
                             break;
@@ -544,8 +551,10 @@ impl ViewSessionCore {
                             continue;
                         }
                         let abs = self.lower_dir.join(&rel);
-                        if break_tracked_hardlink_if_shared(&abs, &rel_path, &shared, None)? {
-                            apply_path_utimens(&abs, atime, mtime)?;
+                        let broke_link =
+                            break_tracked_hardlink_if_shared(&abs, &rel_path, &shared, None)?;
+                        apply_path_utimens(&abs, atime, mtime)?;
+                        if broke_link {
                             let reopened = open_with_raw_flags(
                                 &abs,
                                 open_flags::O_RDONLY,
@@ -557,15 +566,14 @@ impl ViewSessionCore {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .as_deref_mut()
-                                && tw.staged.is_none()
                             {
                                 if reopened.is_none() {
                                     stat_by_path_after_break = true;
                                 }
                                 tw.lower_file = reopened;
                             }
-                            broke_utimens_on_path = true;
                         }
+                        updated_times_by_path = true;
                         break;
                     }
                 }
@@ -598,6 +606,7 @@ impl ViewSessionCore {
                         .expect("staged initialized above")
                         .set_len(new_size)
                         .map_err(|e| io_errno(&e))?;
+                    tw.last_write_pid = Some(caller_pid);
                     tw.had_trunc = true;
                     tw.mark_dirty();
                     tw.write_ops = tw.write_ops.saturating_add(1);
@@ -611,19 +620,19 @@ impl ViewSessionCore {
                 if mtime.is_some() {
                     tw.pending_mtime = mtime;
                 }
+            }
+            if has_any_time && !updated_times_by_path {
                 if let Some(st) = tw.staged.as_mut() {
                     st.ensure_exclusive().map_err(|e| io_errno(&e))?;
                     apply_fd_utimens(st.file(), atime, mtime)?;
-                } else if !broke_utimens_on_path {
-                    if tw.is_unlinked() || !ino_is_live {
-                        tw.ensure_staged(&shared.staging, id, false)
-                            .map_err(|e| io_errno(&e))?;
-                        if let Some(st) = tw.staged.as_ref() {
-                            apply_fd_utimens(st.file(), atime, mtime)?;
-                        }
-                    } else if let Some(lf) = tw.lower_file.as_ref() {
-                        apply_fd_utimens(lf, atime, mtime)?;
+                } else if tw.is_unlinked() || !ino_is_live {
+                    tw.ensure_staged(&shared.staging, id, false)
+                        .map_err(|e| io_errno(&e))?;
+                    if let Some(st) = tw.staged.as_ref() {
+                        apply_fd_utimens(st.file(), atime, mtime)?;
                     }
+                } else if let Some(lf) = tw.lower_file.as_ref() {
+                    apply_fd_utimens(lf, atime, mtime)?;
                 }
             }
             if mode.is_some() || size.is_some() || has_any_time {

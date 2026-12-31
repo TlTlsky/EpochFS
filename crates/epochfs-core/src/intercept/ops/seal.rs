@@ -302,7 +302,7 @@ impl ViewSessionCore {
                 {
                     continue;
                 }
-                other.owner_pid
+                other.last_write_pid.unwrap_or(other.owner_pid)
             };
             let sibling_ctx = ViewInterceptContext {
                 view_id: entry.view_id,

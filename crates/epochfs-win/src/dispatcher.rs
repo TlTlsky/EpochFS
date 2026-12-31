@@ -682,6 +682,8 @@ struct WinOpenHandleState {
     /// Opener identity, captured at open for handles able to request a delete.
     delete_identity: Option<AttributedIdentity>,
     pending_readonly: bool,
+    // Attribute access without data writes maps to a read-only core descriptor.
+    attributes_via_inode: bool,
 }
 
 /// WinFsp `FileSystemInterface`-shaped dispatcher wrapping [`ViewSessionCore`].
@@ -1031,6 +1033,8 @@ impl WinFsDispatcher {
                 lock_id,
                 is_dir,
                 dirty: truncate,
+                attributes_via_inode: granted_access & access_mask::FILE_WRITE_ATTRIBUTES != 0
+                    && (posix_flags & open_flags::O_ACCMODE) == open_flags::O_RDONLY,
                 #[cfg(windows)]
                 posix_flags,
                 open_caller: caller,
@@ -1250,6 +1254,7 @@ impl WinFsDispatcher {
                             lock_id,
                             is_dir: true,
                             dirty: false,
+                            attributes_via_inode: false,
                             #[cfg(windows)]
                             posix_flags: open_flags::O_RDONLY,
                             open_caller: caller,
@@ -1335,6 +1340,7 @@ impl WinFsDispatcher {
                         lock_id,
                         is_dir: false,
                         dirty: false,
+                        attributes_via_inode: false,
                         #[cfg(windows)]
                         posix_flags,
                         open_caller: caller,
@@ -1484,12 +1490,12 @@ impl WinFsDispatcher {
         last_write_time: Option<u64>,
         _change_time: Option<u64>,
     ) -> WinResult<WinFileInfo> {
-        let (ino, is_dir, core_fh) = {
+        let (ino, is_dir, core_fh, attributes_via_inode) = {
             let ctx = self
                 .open_handles
                 .get(&fh)
                 .ok_or(ntstatus::STATUS_INVALID_HANDLE)?;
-            (ctx.ino, ctx.is_dir, ctx.core_fh)
+            (ctx.ino, ctx.is_dir, ctx.core_fh, ctx.attributes_via_inode)
         };
         let mode = file_attributes.and_then(|attrs| {
             if attrs == u32::MAX || is_dir {
@@ -1507,7 +1513,9 @@ impl WinFsDispatcher {
             size: None,
             atime: filetime_to_pending(last_access_time),
             mtime: filetime_to_pending(last_write_time),
-            fh: (!is_dir && mode.is_none()).then_some(core_fh),
+            // Keep the handle read-only for data. The live-inode path opens
+            // the backing file with just the attribute access needed for time updates.
+            fh: (!is_dir && mode.is_none() && !attributes_via_inode).then_some(core_fh),
         };
         let attr = self
             .core
@@ -3138,17 +3146,19 @@ mod tests {
         let (_dir, lower, _state_dir, shared, locks) = setup_test_runtime();
         let mut disp = view(&shared, &locks, "view-a");
         let caller = WinCallerContext::new(1001);
-        for (idx, flush) in [true, false].into_iter().enumerate() {
+        let rw = access_mask::GENERIC_READ | access_mask::GENERIC_WRITE;
+        for (idx, (access, flush)) in [
+            (rw, true),
+            (rw, false),
+            (access_mask::FILE_WRITE_ATTRIBUTES, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let name = format!("time{idx}.txt");
             let path = lower.join(&name);
             std::fs::write(&path, b"old").unwrap();
-            let fh = open_as(
-                &mut disp,
-                caller.pid,
-                &format!(r"\{name}"),
-                0,
-                access_mask::GENERIC_READ | access_mask::GENERIC_WRITE,
-            );
+            let fh = open_as(&mut disp, caller.pid, &format!(r"\{name}"), 0, access);
             if flush {
                 disp.write(caller, fh, 0, b"new", false, false).unwrap();
                 disp.flush(caller, fh).unwrap();
@@ -3223,6 +3233,31 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(
             sole_session(&state_dir, OpKind::Write, "pair.txt"),
+            "s-job-b"
+        );
+    }
+
+    #[test]
+    fn dispatcher_sibling_seal_keeps_the_truncating_job() {
+        let (_dir, lower, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-shared");
+        let a = WinCallerContext::new(2001);
+        let b = WinCallerContext::new(2002);
+        let path = lower.join("size.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let access = access_mask::GENERIC_READ | access_mask::GENERIC_WRITE;
+        let fh = open_as(&mut disp, a.pid, r"\size.txt", 0, access);
+        let other = open_as(&mut disp, a.pid, r"\size.txt", 0, access);
+        disp.write(a, fh, 0, b"new", false, false).unwrap();
+        disp.set_file_size(b, fh, 2, false).unwrap();
+        disp.flush(a, other).unwrap();
+        disp.close(a, other).unwrap();
+        disp.close(a, fh).unwrap();
+        drop(disp);
+        shared.shutdown();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ne");
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Write, "size.txt"),
             "s-job-b"
         );
     }
