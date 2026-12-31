@@ -1,12 +1,71 @@
-/* 差异组件。加是蓝、减是赭;行号不进剪贴板。 */
-.sbs-diff-container{overflow:auto;max-height:calc(100dvh - 200px)}
-.sbs-diff-table{width:100%;border-collapse:collapse;table-layout:fixed;font:var(--t-code)}
-.sbs-diff-table thead th{position:sticky;top:0;z-index:1;padding:var(--s1) var(--s2);background:var(--sheet);color:var(--mute);font:var(--t-note);text-align:left;box-shadow:0 1px 0 var(--rule2)}
-.sbs-diff-table .sbs-col-num{width:48px}.sbs-diff-table .sbs-col-sign{width:20px}
-.sbs-num{padding:0 var(--s2) 0 0;text-align:right;vertical-align:top;color:var(--mute);user-select:none}
-.sbs-sign{padding:0;text-align:center;vertical-align:top;user-select:none}
-.sbs-code{padding:0 var(--s2) 0 0;white-space:pre-wrap;overflow-wrap:anywhere;vertical-align:top;text-autospace:no-autospace}
-.sbs-left-end{border-right:1px solid var(--rule2)}
-.sbs-cell-del,.sbs-num-del{background:var(--del)}.sbs-cell-add,.sbs-num-add{background:var(--add)}
-.sbs-num-del,.sbs-num-add{color:var(--ink)}
-@media(max-width:600px){.sbs-diff-table{min-width:560px}}
+/* 差异组件。加是蓝、减是赭,深一档的底是改掉的词;三方对比用两边各自的身份色。
+   行号和加减号都画在伪元素里,不进剪贴板。 */
+.dv{--syn-k:color-mix(in oklab,var(--acc) 72%,var(--ink));--syn-s:color-mix(in oklab,var(--l3) 45%,var(--ink));--syn-c:color-mix(in oklab,var(--mute) 88%,var(--ink));
+--nw:calc(var(--digits,2)*1ch + 18px);min-width:0;font:var(--t-code);outline-offset:-2px}
+.dv table{width:100%;border-collapse:collapse;table-layout:fixed;tab-size:4}
+.dv td{padding:0;vertical-align:top}
+.dv .cn{width:var(--nw)}
+/* 看不见的段不排版,页内查找仍然找得到 */
+.dv-sec{content-visibility:auto;contain-intrinsic-size:auto calc(var(--rows)*20px)}
+.dv .n{color:var(--mute);text-align:right;padding-right:10px;user-select:none}.dv .n::before{content:attr(data-n)}
+.dv .c{position:relative;padding:0 var(--s3) 0 20px;white-space:pre-wrap;overflow-wrap:anywhere;text-autospace:no-autospace}
+.dv .c::before{position:absolute;left:5px;user-select:none}
+.dv i{font-style:normal}.dv .k{color:var(--syn-k)}.dv .s{color:var(--syn-s)}.dv i.c{all:unset;color:var(--syn-c)}
+.dv mark{background:none;color:inherit;border-radius:2px;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.dv.cols-2 .r.n{border-left:1px solid var(--rule)}
+.dv .ctl{padding:0 3px;border-radius:2px;box-shadow:inset 0 0 0 1px currentColor;font-size:11px;user-select:none}
+
+.dv .add{background:var(--add)}.dv .add mark{background:var(--addw)}.dv .c.add::before{content:"+";content:"+" / "新增"}
+.dv .del{background:var(--del)}.dv .del mark{background:var(--delw)}.dv .c.del::before{content:"−";content:"−" / "去掉"}
+.dv .n:is(.add,.del,.mine,.side-a,.side-b,.agreed){color:var(--ink)}
+/* 对面没有的行:细斜纹,和空行分开 */
+.dv .nil{background:repeating-linear-gradient(135deg,var(--rule) 0 1px,transparent 1px 6px)}
+
+/* 三方对比和按人上色:--c 是身份色 */
+.dv .mine,.dv .side-a,.dv .side-b{background:color-mix(in oklab,var(--c) 11%,var(--sheet))}
+.dv :is(.mine,.side-a,.side-b) mark{background:color-mix(in oklab,var(--c) 25%,var(--sheet))}
+.dv .c:is(.mine,.side-a,.side-b)::before{content:"+";content:"+" / "改动"}
+.dv .n:is(.mine,.side-a,.side-b){box-shadow:inset 3px 0 var(--c)}
+.dv.cols-1 .n+.n{box-shadow:none}
+.dv .gone{color:var(--mute);text-decoration:line-through;text-decoration-thickness:1px}.dv .gone i{color:inherit}.dv .n.gone{text-decoration:none}.dv .c.gone::before{content:"−";content:"−" / "去掉"}
+.dv.a-codex .side-a,.dv.b-codex .side-b{--c:var(--l1)}.dv.a-claude .side-a,.dv.b-claude .side-b{--c:var(--l2)}.dv.a-agy .side-a,.dv.b-agy .side-b{--c:var(--l3)}.dv.a-sys .side-a,.dv.b-sys .side-b{--c:var(--mute)}
+/* 两边是同一种 agent:颜色相同,后一边的边线改成断线 */
+.dv.twins .n.side-b{box-shadow:none;background:linear-gradient(var(--c) 60%,transparent 0) 0 0/3px 10px repeat-y,color-mix(in oklab,var(--c) 11%,var(--sheet))}
+.dv.twins .dv-name.r .who::before{background:linear-gradient(90deg,var(--c) 0 6px,transparent 6px 10px,var(--c) 10px)}
+.dv .agreed{background:var(--paper)}
+.dv.pick-a .side-b,.dv.pick-b .side-a,.dv.pick-base :is(.side-a,.side-b){color:var(--mute);text-decoration:line-through;text-decoration-thickness:1px}
+.dv.pick-a .side-b i,.dv.pick-b .side-a i,.dv.pick-base :is(.side-a,.side-b) i{color:inherit}
+.dv .mark td{padding:var(--s2) var(--s3) var(--s1);font:var(--t-note);color:var(--mute)}
+.dv .mark b{color:var(--ink)}.dv .mark details{display:inline-block;margin-left:var(--s3);vertical-align:top;max-width:100%}.dv .mark details[open]{display:block;margin:var(--s1) 0 0}
+.dv .mark summary{color:var(--acc);cursor:pointer;text-decoration:underline;text-underline-offset:3px}.dv .mark .muted{margin-left:var(--s3)}
+.dv .mark pre{margin:var(--s1) 0 0;padding:var(--s1) var(--s3);font:var(--t-code);color:var(--ink);background:var(--paper);white-space:pre-wrap;overflow-wrap:anywhere}
+.dv .name td{padding:2px var(--s3) 0 calc(2*var(--nw) + 20px);font:var(--t-note);color:var(--mute)}
+.dv.one .cn:first-child{width:0}.dv.one .n:first-child{padding:0}
+
+/* 当前跳到的那处改动 */
+.dv tr.at .n{background:var(--acc);color:var(--onacc);box-shadow:none}
+
+/* 折叠 */
+.dv-fold{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--s4);min-height:28px;padding:0 var(--s3);background:var(--paper);color:var(--mute);font:var(--t-note)}
+.dv-fold button{min-height:max(28px,var(--hit-sm));border-radius:2px;color:var(--mute);text-decoration:underline;text-decoration-color:transparent;text-underline-offset:3px;transition:color var(--d-hover) ease,text-decoration-color var(--d-hover) ease}
+.dv-fold .in{flex:0 1 auto;min-width:0;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--t-code)}
+.dv-cut{padding:0 var(--s2);margin:0 var(--s1);border-radius:2px;background:var(--paper);color:var(--acc);font:var(--t-note);text-decoration:underline;text-underline-offset:3px}
+@media(hover:hover) and (pointer:fine){.dv-fold button:hover{color:var(--ink);text-decoration-color:currentColor}}
+
+/* 顶栏:两边的名字和工具,滚动时留在顶上 */
+.dv-bar{position:sticky;top:var(--stick-top);z-index:2;display:flex;align-items:center;gap:var(--s4);min-height:40px;padding:var(--s1) var(--s3);background:var(--sheet);box-shadow:0 1px 0 var(--rule2);font:var(--t-note)}
+.dv-names{flex:1;display:flex;flex-wrap:wrap;gap:0 var(--s4);min-width:0;color:var(--mute)}
+.dv-name{min-width:0;overflow-wrap:anywhere}.dv:not(.three) .dv-name.r::before{content:"→";content:"→" / "到";margin-right:var(--s4)}
+/* 双栏时名字对准各自那一栏 */
+.dv.cols-2 .dv-bar{display:grid;grid-template-columns:50% minmax(0,1fr) auto;gap:0;padding-left:0}.dv.cols-2 .dv-names{display:contents}.dv.cols-2 .dv-name{padding:0 var(--s3)}.dv.cols-2 .dv-name.r::before{content:none!important}
+.dv-tools,.dv-nav{display:flex;align-items:center;gap:var(--s3)}.dv-nav{gap:0}.dv-nav output{min-width:8ch;text-align:center;color:var(--ink);white-space:nowrap}
+.dv-nav .btn{min-width:max(28px,var(--hit-sm))}
+.dv.twins.cols-1 .n.side-b+.n{background:color-mix(in oklab,var(--c) 11%,var(--sheet))}
+.dv.tight .seg{display:none}
+
+/* 一句话说清的情况 */
+.dv-strip{margin:0;padding:var(--s2) var(--s3);border-bottom:1px solid var(--rule);font:var(--t-body);overflow-wrap:anywhere}
+.dv-say{display:grid;gap:var(--s2);padding:var(--s4) var(--s5);font:var(--t-body);color:var(--mute)}.dv-say .lead{font:var(--t-lead);font-weight:600;color:var(--ink)}
+.dv-ren{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--s1) var(--s3);margin:var(--s1) 0 0}.dv-ren dt{color:var(--mute);font:var(--t-note);line-height:20px}.dv-ren dd{margin:0;color:var(--ink);overflow-wrap:anywhere}.dv-ren .dir{color:var(--mute)}
+.dv.cols-2[data-pick=l] .c.r,.dv.cols-2[data-pick=r] .c.l{user-select:none}
+@media print{.dv-sec{content-visibility:visible}.dv-bar{position:static}.dv-tools{display:none}}
