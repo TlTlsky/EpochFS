@@ -572,6 +572,7 @@ pub(super) fn seal_shared_tracked_slot(
                             fsync_requested,
                             &mut promoted,
                         );
+                        let pending_parent_fsync = tw.pending_parent_fsync;
                         drop(guard);
                         if let Some((committed, identity, sidecar_rel)) = promoted {
                             inval.push_inode(Some(&ctx.view_id), ino);
@@ -582,7 +583,7 @@ pub(super) fn seal_shared_tracked_slot(
                                 (fh, ino),
                                 &committed,
                                 &identity,
-                                !fsync_requested,
+                                pending_parent_fsync,
                             );
                         }
                         let action = res?;
@@ -628,7 +629,7 @@ pub(super) fn seal_shared_tracked_slot(
 
         let sealing = shared.sealing_paths.enter(&rel_path, ino);
         let mut promoted = None;
-        let res = {
+        let (res, pending_parent_fsync) = {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             let tw = guard.as_deref_mut().ok_or(errno::EBADF)?;
             if tw.is_detached()
@@ -641,7 +642,7 @@ pub(super) fn seal_shared_tracked_slot(
                 drop(_conc_lock);
                 continue;
             }
-            seal_live_tracked_route(
+            let res = seal_live_tracked_route(
                 tw,
                 lower_dir,
                 ctx,
@@ -650,7 +651,8 @@ pub(super) fn seal_shared_tracked_slot(
                 (&abs, &rel_path),
                 fsync_requested,
                 &mut promoted,
-            )
+            );
+            (res, tw.pending_parent_fsync)
         };
         if let Some((committed, identity, sidecar_rel)) = promoted {
             inval.push_inode(Some(&ctx.view_id), ino);
@@ -661,7 +663,7 @@ pub(super) fn seal_shared_tracked_slot(
                 (fh, ino),
                 &committed,
                 &identity,
-                !fsync_requested,
+                pending_parent_fsync,
             );
         }
         drop(sealing);

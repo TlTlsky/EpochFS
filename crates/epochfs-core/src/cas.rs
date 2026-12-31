@@ -105,6 +105,9 @@ pub struct CasStore {
     /// 256-bit mask of `00..ff` shard directories linked via `put_file_deferred_shard_sync`
     /// awaiting batched `fsync_dir` prior to the next group-commit WAL `fsync`.
     dirty_shards: std::sync::Arc<[AtomicU64; 4]>,
+    // The store creates shard directories but never removes them. A visible
+    // directory may still be awaiting its creator's sync of the CAS root.
+    durable_shards: std::sync::Arc<[AtomicU64; 4]>,
     pub(crate) large_files: LargeFilesCell,
 }
 
@@ -123,6 +126,7 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            durable_shards: Default::default(),
             large_files: LargeFilesCell::default(),
         })
     }
@@ -137,6 +141,7 @@ impl CasStore {
             tmp_dir,
             cfg,
             dirty_shards: std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            durable_shards: Default::default(),
             large_files: LargeFilesCell::default(),
         }
     }
@@ -229,8 +234,7 @@ impl CasStore {
                 let mask = 1u64 << bit;
                 bits &= !mask;
                 let shard_byte = (word_idx * 64 + bit) as u8;
-                let shard_dir = self.cas_dir.join(format!("{shard_byte:02x}"));
-                if let Err(err) = fsutil::fsync_dir(&shard_dir) {
+                if let Err(err) = self.sync_shard(shard_byte) {
                     slot.fetch_or(mask | bits, Ordering::Release);
                     return Err(err);
                 }
@@ -255,15 +259,33 @@ impl CasStore {
         }
     }
 
+    fn ensure_shard(&self, path: &Path, shard: u8) -> Result<()> {
+        if fsutil::ensure_child_dir(path, &self.cas_dir, DIR_MODE)? {
+            // The creator has already synced the parent directory.
+            self.durable_shards[usize::from(shard) / 64]
+                .fetch_or(1u64 << (shard % 64), Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// `fsync`s one shard directory. On failure it stays marked for the next group commit.
     pub(crate) fn sync_shard(&self, shard: u8) -> Result<()> {
         let slot = &self.dirty_shards[usize::from(shard) / 64];
         let mask = 1u64 << (shard % 64);
         // Only the group-commit leader takes bits. Other syncs can still be
         // in progress when that leader checks the mask before syncing the WAL.
-        fsutil::fsync_dir(&self.cas_dir.join(format!("{shard:02x}"))).inspect_err(|_| {
-            slot.fetch_or(mask, Ordering::Release);
-        })
+        let parent = &self.durable_shards[usize::from(shard) / 64];
+        fsutil::fsync_dir(&self.cas_dir.join(format!("{shard:02x}")))
+            .and_then(|()| {
+                if parent.load(Ordering::Acquire) & mask == 0 {
+                    fsutil::fsync_dir(&self.cas_dir)?;
+                    parent.fetch_or(mask, Ordering::Release);
+                }
+                Ok(())
+            })
+            .inspect_err(|_| {
+                slot.fetch_or(mask, Ordering::Release);
+            })
     }
 
     fn put_file_with_hint_inner(
@@ -563,12 +585,13 @@ impl CasStore {
         &self,
         guard: &mut TempPartGuard,
         path: &Path,
+        shard: u8,
         keep: impl Fn(&fs::Metadata) -> bool,
     ) -> Result<()> {
         let shard_dir = path
             .parent()
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
-        fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
+        self.ensure_shard(shard_dir, shard)?;
         let tmp_path = guard
             .path()
             .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
@@ -626,7 +649,7 @@ impl CasStore {
         let shard_dir = obj_path
             .parent()
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
-        fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
+        self.ensure_shard(shard_dir, hash.as_bytes()[0])?;
         if reusable_object(&obj_path)? {
             // A streaming writer learns the digest only after copying. No caller will
             // observe this redundant .part file, so it needs neither chmod nor fsync.
@@ -924,6 +947,26 @@ mod tests {
             "a visible shard name does not imply the root was synced"
         );
         assert!(store.put_bytes(data).is_ok());
+    }
+
+    #[test]
+    fn pending_root_sync_survives_repeated_group_failures() {
+        let root = tempdir().unwrap();
+        let data = b"deferred shard";
+        let first = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        let out = first.put_bytes(data).unwrap();
+        let peer = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        peer.put_file_deferred_shard_sync(
+            &first.object_path(&out.hash),
+            Some((out.hash, out.size)),
+        )
+        .unwrap();
+        fsutil::FAIL_DIR_SYNC.set(Some(peer.cas_dir().to_owned()));
+        let attempt = peer.sync_dirty_shards();
+        let retry = peer.clone().sync_dirty_shards();
+        fsutil::FAIL_DIR_SYNC.set(None);
+        assert!(attempt.is_err() && retry.is_err());
+        peer.sync_dirty_shards().unwrap();
     }
 
     #[test]

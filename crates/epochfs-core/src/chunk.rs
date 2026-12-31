@@ -490,9 +490,12 @@ impl CasStore {
             } = chunk;
             failpoint::hit(failpoint::CHUNK_TMP_PARTIAL);
             self.seal_tmp(file)?;
-            self.link_tmp(&mut guard, &self.object_path(&hash), |existing| {
-                existing.len() == len
-            })?;
+            self.link_tmp(
+                &mut guard,
+                &self.object_path(&hash),
+                hash.as_bytes()[0],
+                |existing| existing.len() == len,
+            )?;
             // The complete shard set is synced before the manifest, independently
             // of any WAL group that might also need one of those directories.
             failpoint::hit(failpoint::CHUNK_LINKED);
@@ -523,11 +526,16 @@ impl CasStore {
             failpoint::hit(failpoint::CHUNK_MANIFEST_PARTIAL);
             self.seal_tmp(file)?;
             // Whatever has this name now is unusable, unless another writer was faster.
-            self.link_tmp(&mut guard, &self.manifest_path(hash), |_| {
-                self.load_manifest(hash).is_ok_and(|manifest| {
-                    manifest.is_some_and(|m| self.check_parts(&m, false).unwrap_or(false))
-                })
-            })?;
+            self.link_tmp(
+                &mut guard,
+                &self.manifest_path(hash),
+                hash.as_bytes()[0],
+                |_| {
+                    self.load_manifest(hash).is_ok_and(|manifest| {
+                        manifest.is_some_and(|m| self.check_parts(&m, false).unwrap_or(false))
+                    })
+                },
+            )?;
         }
         self.sync_shard(hash.as_bytes()[0])?;
         Ok(existed)
