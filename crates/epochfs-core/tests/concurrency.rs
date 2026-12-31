@@ -4100,6 +4100,48 @@ fn same_session_concurrent_o_append_handles_preserve_all_appended_lines_without_
 }
 
 #[test]
+fn synced_large_append_keeps_old_lower_on_cas_error_and_retries_parent_sync_once() {
+    let (_dir, state, lower, shared) = setup_runtime();
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let path = lower.join("large.log");
+    let ino = create_and_seal(&mut view, 101, "large.log", b"seed");
+    shared.flush_coalescer().unwrap();
+    let (fh, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .unwrap();
+    let data = vec![42; 2 * 1024 * 1024];
+    view.write_handle(101, fh, 0, &data).unwrap();
+    let tmp = shared.cas().tmp_dir();
+    let away = state.join("tmp-away");
+    fs::rename(tmp, &away).unwrap();
+    assert!(view.fsync_handle(101, 1000, fh, false).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"seed");
+    assert!(!fs::read_dir(&lower).unwrap().any(|f| {
+        f.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".epochfs-promote.")
+    }));
+    fs::rename(&away, tmp).unwrap();
+    shared.staging().inject_parent_fsync_eio(1);
+    assert_eq!(view.fsync_handle(101, 1000, fh, false), Err(errno::EIO));
+    let mut expected = b"seed".to_vec();
+    expected.extend_from_slice(&data);
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    view.fsync_handle(101, 1000, fh, false).unwrap();
+    view.write_handle(101, fh, 0, b"tail").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    view.fsync_handle(101, 1000, fh, false).unwrap();
+    view.release_handle(101, 1000, fh).unwrap();
+    expected.extend_from_slice(b"tail");
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    assert_eq!(
+        shared.cas().get(&ContentHash::of(&expected)).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn o_append_post_rename_parent_fsync_eio_does_not_duplicate_on_retry_or_close() {
     struct SameSessionProbe;
     impl AttributionProbe for SameSessionProbe {
