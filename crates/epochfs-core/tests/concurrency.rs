@@ -4100,6 +4100,32 @@ fn same_session_concurrent_o_append_handles_preserve_all_appended_lines_without_
 }
 
 #[test]
+fn clean_sibling_retries_parent_sync_after_the_writers_rename() {
+    let (_dir, _state, lower, shared) = setup_runtime();
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let ino = create_and_seal(&mut view, 101, "shared.log", b"seed");
+    shared.flush_coalescer().unwrap();
+    let (writer, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_WRONLY | open_flags::O_APPEND)
+        .unwrap();
+    let (sibling, _) = view
+        .open_existing(101, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+    view.write_handle(101, writer, 0, b"tail").unwrap();
+    shared.staging().inject_parent_fsync_eio(2);
+    assert_eq!(view.fsync_handle(101, 1000, writer, false), Err(errno::EIO));
+    assert_eq!(
+        view.fsync_handle(101, 1000, sibling, false),
+        Err(errno::EIO)
+    );
+    view.fsync_handle(101, 1000, sibling, false).unwrap();
+    view.fsync_handle(101, 1000, writer, false).unwrap();
+    view.release_handle(101, 1000, writer).unwrap();
+    view.release_handle(101, 1000, sibling).unwrap();
+    assert_eq!(fs::read(lower.join("shared.log")).unwrap(), b"seedtail");
+}
+
+#[test]
 fn synced_large_append_keeps_old_lower_on_cas_error_and_retries_parent_sync_once() {
     let (_dir, state, lower, shared) = setup_runtime();
     let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");

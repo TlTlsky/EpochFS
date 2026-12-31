@@ -910,6 +910,23 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_shard_still_needs_a_durable_parent_after_failed_creation() {
+        let root = tempdir().unwrap();
+        let store = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        let data = b"retry first shard";
+        fsutil::FAIL_DIR_SYNC.set(Some(store.cas_dir().to_owned()));
+        let first = store.put_bytes(data);
+        let retry = store.put_bytes(data);
+        fsutil::FAIL_DIR_SYNC.set(None);
+        assert!(first.is_err());
+        assert!(
+            retry.is_err(),
+            "a visible shard name does not imply the root was synced"
+        );
+        assert!(store.put_bytes(data).is_ok());
+    }
+
+    #[test]
     fn immediate_put_does_not_steal_a_pending_group_sync() {
         let root = tempdir().unwrap();
         let store = CasStore::open(root.path(), CasConfig::default()).unwrap();
