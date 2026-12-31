@@ -2018,7 +2018,15 @@ mod wht02_deferred_cas_tests {
             assert!(!cas.contains(&hash));
             assert_eq!(count_pending_files(shared.staging().deferred_dir()), 1);
 
-            thread::sleep(Duration::from_millis(160));
+            // CAS publication precedes WAL sync and pending-file cleanup. Wait for
+            // both effects, including on slower disks, without forcing a flush.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while (!cas.contains(&hash)
+                || count_pending_files(shared.staging().deferred_dir()) != 0)
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
             assert!(
                 cas.contains(&hash),
                 "background flusher must solidify deferred snapshot upon window expiry"

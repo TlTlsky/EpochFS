@@ -785,7 +785,21 @@ impl TempWritableDirGuard {
 
     /// Like [`Self::acquire`], but does nothing if the owner has the `needed` permissions already.
     fn acquire_for(dir: &Path, needed: u32) -> io::Result<Self> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        Self::acquire_with(dir, needed, |dir| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(dir)
+        })
+    }
+
+    fn acquire_with(
+        dir: &Path,
+        needed: u32,
+        open_dir: impl FnOnce(&Path) -> io::Result<File>,
+    ) -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let none = Self { key: None };
         let meta = fs::symlink_metadata(dir)?;
@@ -807,10 +821,14 @@ impl TempWritableDirGuard {
         OPENED_DIR_COUNT.fetch_add(1, Ordering::AcqRel);
         let widened =
             fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700)).and_then(|()| {
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(dir)
+                open_dir(dir).or_else(|err| {
+                    // The guard never got a descriptor, so Drop cannot undo the chmod.
+                    let now = fs::symlink_metadata(dir)?;
+                    if now.is_dir() && (now.dev(), now.ino()) == key {
+                        fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+                    }
+                    Err(err)
+                })
             });
         let handle = match widened {
             Ok(handle) => handle,
@@ -987,6 +1005,21 @@ pub(crate) fn open_recorded_unreadable_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_widened_dir_at_fd_limit_restores_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = TempWritableDirGuard::acquire_with(dir, 0o700, |path| {
+            assert_eq!(fs::metadata(path)?.mode() & 0o777, 0o755);
+            Err(io::Error::from_raw_os_error(libc::EMFILE))
+        });
+        assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EMFILE));
+        assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o555);
+    }
 
     #[cfg(unix)]
     #[test]

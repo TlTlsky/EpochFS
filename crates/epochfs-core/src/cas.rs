@@ -244,23 +244,23 @@ impl CasStore {
         self.dirty_shards[shard / 64].fetch_or(1u64 << (shard % 64), Ordering::Release);
     }
 
-    fn sync_shard_if_dirty(&self, hash: &ContentHash) -> Result<()> {
-        let shard = hash.as_bytes()[0] as usize;
-        let slot = &self.dirty_shards[shard / 64];
-        let mask = 1u64 << (shard % 64);
-        if (slot.load(Ordering::Acquire) & mask) != 0
-            && (slot.fetch_and(!mask, Ordering::AcqRel) & mask) != 0
-        {
-            self.sync_shard(shard as u8)?;
+    // Even an existing link may belong to a writer still doing its first sync,
+    // including one with independent dirty bits. Cover our own WAL dependency.
+    fn require_shard_sync(&self, hash: &ContentHash, immediate: bool) -> Result<()> {
+        if immediate {
+            self.sync_shard(hash.as_bytes()[0])
+        } else {
+            self.mark_shard_dirty(hash);
+            Ok(())
         }
-        Ok(())
     }
 
     /// `fsync`s one shard directory. On failure it stays marked for the next group commit.
     pub(crate) fn sync_shard(&self, shard: u8) -> Result<()> {
         let slot = &self.dirty_shards[usize::from(shard) / 64];
         let mask = 1u64 << (shard % 64);
-        slot.fetch_and(!mask, Ordering::AcqRel);
+        // Only the group-commit leader takes bits. Other syncs can still be
+        // in progress when that leader checks the mask before syncing the WAL.
         fsutil::fsync_dir(&self.cas_dir.join(format!("{shard:02x}"))).inspect_err(|_| {
             slot.fetch_or(mask, Ordering::Release);
         })
@@ -286,9 +286,7 @@ impl CasStore {
             return self.put_file_inner(path, sync_shard_now);
         }
         if reusable_object(&self.object_path(&hash))? {
-            if sync_shard_now {
-                self.sync_shard_if_dirty(&hash)?;
-            }
+            self.require_shard_sync(&hash, sync_shard_now)?;
             return Ok(PutOutcome::stored(hash, size, true));
         }
         #[cfg(target_os = "linux")]
@@ -384,9 +382,7 @@ impl CasStore {
         }
         let hash = ContentHash::of(data);
         if reusable_object(&self.object_path(&hash))? {
-            if sync_shard_now {
-                self.sync_shard_if_dirty(&hash)?;
-            }
+            self.require_shard_sync(&hash, sync_shard_now)?;
             return Ok(PutOutcome::stored(hash, size, true));
         }
 
@@ -635,9 +631,7 @@ impl CasStore {
             // A streaming writer learns the digest only after copying. No caller will
             // observe this redundant .part file, so it needs neither chmod nor fsync.
             drop(tmp_file);
-            if sync_shard_now {
-                self.sync_shard_if_dirty(hash)?;
-            }
+            self.require_shard_sync(hash, sync_shard_now)?;
             guard.remove_now()?;
             return Ok(true);
         }
@@ -650,19 +644,13 @@ impl CasStore {
                 .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
             match fs::hard_link(tmp_path, &obj_path) {
                 Ok(()) => {
-                    if sync_shard_now {
-                        fsutil::fsync_dir(shard_dir)?;
-                    } else {
-                        self.mark_shard_dirty(hash);
-                    }
+                    self.require_shard_sync(hash, sync_shard_now)?;
                     guard.remove_now()?;
                     Ok(false)
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     if reusable_object(&obj_path)? {
-                        if sync_shard_now {
-                            self.sync_shard_if_dirty(hash)?;
-                        }
+                        self.require_shard_sync(hash, sync_shard_now)?;
                         guard.remove_now()?;
                         Ok(true)
                     } else {
@@ -685,15 +673,7 @@ impl CasStore {
                 |src, dst| fs::hard_link(src, dst),
                 |src, dst| fs::rename(src, dst),
             )?;
-            if deduped {
-                if sync_shard_now {
-                    self.sync_shard_if_dirty(hash)?;
-                }
-            } else if sync_shard_now {
-                fsutil::fsync_dir(shard_dir)?;
-            } else {
-                self.mark_shard_dirty(hash);
-            }
+            self.require_shard_sync(hash, sync_shard_now)?;
             Ok(deduped)
         }
     }
@@ -938,11 +918,39 @@ mod tests {
         store.mark_shard_dirty(&hash);
         store.put_bytes(data).unwrap();
         assert!(store.put_bytes(data).unwrap().deduped);
+        store.sync_shard(hash.as_bytes()[0]).unwrap();
         fsutil::FAIL_DIR_SYNC.set(Some(store.object_path(&hash).parent().unwrap().to_owned()));
         let flush = store.sync_dirty_shards();
         fsutil::FAIL_DIR_SYNC.set(None);
         assert!(flush.is_err());
         store.sync_dirty_shards().unwrap();
+    }
+
+    #[test]
+    fn dedup_covers_a_visible_link_before_its_publishers_directory_sync() {
+        let root = tempdir().unwrap();
+        let data = b"concurrent publication";
+        let hash = ContentHash::of(data);
+        let first = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        let peer = CasStore::open(root.path(), CasConfig::default()).unwrap();
+        let path = first.object_path(&hash);
+        fsutil::FAIL_DIR_SYNC.set(Some(path.parent().unwrap().to_owned()));
+        // The link is visible but no directory sync has succeeded. The peer
+        // cannot rely on the first writer's private dirty bits.
+        assert!(first.put_bytes(data).is_err());
+        assert!(path.is_file());
+        let grouped = peer
+            .put_file_deferred_shard_sync(&path, Some((hash, data.len() as u64)))
+            .unwrap();
+        assert!(grouped.deduped);
+        let group = peer.sync_dirty_shards();
+        let direct = CasStore::open(root.path(), CasConfig::default())
+            .unwrap()
+            .put_bytes(data);
+        fsutil::FAIL_DIR_SYNC.set(None);
+        assert!(group.is_err() && direct.is_err());
+        peer.sync_dirty_shards().unwrap();
+        assert!(peer.put_bytes(data).unwrap().deduped);
     }
 
     #[test]
