@@ -17,6 +17,7 @@ use crate::fuse_fs::TtlPolicy;
 const ADAPTIVE_DEFAULT_BASE_TTL: Duration = Duration::from_millis(1000);
 const ADAPTIVE_STABLE_TTL: Duration = Duration::from_millis(3000);
 const CONTENTION_BACKOFF_WINDOW: Duration = Duration::from_millis(500);
+const NOTIFY_ACK_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Change {
@@ -281,7 +282,9 @@ impl LinuxFuseCacheInvalidator {
     }
 
     /// Evicts attributes and `[0, EOF]` page cache on `view_id` itself after a dirty handle seals.
-    /// Must only be called outside kernel `i_rwsem`-holding callbacks (`flush` / `fsync` / `release`).
+    /// Offloads `/dev/fuse` `inval_inode` onto the dedicated `epochfs-self-notify` worker with a
+    /// bounded [`NOTIFY_ACK_TIMEOUT`] wait so FUSE `flush`/`fsync`/`release` callbacks never
+    /// deadlock against in-flight kernel page/folio locks.
     /// Returns `true` if the eviction completed synchronously within the timeout.
     pub(crate) fn invalidate_self_inode(&self, view_id: &str, ino: u64) -> bool {
         if ino == 0 {
@@ -314,7 +317,7 @@ impl LinuxFuseCacheInvalidator {
         }
         #[cfg(test)]
         self.dispatched_batches.fetch_add(1, Ordering::Relaxed);
-        if ack.recv_timeout(Duration::from_millis(20)).is_err() {
+        if ack.recv_timeout(NOTIFY_ACK_TIMEOUT).is_err() {
             self.record_contention_backoff(&[ino], CONTENTION_BACKOFF_WINDOW);
             eprintln!("epochfs: same-view page-cache invalidation delayed");
             return false;
@@ -453,8 +456,8 @@ impl LinuxFuseCacheInvalidator {
         #[cfg(test)]
         self.dispatched_batches.fetch_add(1, Ordering::Relaxed);
         // Concurrent operations can hold each other's kernel directory locks. Let
-        // the FUSE request loop make progress if a notification waits >20ms; the queued work still runs.
-        if ack.recv_timeout(Duration::from_millis(20)).is_err() {
+        // the FUSE request loop make progress if a notification waits >50ms; the queued work still runs.
+        if ack.recv_timeout(NOTIFY_ACK_TIMEOUT).is_err() {
             self.record_contention_backoff(&affected_inos, CONTENTION_BACKOFF_WINDOW);
             eprintln!("epochfs: cross-view cache invalidation delayed");
         }

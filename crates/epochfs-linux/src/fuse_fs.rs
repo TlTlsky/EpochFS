@@ -321,7 +321,7 @@ impl SeqReadaheadPipeline {
     }
 
     fn invalidate_matching(&self, pred: impl Fn(&PrefetchKey) -> bool) {
-        let (lock, _) = &*self.shared;
+        let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let matches_now = match &guard.state {
             PrefetchSlotState::Pending { key, .. }
@@ -347,6 +347,7 @@ impl SeqReadaheadPipeline {
                 guard.state = PrefetchSlotState::Idle { buf };
             }
         }
+        cvar.notify_all();
     }
 
     fn invalidate_fh(&self, fh: u64) {
@@ -403,6 +404,8 @@ pub struct EpochFuseFs {
     readahead_hit_count: u64,
     /// Inodes that have had at least one non-`DIRECT_IO` open/read since last eviction.
     page_cached_inodes: HashSet<u64>,
+    /// Inodes whose same-view `inval_inode` timed out and must strip `FOPEN_KEEP_CACHE` on next open.
+    pending_open_cache_evict: HashSet<u64>,
     /// Last `TrackedReadOnly` content hash observed in this view's page cache per inode.
     cached_content_hash: HashMap<u64, ContentHash>,
     /// Reusable read buffer eliminating per-`FUSE_READ` `mmap`/zero-fill/`munmap` overhead.
@@ -423,6 +426,7 @@ impl EpochFuseFs {
             #[cfg(test)]
             readahead_hit_count: 0,
             page_cached_inodes: HashSet::new(),
+            pending_open_cache_evict: HashSet::new(),
             cached_content_hash: HashMap::new(),
             read_buf: Vec::new(),
             core: ViewSessionCore::new(lower_dir),
@@ -445,6 +449,7 @@ impl EpochFuseFs {
             #[cfg(test)]
             readahead_hit_count: 0,
             page_cached_inodes: HashSet::new(),
+            pending_open_cache_evict: HashSet::new(),
             cached_content_hash: HashMap::new(),
             read_buf: Vec::new(),
             core: ViewSessionCore::with_shared_runtime(shared, view_id),
@@ -553,11 +558,12 @@ impl EpochFuseFs {
         if !self.page_cached_inodes.remove(&ino) {
             return;
         }
+        self.cached_content_hash.remove(&ino);
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        if cache.invalidate_self_inode(self.core.view_id(), ino) {
-            self.cached_content_hash.remove(&ino);
+        if !cache.invalidate_self_inode(self.core.view_id(), ino) {
+            self.pending_open_cache_evict.insert(ino);
         }
     }
 
@@ -602,6 +608,7 @@ impl EpochFuseFs {
             self.invalidate_readahead_ino(ino);
             self.cached_content_hash.remove(&ino);
             self.page_cached_inodes.remove(&ino);
+            self.pending_open_cache_evict.remove(&ino);
             reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
             if let Some(ref c) = self.cache {
                 c.bump_view_epoch(self.core.view_id());
@@ -610,18 +617,27 @@ impl EpochFuseFs {
             reply_flags |= FUSE_FOPEN_NOFLUSH;
         }
         if self.cache.is_none() {
+            self.pending_open_cache_evict.remove(&ino);
             reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
-        } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
-            && let Some(live_hash) = self.core.handle_content_hash(fh)
-        {
-            if self
-                .cached_content_hash
-                .get(&ino)
-                .is_some_and(|&cached| cached != live_hash)
-            {
+        } else {
+            let force_evict = self.pending_open_cache_evict.remove(&ino);
+            if force_evict {
                 reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
             }
-            self.cached_content_hash.insert(ino, live_hash);
+            if let Some(live_hash) = self.core.handle_content_hash(fh) {
+                if !force_evict
+                    && (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
+                    && self
+                        .cached_content_hash
+                        .get(&ino)
+                        .is_some_and(|&cached| cached != live_hash)
+                {
+                    reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
+                }
+                if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) == 0 {
+                    self.cached_content_hash.insert(ino, live_hash);
+                }
+            }
         }
         if (reply_flags & open_flags::VFS_FOPEN_DIRECT_IO) != 0 {
             self.direct_io_fhs.insert(fh);
@@ -770,6 +786,21 @@ impl EpochFuseFs {
             }
         }
         Ok(n)
+    }
+
+    fn flush_with_state(
+        &mut self,
+        pid: u32,
+        uid: u32,
+        fh: u64,
+    ) -> std::result::Result<(), libc::c_int> {
+        self.core.flush_handle(pid, uid, fh)?;
+        if !self.core.is_handle_dirty(fh)
+            && let Some(ino) = self.clear_writer_dirty(fh)
+        {
+            self.evict_self_page_cache(ino);
+        }
+        Ok(())
     }
 
     fn release_with_state(
@@ -1062,6 +1093,7 @@ impl Filesystem for EpochFuseFs {
         if !self.core.has_nlookup(ino) {
             self.invalidate_readahead_ino(ino);
             self.page_cached_inodes.remove(&ino);
+            self.pending_open_cache_evict.remove(&ino);
             self.cached_content_hash.remove(&ino);
         }
     }
@@ -1276,13 +1308,8 @@ impl Filesystem for EpochFuseFs {
     }
 
     fn flush(&mut self, req: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
-        match self.core.flush_handle(req.pid(), req.uid(), fh) {
-            Ok(()) => {
-                if let Some(ino) = self.clear_writer_dirty(fh) {
-                    self.evict_self_page_cache(ino);
-                }
-                reply.ok();
-            }
+        match self.flush_with_state(req.pid(), req.uid(), fh) {
+            Ok(()) => reply.ok(),
             Err(err) => reply.error(err),
         }
     }
@@ -1576,7 +1603,11 @@ impl PooledEpochFuseFs {
         let needs_evict = {
             let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
             fs.invalidate_readahead_ino(ino);
-            fs.page_cached_inodes.remove(&ino)
+            let had_pages = fs.page_cached_inodes.remove(&ino);
+            if had_pages {
+                fs.cached_content_hash.remove(&ino);
+            }
+            had_pages
         };
         if !needs_evict {
             return;
@@ -1584,12 +1615,12 @@ impl PooledEpochFuseFs {
         let Some(c) = cache else {
             return;
         };
-        if c.invalidate_self_inode(view_id, ino) {
+        if !c.invalidate_self_inode(view_id, ino) {
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .cached_content_hash
-                .remove(&ino);
+                .pending_open_cache_evict
+                .insert(ino);
         }
     }
 }
@@ -1653,6 +1684,7 @@ impl Filesystem for PooledEpochFuseFs {
         if !fs.core.has_nlookup(ino) {
             fs.invalidate_readahead_ino(ino);
             fs.page_cached_inodes.remove(&ino);
+            fs.pending_open_cache_evict.remove(&ino);
             fs.cached_content_hash.remove(&ino);
         }
     }
@@ -2105,10 +2137,12 @@ impl Filesystem for PooledEpochFuseFs {
                 } else {
                     let r = dwr.seal(pid, uid, false, false);
                     let ino = if r.is_ok() {
-                        state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clear_writer_dirty(fh)
+                        let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !fs.core.is_handle_dirty(fh) {
+                            fs.clear_writer_dirty(fh)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -2117,7 +2151,7 @@ impl Filesystem for PooledEpochFuseFs {
             } else {
                 let mut fs = state.lock().unwrap_or_else(|e| e.into_inner());
                 let r = fs.core.flush_handle(pid, uid, fh);
-                let ino = if r.is_ok() {
+                let ino = if r.is_ok() && !fs.core.is_handle_dirty(fh) {
                     fs.clear_writer_dirty(fh)
                 } else {
                     None
@@ -3978,5 +4012,151 @@ mod tests {
         }
         pool.shutdown_and_join();
         assert_eq!(done.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn non_owner_flush_preserves_writer_dirty_tracking_until_owner_seals() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&lower_dir).unwrap();
+        fs::write(lower_dir.join("shared.txt"), b"v0\n").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        shared.set_cache_invalidator(
+            Arc::clone(&cache) as Arc<dyn epochfs_core::platform::KernelCacheInvalidator>
+        );
+        let mut fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        let attr = fs_a
+            .core_mut()
+            .lookup_op(ROOT_INODE_ID, OsStr::new("shared.txt"))
+            .unwrap();
+        // Warm `page_cached_inodes` via a clean O_RDONLY open.
+        let (ro_fh, ro_flags) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_RDONLY)
+            .unwrap();
+        assert_ne!(ro_flags & open_flags::VFS_FOPEN_KEEP_CACHE, 0);
+        fs_a.release_for_test(101, 1000, attr.ino, ro_fh).unwrap();
+        assert!(fs_a.page_cached_inodes.contains(&attr.ino));
+
+        // Owner PID 101 opens O_WRONLY and stages dirty bytes.
+        let (wr_fh, _) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_WRONLY)
+            .unwrap();
+        fs_a.core_mut()
+            .write_handle(101, wr_fh, 0, b"v1-new\n")
+            .unwrap();
+        fs_a.mark_writer_dirty(wr_fh);
+        assert!(fs_a.core().is_handle_dirty(wr_fh));
+
+        // Non-owner / forked child PID 999 closes duplicated fd -> `flush` does NOT seal yet,
+        // so `writer_fhs` dirty tracking and `page_cached_inodes` must stay armed for owner seal!
+        fs_a.flush_with_state(999, 1000, wr_fh).unwrap();
+        assert!(fs_a.core().is_handle_dirty(wr_fh));
+        assert_eq!(fs_a.writer_fhs.get(&wr_fh), Some(&(attr.ino, true)));
+        assert!(fs_a.page_cached_inodes.contains(&attr.ino));
+
+        // Owner PID 101 now flushes -> seals to lower and evicts same-view page cache!
+        fs_a.flush_with_state(101, 1000, wr_fh).unwrap();
+        assert!(!fs_a.core().is_handle_dirty(wr_fh));
+        assert_eq!(fs_a.writer_fhs.get(&wr_fh), Some(&(attr.ino, false)));
+        assert!(!fs_a.page_cached_inodes.contains(&attr.ino));
+        fs_a.release_for_test(101, 1000, attr.ino, wr_fh).unwrap();
+        assert_eq!(fs::read(lower_dir.join("shared.txt")).unwrap(), b"v1-new\n");
+
+        drop(fs_a);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn delayed_self_invalidation_forces_next_open_to_strip_keep_cache() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower_dir = dir.path().join("lower");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&lower_dir).unwrap();
+        fs::write(lower_dir.join("item.bin"), b"A-snapshot").unwrap();
+
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let router = PathRouter::load(&lower_dir).unwrap();
+        let branch_id = BranchId::new("main");
+        journal
+            .ensure_baseline_seeded(&lower_dir, &cas, &router, &branch_id)
+            .unwrap();
+        let cache = LinuxFuseCacheInvalidator::start(Duration::from_millis(1000), TtlPolicy::Fixed)
+            .unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower_dir,
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        let mut fs_a = EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1")
+            .with_cache(Some(Arc::clone(&cache)));
+
+        let attr = fs_a
+            .core_mut()
+            .lookup_op(ROOT_INODE_ID, OsStr::new("item.bin"))
+            .unwrap();
+        let (fh1, flags1) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_RDONLY)
+            .unwrap();
+        assert_ne!(flags1 & open_flags::VFS_FOPEN_KEEP_CACHE, 0);
+        fs_a.release_for_test(101, 1000, attr.ino, fh1).unwrap();
+
+        // Simulate a timed-out `invalidate_self_inode` (`pending_open_cache_evict` armed) even
+        // when the on-disk hash still equals `A-snapshot` (e.g. `A -> O_RDWR B -> O_WRONLY A`).
+        fs_a.cached_content_hash.remove(&attr.ino);
+        fs_a.pending_open_cache_evict.insert(attr.ino);
+
+        let (fh2, flags2) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_RDONLY)
+            .unwrap();
+        assert_eq!(
+            flags2 & open_flags::VFS_FOPEN_KEEP_CACHE,
+            0,
+            "pending_open_cache_evict must strip FOPEN_KEEP_CACHE on next open"
+        );
+        fs_a.release_for_test(101, 1000, attr.ino, fh2).unwrap();
+
+        // Subsequent clean reopen restores `FOPEN_KEEP_CACHE`.
+        let (fh3, flags3) = fs_a
+            .open_for_test(101, 1000, attr.ino, libc::O_RDONLY)
+            .unwrap();
+        assert_ne!(flags3 & open_flags::VFS_FOPEN_KEEP_CACHE, 0);
+        fs_a.release_for_test(101, 1000, attr.ino, fh3).unwrap();
+
+        drop(fs_a);
+        shared.shutdown();
     }
 }

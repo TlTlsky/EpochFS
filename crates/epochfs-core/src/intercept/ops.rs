@@ -3436,6 +3436,41 @@ impl ViewSessionCore {
         }
     }
 
+    /// Returns `true` when open handle `fh` still holds unsealed dirty mutations.
+    #[must_use]
+    pub fn is_handle_dirty(&self, fh: u64) -> bool {
+        if let Some((co_fh, ref co_h)) = self.handles.checked_out
+            && co_fh == fh
+        {
+            return match &co_h.kind {
+                HandleKind::TrackedWritable(tw) => {
+                    !tw.is_detached() && (tw.dirty || tw.is_new_file)
+                }
+                HandleKind::Passthrough { dirty, .. } | HandleKind::Bypassed { dirty, .. } => {
+                    *dirty
+                }
+                HandleKind::TrackedReadOnly { .. } => false,
+            };
+        }
+        match self.handles.get_entry(fh) {
+            Some(HandleEntry::SharedWritable { slot, .. }) => slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                .is_some_and(|tw| !tw.is_detached() && (tw.dirty || tw.is_new_file)),
+            Some(HandleEntry::Local(h)) => match &h.kind {
+                HandleKind::TrackedWritable(tw) => {
+                    !tw.is_detached() && (tw.dirty || tw.is_new_file)
+                }
+                HandleKind::Passthrough { dirty, .. } | HandleKind::Bypassed { dirty, .. } => {
+                    *dirty
+                }
+                HandleKind::TrackedReadOnly { .. } => false,
+            },
+            None => false,
+        }
+    }
+
     /// Flushes `fh` on descriptor `close()` when `caller_pid` is the opener or an active writer.
     pub fn flush_handle(
         &mut self,

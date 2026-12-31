@@ -19,8 +19,8 @@ use epochfs_core::readset::{ClaimStatus, ReadSetStatusEntry, readset_status};
 use epochfs_core::wal_meta::{Journal, MetaDb};
 use epochfs_linux::fuse_fs::InterceptConfig;
 use epochfs_linux::mount::{
-    DaemonRequest, DaemonResponse, TtlPolicy, build_multiview_probe,
-    run_mount_multiview_with_ttl_policy, send_daemon_request, unmount,
+    DaemonRequest, DaemonResponse, MountConfig, TtlPolicy, build_multiview_probe,
+    run_mount_multiview_with_config, send_daemon_request, unmount,
 };
 use tempfile::TempDir;
 
@@ -54,6 +54,16 @@ struct Env {
 
 impl Env {
     fn start(seed: &[(&str, &[u8])], ttl_ms: u64, policy: TtlPolicy, git: bool) -> Self {
+        Self::start_with_workers(seed, ttl_ms, policy, git, 1)
+    }
+
+    fn start_with_workers(
+        seed: &[(&str, &[u8])],
+        ttl_ms: u64,
+        policy: TtlPolicy,
+        git: bool,
+        fuse_workers: usize,
+    ) -> Self {
         let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let lower = root.path().join("lower");
         let mnt = root.path().join("mnt");
@@ -88,8 +98,15 @@ impl Env {
         let (probe, callbacks) = build_multiview_probe(&mnt, Some(runtime_dir), None).unwrap();
         let (lower_bg, mnt_bg, state_bg, ready_bg) =
             (lower.clone(), mnt.clone(), state_dir.clone(), ready.clone());
+        let mount_cfg = MountConfig {
+            conflict_mode: epochfs_core::model::ConflictMode::Sidecar,
+            bypass_enabled: true,
+            attr_ttl: Duration::from_millis(ttl_ms),
+            ttl_policy: policy,
+            fuse_workers,
+        };
         let daemon = thread::spawn(move || {
-            run_mount_multiview_with_ttl_policy(
+            run_mount_multiview_with_config(
                 &lower_bg,
                 &mnt_bg,
                 "pc-ttl",
@@ -103,10 +120,7 @@ impl Env {
                 },
                 probe,
                 callbacks,
-                epochfs_core::model::ConflictMode::Sidecar,
-                true,
-                Duration::from_millis(ttl_ms),
-                policy,
+                mount_cfg,
             )
         });
         let start = Instant::now();
@@ -155,10 +169,41 @@ impl Env {
     }
 }
 
+fn unmount_for_teardown(mnt: &Path) {
+    for _ in 0..30 {
+        if unmount(mnt).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = Command::new("fusermount3")
+        .args(["-u", "-q", "-z", "--"])
+        .arg(mnt)
+        .status();
+}
+
 impl Drop for Env {
     fn drop(&mut self) {
         if let Some(d) = self.daemon.take() {
-            let _ = unmount(&self.mnt);
+            unmount_for_teardown(&self.mnt);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !d.is_finished() && Instant::now() < deadline {
+                let _ = unmount(&self.mnt);
+                let _ = Command::new("fusermount3")
+                    .args(["-u", "-q", "-z", "--"])
+                    .arg(&self.mnt)
+                    .status();
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !d.is_finished() {
+                if !thread::panicking() {
+                    panic!(
+                        "FUSE daemon for '{}' failed to exit within 10s after unmount",
+                        self.mnt.display()
+                    );
+                }
+                return;
+            }
             let res = d.join().expect("daemon panicked");
             if !thread::panicking() {
                 res.expect("daemon returned error");
@@ -634,4 +679,144 @@ fn large_file_direct_io_sequential_readahead_and_cross_view_invalidation_live_fu
         .expect("ReadSet entry for huge.bin");
     assert_eq!(e.content_hash, hash_a);
     assert_eq!(e.status, ClaimStatus::Fresh);
+}
+
+#[test]
+fn retained_rdonly_concurrent_same_view_fsync_and_transient_ebusy_teardown_never_deadlock() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    let (a, b) = (blob(b'a', 32 * 1024), blob(b'b', 32 * 1024));
+    for workers in [1usize, 4usize] {
+        let env = Env::start_with_workers(
+            &[("limit.conf", &a), ("churn.conf", &a)],
+            1000,
+            TtlPolicy::Adaptive,
+            false,
+            workers,
+        );
+        let r = env.view("rd");
+        let w = env.view("wr");
+        let limit_rd = r.join("limit.conf");
+        let limit_wr = w.join("limit.conf");
+        let churn_rd = r.join("churn.conf");
+
+        let fd_a = std::sync::Arc::new(File::open(&limit_rd).unwrap());
+        let mut init_buf = vec![0u8; a.len()];
+        fd_a.read_exact_at(&mut init_buf, 0).unwrap();
+        assert_eq!(init_buf, a);
+
+        // Background thread 1: continuously reads retained `fd_a` on `limit.conf` (must always see
+        // exact snapshot `A`) AND hammers page-cached `O_RDONLY` opens/reads on `churn.conf`
+        // (racing `FUSE_READ` folio locks against same-view `O_RDWR`/`O_WRONLY` `fsync` evictions).
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_rd = std::sync::Arc::clone(&stop);
+        let fd_a_bg = std::sync::Arc::clone(&fd_a);
+        let limit_rd_bg = limit_rd.clone();
+        let churn_rd_bg = churn_rd.clone();
+        let (a_expected, b_expected) = (a.clone(), b.clone());
+        let reader = thread::spawn(move || {
+            let mut snap_buf = vec![0u8; a_expected.len()];
+            while !stop_rd.load(std::sync::atomic::Ordering::Relaxed) {
+                fd_a_bg.read_exact_at(&mut snap_buf, 0).unwrap();
+                assert_eq!(
+                    snap_buf, a_expected,
+                    "workers={workers}: retained fd_a snapshot corrupted"
+                );
+                // Cross-view reads on `limit.conf` are 100% snapshot-isolated (never mixed).
+                let cross_live = read_all(&limit_rd_bg);
+                assert!(
+                    cross_live == a_expected || cross_live == b_expected,
+                    "workers={workers}: torn cross-view read on limit.conf"
+                );
+                // Same-view `O_RDONLY` reads on `churn.conf` share kernel `i_mapping` with
+                // concurrent `O_RDWR` writes + `fsync` page-cache evictions without deadlocking.
+                let churn_bytes = read_all(&churn_rd_bg);
+                assert_eq!(
+                    churn_bytes.len(),
+                    a_expected.len(),
+                    "workers={workers}: unexpected churn.conf size"
+                );
+                assert!(
+                    churn_bytes
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &v)| v == a_expected[i] || v == b_expected[i]),
+                    "workers={workers}: corrupted byte on churn.conf"
+                );
+            }
+        });
+
+        for round in 0..20u32 {
+            let payload = if round % 2 == 0 { &b } else { &a };
+            // Same-view in-place `O_RDWR` and `O_WRONLY` writes + `fsync` on `churn.conf`
+            // while `reader` concurrently reads `churn.conf` through the same view's page cache.
+            if round % 2 == 0 {
+                let mut rwf = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&churn_rd)
+                    .unwrap();
+                rwf.write_all(payload).unwrap();
+                rwf.sync_all().unwrap();
+            } else {
+                let mut wf = OpenOptions::new().write(true).open(&churn_rd).unwrap();
+                wf.write_all(payload).unwrap();
+                wf.sync_all().unwrap();
+            }
+            // Cross-view `O_RDWR | O_TRUNC` + `fsync` on `limit.conf` while `fd_a` is retained.
+            let mut xwf = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&limit_wr)
+                .unwrap();
+            xwf.write_all(payload).unwrap();
+            xwf.sync_all().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(
+            read_all(&churn_rd),
+            a,
+            "workers={workers}: stale churn.conf after final fsync"
+        );
+
+        // Cross-view B -> A while `fd_a` is retained must rebind ReadSet to Fresh A.
+        overwrite(&limit_wr, &b);
+        assert_eq!(read_all(&limit_rd), b);
+        overwrite(&limit_wr, &a);
+        fd_a.read_exact_at(&mut init_buf, 0).unwrap();
+        assert_eq!(init_buf, a);
+        drop(fd_a);
+
+        let rs = env.readset("rd");
+        let e = rs
+            .iter()
+            .find(|e| e.rel_path.as_str() == "limit.conf")
+            .expect("ReadSet entry");
+        assert_eq!(e.content_hash, ContentHash::of(&a), "workers={workers}");
+        assert_eq!(e.status, ClaimStatus::Fresh, "workers={workers}");
+
+        // Hold an open file on `env.mnt` across the start of `drop(env)` for 80ms so the initial
+        // `fusermount3 -u` deterministically hits `EBUSY`, proving `Env::drop` retries cleanly
+        // instead of deadlocking forever on `d.join()`.
+        let busy_fd = File::open(env.mnt.join("limit.conf")).unwrap();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let holder = thread::spawn(move || {
+            tx_ready.send(()).unwrap();
+            thread::sleep(Duration::from_millis(80));
+            drop(busy_fd);
+        });
+        rx_ready.recv().unwrap();
+        let drop_start = Instant::now();
+        drop(env);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(5),
+            "workers={workers}: Env::drop took {:?}",
+            drop_start.elapsed()
+        );
+        holder.join().unwrap();
+    }
 }
