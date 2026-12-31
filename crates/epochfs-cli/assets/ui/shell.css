@@ -18,7 +18,7 @@ background:linear-gradient(45deg,transparent 50%,currentColor 50%) right 11px ce
 .tools{display:flex;align-items:center;gap:var(--s2);margin-left:auto;color:var(--mute);white-space:nowrap}
 .status>summary{padding:0 var(--s2)}
 .menu-panel .theme{display:none}
-.facts{display:grid;grid-template-columns:auto 1fr;gap:var(--s2) var(--s4);margin:0;white-space:normal}.facts dt{color:var(--mute)}.facts dd{margin:0;overflow-wrap:anywhere}
+.menu-panel .facts{padding:0;display:grid;grid-template-columns:auto 1fr;gap:var(--s2) var(--s4);margin:0;white-space:normal}.menu-panel .facts dt{color:var(--mute)}.menu-panel .facts dd{margin:0;overflow-wrap:anywhere}
 .mounts{list-style:none;margin:0 0 var(--s4);padding:0 0 var(--s4);display:grid;gap:var(--s2);border-bottom:1px solid var(--rule2);white-space:normal;overflow-wrap:anywhere}
 
 .offline{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s4);padding:var(--s2) var(--gutter);background:var(--banner-bg);color:var(--banner-fg)}
@@ -27,7 +27,7 @@ background:linear-gradient(45deg,transparent 50%,currentColor 50%) right 11px ce
 main{flex:1;min-height:0}
 /* 默认整页滚动;视图要自己分区滚动时加 .fill */
 .view{height:100%;overflow:auto;padding:var(--s2) var(--gutter) 0;scrollbar-gutter:stable;outline-offset:-2px}
-.view.fill{overflow:hidden;padding:0}
+.view.fill{overflow:hidden;padding:0;scrollbar-gutter:auto}
 /* 底部留白用占位,不用 padding:否则吸底的确认栏贴不到边 */
 .view:not(.fill)::after{content:"";display:block;height:var(--s5)}
 .tab-panel[hidden]{display:none!important}
