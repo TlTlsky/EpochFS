@@ -979,7 +979,7 @@
     }
     if (m.attached) return;
     m.attached = true;
-    fit(m, root);
+    fit(m, root, false);
     colorLater(m, root);
     if (!m.opts.layout && globalThis.ResizeObserver) {
       m.size = new ResizeObserver(() => (root.isConnected ? fit(m, root) : m.size.disconnect()));
@@ -987,12 +987,12 @@
     }
   }
 
-  function fit(m, root) {
+  function fit(m, root, keep = true) {
     const width = root.clientWidth;
     if (!width) return; // 在没打开的视图里
     root.classList.toggle("tight", width < NARROW);
     const next = wanted(m, width);
-    if (next !== m.layout) relayout(m, root, next);
+    if (next !== m.layout) relayout(m, root, next, keep);
   }
 
   function colorLater(m, root) {
@@ -1024,11 +1024,13 @@
     el.removeAttribute("data-raw");
   }
 
-  function relayout(m, root, layout) {
-    // 版式变了,眼前的那处改动留在原来的高度
+  function relayout(m, root, layout, keep = true) {
+    // 版式变了,眼前的那处改动留在原来的高度;刚画出来或改动不在视野里时不动滚动位置
     const box = scroller(root);
     const top = box ? box.getBoundingClientRect().top : 0;
-    const anchor = [...root.querySelectorAll("tr[data-h]")].find((r) => r.getBoundingClientRect().top >= top);
+    const bottom = Math.min(globalThis.innerHeight, box ? box.getBoundingClientRect().bottom : Infinity);
+    const inView = (r) => r.getBoundingClientRect().top >= top && r.getBoundingClientRect().top < bottom;
+    const anchor = keep ? [...root.querySelectorAll("tr[data-h]")].find(inView) : undefined;
     const y = anchor?.getBoundingClientRect().top;
     m.layout = layout;
     for (const [name, c] of Object.entries(COLS)) root.classList.toggle(c, name === layout);
