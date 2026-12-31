@@ -1432,6 +1432,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn importing_visible_content_requires_shard_sync_but_tracked_reads_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.o");
+        let data = b"import from a bypassed path";
+        fs::write(&src, data).unwrap();
+        let hash = ContentHash::of(data);
+        let state = dir.path().join("state");
+        let (journal, _) = crate::wal_meta::Journal::open(&state).unwrap();
+        let engine = EngineState::new(journal, std::time::Duration::ZERO);
+        let writer = CasStore::open(&state, Default::default()).unwrap();
+        let peer = CasStore::open(&state, Default::default()).unwrap();
+        let object = writer.object_path(&hash);
+
+        // The writer's link is visible even though its directory sync failed.
+        fsutil::FAIL_DIR_SYNC.set(Some(object.parent().unwrap().to_owned()));
+        let published = writer.put_bytes(data);
+        let read = capture_tracked_state_with_head(
+            &src,
+            &RelPath::new("input.o").unwrap(),
+            &peer,
+            &engine,
+            &BranchId::new("main"),
+            &TrackedHashCache::default(),
+            &File::open(&src).unwrap(),
+        );
+        let imported = capture_state_from_path(&src, Some(&peer));
+        fsutil::FAIL_DIR_SYNC.set(None);
+
+        assert!(published.is_err() && object.is_file());
+        assert_eq!(read.unwrap().0.content_hash, Some(hash));
+        assert!(imported.is_err(), "an import must cover its own CAS dependency");
+        let retry = capture_state_from_path(&src, Some(&peer)).unwrap();
+        assert_eq!(retry.content_hash, Some(hash));
+        assert_eq!(peer.get(&hash).unwrap(), data);
+    }
+
+    #[test]
     fn io_errno_maps_expected_kinds() {
         #[cfg(unix)]
         assert_eq!(
