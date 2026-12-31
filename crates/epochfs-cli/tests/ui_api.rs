@@ -577,6 +577,47 @@ fn online_decision_preserves_an_edited_untracked_sidecar() {
 }
 
 #[test]
+fn conflict_preview_tracks_sidecar_presence_and_link_itself() {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::new(&[("a.txt", "zero\n")], true);
+    ws.conflict(&ws.put(b"zero\n"));
+    let ui = Ui::start(&ws, &[]);
+    let path = ws.root.join("lower/a.txt.epochfs-conflict.s1.7");
+    let before = ui.conflict();
+    fs::remove_file(&path).unwrap();
+    let absent = ui.conflict();
+    assert_eq!(absent["sidecar_exists_on_disk"], false);
+    assert_ne!(before["preview_token"], absent["preview_token"]);
+    let external = ws.root.join("external");
+    fs::write(&external, "one\n").unwrap();
+    symlink(&external, &path).unwrap();
+    let linked = ui.conflict();
+    assert_ne!(linked["preview_token"], absent["preview_token"]);
+    assert_ne!(linked["preview_token"], before["preview_token"]);
+    fs::write(external, "different\n").unwrap();
+    assert_eq!(linked["preview_token"], ui.conflict()["preview_token"]);
+}
+
+#[test]
+fn whole_preview_does_not_delete_an_unseen_lower_file() {
+    let mut ws = Ws::new(&[("a.txt", "zero\n")], true);
+    if !ws.mount() {
+        return;
+    }
+    let ui = Ui::start(&ws, &[]);
+    ui.done("/api/checkpoints", &json!({ "name": "cp" }));
+    let shown = ui.get("/api/checkpoints?preview_cp=cp");
+    ws.write("lower", "unseen.txt", "preserve\n");
+    ui.refused(
+        "/api/restore",
+        &json!({"rev": "cp", "preview_token": shown["preview_token"]}),
+        409,
+        "PREVIEW_STALE",
+    );
+    assert_eq!(ws.read("lower/unseen.txt"), "preserve\n");
+}
+
+#[test]
 fn whole_preview_uses_the_mounts_no_bypass_policy() {
     for v3 in [false, true] {
         let mut ws = Ws::new(&[("a.txt", "zero\n")], v3);
