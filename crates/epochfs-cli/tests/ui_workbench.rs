@@ -886,6 +886,12 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
             .any(|e| e["actor_id"] == "system:epochfs" && e["op_label_zh"] == "版本恢复/裁决")
     );
 
+    // The restore is recorded at the root; its deleted path appears only in the deltas.
+    let (status, filtered) = ui.get_json("/api/history?branch=main&op=Restore&path=temp_rogue");
+    assert_eq!(status, 200);
+    assert_eq!(filtered["events"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["events"][0]["seq"], rest_rep["restore_event_seq"]);
+
     // Verify `before_seq` pagination contract used by "加载更多历史" and cross-page culprit jump.
     let (st_page1, page1) = ui.get_json("/api/history?branch=main&limit=2");
     assert_eq!(st_page1, 200);
@@ -956,6 +962,77 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     assert_eq!(fsck_inc["incremental_used"], true);
     assert!(fsck_inc["watermark_seq"].as_u64().is_some());
     assert_eq!(fsck_inc["wal"]["frames"], 0);
+}
+
+#[test]
+fn ui_history_searches_past_5000_recent_events_and_keeps_branch_filter_choices() {
+    let env = UiTestEnv::new("history");
+    let (mut journal, _) = Journal::open(&env.state_dir).unwrap();
+    let read = WorkspaceEvent {
+        seq: 0,
+        tx_id: 0,
+        timestamp_ns: 1_700_000_000_000_000_000,
+        actor_id: ActorId::new("reader"),
+        session_id: SessionId::new("recent"),
+        tool: ToolContext {
+            tool_name: "read_file".into(),
+            pid: 4242,
+            ppid: 1,
+            exe_basename: "test".into(),
+        },
+        trust_level: TrustLevel::L3,
+        evidence: EvidenceSource::MountView,
+        op: OpKind::Read,
+        branch_id: BranchId::new("main"),
+        rel_path: RelPath::new("src/shared.py").unwrap(),
+        dst_path: None,
+        inode_id: InodeId(11),
+        before_state: FileState::default(),
+        after_state: FileState::default(),
+        meta: EventMeta::default(),
+    };
+    let mut events = vec![read; 5004];
+    events[0].rel_path = RelPath::new("rare/first.py").unwrap();
+    events[1].op = OpKind::Rename;
+    events[1].rel_path = RelPath::new("src/old.py").unwrap();
+    events[1].dst_path = Some(RelPath::new("rare/renamed.py").unwrap());
+    events[5003].rel_path = RelPath::new("rare/latest.py").unwrap();
+    // Only the latter of these two records belongs to the newest 2,000.
+    events[3003].actor_id = ActorId::new("expired");
+    events[3003].session_id = SessionId::new("old");
+    events[3004].actor_id = ActorId::new("boundary");
+    events[3004].session_id = SessionId::new("included");
+    let receipt = journal.commit(events).unwrap();
+    assert!(receipt.materialized);
+    drop(journal);
+
+    let ui = env.spawn_ui(&[]);
+    let search = "/api/history?branch=main&path=rare&limit=2";
+    let (status, first) = ui.get_json(search);
+    assert_eq!(status, 200);
+    assert_eq!(first["events"].as_array().unwrap().len(), 2);
+    assert_eq!(first["events"][0]["seq"], receipt.seqs[5003]);
+    assert_eq!(first["events"][1]["seq"], receipt.seqs[1]);
+    assert_eq!(first["events"][1]["dst_path"], "rare/renamed.py");
+    assert_eq!(first["actors"], json!(["boundary", "reader"]));
+    assert_eq!(first["sessions"], json!(["included", "recent"]));
+
+    let (status, second) = ui.get_json(&format!("{search}&before_seq={}", receipt.seqs[1]));
+    assert_eq!(status, 200);
+    assert_eq!(second["events"].as_array().unwrap().len(), 1);
+    assert_eq!(second["events"][0]["seq"], receipt.seqs[0]);
+    assert_eq!(second["actors"], first["actors"]);
+    let (status, empty) = ui.get_json(&format!("{search}&before_seq=0"));
+    assert_eq!(status, 200);
+    assert_eq!(empty["events"], json!([]));
+    assert_eq!(empty["sessions"], first["sessions"]);
+
+    let (status, filtered) = ui.get_json(&format!("{search}&op=Read&actor=reader&session=recent"));
+    assert_eq!(status, 200);
+    assert_eq!(filtered["events"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered["events"][0]["seq"], receipt.seqs[5003]);
+    assert_eq!(filtered["events"][1]["seq"], receipt.seqs[0]);
+    assert_eq!(filtered["actors"], first["actors"]);
 }
 
 #[test]

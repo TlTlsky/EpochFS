@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,16 @@ struct Env {
 
 impl Env {
     fn start(seed: &[(&str, &[u8])], ttl_ms: u64, policy: TtlPolicy, git: bool) -> Self {
+        Self::start_with_cas(seed, ttl_ms, policy, git, CasConfig::default())
+    }
+
+    fn start_with_cas(
+        seed: &[(&str, &[u8])],
+        ttl_ms: u64,
+        policy: TtlPolicy,
+        git: bool,
+        cas_config: CasConfig,
+    ) -> Self {
         let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let lower = root.path().join("lower");
         let mnt = root.path().join("mnt");
@@ -80,7 +90,7 @@ impl Env {
             }
         }
         let (mut journal, _) = Journal::open(&state_dir).unwrap();
-        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let cas = CasStore::open(&state_dir, cas_config).unwrap();
         let router = PathRouter::load(&lower).unwrap();
         journal
             .ensure_baseline_seeded(&lower, &cas, &router, &BranchId::new("main"))
@@ -157,12 +167,44 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        if let Some(d) = self.daemon.take() {
-            let _ = unmount(&self.mnt);
-            let res = d.join().expect("daemon panicked");
-            if !thread::panicking() {
-                res.expect("daemon returned error");
+        let Some(daemon) = self.daemon.take() else {
+            return;
+        };
+        // A short-lived child can inherit an open fd. Joining after a failed unmount
+        // then waits forever because the daemon is still serving the mount.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !daemon.is_finished() {
+            match unmount(&self.mnt) {
+                Ok(()) => break,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    // Last-resort cleanup of this test's private mount. Fail the test even if
+                    // lazy detach succeeds, without masking an earlier panic.
+                    let _ = Command::new("fusermount3")
+                        .args(["-u", "-q", "-z", "--"])
+                        .arg(&self.mnt)
+                        .status();
+                    if !thread::panicking() {
+                        panic!("failed to unmount after 10s: {err}");
+                    }
+                    return;
+                }
             }
+        }
+        while !daemon.is_finished() {
+            if Instant::now() >= deadline {
+                if !thread::panicking() {
+                    panic!("daemon did not exit after unmount: {}", self.mnt.display());
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let result = daemon.join();
+        if !thread::panicking() {
+            result
+                .expect("daemon panicked")
+                .expect("daemon returned error");
         }
     }
 }
@@ -398,6 +440,56 @@ fn retained_rdonly_fd_keeps_snapshot_across_a_b_a_and_rebinds_readset() {
 }
 
 #[test]
+fn retained_rdonly_snapshot_survives_same_view_rdwr_before_and_after_fsync() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    let (a, b) = (blob(b'a', 8192 + 17), blob(b'b', 8192 + 17));
+    for (ttl, policy) in POLICIES {
+        let env = Env::start(&[("shared.bin", &a)], ttl, policy, false);
+        let path = env.view("same").join("shared.bin");
+        let held = File::open(&path).unwrap();
+        let mut buf = vec![0; a.len()];
+        held.read_exact_at(&mut buf, 0).unwrap();
+        assert!(buf == a, "{policy:?}/{ttl}: initial snapshot");
+
+        // Warm the writer's pages too. Read the retained fd before any new open can
+        // invalidate those pages and hide leakage through the shared inode mapping.
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all_at(&b, 0).unwrap();
+        writer.read_exact_at(&mut buf, 0).unwrap();
+        assert!(buf == b, "{policy:?}/{ttl}: writer lost its staged bytes");
+        held.read_exact_at(&mut buf, 0).unwrap();
+        assert!(
+            buf == a,
+            "{policy:?}/{ttl}: staged bytes leaked before fsync"
+        );
+        assert!(read_all(&path) == a, "{policy:?}/{ttl}: unsealed reopen");
+
+        writer.sync_all().unwrap();
+        held.read_exact_at(&mut buf, 0).unwrap();
+        assert!(
+            buf == a,
+            "{policy:?}/{ttl}: fsync changed retained snapshot"
+        );
+        assert!(read_all(&path) == b, "{policy:?}/{ttl}: stale after fsync");
+        drop(writer);
+        held.read_exact_at(&mut buf, 0).unwrap();
+        assert!(
+            buf == a,
+            "{policy:?}/{ttl}: reopen changed retained snapshot"
+        );
+        drop(held);
+        assert!(read_all(&path) == b, "{policy:?}/{ttl}: stale after close");
+    }
+}
+
+#[test]
 fn readdirplus_large_directory_listing_and_git_status_stay_accurate() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !fuse_available() {
@@ -503,4 +595,167 @@ fn cross_view_unlink_then_touch_under_ttl1000_and_rdwr_flush_load_never_fails() 
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     bg.join().unwrap();
+}
+
+#[test]
+fn teardown_retries_a_busy_mount_until_the_last_reader_closes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    let env = Env::start(&[("held", b"seed")], 0, TtlPolicy::Fixed, false);
+    let reader = File::open(env.mnt.join("held")).unwrap();
+    assert!(unmount(&env.mnt).is_err(), "must be busy with an open file");
+    let closer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(reader);
+    });
+    drop(env);
+    closer.join().unwrap();
+}
+
+#[test]
+fn concurrent_fsync_preserves_retained_snapshot_and_reopen_visibility() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    let (a, b) = (blob(b'a', 32 * 1024), blob(b'b', 32 * 1024));
+    let env = Env::start(
+        &[("held", &a), ("churn", &a)],
+        1000,
+        TtlPolicy::Adaptive,
+        false,
+    );
+    let reader = env.view("rd");
+    let other = env.view("wr").join("held");
+    let path = reader.join("held");
+    let churn = reader.join("churn");
+    let fd = File::open(&path).unwrap();
+    let mut snapshot = vec![0; a.len()];
+    fd.read_exact_at(&mut snapshot, 0).unwrap();
+    assert_eq!(snapshot, a);
+
+    // Keep one snapshot open across cross-view seals while the same view races
+    // buffered and direct writes against fresh opens of another inode.
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..40 {
+                fd.read_exact_at(&mut snapshot, 0).unwrap();
+                assert_eq!(snapshot, a);
+                let live = read_all(&path);
+                assert!(live == a || live == b, "torn cross-view read");
+                let bytes = read_all(&churn);
+                assert_eq!(bytes.len(), a.len());
+                assert!(
+                    bytes
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &v)| v == a[i] || v == b[i])
+                );
+            }
+        });
+        start.wait();
+        for i in 0..20 {
+            let payload = if i % 2 == 0 { &b } else { &a };
+            let mut writer = OpenOptions::new()
+                .read(i % 2 == 0)
+                .write(true)
+                .open(&churn)
+                .unwrap();
+            writer.write_all(payload).unwrap();
+            writer.sync_all().unwrap();
+            overwrite(&other, payload);
+        }
+    });
+    assert_eq!(read_all(&churn), a);
+    overwrite(&other, &b);
+    assert_eq!(read_all(&path), b);
+    overwrite(&other, &a);
+    fd.read_exact_at(&mut snapshot, 0).unwrap();
+    assert_eq!(snapshot, a);
+    drop(fd);
+    let rs = env.readset("rd");
+    let entry = rs.iter().find(|e| e.rel_path.as_str() == "held").unwrap();
+    assert_eq!(entry.content_hash, ContentHash::of(&a));
+    assert_eq!(entry.status, ClaimStatus::Fresh);
+}
+
+#[test]
+fn direct_io_keeps_unaligned_snapshot_across_cross_view_overwrites() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    // Exercise the large-file path without allocating two 65 MiB test fixtures.
+    const MIB: usize = 1024 * 1024;
+    let len = 3 * MIB + 4097;
+    let (a, b) = (blob(b'a', len), blob(b'b', len));
+    let env = Env::start_with_cas(
+        &[("large.bin", &a)],
+        1000,
+        TtlPolicy::Adaptive,
+        false,
+        CasConfig::new(MIB as u64),
+    );
+    let path = env.view("rd").join("large.bin");
+    let other = env.view("wr").join("large.bin");
+    let mut fd = File::open(&path).unwrap();
+    let mut buf = vec![0; MIB];
+    for chunk in a.chunks(MIB) {
+        fd.read_exact(&mut buf[..chunk.len()]).unwrap();
+        assert_eq!(&buf[..chunk.len()], chunk);
+    }
+    assert_eq!(fd.read(&mut buf).unwrap(), 0);
+    overwrite(&other, &b);
+    assert_eq!(ContentHash::of(&read_all(&path)), ContentHash::of(&b));
+    fd.read_exact_at(&mut buf[..4097], (len - 4097) as u64)
+        .unwrap();
+    assert_eq!(&buf[..4097], &a[len - 4097..]);
+    overwrite(&other, &a);
+    fd.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(buf, &a[..MIB]);
+    drop(fd);
+    let rs = env.readset("rd");
+    let entry = rs
+        .iter()
+        .find(|e| e.rel_path.as_str() == "large.bin")
+        .unwrap();
+    assert_eq!(entry.content_hash, ContentHash::of(&a));
+    assert_eq!(entry.status, ClaimStatus::Fresh);
+}
+
+#[test]
+fn adaptive_cache_tracks_git_branch_switches_across_views() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available() {
+        return;
+    }
+    let env = Env::start(&[("a.txt", b"v1\n")], 0, TtlPolicy::Adaptive, true);
+    let a = env.view("git-a");
+    let b = env.view("git-b");
+    let branch = run_git(&a, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    for view in [&a, &b] {
+        assert_eq!(run_git(view, &["status", "--porcelain"]), "");
+    }
+    assert_eq!(read_all(&b.join("a.txt")), b"v1\n");
+    run_git(&a, &["checkout", "-q", "-b", "cache-test"]);
+    overwrite(&a.join("a.txt"), b"v2\n");
+    run_git(&a, &["add", "a.txt"]);
+    run_git(&a, &["commit", "-q", "-m", "second"]);
+    assert_eq!(
+        run_git(&b, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "cache-test"
+    );
+    assert_eq!(run_git(&b, &["status", "--porcelain"]), "");
+    assert_eq!(read_all(&b.join("a.txt")), b"v2\n");
+    run_git(&b, &["checkout", "-q", branch.trim()]);
+    assert_eq!(run_git(&a, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
+    assert_eq!(read_all(&a.join("a.txt")), b"v1\n");
+    let rs = env.readset("git-b");
+    let entry = rs.iter().find(|e| e.rel_path.as_str() == "a.txt").unwrap();
+    assert_eq!(entry.content_hash, ContentHash::of(b"v2\n"));
+    assert_eq!(entry.status, ClaimStatus::Stale);
 }

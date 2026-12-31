@@ -1390,8 +1390,11 @@ function page() {
     if (!cp) return Promise.resolve(reply(200, {}));
     const shown = url.searchParams.get("branch") + "~" + cp;
     return new Promise((resolve) => previews.push({
-      ok: () => resolve(reply(200, { affected_files: [
-        { rel_path: shown, delta_kind_zh: "", before_size: 1, after_size: 1 }] })),
+      ok: (overrides = {}) => resolve(reply(200, {
+        branch: url.searchParams.get("branch"), preview_cp: cp, preview_token: "token-" + shown,
+        affected_files: [{ rel_path: shown, delta_kind_zh: "", before_size: 1, after_size: 1 }],
+        ...overrides,
+      })),
       fail: () => resolve(reply(500, { error: "scripted failure" })),
     }));
   };
@@ -1415,6 +1418,9 @@ function page() {
       const onScreen = $("restore-preview-panel").hidden ? null
         : ($("restore-preview-tbody").innerHTML.match(/[\w-]+~[\w-]+/) || [null])[0];
       if (!$("btn-confirm-restore").disabled) await fire("btn-confirm-restore", "click");
+      for (const p of posts) {
+        if (p.preview_token !== "token-" + onScreen) throw Error("wrong preview token");
+      }
       return { on_screen: onScreen, submitted: posts.map((p) => p.branch + "~" + p.rev) };
     },
   };
@@ -1422,6 +1428,10 @@ function page() {
 
 const scenarios = {
   async control(p) { await p.preview("cp-A"); p.previews[0].ok(); },
+  async missing_token(p) { await p.preview("cp-A"); p.previews[0].ok({ preview_token: null }); },
+  async wrong_branch(p) { await p.preview("cp-A"); p.previews[0].ok({ branch: "feature" }); },
+  async wrong_checkpoint(p) { await p.preview("cp-A"); p.previews[0].ok({ preview_cp: "other" }); },
+  async missing_list(p) { await p.preview("cp-A"); p.previews[0].ok({ affected_files: null }); },
   async second_preview_pending(p) {
     await p.preview("cp-A"); p.previews[0].ok(); await settle(); await p.preview("cp-B");
   },
@@ -1459,7 +1469,11 @@ fn e02_confirmed_restore_matches_the_preview_on_screen() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("SETUP: driver JSON"))
         .collect();
-    assert_eq!(results.len(), 5, "SETUP: driver: {}", describe(&out));
+    assert_eq!(results.len(), 9, "SETUP: driver: {}", describe(&out));
+    for invalid in &results[1..=4] {
+        assert!(invalid["on_screen"].is_null(), "{invalid}");
+        assert_eq!(invalid["submitted"], json!([]), "{invalid}");
+    }
     assert_eq!(
         results[0],
         json!({"name": "control", "on_screen": "main~cp-A", "submitted": ["main~cp-A"]}),
