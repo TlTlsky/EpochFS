@@ -2220,10 +2220,15 @@ fn restore_rev(body: &Value) -> std::result::Result<String, ApiError> {
         .ok_or_else(|| ApiError::bad_request("缺少恢复目标版本字段 'rev'"))
 }
 
-fn optional_token(body: &Value) -> std::result::Result<Option<&str>, ApiError> {
+/// The token of what the user has seen. Without it nothing is changed.
+fn required_token<'a>(body: &'a Value, action: &str) -> std::result::Result<&'a str, ApiError> {
     match body.get("preview_token") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(token)) => Ok(Some(token)),
+        None | Some(Value::Null) => Err(ApiError {
+            status: 400,
+            message: format!("缺少字段 'preview_token'：只能执行核对过的{action}，请先查看"),
+            code: Some("PREVIEW_REQUIRED"),
+        }),
+        Some(Value::String(token)) => Ok(token),
         Some(_) => Err(ApiError::bad_request("preview_token 必须是字符串")),
     }
 }
@@ -2416,11 +2421,7 @@ fn api_restore_post(app: &UiAppState, raw_body: &[u8]) -> std::result::Result<Va
     let rev = restore_rev(&body)?;
     let parsed_paths = restore_paths(&body)?;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let preview_token = optional_token(&body)?.ok_or_else(|| ApiError {
-        status: 400,
-        message: "缺少字段 'preview_token'：只能执行预览过的恢复，请先预览".into(),
-        code: Some("PREVIEW_REQUIRED"),
-    })?;
+    let preview_token = required_token(&body, "恢复")?;
 
     let branch_id = BranchId::new(&branch);
     let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)
@@ -2509,15 +2510,12 @@ fn api_conflicts_resolve_post(
     let keep = ConflictKeepStrategy::from_str(keep_raw)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
-    // Pages from before the token existed do not send one.
-    let preview_token = optional_token(&body)?;
+    let preview_token = required_token(&body, "裁决")?;
 
     let branch_id = BranchId::new(&branch);
     let work_dir = branch_work_dir(&app.state_dir, &app.meta, &branch)
         .map_err(ApiError::from_restore_anyhow)?;
-    if let Some(token) = preview_token {
-        ensure_conflict_is_current(app, &branch, &target, token)?;
-    }
+    ensure_conflict_is_current(app, &branch, &target, preview_token)?;
     let req = DaemonRequest::ResolveConflict {
         conflict: target.clone(),
         strategy: keep,
@@ -2539,9 +2537,7 @@ fn api_conflicts_resolve_post(
         },
         |journal| {
             // Changes made without a mount were only just recorded, after the check above.
-            if let Some(token) = preview_token
-                && let Err(err) = ensure_conflict_is_current(app, &branch, &target, token)
-            {
+            if let Err(err) = ensure_conflict_is_current(app, &branch, &target, preview_token) {
                 stale_preview = Some(err);
                 bail!("preview is stale");
             }

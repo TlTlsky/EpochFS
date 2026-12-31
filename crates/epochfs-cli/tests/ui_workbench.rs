@@ -717,6 +717,7 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
             "branch": "main",
             "target": "cfl-1",
             "keep": "prev",
+            "preview_token": cfl_open["conflicts"][0]["preview_token"],
         }),
     );
     assert_eq!(st_res, 200, "conflict resolve failed: {res_body}");
@@ -1268,6 +1269,7 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         &json!({
             "branch": "main",
             "target": live_cfl_id,
+            "preview_token": cfl_live["conflicts"][0]["preview_token"],
             "keep": "curr",
             "force": false,
         }),
@@ -1291,6 +1293,7 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
         &json!({
             "branch": "main",
             "target": live_cfl_id,
+            "preview_token": cfl_live["conflicts"][0]["preview_token"],
             "keep": "prev",
             "force": false,
         }),

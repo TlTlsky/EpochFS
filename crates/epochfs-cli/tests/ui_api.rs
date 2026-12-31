@@ -388,6 +388,7 @@ fn a_conflict_is_only_decided_as_it_was_shown() {
         let path = "/api/conflicts/resolve";
         ui.refuses_forged(path, &decide("prev", &shown["preview_token"]));
         assert_eq!(ui.post(path, &decide("prev", &json!(7))).0, 400);
+        ui.refused(path, &decide("prev", &Value::Null), 400, "PREVIEW_REQUIRED");
         ui.refused(path, &decide("prev", &json!("0")), 409, "PREVIEW_STALE");
 
         // Somebody goes on working on the file.
@@ -444,18 +445,6 @@ fn a_conflict_is_only_decided_as_it_was_shown() {
             (&json!("cfl-7"), &json!(false))
         );
     }
-}
-
-#[test]
-fn pages_without_the_conflict_token_still_work() {
-    let ws = Ws::new(&[("a.txt", "zero\n")], false);
-    ws.conflict(&ws.put(b"zero\n"));
-    let ui = Ui::start(&ws, &[]);
-    ui.done(
-        "/api/conflicts/resolve",
-        &json!({ "target": "cfl-7", "keep": "base" }),
-    );
-    assert_eq!(ws.read("lower/a.txt"), "zero\n");
 }
 
 #[test]

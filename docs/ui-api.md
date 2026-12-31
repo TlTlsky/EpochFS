@@ -11,7 +11,7 @@
 
 | 状态 | `code` | 含义 | 页面该做什么 |
 |---|---|---|---|
-| 400 | `PREVIEW_REQUIRED` | 恢复没带 `preview_token` | 页面的错误，先预览 |
+| 400 | `PREVIEW_REQUIRED` | 恢复或裁决没带 `preview_token` | 页面的错误，先预览 |
 | 400 | 无 | 参数或字段不合法 | 显示 `error` |
 | 403 | 无 | 令牌无效、来自别的网站 | 提示刷新页面 |
 | 404 | 无 | 检查点、冲突或分支不存在 | 重新读取列表 |
@@ -130,7 +130,7 @@
 {"branch":"main","conflict_id":"cfl-82","keep":"prev","force":false,"preview_token":"…"}
 ```
 
-文件或冲突在用户查看之后变过，返回 409 `PREVIEW_STALE`。目前不带令牌仍能裁决，只为兼容旧页面；新页面必须带，之后会改为强制。
+文件或冲突在用户查看之后变过，返回 409 `PREVIEW_STALE`。不带令牌返回 400 `PREVIEW_REQUIRED`。
 
 ## 恢复
 
