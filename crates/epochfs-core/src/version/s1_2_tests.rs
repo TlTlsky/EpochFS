@@ -525,6 +525,40 @@ fn fork(ws: &Ws, rev: &str, name: &str) -> Result<()> {
 }
 
 #[test]
+fn checked_restore_rejects_a_moving_cross_branch_target() {
+    let ws = Ws::new(|l| put(&l.join("a"), "keep"));
+    ws.checkpoint("main", "before");
+    fork(&ws, "@head", "kid").unwrap();
+    let id = BranchId::new("main");
+    let spec = super::RevisionSpec::parse("kid@head").unwrap();
+    let preview = {
+        let (journal, _) = Journal::open(&ws.state).unwrap();
+        super::preview::restore_preview(journal.db(), &id, &spec, &[], Some(&ws.lower)).unwrap()
+    };
+    put(&ws.dir("kid").join("a"), "unseen");
+    ws.commit_disk("kid");
+    let (mut journal, _) = Journal::open_for_branch(&ws.state, &id).unwrap();
+    let router = PathRouter::load(&ws.lower).unwrap();
+    let opts = RestoreOptions {
+        rev: "kid@head".into(),
+        ..Default::default()
+    };
+    let result = super::restore_with_journal_checked(
+        &mut journal,
+        &ws.lower,
+        &id,
+        &ws.cas(),
+        &router,
+        &opts,
+        Some(&preview.token),
+    );
+    assert!(
+        matches!(result, Err(EpochError::Conflict(msg)) if msg == super::preview::PREVIEW_STALE)
+    );
+    assert_eq!(fs::read(ws.lower.join("a")).unwrap(), b"keep");
+}
+
+#[test]
 fn e03_mode_restored_on_a_child_does_not_reach_the_parent() {
     let ws = Ws::new(|l| put(&l.join("run.sh"), "echo hi"));
     ws.checkpoint("main", "c1");

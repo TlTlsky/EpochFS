@@ -2689,6 +2689,19 @@ mod tests {
     }
 
     #[test]
+    fn preview_request_rejected_by_old_daemon_suggests_remount() {
+        for variant in ["RestorePreviewed", "ResolveConflictPreviewed"] {
+            let err = anyhow::anyhow!(
+                "invalid daemon request JSON: unknown variant `{variant}`, expected one of ..."
+            );
+            let api = super::confirmed_report::<()>(Err(err)).unwrap_err();
+            assert_eq!(api.status, 409);
+            assert_eq!(api.code, Some("DAEMON_OUTDATED"));
+            assert!(api.message.contains("重新挂载"));
+        }
+    }
+
+    #[test]
     fn restore_writable_handle_conflict_maps_to_409_with_chinese_prompt() {
         let err = anyhow::anyhow!(
             "conflict: cannot restore while 1 active in-flight writable handle(s) exist; close writers or pass --force"

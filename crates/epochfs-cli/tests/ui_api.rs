@@ -84,6 +84,10 @@ impl Ws {
 
     /// `false` when this machine cannot mount FUSE.
     fn mount(&mut self) -> bool {
+        self.mount_with(&[])
+    }
+
+    fn mount_with(&mut self, extra: &[&str]) -> bool {
         let fuse = fs::File::options().read(true).write(true).open("/dev/fuse");
         if fuse.is_err() {
             eprintln!("skipped: /dev/fuse unavailable");
@@ -93,6 +97,7 @@ impl Ws {
         let mut child = self
             .cmd(&["mount", "--lower", "lower", "--state-dir", "state"])
             .args(["--branch", "main", "--mountpoint", "mnt"])
+            .args(extra)
             .args(["--coalesce-ms", "60000", "--ready-file"])
             .arg(&ready)
             .stdout(Stdio::null())
@@ -140,7 +145,7 @@ impl Ws {
     fn conflict(&self, base: &FileState) -> u64 {
         let (_, prev) = self.change("s1", "a.txt", base, b"one\n");
         fs::write(self.root.join("lower/a.txt"), "two\n").unwrap();
-        fs::write(self.root.join("lower/a.txt.conflict-s1-7"), "one\n").unwrap();
+        fs::write(self.root.join("lower/a.txt.epochfs-conflict.s1.7"), "one\n").unwrap();
         let curr = self.put(b"two\n");
         let hash = |state: &FileState| state.content_hash;
         let mut ev = event("s2", "a.txt", prev.clone(), curr.clone());
@@ -163,10 +168,10 @@ impl Ws {
             curr_size: Some(curr.size),
             prev_actor: Some(ActorId::new("agent:codex")),
             prev_session: Some(SessionId::new("s1")),
-            sidecar_path: Some(RelPath::new("a.txt.conflict-s1-7").unwrap()),
+            sidecar_path: Some(RelPath::new("a.txt.epochfs-conflict.s1.7").unwrap()),
         });
-        let sidecar = event("s2", "a.txt.conflict-s1-7", FileState::default(), prev);
-        self.commit(vec![ev, sidecar])[0]
+        // A real sidecar bypasses tracking; only the conflicting write has an event.
+        self.commit(vec![ev])[0]
     }
 }
 
@@ -456,7 +461,7 @@ fn a_conflict_shows_what_a_decision_discards_in_long_files() {
 
 /// Let the UI finish its own checks, then write through FUSE before forwarding the actual
 /// request. The mount's 60-second coalescer may still hold this write when the request arrives.
-fn write_during_dispatch(ws: &Ws, ui: &Ui, endpoint: &str, body: &Value) {
+fn write_during_dispatch(ws: &Ws, ui: &Ui, endpoint: &str, body: &Value, path: &str) {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     let socket = ws.root.join("state/daemon.sock");
@@ -481,7 +486,7 @@ fn write_during_dispatch(ws: &Ws, ui: &Ui, endpoint: &str, body: &Value) {
             // Flush is the UI's initial read barrier. Only delay the mutating request.
             if serde_json::from_str::<Value>(&line).unwrap().is_object() {
                 assert!(!wrote);
-                ws.write("mnt", "a.txt", "unseen\n");
+                ws.write("mnt", path, "new\n");
                 wrote = true;
             }
             let mut daemon = UnixStream::connect(&original).unwrap();
@@ -500,7 +505,7 @@ fn write_during_dispatch(ws: &Ws, ui: &Ui, endpoint: &str, body: &Value) {
         (409, &json!("PREVIEW_STALE")),
         "{reply}"
     );
-    assert_eq!(ws.read("mnt/a.txt"), "unseen\n");
+    assert_eq!(ws.read(&format!("mnt/{path}")), "new\n");
 }
 
 #[test]
@@ -522,7 +527,7 @@ fn online_restore_checks_the_preview_after_dispatch() {
                 preview["preview_token"].clone(),
             )
         };
-        write_during_dispatch(&ws, &ui, "/api/restore", &confirm());
+        write_during_dispatch(&ws, &ui, "/api/restore", &confirm(), "a.txt");
         assert_eq!(ui.get("/api/history?op=Restore")["events"], json!([]));
         ui.done("/api/restore", &confirm());
         assert_eq!(ws.read("mnt/a.txt"), "zero\n");
@@ -542,11 +547,57 @@ fn online_decision_checks_the_preview_after_dispatch() {
             json!({ "target": "cfl-7", "keep": "prev", "force": true,
                 "preview_token": ui.conflict()["preview_token"] })
         };
-        write_during_dispatch(&ws, &ui, "/api/conflicts/resolve", &confirm());
+        write_during_dispatch(&ws, &ui, "/api/conflicts/resolve", &confirm(), "a.txt");
         assert_eq!(ui.conflict()["status"], "Open");
-        assert_eq!(ws.read("mnt/a.txt.conflict-s1-7"), "one\n");
+        assert_eq!(ws.read("mnt/a.txt.epochfs-conflict.s1.7"), "one\n");
         ui.done("/api/conflicts/resolve", &confirm());
         assert_eq!(ws.read("mnt/a.txt"), "one\n");
+    }
+}
+
+#[test]
+fn online_decision_preserves_an_edited_untracked_sidecar() {
+    for v3 in [false, true] {
+        let mut ws = Ws::new(&[("a.txt", "zero\n")], v3);
+        ws.conflict(&ws.put(b"zero\n"));
+        if !ws.mount() {
+            return;
+        }
+        let ui = Ui::start(&ws, &[]);
+        let sidecar = "a.txt.epochfs-conflict.s1.7";
+        let shown = ui.conflict();
+        assert_eq!(shown["sidecar_exists_on_disk"], true);
+        let body = json!({ "target": "cfl-7", "keep": "prev", "force": true,
+            "preview_token": shown["preview_token"] });
+        write_during_dispatch(&ws, &ui, "/api/conflicts/resolve", &body, sidecar);
+        assert_eq!(ws.read("mnt/a.txt"), "two\n");
+        assert_eq!(ui.conflict()["status"], "Open");
+        assert_eq!(ui.get("/api/history?op=Restore")["events"], json!([]));
+    }
+}
+
+#[test]
+fn whole_preview_uses_the_mounts_no_bypass_policy() {
+    for v3 in [false, true] {
+        let mut ws = Ws::new(&[("a.txt", "zero\n")], v3);
+        if !ws.mount_with(&["--no-bypass"]) {
+            return;
+        }
+        let ui = Ui::start(&ws, &[]);
+        ui.done("/api/checkpoints", &json!({ "name": "cp" }));
+        ws.write("mnt", "built.o", "tracked\n");
+        let ask = json!({ "rev": "cp" });
+        let shown = ui.get("/api/checkpoints?preview_cp=cp");
+        assert_eq!(shown["affected_files"][0]["rel_path"], "built.o", "{shown}");
+        assert_eq!(
+            ui.done("/api/restore/preview", &ask)["preview_token"],
+            shown["preview_token"]
+        );
+        ui.done(
+            "/api/restore",
+            &set(ask, "preview_token", shown["preview_token"].clone()),
+        );
+        assert!(!ws.root.join("mnt/built.o").exists());
     }
 }
 
