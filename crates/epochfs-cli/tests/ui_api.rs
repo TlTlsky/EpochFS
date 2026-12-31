@@ -454,6 +454,102 @@ fn a_conflict_shows_what_a_decision_discards_in_long_files() {
     assert_eq!(diff["omitted"][0]["right_lines"], 300_001 - 4_000);
 }
 
+/// Let the UI finish its own checks, then write through FUSE before forwarding the actual
+/// request. The mount's 60-second coalescer may still hold this write when the request arrives.
+fn write_during_dispatch(ws: &Ws, ui: &Ui, endpoint: &str, body: &Value) {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let socket = ws.root.join("state/daemon.sock");
+    let original = ws.root.join("real.sock");
+    fs::rename(&socket, &original).unwrap();
+    let proxy = UnixListener::bind(&socket).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let mut wrote = false;
+    let (status, reply) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| ui.post(endpoint, body));
+        wait_until("UI request", || {
+            if request.is_finished() {
+                return true;
+            }
+            let (mut client, _) = match proxy.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
+                Err(err) => panic!("{err}"),
+            };
+            let mut line = String::new();
+            BufReader::new(&client).read_line(&mut line).unwrap();
+            // Flush is the UI's initial read barrier. Only delay the mutating request.
+            if serde_json::from_str::<Value>(&line).unwrap().is_object() {
+                assert!(!wrote);
+                ws.write("mnt", "a.txt", "unseen\n");
+                wrote = true;
+            }
+            let mut daemon = UnixStream::connect(&original).unwrap();
+            daemon.write_all(line.as_bytes()).unwrap();
+            line.clear();
+            BufReader::new(daemon).read_line(&mut line).unwrap();
+            client.write_all(line.as_bytes()).unwrap();
+            false
+        });
+        request.join().unwrap()
+    });
+    fs::rename(original, socket).unwrap();
+    assert!(wrote, "request did not reach the daemon: {reply}");
+    assert_eq!(
+        (status, &reply["code"]),
+        (409, &json!("PREVIEW_STALE")),
+        "{reply}"
+    );
+    assert_eq!(ws.read("mnt/a.txt"), "unseen\n");
+}
+
+#[test]
+fn online_restore_checks_the_preview_after_dispatch() {
+    for v3 in [false, true] {
+        let mut ws = Ws::new(&[("a.txt", "zero\n")], v3);
+        if !ws.mount() {
+            return;
+        }
+        let ui = Ui::start(&ws, &[]);
+        ui.done("/api/checkpoints", &json!({ "name": "cp" }));
+        ws.write("mnt", "a.txt", "one\n");
+        let ask = json!({ "rev": "cp", "paths": ["a.txt"], "force": true });
+        let confirm = || {
+            let preview = ui.done("/api/restore/preview", &ask);
+            set(
+                ask.clone(),
+                "preview_token",
+                preview["preview_token"].clone(),
+            )
+        };
+        write_during_dispatch(&ws, &ui, "/api/restore", &confirm());
+        assert_eq!(ui.get("/api/history?op=Restore")["events"], json!([]));
+        ui.done("/api/restore", &confirm());
+        assert_eq!(ws.read("mnt/a.txt"), "zero\n");
+    }
+}
+
+#[test]
+fn online_decision_checks_the_preview_after_dispatch() {
+    for v3 in [false, true] {
+        let mut ws = Ws::new(&[("a.txt", "zero\n")], v3);
+        ws.conflict(&ws.put(b"zero\n"));
+        if !ws.mount() {
+            return;
+        }
+        let ui = Ui::start(&ws, &[]);
+        let confirm = || {
+            json!({ "target": "cfl-7", "keep": "prev", "force": true,
+                "preview_token": ui.conflict()["preview_token"] })
+        };
+        write_during_dispatch(&ws, &ui, "/api/conflicts/resolve", &confirm());
+        assert_eq!(ui.conflict()["status"], "Open");
+        assert_eq!(ws.read("mnt/a.txt.conflict-s1-7"), "one\n");
+        ui.done("/api/conflicts/resolve", &confirm());
+        assert_eq!(ws.read("mnt/a.txt"), "one\n");
+    }
+}
+
 #[test]
 fn a_conflict_is_only_decided_as_it_was_shown() {
     for v3 in [false, true] {
