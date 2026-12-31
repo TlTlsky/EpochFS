@@ -12,83 +12,116 @@
 </head>
 <body>
   <a class="skip-link" href="#workbench-main">跳到主要内容</a>
-  <!-- ===================================================================== -->
-  <!-- 视图 1（兼容 WHL-01 独立样式分区）：顶部工作区概览与断线重连监控栏      -->
-  <!-- ===================================================================== -->
-  <header id="workspace-overview-bar" class="whl-overview-bar" aria-label="工作区概览监控栏">
-    <div class="whl-topbar-row">
-      <div class="whl-brand-group">
-        <span class="whl-brand-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/>
-            <path d="M3 7l9 5 9-5"/>
-            <path d="M12 22V12"/>
-          </svg>
-        </span>
-        <div>
-          <h1 class="whl-brand-title">EpochFS 中文工作台</h1>
-          <p class="whl-brand-sub">面向智能体的版本化与因果溯源文件系统</p>
-        </div>
+  <aside class="rail" aria-label="工作台导航">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+        <path d="M1 27 20 16l19 11-19 11z" fill="#8576ff"/>
+        <path d="m1 20 19-11 19 11-19 11z" fill="#729bff" stroke="#131e38" stroke-width="1.6"/>
+        <path d="M1 13 20 2l19 11-19 11z" fill="#9ce6ff" stroke="#131e38" stroke-width="1.6"/>
+        <path d="m12 13 8-4.5 8 4.5-8 4.5z" fill="#162444"/>
+      </svg>
+      EpochFS
+    </div>
+    <div class="rail-label">工作台</div>
+    <nav class="main-tabs-bar" role="tablist" aria-label="功能视图切换" aria-orientation="vertical">
+      <button type="button" role="tab" id="tab-btn-timeline" class="main-tab-btn active" aria-selected="true" tabindex="0" aria-controls="panel-timeline" data-tab="timeline">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h3m5 0h8M4 12h3m5 0h8M4 18h3m5 0h8M5.5 6v12"/></svg>
+        <span>变更时间线</span>
+      </button>
+      <button type="button" role="tab" id="tab-btn-claims" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-claims" data-tab="claims">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5H4v16h16V5h-3M8 3h8v4H8zM8 14l3 3 5-6"/></svg>
+        <span>结论溯源</span><span id="tab-badge-claims" class="tab-count-badge" hidden>0</span>
+      </button>
+      <button type="button" role="tab" id="tab-btn-conflicts" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-conflicts" data-tab="conflicts">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 20h20L12 3zM12 9v4m0 3v.2"/></svg>
+        <span>并发冲突</span><span id="tab-badge-conflicts" class="tab-count-badge" hidden>0</span>
+      </button>
+      <button type="button" role="tab" id="tab-btn-checkpoints" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-checkpoints" data-tab="checkpoints">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5v5h5M3 10a9 9 0 1 1 1 7m8-10v5l3 2"/></svg>
+        <span>检查点与恢复</span>
+      </button>
+      <button type="button" role="tab" id="tab-btn-merge" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-merge" data-tab="merge">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 7v10M18 17v-2C18 7 6 14 6 7M6 3a2 2 0 1 1 0 4 2 2 0 1 1 0-4M6 17a2 2 0 1 1 0 4 2 2 0 1 1 0-4M18 17a2 2 0 1 1 0 4 2 2 0 1 1 0-4"/></svg>
+        <span>分支合并</span>
+      </button>
+    </nav>
+    <div class="rail-base">
+      <svg class="strata" aria-hidden="true" viewBox="0 0 200 140" fill="none">
+        <defs>
+          <linearGradient id="vein"><stop stop-color="#8595ff"/><stop offset="1" stop-color="#51d9ff"/></linearGradient>
+          <path id="ridge" d="M-12 74C29 76 27 24 66 37S125 95 160 41Q180 8 216 8"/>
+        </defs>
+        <g stroke="url(#vein)" stroke-width="1">
+          <use href="#ridge" transform="translate(0 0) scale(1 1.000)" opacity="0.84"/>
+          <use href="#ridge" transform="translate(0 4) scale(1 0.976)" opacity="0.79"/>
+          <use href="#ridge" transform="translate(0 8) scale(1 0.952)" opacity="0.75"/>
+          <use href="#ridge" transform="translate(0 12) scale(1 0.928)" opacity="0.70"/>
+          <use href="#ridge" transform="translate(0 16) scale(1 0.904)" opacity="0.66"/>
+          <use href="#ridge" transform="translate(0 20) scale(1 0.880)" opacity="0.61"/>
+          <use href="#ridge" transform="translate(0 24) scale(1 0.856)" opacity="0.57"/>
+          <use href="#ridge" transform="translate(0 28) scale(1 0.832)" opacity="0.52"/>
+          <use href="#ridge" transform="translate(0 32) scale(1 0.808)" opacity="0.48"/>
+          <use href="#ridge" transform="translate(0 36) scale(1 0.784)" opacity="0.43"/>
+          <use href="#ridge" transform="translate(0 40) scale(1 0.760)" opacity="0.39"/>
+          <use href="#ridge" transform="translate(0 44) scale(1 0.736)" opacity="0.34"/>
+          <use href="#ridge" transform="translate(0 48) scale(1 0.712)" opacity="0.30"/>
+          <use href="#ridge" transform="translate(0 52) scale(1 0.688)" opacity="0.26"/>
+          <use href="#ridge" transform="translate(0 56) scale(1 0.664)" opacity="0.21"/>
+        </g>
+      </svg>
+      <div class="rail-caption"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v12H3zM8 20h8m-4-4v4"/></svg> 本地工作区</div>
+    </div>
+  </aside>
+
+  <header id="workspace-overview-bar" aria-label="工作区概览监控栏">
+    <div class="topbar">
+      <div class="context">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h7l2 2h9v13H3zM3 10h18"/></svg>
+        <code id="ov-workspace-id">加载中…</code>
+        <span class="slash">/</span>
+        <label class="branch"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3v12m0 0c0-5 11-2 11-8M6 15a3 3 0 1 0 0 6 3 3 0 1 0 0-6M17 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5"/></svg>
+          <select id="branch-select" aria-label="切换工作区分支"><option>main</option></select>
+        </label>
       </div>
-
-      <div class="whl-context-controls">
-        <div class="whl-control-item">
-          <span class="whl-control-label">工作区</span>
-          <code id="ov-workspace-id" class="whl-code-pill">加载中...</code>
-        </div>
-
-        <div class="whl-control-item">
-          <label for="branch-select" class="whl-control-label">当前分支</label>
-          <select id="branch-select" class="whl-select" aria-label="切换工作区分支">
-            <option value="main">main</option>
-          </select>
-        </div>
-
-        <div class="whl-control-item">
-          <span class="whl-control-label">运行态</span>
-          <span id="ov-mount-status" class="status-badge status-badge-offline">检测中</span>
-        </div>
-
-        <div class="whl-refresh-box">
-          <span class="whl-refresh-time">上次刷新：<time id="last-refresh-time">--:--:--</time></span>
-          <button id="btn-refresh-now" type="button" class="btn btn-topbar">立即刷新</button>
-        </div>
+      <div class="sync">
+        <details class="mount-picker">
+          <summary><span id="ov-mount-status" class="status-badge status-badge-offline">检测中</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+          <div class="mount-panel"><strong>挂载路径与会话</strong><div id="ov-views-list">正在加载…</div></div>
+        </details>
+        <time id="last-refresh-time" title="上次刷新时间">--:--:--</time>
+        <button id="btn-refresh-now" type="button" class="btn refresh" title="刷新工作台" aria-label="刷新工作台"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg></button>
       </div>
     </div>
-
-    <div class="whl-views-strip" aria-label="活跃会话挂载入口">
-      <span class="whl-views-label">挂载入口与会话视图：</span>
-      <div id="ov-views-list" class="whl-views-chips">
-        <span class="whl-view-chip whl-view-chip-muted">正在读取活跃挂载视图...</span>
-      </div>
+    <div class="page-title">
+      <h1 id="view-title">变更时间线</h1>
+      <button id="btn-toggle-compare" class="btn btn-primary" type="button" aria-controls="compare-panel" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16l-4-4m4 12H4l4 4"/></svg>版本对比</button>
     </div>
-
-    <div class="whl-metrics-grid" role="region" aria-label="核心运行指标">
-      <div class="whl-metric-card">
-        <span class="whl-metric-label">历史事件总数</span>
-        <strong id="ov-total-events" class="whl-metric-value">0</strong>
-        <span id="ov-coalesce-sub" class="whl-metric-sub">写合并折叠比：1.00x</span>
+    <div class="metrics" role="region" aria-label="核心运行指标">
+      <div class="metric">
+        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>历史事件</span>
+        <strong id="ov-total-events">—</strong>
+        <span class="metric-sub" id="ov-coalesce-sub">正在读取</span>
       </div>
-      <div class="whl-metric-card">
-        <span class="whl-metric-label">CAS 对象与去重节省</span>
-        <strong id="ov-dedup-pct" class="whl-metric-value">--</strong>
-        <span id="ov-cas-sub" class="whl-metric-sub">CAS 对象数：0</span>
+      <div class="metric">
+        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6c0-5 16-5 16 0s-16 5-16 0v12c0 5 16 5 16 0V6M4 12c0 5 16 5 16 0"/></svg>去重节省</span>
+        <strong id="ov-dedup-pct">—</strong>
+        <span class="metric-sub" id="ov-cas-sub">正在读取</span>
       </div>
-      <div class="whl-metric-card">
-        <span class="whl-metric-label">锁等待均值 / 峰值</span>
-        <strong id="ov-lock-wait" class="whl-metric-value">0.00 / 0.00 ms</strong>
-        <span id="ov-lock-sub" class="whl-metric-sub">获取 0 次 · 争用(&gt;10µs) 0 次</span>
+      <div class="metric">
+        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 13a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 13l4-4M10 1h4"/></svg>平均锁等待</span>
+        <strong id="ov-lock-wait">—</strong>
+        <span class="metric-sub" id="ov-lock-sub">正在读取</span>
       </div>
-      <div class="whl-metric-card" id="metric-card-conflicts">
-        <span class="whl-metric-label">未决并发写冲突</span>
-        <strong id="ov-open-conflicts" class="whl-metric-value">0</strong>
-        <span class="whl-metric-sub">点击下方“并发冲突”页在线裁决</span>
-      </div>
-      <div class="whl-metric-card" id="metric-card-claims">
-        <span class="whl-metric-label">已过期测试结论</span>
-        <strong id="ov-stale-claims" class="whl-metric-value">0</strong>
-        <span id="ov-claims-sub" class="whl-metric-sub">共登记 0 条结论</span>
-      </div>
+      <button type="button" id="metric-card-conflicts" class="metric">
+        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 20h20L12 3zM12 9v4m0 3v.2"/></svg>待解决冲突</span>
+        <strong id="ov-open-conflicts">—</strong>
+        <span class="metric-sub">查看冲突记录 →</span>
+      </button>
+      <button type="button" id="metric-card-claims" class="metric">
+        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13V4H4v16h7M8 9h8m-8 4h3M15 16l6 6m0-6-6 6"/></svg>过期结论</span>
+        <strong id="ov-stale-claims">—</strong>
+        <span class="metric-sub" id="ov-claims-sub">正在读取</span>
+      </button>
     </div>
   </header>
 
@@ -112,53 +145,31 @@
   <!-- 全局操作结果通知条 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <!-- ===================================================================== -->
-  <!-- 主功能页签导航栏（五个核心交互页签，与顶部概览栏共同构成六个中文视图） -->
-  <!-- ===================================================================== -->
-  <nav class="main-tabs-bar" role="tablist" aria-label="功能视图切换">
-    <button type="button" role="tab" id="tab-btn-timeline" class="main-tab-btn active" aria-selected="true" aria-controls="panel-timeline" data-tab="timeline">
-      <span>1. 修改时间线与并排差异</span>
-    </button>
-    <button type="button" role="tab" id="tab-btn-claims" class="main-tab-btn" aria-selected="false" aria-controls="panel-claims" data-tab="claims">
-      <span>2. 测试结果与过期溯源</span>
-      <span id="tab-badge-claims" class="tab-count-badge" hidden>0</span>
-    </button>
-    <button type="button" role="tab" id="tab-btn-conflicts" class="main-tab-btn" aria-selected="false" aria-controls="panel-conflicts" data-tab="conflicts">
-      <span>3. 并发冲突副本与在线裁决</span>
-      <span id="tab-badge-conflicts" class="tab-count-badge" hidden>0</span>
-    </button>
-    <button type="button" role="tab" id="tab-btn-checkpoints" class="main-tab-btn" aria-selected="false" aria-controls="panel-checkpoints" data-tab="checkpoints">
-      <span>4. 检查点恢复与一致性自检</span>
-    </button>
-    <button type="button" role="tab" id="tab-btn-merge" class="main-tab-btn" aria-selected="false" aria-controls="panel-merge" data-tab="merge">
-      <span>5. 安全合并</span>
-    </button>
-  </nav>
-
   <main id="workbench-main" class="workbench-main">
     <!-- =================================================================== -->
     <!-- 视图 2：修改时间线与左右并排差异页                                  -->
     <!-- =================================================================== -->
     <section id="panel-timeline" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-timeline">
       <div class="filter-toolbar">
+        <span class="search-icon"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6"/></svg></span>
         <div class="filter-field">
-          <label for="tl-filter-path">路径筛选</label>
-          <input id="tl-filter-path" type="text" class="input-text" placeholder="输入文件路径子串，如 limit.conf">
+          <label class="sr-only" for="tl-filter-path">路径筛选</label>
+          <input id="tl-filter-path" type="text" class="input-text" placeholder="搜索文件路径…">
         </div>
         <div class="filter-field">
-          <label for="tl-filter-session">会话标识</label>
+          <label class="sr-only" for="tl-filter-session">会话标识</label>
           <select id="tl-filter-session" class="input-select">
             <option value="">全部会话</option>
           </select>
         </div>
         <div class="filter-field">
-          <label for="tl-filter-actor">操作主体</label>
+          <label class="sr-only" for="tl-filter-actor">操作主体</label>
           <select id="tl-filter-actor" class="input-select">
             <option value="">全部主体</option>
           </select>
         </div>
         <div class="filter-field">
-          <label for="tl-filter-op">操作类型</label>
+          <label class="sr-only" for="tl-filter-op">操作类型</label>
           <select id="tl-filter-op" class="input-select">
             <option value="">全部操作</option>
             <option value="Create">新建文件 (Create)</option>
@@ -177,33 +188,33 @@
           </select>
         </div>
         <div class="filter-field">
-          <label for="tl-sort-order">序号排序</label>
+          <label class="sr-only" for="tl-sort-order">序号排序</label>
           <select id="tl-sort-order" class="input-select">
-            <option value="desc">按 @seq 降序（最新在前）</option>
-            <option value="asc">按 @seq 升序（先后顺序）</option>
+            <option value="desc">最新优先</option>
+            <option value="asc">最早优先</option>
           </select>
         </div>
         <div class="filter-actions">
-          <button id="btn-tl-apply" type="button" class="btn btn-primary">应用筛选</button>
+          <button id="btn-tl-apply" type="button" class="btn btn-primary"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h4m4 0h10M7 5h4v4H7zM3 17h10m4 0h4M13 15h4v4h-4z"/></svg>筛选</button>
           <button id="btn-tl-reset" type="button" class="btn btn-secondary">重置</button>
         </div>
       </div>
 
       <!-- 任意两版本对比快捷栏 -->
-      <details class="rev-compare-bar">
-        <summary>跨版本/检查点自定义并排对比（支持 <code>@cp:名称</code>、<code>@seq:序号</code>、<code>@head</code>、<code>@work</code>）</summary>
+      <div id="compare-panel" class="rev-compare-bar" hidden>
+        <strong>对比版本</strong>　可输入检查点 <code>@cp:名称</code>、事件 <code>@seq:序号</code>、<code>@head</code> 或 <code>@work</code>
         <div class="rev-compare-inputs">
           <label>起始版本 <input id="rev-from-input" type="text" class="input-text" placeholder="如 @cp:cp-base 或 @seq:1"></label>
           <label>目标版本 <input id="rev-to-input" type="text" class="input-text" value="@work" placeholder="如 @head 或 @work"></label>
           <label>指定路径 <input id="rev-path-input" type="text" class="input-text" placeholder="可选，如 limit.conf"></label>
           <button id="btn-rev-compare" type="button" class="btn btn-primary">对比两版本差异</button>
         </div>
-      </details>
+      </div>
 
       <div class="split-workspace">
         <aside class="timeline-sidebar" aria-label="按序号排序的历史事件时间线">
           <div class="pane-header">
-            <h2>事件时间线（严格按 <code>@seq</code> 排序）</h2>
+            <h2>变更记录</h2>
             <span id="tl-count-label" class="muted-meta">0 条记录</span>
           </div>
           <ul id="timeline-list" class="timeline-list">
@@ -224,7 +235,10 @@
           <div class="sbs-diff-wrapper">
             <div class="pane-header">
               <h3 id="diff-pane-title">修改前后并排文本对比</h3>
-              <span id="diff-stats-summary" class="diff-stats-pills"></span>
+              <div class="diff-tools">
+                <span id="diff-stats-summary" class="diff-stats-pills"></span>
+                <button class="btn btn-secondary btn-sm" id="diff-expand" aria-pressed="false" title="展开差异" aria-label="展开差异" type="button"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
+              </div>
             </div>
             <div id="diff-sbs-container" class="sbs-diff-container">
               <div class="empty-placeholder">尚未选中事件</div>
@@ -241,8 +255,8 @@
       <div class="section-card">
         <div class="pane-header">
           <div>
-            <h2>测试结果与派生结论核验（执行结果 vs 适用状态分列）</h2>
-            <p class="section-desc">当依赖文件被并发修改后，结论自动不可逆转为“已过期”；点击“已过期”徽章或溯源按钮即可一键跳转至致失效事件的并排差异。</p>
+            <h2>测试结论</h2>
+            <p class="section-desc">依赖文件发生变更后，已有结论会过期。点击过期标记可追溯对应的修改。</p>
           </div>
           <div class="inline-controls">
             <label for="claims-filter-status" class="sr-only">按适用状态筛选</label>
@@ -279,7 +293,7 @@
       <div class="section-card">
         <div class="pane-header">
           <div>
-            <h2>会话读取依赖集（<code>ReadSet</code> 三级归因明细）</h2>
+            <h2>读取记录</h2>
             <p class="section-desc">记录各会话实际读取过的受控文件版本摘要、操作主体、最近读取工具及可信等级（L3/L2/L1）。</p>
           </div>
           <div class="inline-controls">
@@ -377,8 +391,8 @@
         <div class="section-card">
           <div class="pane-header">
             <div>
-              <h2>命名检查点与安全恢复（只追加审计）</h2>
-              <p class="section-desc">恢复前可先核对相对当前工作目录受影响的文件清单；执行恢复将由 <code>system:epochfs</code> 追加审计记录，原有历史完整保留。</p>
+              <h2>检查点</h2>
+              <p class="section-desc">确认前请核对受影响的文件。恢复会保留原有历史，并追加一条审计记录。</p>
             </div>
           </div>
 
@@ -447,8 +461,8 @@
         <div class="section-card">
           <div class="pane-header">
             <div>
-              <h2>存储一致性巡检（<code>epochfs fsck</code>）</h2>
-              <p class="section-desc">支持基于 <code>fsck_watermark.json</code> 水位线的毫秒级增量巡检，以及逐字节重算 BLAKE3 的全量内容校验。</p>
+              <h2>一致性检查</h2>
+              <p class="section-desc">增量检查关注上次检查后的变化。全量检查会重新计算文件的内容摘要。</p>
             </div>
           </div>
 

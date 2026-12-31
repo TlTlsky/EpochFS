@@ -28,6 +28,11 @@
     restorePreview: null,
     restorePreviewRequest: 0,
     pollTimer: null,
+    pendingPoll: null,
+    restoreBusy: false,
+    historyRequest: 0,
+    diffRequest: 0,
+    overviewRequest: 0,
     branches: [],
     // 屏幕上可以确认的合并预览 { body, token }；没有时为 null
     mergePreview: null,
@@ -112,8 +117,9 @@
       const text = await resp.text();
       let data = null;
       try {
-        data = text ? JSON.parse(text) : {};
+        data = JSON.parse(text);
       } catch (_e) {
+        if (resp.ok) throw new Error("工作台返回了无效数据，请刷新后重试。");
         data = { error: text || ("HTTP " + resp.status) };
       }
       if (!resp.ok) {
@@ -159,7 +165,7 @@
       const prev = state.branch;
       sel.innerHTML = list
         .map((b) => {
-          const tag = b.is_mounted ? " (已挂载)" : "";
+          const tag = b.is_mounted && b.branch_id !== prev ? " (已挂载)" : "";
           const selected = b.branch_id === prev ? " selected" : "";
           return `<option value="${escapeHtml(b.branch_id)}"${selected}>${escapeHtml(b.branch_id + tag)}</option>`;
         })
@@ -174,10 +180,13 @@
     }
   }
 
+  // A slow response must not replace a newer branch's live statistics.
   async function pollOverview() {
+    const request = ++state.overviewRequest;
     try {
       const q = "?branch=" + encodeURIComponent(state.branch);
       const ov = await apiRequest("/api/overview" + q);
+      if (request !== state.overviewRequest) return;
       state.lastSuccessTimeStr = formatHHMMSS(new Date());
       $("last-refresh-time").textContent = state.lastSuccessTimeStr;
       setDisconnectedState(false);
@@ -187,10 +196,10 @@
       const views = ov.views || [];
       if (ov.daemon_online) {
         statusEl.className = "status-badge status-badge-online";
-        statusEl.textContent = `在线挂载（${views.length} 个活跃视图）`;
+        statusEl.textContent = `已挂载 · ${views.length} 个视图`;
       } else {
         statusEl.className = "status-badge status-badge-offline";
-        statusEl.textContent = "离线审阅模式（未挂载）";
+        statusEl.textContent = "离线审阅";
       }
 
       const viewsBox = $("ov-views-list");
@@ -209,25 +218,27 @@
 
       const st = ov.stats || {};
       $("ov-total-events").textContent = String(st.total_events ?? 0);
-      $("ov-coalesce-sub").textContent = `写合并折叠比：${Number(st.coalescing_ratio ?? 1).toFixed(2)}x（原始写 ${st.raw_write_ops ?? 0} 次）`;
+      $("ov-coalesce-sub").textContent = `写入合并 ${Number(st.coalescing_ratio ?? 1).toFixed(2)}×`;
 
       if (st.dedup_saving_pct !== null && st.dedup_saving_pct !== undefined) {
         $("ov-dedup-pct").textContent = Number(st.dedup_saving_pct).toFixed(2) + "%";
       } else {
         $("ov-dedup-pct").textContent = "N/A";
       }
-      $("ov-cas-sub").textContent = `CAS 对象：${st.cas_objects ?? 0} 个（${formatBytes(st.cas_physical_bytes ?? 0)}）`;
+      $("ov-cas-sub").textContent = `${st.cas_objects ?? 0} 个对象 · ${formatBytes(st.cas_physical_bytes ?? 0)}`;
 
       if (ov.daemon_online) {
         const avgMs = Number(st.lock_wait_avg_ms ?? 0).toFixed(3);
         const maxMs = Number(st.lock_wait_max_ms ?? 0).toFixed(3);
         const avgUs = Number(st.lock_wait_avg_us ?? 0).toFixed(1);
         const maxUs = Number(st.lock_wait_max_us ?? 0).toFixed(1);
-        $("ov-lock-wait").textContent = `${avgMs} / ${maxMs} ms`;
-        $("ov-lock-sub").textContent = `${avgUs} / ${maxUs} µs · 获取 ${st.lock_acquire_count ?? 0} 次 · 争用 ${st.lock_contended_count ?? 0} 次`;
+        $("ov-lock-wait").textContent = `${avgMs} ms`;
+        $("ov-lock-sub").textContent = `峰值 ${maxMs} ms`;
+        $("ov-lock-wait").title = `均值 ${avgUs} µs · 峰值 ${maxUs} µs · 获取 ${st.lock_acquire_count ?? 0} 次 · 争用 ${st.lock_contended_count ?? 0} 次`;
       } else {
-        $("ov-lock-wait").textContent = "离线 (0 / 0 ms)";
-        $("ov-lock-sub").textContent = "挂载后实时采集守护进程锁等待耗时";
+        $("ov-lock-wait").textContent = "—";
+        $("ov-lock-wait").removeAttribute("title");
+        $("ov-lock-sub").textContent = "挂载后采集";
       }
 
       const openConflicts = Number(ov.open_conflicts ?? 0);
@@ -247,7 +258,7 @@
       clmBadge.hidden = staleClaims <= 0;
       clmBadge.textContent = String(staleClaims);
     } catch (_err) {
-      setDisconnectedState(true);
+      if (request === state.overviewRequest) setDisconnectedState(true);
     }
   }
 
@@ -402,10 +413,15 @@
   }
 
   async function loadTimeline(targetSeqToSelect) {
+    const request = ++state.historyRequest;
+    // A list refresh can fail. Keep any pending diff alive until the list
+    // actually replaces it, and respect later manual comparisons.
+    const diffAtStart = state.diffRequest;
     const params = buildTimelineQueryParams(null);
 
     try {
       const data = await apiRequest("/api/history?" + params.toString());
+      if (request !== state.historyRequest) return;
       let accumulated = ((data && data.events) || []).slice();
       let oldest = minEventSeq(accumulated);
       let hasMore = accumulated.length >= TIMELINE_PAGE_SIZE && oldest !== null && oldest > 1;
@@ -428,6 +444,7 @@
           const olderData = await apiRequest(
             "/api/history?" + buildTimelineQueryParams(oldest).toString()
           );
+          if (request !== state.historyRequest) return;
           const olderEvents = (olderData && olderData.events) || [];
           pagesFetched += 1;
           if (!olderEvents.length) {
@@ -443,6 +460,7 @@
           const targetedData = await apiRequest(
             "/api/history?" + buildTimelineQueryParams(targetSeq + 1).toString()
           );
+          if (request !== state.historyRequest) return;
           const targetedEvents = (targetedData && targetedData.events) || [];
           if (targetedEvents.length) {
             accumulated = accumulated.concat(targetedEvents);
@@ -457,6 +475,7 @@
 
       applyTimelineEventsState(accumulated, hasMore);
       renderTimelineList();
+      if (diffAtStart !== state.diffRequest) return;
 
       if (targetSeq !== null) {
         await selectTimelineEvent(targetSeq, "");
@@ -465,11 +484,16 @@
       } else if (state.events.length > 0) {
         await selectTimelineEvent(state.events[0].seq, "");
       } else {
-        $("diff-attribution-card").innerHTML = '<div class="empty-placeholder">当前筛选条件下无历史事件</div>';
+        ++state.diffRequest;
+        state.selectedSeq = null;
+        $("diff-pane-title").textContent = "内容差异";
+        $("diff-stats-summary").textContent = "";
+        $("diff-attribution-card").innerHTML = '<div class="empty-placeholder"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h7l2 2h9v13H3zM3 10h18"/></svg>当前筛选条件下无历史事件</div>';
         $("diff-sbs-container").innerHTML = '<div class="empty-placeholder">无差异可显示</div>';
         $("restore-delta-files-bar").hidden = true;
       }
     } catch (err) {
+      if (request !== state.historyRequest) return;
       showToast("加载历史时间线失败：" + err.message, true);
     }
   }
@@ -484,6 +508,7 @@
       return;
     }
     const btn = $("btn-tl-load-more");
+    const request = state.historyRequest;
     state.timelineLoadingMore = true;
     if (btn) {
       btn.disabled = true;
@@ -494,6 +519,7 @@
         "/api/history?" + buildTimelineQueryParams(state.timelineOldestSeq).toString()
       );
       const olderEvents = (data && data.events) || [];
+      if (request !== state.historyRequest) return;
       const merged = state.events.concat(olderEvents);
       const oldest = minEventSeq(merged);
       const hasMore = olderEvents.length >= TIMELINE_PAGE_SIZE && oldest !== null && oldest > 1;
@@ -530,16 +556,17 @@
         const cflBadge = ev.has_conflict
           ? '<span class="status-badge status-badge-open">含冲突副本</span>'
           : "";
-        return `<li class="${cls}" data-seq="${ev.seq}" tabindex="0">
+        return `<li class="${cls}" data-op="${escapeHtml(ev.op)}" data-seq="${ev.seq}" role="button" aria-pressed="${isSel}" tabindex="0">
           <div class="tl-item-top">
             <span><span class="tl-seq">#${ev.seq}</span> <span class="tl-op-tag">${escapeHtml(ev.op_label_zh || ev.op)}</span></span>
             ${cflBadge}
+            <time title="${escapeHtml(formatNsTimestamp(ev.timestamp_ns))}">${ev.timestamp_ns ? formatHHMMSS(new Date(ev.timestamp_ns / 1e6)) : ""}</time>
           </div>
           <div class="tl-path">${escapeHtml(pathDisp)}</div>
           <div class="tl-sub">
-            <span>会话: <strong>${escapeHtml(ev.session_id)}</strong></span>
-            <span>PID: <strong>${ev.pid}</strong></span>
-            <span class="${trustBadgeClass(ev.trust_level)}">${escapeHtml(ev.trust_level)} ${escapeHtml(ev.evidence_label_zh || ev.evidence)}</span>
+            <span>${escapeHtml(ev.actor_id || ev.session_id)}</span>
+            <span aria-hidden="true">·</span>
+            <span>${escapeHtml(ev.tool_name || ev.session_id)}</span>
           </div>
         </li>`;
       })
@@ -547,10 +574,25 @@
   }
 
   async function selectTimelineEvent(seq, optionalRestorePath) {
+    const request = ++state.diffRequest;
+    // Keep the list and keyboard focus intact when only the selection changes.
+    const previous = document.querySelector("#timeline-list .selected");
+    if (previous) {
+      previous.classList.remove("selected", "culprit-highlight");
+      previous.setAttribute("aria-pressed", "false");
+    }
     state.selectedSeq = Number(seq);
-    renderTimelineList();
 
     const activeItem = document.querySelector(`.timeline-item[data-seq="${state.selectedSeq}"]`);
+    if (activeItem) {
+      activeItem.classList.add("selected");
+      activeItem.setAttribute("aria-pressed", "true");
+    }
+    $("restore-delta-files-bar").hidden = true;
+    $("diff-attribution-card").textContent = "正在读取事件 #" + seq + "…";
+    $("diff-sbs-container").textContent = "";
+    $("diff-pane-title").textContent = "内容差异";
+    $("diff-stats-summary").textContent = "";
     if (activeItem && state.highlightedCulpritSeq === state.selectedSeq) {
       activeItem.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
@@ -564,12 +606,13 @@
 
     try {
       const diff = await apiRequest("/api/diff?" + params.toString());
+      if (request !== state.diffRequest) return;
       renderEventAttribution(diff);
       renderRestoreDeltasBar(seq, diff.restore_deltas || [], diff.selected_path || "");
 
       const bHash = shortHash(diff.before_meta && diff.before_meta.hash);
       const aHash = shortHash(diff.after_meta && diff.after_meta.hash);
-      $("diff-pane-title").textContent = `事件 #${seq} 并排差异 · ${diff.selected_path || (diff.attribution && diff.attribution.rel_path) || "(全局事件)"}`;
+      $("diff-pane-title").textContent = "内容差异";
       $("diff-stats-summary").innerHTML = `
         <span class="diff-pill-mod">修改 ${diff.modified_lines ?? 0} 行</span>
         <span class="diff-pill-add">+新增 ${diff.added_lines ?? 0} 行</span>
@@ -580,6 +623,8 @@
         `修改后文本 (${aHash})`
       );
     } catch (err) {
+      if (request !== state.diffRequest) return;
+      $("diff-attribution-card").textContent = "未能读取此事件的差异，请重试。";
       showToast("加载事件差异失败：" + err.message, true);
     }
   }
@@ -598,32 +643,32 @@
 
     $("diff-attribution-card").innerHTML = `
       <div class="attr-title-row">
-        <h3>事件 #${a.seq} · ${escapeHtml(a.op_label_zh || a.op)} <code>${escapeHtml(a.rel_path || ".")}</code></h3>
-        <span class="muted-meta">提交时间：${escapeHtml(formatNsTimestamp(a.timestamp_ns))}</span>
+        <h3><span class="tl-seq">#${a.seq}</span> <span class="tl-op-tag">${escapeHtml(a.op_label_zh || a.op)}</span> <code>${escapeHtml(diff.selected_path || a.rel_path || ".")}</code></h3>
+        <span class="muted-meta">${escapeHtml(formatNsTimestamp(a.timestamp_ns))}</span>
       </div>
       <div class="attr-grid">
         <div class="attr-cell">
-          <span class="attr-cell-label">1. 操作主体 (Actor)</span>
+          <span class="attr-cell-label">操作主体</span>
           <span class="attr-cell-val mono">${escapeHtml(a.actor_id)}</span>
         </div>
         <div class="attr-cell">
-          <span class="attr-cell-label">2. 所属会话 (Session)</span>
+          <span class="attr-cell-label">所属会话</span>
           <span class="attr-cell-val mono">${escapeHtml(a.session_id)}</span>
         </div>
         <div class="attr-cell">
-          <span class="attr-cell-label">3. 进程工具与 PID（同 PID 区分依据）</span>
+          <span class="attr-cell-label">进程工具</span>
           <span class="attr-cell-val mono">${escapeHtml(a.tool_name)} (PID: ${a.pid}, PPID: ${a.ppid})</span>
         </div>
         <div class="attr-cell">
-          <span class="attr-cell-label">4. 归因可信等级</span>
+          <span class="attr-cell-label">归因可信度</span>
           <span class="attr-cell-val"><span class="${trustBadgeClass(a.trust_level)}">${escapeHtml(a.trust_label_zh || a.trust_level)}</span></span>
         </div>
         <div class="attr-cell">
-          <span class="attr-cell-label">5. 归因证据来源</span>
+          <span class="attr-cell-label">证据来源</span>
           <span class="attr-cell-val">${escapeHtml(a.evidence_label_zh || a.evidence)}</span>
         </div>
         <div class="attr-cell">
-          <span class="attr-cell-label">6. 写合并次数与内容摘要</span>
+          <span class="attr-cell-label">合并次数与摘要</span>
           <span class="attr-cell-val mono">合并 ${a.coalesced_count} 次 · ${escapeHtml(bHash)} → ${escapeHtml(aHash)}</span>
         </div>
       </div>
@@ -658,13 +703,16 @@
     }
     const params = new URLSearchParams();
     params.set("branch", state.branch);
+    const request = ++state.diffRequest;
     params.set("from", fromRev);
     params.set("to", toRev);
     if (path) params.set("path", path);
 
     try {
       const diff = await apiRequest("/api/diff?" + params.toString());
+      if (request !== state.diffRequest) return;
       renderEventAttribution(diff);
+      $("diff-stats-summary").textContent = "";
       const files = diff.changed_files || [];
       const bar = $("restore-delta-files-bar");
       if (files.length > 1) {
@@ -683,6 +731,7 @@
       $("diff-pane-title").textContent = `${fromRev} → ${toRev} · ${diff.selected_path || "(无变更文件)"}`;
       $("diff-sbs-container").innerHTML = renderSideBySideTable(diff, fromRev, toRev);
     } catch (err) {
+      if (request !== state.diffRequest) return;
       showToast("跨版本对比失败：" + err.message, true);
     }
   }
@@ -704,6 +753,7 @@
 
     try {
       const data = await apiRequest("/api/claims?" + params.toString());
+      if (params.get("branch") !== state.branch) return;
       const claims = (data && data.claims) || [];
       const tbody = $("claims-tbody");
       if (!claims.length) {
@@ -761,6 +811,7 @@
 
     try {
       const data = await apiRequest("/api/readsets?" + params.toString());
+      if (params.get("branch") !== state.branch) return;
       const entries = (data && data.entries) || [];
       const tbody = $("readsets-tbody");
       if (!entries.length) {
@@ -1037,7 +1088,14 @@
     try {
       const data = await apiRequest("/api/checkpoints?" + params.toString());
       if (request !== state.restorePreviewRequest) return;
-      const files = (data && data.affected_files) || [];
+      const files = data?.affected_files;
+      if (!Array.isArray(files) || files.some((file) => typeof file?.rel_path !== "string" || !file.rel_path)) {
+        throw new Error("恢复预览缺少有效的文件清单，请重新预览。");
+      }
+      if (data.branch !== branch || data.preview_cp !== cpName ||
+          typeof data.preview_token !== "string" || !data.preview_token.trim()) {
+        throw new Error("恢复预览与所选分支或检查点不符，或缺少校验令牌，请重新预览。");
+      }
       $("restore-preview-title").textContent = `将分支 "${branch}" 恢复至检查点 "${cpName}" 前核对受影响文件（共 ${files.length} 项变更）`;
       const tbody = $("restore-preview-tbody");
       if (!files.length) {
@@ -1054,8 +1112,8 @@
           })
           .join("");
       }
-      state.restorePreview = { branch, cpName, token: data.preview_token || null };
-      $("btn-confirm-restore").disabled = false;
+      state.restorePreview = { branch, cpName, token: data.preview_token };
+      $("btn-confirm-restore").disabled = state.restoreBusy;
       $("restore-preview-panel").hidden = false;
     } catch (err) {
       if (request !== state.restorePreviewRequest) return;
@@ -1066,7 +1124,8 @@
   async function confirmExecuteRestore() {
     // 只提交屏幕上这份预览的分支与检查点，不读取当前页面状态
     const preview = state.restorePreview;
-    if (!preview) return;
+    if (!preview || state.restoreBusy || preview.branch !== state.branch) return;
+    state.restoreBusy = true;
     const force = $("restore-force-checkbox").checked;
     const errBox = $("restore-error-box");
     errBox.hidden = true;
@@ -1100,6 +1159,9 @@
         }
       }
       showToast("恢复受阻：" + err.message, true);
+    } finally {
+      state.restoreBusy = false;
+      $("btn-confirm-restore").disabled = !state.restorePreview;
     }
   }
 
@@ -1551,9 +1613,12 @@
      ======================================================================= */
   function switchTab(tabName, shouldLoad) {
     state.activeTab = tabName;
+    $("view-title").textContent = $("tab-btn-" + tabName).querySelector("span").textContent;
+    $("btn-toggle-compare").hidden = tabName !== "timeline";
     document.querySelectorAll(".main-tab-btn").forEach((btn) => {
       const isAct = btn.getAttribute("data-tab") === tabName;
       btn.classList.toggle("active", isAct);
+      btn.tabIndex = isAct ? 0 : -1;
       btn.setAttribute("aria-selected", isAct ? "true" : "false");
     });
     ["timeline", "claims", "conflicts", "checkpoints", "merge"].forEach((name) => {
@@ -1590,6 +1655,8 @@
         if (
           e.key !== "ArrowRight" &&
           e.key !== "ArrowLeft" &&
+          e.key !== "ArrowDown" &&
+          e.key !== "ArrowUp" &&
           e.key !== "Home" &&
           e.key !== "End"
         ) {
@@ -1597,9 +1664,9 @@
         }
         e.preventDefault();
         let nextIdx = idx;
-        if (e.key === "ArrowRight") {
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") {
           nextIdx = (idx + 1) % tabButtons.length;
-        } else if (e.key === "ArrowLeft") {
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
           nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
         } else if (e.key === "Home") {
           nextIdx = 0;
@@ -1615,14 +1682,69 @@
       });
     });
 
+    const narrow = window.matchMedia?.("(max-width: 1080px)");
+    const orient = () => document.querySelector(".main-tabs-bar").setAttribute(
+      "aria-orientation", narrow.matches ? "horizontal" : "vertical"
+    );
+    if (narrow) {
+      narrow.addEventListener("change", orient);
+      orient();
+    }
+    $("btn-toggle-compare").addEventListener("click", () => {
+      const panel = $("compare-panel");
+      panel.hidden = !panel.hidden;
+      $("btn-toggle-compare").setAttribute("aria-expanded", String(!panel.hidden));
+      if (!panel.hidden) $("rev-from-input").focus();
+    });
+    const expand = $("diff-expand");
+    const setWide = (wide) => {
+      $("panel-timeline").classList.toggle("wide", wide);
+      expand.setAttribute("aria-pressed", String(wide));
+      expand.title = wide ? "返回变更列表" : "展开差异";
+      expand.setAttribute("aria-label", expand.title);
+    };
+    expand.addEventListener("click", () => {
+      const wide = expand.getAttribute("aria-pressed") !== "true";
+      setWide(wide);
+      const target = wide ? $("diff-attribution-card") : $("timeline-list");
+      target.scrollIntoView({ block: "nearest" });
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.activeTab === "timeline") setWide(false);
+    });
+    const menu = document.querySelector(".mount-picker");
+    document.addEventListener("click", (event) => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && menu.open) {
+        menu.open = false;
+        menu.querySelector("summary").focus();
+      }
+    });
+
     $("branch-select").addEventListener("change", async (e) => {
       state.branch = e.target.value || "main";
+      ++state.historyRequest;
+      ++state.diffRequest;
+      state.events = [];
       state.selectedSeq = null;
+      state.highlightedCulpritSeq = null;
       state.selectedConflictId = null;
       state.conflicts = [];
       closeRestorePreview();
-      await pollOverview();
+      if (!$("btn-merge-preview").disabled) resetMergeResult();
+      $("timeline-list").textContent = "";
+      $("diff-attribution-card").textContent = "";
+      $("diff-sbs-container").textContent = "";
+      $("diff-stats-summary").textContent = "";
+      $("restore-delta-files-bar").hidden = true;
+      $("conflict-actions-bar").hidden = true;
+      $("checkpoints-tbody").textContent = "";
+      $("tl-filter-session").value = "";
+      $("tl-filter-actor").value = "";
       refreshActiveTab();
+      await pollOverview();
     });
 
     $("btn-refresh-now").addEventListener("click", async () => {
@@ -1779,9 +1901,19 @@
   async function bootstrap() {
     bindEvents();
     await loadBranches();
-    await pollOverview();
-    await loadTimeline();
-    state.pollTimer = setInterval(pollOverview, POLL_INTERVAL_MS);
+    await Promise.all([pollOverview(), loadTimeline()]);
+    // Keep background tabs idle and never pile up polling requests on slow workspaces.
+    const tick = async () => {
+      if (document.hidden || state.pendingPoll) return;
+      state.pendingPoll = pollOverview();
+      try {
+        await state.pendingPoll;
+      } finally {
+        state.pendingPoll = null;
+      }
+    };
+    document.addEventListener("visibilitychange", tick);
+    state.pollTimer = setInterval(tick, POLL_INTERVAL_MS);
   }
 
   if (document.readyState === "loading") {

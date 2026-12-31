@@ -19,7 +19,7 @@ use epochfs_core::concurrency::resolve_conflict_with_journal;
 use epochfs_core::model::{
     BranchId, ConflictKeepStrategy, ConflictStatus, ConflictStatusFilter, ContentHash, EpochError,
     EvidenceSource, FileKind, FileState, OpKind, RelPath, Seq, SessionId, TreeItemSnapshot,
-    TrustLevel,
+    TrustLevel, WorkspaceEvent,
 };
 use epochfs_core::readset::{
     ClaimFilter, ClaimKind, ClaimStatus, StaleCause, StaleReason, evaluate_claims_read_only,
@@ -1206,6 +1206,91 @@ fn api_overview(
     }))
 }
 
+#[derive(Default)]
+struct HistoryPage {
+    actors: BTreeSet<String>,
+    sessions: BTreeSet<String>,
+    events: Vec<WorkspaceEvent>,
+}
+
+fn read_history_page(
+    db: &MetaDb,
+    branch: &str,
+    mut filter: HistoryFilterExt,
+    before_seq: Option<Seq>,
+    path_sub: Option<&str>,
+) -> Result<HistoryPage> {
+    // Keep the filter choices and every scan batch on one snapshot while the daemon appends.
+    let snapshot = db.conn().unchecked_transaction()?;
+    let mut page = HistoryPage::default();
+    {
+        // Choices cover the latest 2,000 events on the branch, independent of pagination
+        // and search. Avoid decoding their tool details, states and potentially large deltas.
+        let mut stmt = snapshot.prepare(
+            "SELECT actor_id, session_id FROM events WHERE branch_id = ?1 ORDER BY seq DESC LIMIT 2000",
+        )?;
+        let mut rows = stmt.query([branch])?;
+        while let Some(row) = rows.next()? {
+            let actor = row.get_ref(0)?.as_str()?;
+            let session = row.get_ref(1)?.as_str()?;
+            if !page.actors.contains(actor) {
+                page.actors.insert(actor.to_owned());
+            }
+            if !page.sessions.contains(session) {
+                page.sessions.insert(session.to_owned());
+            }
+        }
+    }
+
+    filter.branch = Some(branch.to_owned());
+    filter.until_seq = before_seq.and_then(|seq| seq.checked_sub(1));
+    if before_seq != Some(0) {
+        page.events = match path_sub {
+            Some(needle) => search_history_paths(db, filter, needle)?,
+            None => db.query_history_ext(&filter)?,
+        };
+    }
+    snapshot.commit()?;
+    Ok(page)
+}
+
+fn search_history_paths(
+    db: &MetaDb,
+    mut filter: HistoryFilterExt,
+    needle: &str,
+) -> Result<Vec<WorkspaceEvent>> {
+    let limit = filter.limit;
+    // The core's path filter matches exact paths. The UI accepts literal substrings, including
+    // rename destinations and individual paths within whole-tree restores and merges.
+    filter.limit = 256;
+    let mut matches = Vec::with_capacity(limit);
+    loop {
+        let batch = db.query_history_ext(&filter)?;
+        let exhausted = batch.len() < filter.limit;
+        // Advance past the last candidate, even when none of the rows matched.
+        filter.until_seq = batch.last().and_then(|ev| ev.seq.checked_sub(1));
+        for ev in batch {
+            if ev.rel_path.as_str().contains(needle)
+                || ev
+                    .dst_path
+                    .as_ref()
+                    .is_some_and(|d| d.as_str().contains(needle))
+                || ev.meta.tree_deltas(ev.op).is_some_and(|deltas| {
+                    deltas.iter().any(|d| d.rel_path.as_str().contains(needle))
+                })
+            {
+                matches.push(ev);
+                if matches.len() == limit {
+                    return Ok(matches);
+                }
+            }
+        }
+        if exhausted || filter.until_seq.is_none() {
+            return Ok(matches);
+        }
+    }
+}
+
 fn api_history(
     app: &UiAppState,
     query: &BTreeMap<String, String>,
@@ -1245,60 +1330,27 @@ fn api_history(
         _ => 100,
     };
 
-    let all_branch_events = db
-        .query_history_ext(&HistoryFilterExt {
-            branch: Some(branch.clone()),
-            limit: 2000,
-            ..Default::default()
-        })
-        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
-
-    let mut actors = BTreeSet::new();
-    let mut sessions = BTreeSet::new();
-    for ev in &all_branch_events {
-        actors.insert(ev.actor_id.as_str().to_string());
-        sessions.insert(ev.session_id.as_str().to_string());
-    }
-
-    if let Some(0) = before_seq {
-        return Ok(json!({
-            "branch": branch,
-            "events": [],
-            "actors": actors,
-            "sessions": sessions,
-        }));
-    }
-
-    let raw_events = db
-        .query_history_ext(&HistoryFilterExt {
-            branch: Some(branch.clone()),
-            path: None,
+    let HistoryPage {
+        actors,
+        sessions,
+        events,
+    } = read_history_page(
+        &db,
+        &branch,
+        HistoryFilterExt {
             actor: actor_filter,
             session: session_filter,
             op: op_filter,
-            since_seq: None,
-            until_seq: before_seq.map(|b| b.saturating_sub(1)),
-            limit: if path_sub.is_some() { 5000 } else { limit },
-        })
-        .map_err(|e| ApiError::from_anyhow(anyhow::Error::from(e)))?;
+            limit,
+            ..Default::default()
+        },
+        before_seq,
+        path_sub.as_deref(),
+    )
+    .map_err(ApiError::from_anyhow)?;
 
-    let mut events_json = Vec::with_capacity(raw_events.len().min(limit));
-    for ev in raw_events {
-        if let Some(ref needle) = path_sub {
-            let matches_rel = ev.rel_path.as_str().contains(needle);
-            let matches_dst = ev
-                .dst_path
-                .as_ref()
-                .is_some_and(|d| d.as_str().contains(needle));
-            let matches_delta = ev
-                .meta
-                .tree_deltas(ev.op)
-                .is_some_and(|deltas| deltas.iter().any(|d| d.rel_path.as_str().contains(needle)));
-            if !matches_rel && !matches_dst && !matches_delta {
-                continue;
-            }
-        }
-
+    let mut events_json = Vec::with_capacity(events.len());
+    for ev in events {
         let has_conflict = matches!(
             ev.meta.conflict_status,
             ConflictStatus::WriteWriteConflict { .. }
@@ -1339,9 +1391,6 @@ fn api_history(
             "conflict_status": ev.meta.conflict_status,
             "audit_reason": audit_reason,
         }));
-        if events_json.len() >= limit {
-            break;
-        }
     }
 
     Ok(json!({
