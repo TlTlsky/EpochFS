@@ -1320,7 +1320,7 @@ fn conc4_live_checkpoint_and_restore_under_continuous_background_writes() {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Wait until forced restore has run, then verify ESTALE on write, uncached read, fsync, and close.
+        // Wait until forced restore has run, then verify that write, uncached read, fsync, and close fail.
         trigger_bg.wait();
 
         let write_err = f.write(b"// after-restore\n").unwrap_err();
@@ -1331,17 +1331,33 @@ fn conc4_live_checkpoint_and_restore_under_continuous_background_writes() {
         );
 
         // Seek back to 0 and drop kernel page-cache pages for `f` (opened O_RDWR) so `read()`
-        // does not hit EOF or cached pages in VFS, reaching FUSE `read` -> ESTALE.
+        // does not hit EOF or cached pages in VFS and has to reach FUSE `read`.
         f.seek(SeekFrom::Start(0)).unwrap();
         // SAFETY: `f.as_raw_fd()` is a valid open file descriptor.
         let _ = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         let mut buf = [0u8; 32];
         let read_err = f.read(&mut buf).unwrap_err();
-        assert_eq!(
-            read_err.raw_os_error(),
-            Some(libc::ESTALE),
-            "subsequent read on detached handle must return ESTALE, got {read_err:?}"
+        // Since Linux 6.19 `fuse_read_folio` drops the errno of a failed page read and the page
+        // cache reports every such failure as EIO.
+        assert!(
+            matches!(read_err.raw_os_error(), Some(libc::ESTALE | libc::EIO)),
+            "subsequent read on detached handle must be refused, got {read_err:?}"
         );
+
+        // A direct read passes our errno through on every kernel, so it must be exactly ESTALE.
+        // SAFETY: `f.as_raw_fd()` is a valid open file descriptor.
+        let rc = unsafe {
+            let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_DIRECT)
+        };
+        assert_eq!(rc, 0, "O_DIRECT: {}", io::Error::last_os_error());
+        let direct_err = f.read(&mut buf).unwrap_err();
+        assert_eq!(
+            direct_err.raw_os_error(),
+            Some(libc::ESTALE),
+            "direct read on detached handle must return ESTALE, got {direct_err:?}"
+        );
+        assert_eq!(buf, [0u8; 32], "a refused read must not hand out any bytes");
 
         let sync_err = f.sync_all().unwrap_err();
         assert_eq!(sync_err.raw_os_error(), Some(libc::ESTALE));
