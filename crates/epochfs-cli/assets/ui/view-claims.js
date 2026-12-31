@@ -94,7 +94,7 @@
     } catch (err) {
       if (!turn.current) return;
       chartRegion.error(reads ? "读取记录" : "结论", err, loadList);
-      if (!(reads ? own.reads : own.claims).length) factsRegion.empty({ title: "" });
+      if (!(reads ? own.reads : own.claims).length) clearSide();
     }
   }
 
@@ -117,20 +117,28 @@
   }
 
   /* ---- 上半部 ---- */
-  function render() {
+  function renderKey() {
     const reads = own.mode === "reads";
     $("claims-key").innerHTML = reads
       ? `<span>${glyph(true)}读的是现在这一版</span><span>${glyph(false)}读过以后又改了</span><span>空白：没有记录，无法确认有没有读过</span>`
       : `<span>${glyph(true)}仍然有效</span><span>${glyph(false)}断在依赖被改的那一刻</span>`;
     $("claims-lanes").hidden = reads;
     $("claims-matrix").hidden = !reads;
-    if (reads) renderMatrix();
+    showOffline();
+  }
+
+  function render() {
+    renderKey();
+    if (own.mode === "reads") renderMatrix();
     else renderLanes();
   }
 
   // 上半部没有内容时,下半部也不留旧的
   function nothing(options) {
     chartRegion.empty(options);
+    clearSide();
+  }
+  function clearSide() {
     sideGate.next();
     diffGate.next();
     $("claims-facts").innerHTML = "";
@@ -476,8 +484,10 @@
       own.mode = mode;
       own.limit = PAGE;
       own.dep = null;
+      own[mode] = []; // 重新取,不留切走之前的
       chartRegion.reset();
-      $("claims-fresh").hidden = true;
+      renderKey();
+      clearSide();
       loadList();
     });
     for (const id of ["claims-region", "claims-facts-region", "claims-diff-region"]) $(id).addEventListener("click", onClick);
@@ -505,6 +515,7 @@
         own.dep = params.file || null;
       }
     }
+    renderKey();
     await loadList();
   }
 
@@ -518,8 +529,14 @@
     $("claims-fresh").hidden = true;
   }
 
+  // 没有挂载时直接改的文件还没进历史,这时的“仍然有效”和“没有变”只到最后一次记录为止
+  function showOffline() {
+    $("claims-unmounted").hidden = state.pulse?.daemon_online !== false;
+  }
+
   // 有变化只提示,不打断正在看的内容
   function pulse(now, before) {
+    showOffline();
     const changed = own.mode === "reads" ? now.head_seq !== before.head_seq : now.claims !== before.claims || now.stale_claims !== before.stale_claims;
     if (!changed) return;
     $("claims-fresh").textContent = own.mode === "reads" ? "文件有新改动，更新" : "结论有变化，更新";
@@ -542,7 +559,7 @@
     </section>
     <section class="detail">
       <div class="split" data-axis="y" aria-label="调整图的高度"></div>
-      <div class="facts" id="claims-facts-region"><div id="claims-facts" aria-live="polite"></div></div>
+      <div class="facts" id="claims-facts-region"><p id="claims-unmounted" class="said" hidden>现在没有挂载。直接改过的文件要等下次挂载才会记下来，下面的状态可能不包括这些改动。</p><div id="claims-facts" aria-live="polite"></div></div>
       <div class="pane"><div class="diff" id="claims-diff-region" tabindex="0" role="region" aria-label="改动内容"><div id="claims-diff"></div></div></div>
     </section>
   </div>`;

@@ -10,7 +10,7 @@ ul{margin:0;padding:0;list-style:none}
 #cp-track{width:100%;height:100%;overflow:hidden}
 .trunk{--c:var(--ink)}.trunk .run{stroke-width:3}.trunk .run.un{stroke-width:2.2}
 .tick{stroke:var(--rule);stroke-width:1}.tick.strong{stroke:var(--rule2);stroke-width:1.6}
-.nick{stroke:var(--c);stroke-width:2.4}.nick.gone{opacity:.45}
+.nick{stroke:var(--c);stroke-width:2.4}.gone{opacity:.45}
 .post{cursor:pointer}.post rect{fill:transparent}.post path{stroke:var(--ink);stroke-width:1.4}.post circle{fill:var(--paper);stroke:var(--ink);stroke-width:2}
 .post.on path{stroke-width:2}.post.on circle{stroke-width:3}
 .back{transform-box:fill-box;transform-origin:100% 50%;transition:transform var(--d-moment) var(--inout)}.join .back{transform:scaleX(0)}

@@ -56,6 +56,8 @@
   const isMark = (e) => e.op === "Checkpoint" || e.op === "Fork";
   const checkpoint = (name) => own.checkpoints.find((c) => c.name === name);
   const targetName = (t) => t.cp || t.label || `第 ${t.seq} 号改动之后`;
+  // 接在“恢复到”“回到”后面:英文名字前空一格,中文说法不空
+  const toTarget = (t) => (t.cp ? ` ${t.cp}` : targetName(t));
   const targetSeq = (t) => (t.cp ? checkpoint(t.cp)?.seq : t.seq);
   const lastTime = () => Math.max(...own.checkpoints.map((c) => c.created_ns), ...own.events.slice(-1).map((e) => e.timestamp_ns), 0);
   // 和最近一次改动同一天的只写钟点
@@ -201,7 +203,7 @@
     const whole = target.cp && !paths.length;
     UI.setParams({ cp: target.cp, seq: target.seq, file: target.file });
     previewRegion.reset();
-    previewRegion.loading(`正在核对恢复到 ${targetName(target)} 会改动什么…`);
+    previewRegion.loading(`正在核对恢复到${toTarget(target)} 会改动什么…`);
     try {
       const data = whole
         ? await api(query("/api/checkpoints", { branch, preview_cp: rev }), { timeoutMs: PREVIEW_TIMEOUT_MS })
@@ -312,14 +314,14 @@
   }
 
   function renderPreview(target, files) {
-    const name = targetName(target);
+    const name = toTarget(target);
     const tally = counts(files);
     const cuts = tally.find(([k]) => k === "DeleteExtra")?.[1] || 0;
     const missing = files.filter((f) => f.content === "missing").length;
     const cp = target.cp && checkpoint(target.cp);
     const halfWritten = (cp?.in_flight_handles || []).filter((h) => !target.file || h.rel_path === target.file || h.rel_path.startsWith(`${target.file}/`));
 
-    $("restore-preview-title").textContent = target.file ? `只把一处恢复到 ${name}` : `恢复到 ${name}`;
+    $("restore-preview-title").textContent = target.file ? `只把一处恢复到${name}` : `恢复到${name}`;
     $("restore-scope").hidden = !target.file;
     $("restore-scope-path").innerHTML = target.file ? pathHTML(target.file) : "";
     $("restore-tally").innerHTML = files.length
@@ -342,7 +344,7 @@
     button.className = cuts ? "btn danger" : "btn go";
     button.textContent = cuts ? `恢复，并删除 ${cuts} 个文件` : files.length ? `恢复 ${files.length} 个文件` : "不用恢复";
     $("restore-consequence").innerHTML = files.length
-      ? `${esc(state.branch)} 会${target.file ? "有一处" : ""}回到 ${esc(name)}：${tally
+      ? `${esc(state.branch)} 会${target.file ? "有一处" : ""}回到${esc(name)}：${tally
           .map(([k, n]) => `<b class="${KINDS[k].cls}">${KINDS[k].brief} ${n} 个</b>`)
           .join("，")}`
       : "没有文件要改动";
@@ -365,7 +367,7 @@
       });
       if (onScreen()) await showDone(preview, report);
       else {
-        toast(`${preview.branch} 已恢复到 ${targetName(preview.target)}。`);
+        toast(`${preview.branch} 已恢复到${toTarget(preview.target)}。`);
         if (preview.branch === state.branch) expire("刚才的恢复已经完成，文件变了，这份清单不能再用。");
       }
       await Promise.all([UI.refreshStatus(), loadEvents()]);
@@ -391,7 +393,7 @@
   }
 
   async function showDone(preview, report) {
-    const name = targetName(preview.target);
+    const name = toTarget(preview.target);
     const moment = $("cp-track");
     if (window.matchMedia && !window.matchMedia("(prefers-reduced-motion:reduce)").matches) {
       moment.classList.add("join");
@@ -401,7 +403,7 @@
     }
     closePreview();
     const seq = report.audit_seq;
-    $("restore-done").innerHTML = `<h2 tabindex="-1">${preview.paths.length ? `已把 ${pathHTML(preview.paths[0])} 恢复到 ${esc(name)}` : `已恢复到 ${esc(name)}`}</h2>
+    $("restore-done").innerHTML = `<h2 tabindex="-1">${preview.paths.length ? `已把 ${pathHTML(preview.paths[0])} 恢复到${esc(name)}` : `已恢复到${esc(name)}`}</h2>
       <p class="line">删除了 ${Number(report.deleted_files) || 0} 个文件，写回了 ${Number(report.restored_files) || 0} 个。${report.detached_handles ? `${report.detached_handles} 个还开着的文件已断开，那些程序之后的写入会失败。` : ""}</p>
       ${report.skipped_git ? '<p class="line">.git 目录没有动。</p>' : ""}
       <p class="line">这次恢复也记进了历史，之前的改动仍可查到。</p>
@@ -493,7 +495,7 @@
     const raw = [...errors, ...warnings];
     return `${rep.ok
       ? `<p><b>${drift || warnings.length ? "存储完好，但有要留意的地方。" : "通过，没有发现问题。"}</b>用了 ${Number(rep.elapsed_ms) || 0} 毫秒。</p>`
-      : `<div class="note"><p><b>发现问题。</b>${problems.join("")}</p><p>先不要恢复或清理。卸载后可以试着修复：</p><code class="cmd">epochfs fsck --state-dir ${esc(rep.state_dir || "<状态目录>")}${rep.branch === "main" ? "" : ` --branch ${esc(rep.branch)}`}</code></div>`}
+      : `<div class="note"><p><b>发现问题。</b>${problems.join("")}</p><p>先不要恢复或清理。卸载后可以试着修复，损坏的内容不一定找得回来：</p><code class="cmd">epochfs fsck --state-dir ${esc(rep.state_dir || "<状态目录>")}${rep.branch === "main" ? "" : ` --branch ${esc(rep.branch)}`}</code></div>`}
       <dl class="kv">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
       ${raw.length ? `<details${rep.ok ? "" : " open"}><summary class="link">自检原文 ${raw.length} 条</summary><ul class="raw">${raw.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></details>` : ""}`;
   }
@@ -548,10 +550,11 @@
 
     let g = axis(X, t0, t1, W - L - R, 26, H - 8);
     g += `<g class="trunk">${own.older && known > L ? `<path class="run un" d="M${L} ${y}H${known}"/>` : ""}<path class="bleed" d="M${own.older ? known : L} ${y}H${now}"/><path class="run" d="M${own.older ? known : L} ${y}H${now}"/></g>`;
-    g += events
-      .filter((e) => !isMark(e))
-      .map((e) => `<path class="nick ${UI.who(e.actor_id)}${undone(e) ? " gone" : ""}" d="M${X(ms(e.timestamp_ns)).toFixed(1)} ${y + 9}v${small ? 8 : 12}"/>`)
-      .join("");
+    // 要撤掉的放进同一组再变淡,挤在一起时不会叠深
+    const nick = (e) => `<path class="nick ${UI.who(e.actor_id)}" d="M${X(ms(e.timestamp_ns)).toFixed(1)} ${y + 9}v${small ? 8 : 12}"/>`;
+    const changes = events.filter((e) => !isMark(e));
+    g += changes.filter((e) => !undone(e)).map(nick).join("");
+    g += `<g class="gone">${changes.filter(undone).map(nick).join("")}</g>`;
     g += `<g class="trunk"><circle class="sh" cx="${now + 0.8}" cy="${y + 1.6}" r="6.6"/><circle class="dot" cx="${now}" cy="${y}" r="6"/><circle class="hi" cx="${now - 1.8}" cy="${y - 1.9}" r="1.9"/></g><text class="halo" x="${now + 12}" y="${y + 5}" font-weight="600">现在</text>`;
 
     let label = `${state.branch} 上有 ${cps.length} 个检查点`;
@@ -564,7 +567,7 @@
       const words = partial ? "只退回一处" : `${small ? "" : "退回去，"}撤掉${all ? "" : "至少"} ${n} 次改动`;
       const mid = Math.max(L + 60, Math.min((x0 + now) / 2, W - 80));
       g += `<g class="back"><path class="arc" d="M${now} ${y - 9}V${y - 30}Q${now} ${y - 38} ${now - 8} ${y - 38}H${x0 + 8}Q${x0} ${y - 38} ${x0} ${y - 30}V${y - 18}"/><path class="tip" d="M${x0 - 5} ${y - 20}h10l-5 9z"/></g><text class="halo loss" x="${mid}" y="${y - 45}" text-anchor="middle" font-weight="600">${words}</text>`;
-      label = `从现在退回 ${targetName(shown.target)}，${words}`;
+      label = `从现在退回${toTarget(shown.target)}，${words}`;
     }
 
     // 名字挤在一起时只写得下的几个,选中的一定写
@@ -644,7 +647,7 @@
     if (target) await openPreview(target);
     else {
       closePreview();
-      previewRegion.empty({ title: "选一个检查点", hint: "这里会先列出恢复要删除和改动的每个文件，确认之后才执行。" });
+      previewRegion.empty({ title: "先建一个检查点", hint: "之后选中它，这里会先列出恢复要删除和改动的每个文件，确认之后才执行。" });
     }
     return events;
   }
