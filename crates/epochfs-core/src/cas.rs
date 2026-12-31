@@ -28,7 +28,8 @@ pub const DEFAULT_LARGE_FILE_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 /// Files up to this size are read into memory once by [`CasStore::put_file`] (dedup without temp).
-const SMALL_FILE_MAX: usize = STREAM_BUF_SIZE;
+/// Bound the per-writer payload to one default chunk, independent of the configured threshold.
+const SMALL_FILE_MAX: usize = DEFAULT_CHUNK_SIZE as usize;
 const DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
 const TMP_FILE_MODE: u32 = 0o600;
@@ -162,7 +163,11 @@ impl CasStore {
     #[must_use]
     pub fn object_path(&self, hash: &ContentHash) -> PathBuf {
         let hex = hash.to_hex();
-        self.cas_dir.join(&hex[..2]).join(&hex)
+        let mut path = PathBuf::with_capacity(self.cas_dir.as_os_str().len() + hex.len() + 4);
+        path.push(&self.cas_dir);
+        path.push(&hex[..2]);
+        path.push(hex);
+        path
     }
 
     /// Returns `true` if `hash` is stored, as a single object or through a chunk manifest.
@@ -287,7 +292,7 @@ impl CasStore {
             return Ok(PutOutcome::stored(hash, size, true));
         }
         #[cfg(target_os = "linux")]
-        if size > SMALL_FILE_MAX as u64
+        if size > STREAM_BUF_SIZE as u64
             && let Some(out) = self.put_file_copy_range(path, sync_shard_now)?
         {
             return Ok(out);
@@ -296,10 +301,10 @@ impl CasStore {
     }
 
     fn put_file_inner(&self, path: &Path, sync_shard_now: bool) -> Result<PutOutcome> {
-        let mut src = open_regular_source(path)?;
-        let len = src.metadata()?.len();
-        if len <= SMALL_FILE_MAX as u64 {
-            let mut data = Vec::with_capacity(len as usize);
+        let (mut src, len) = open_regular_source(path)?;
+        if len <= SMALL_FILE_MAX as u64 && len <= self.cfg.large_file_threshold {
+            // Leave room for the EOF probe, even for files exactly as long as reported.
+            let mut data = Vec::with_capacity(len as usize + 1);
             (&mut src)
                 .take(SMALL_FILE_MAX as u64 + 1)
                 .read_to_end(&mut data)?;
@@ -372,7 +377,7 @@ impl CasStore {
     fn put_file_copy_range(&self, path: &Path, sync_shard_now: bool) -> Result<Option<PutOutcome>> {
         use std::os::fd::AsRawFd;
 
-        let src = open_regular_source(path)?;
+        let (src, _) = open_regular_source(path)?;
         let (tmp_path, mut tmp_file) = self.create_tmp_part()?;
         let mut guard = TempPartGuard::new(tmp_path);
         let mut copied = 0u64;
@@ -426,7 +431,11 @@ impl CasStore {
     /// Reads the full raw bytes of the stored object identified by `hash`.
     pub fn get(&self, hash: &ContentHash) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
-        self.open_reader(hash)?.read_to_end(&mut buf)?;
+        // Dispatch once so File can reserve for the whole object before reading.
+        match self.open_reader(hash)? {
+            ObjectReader::Single(mut file) => file.read_to_end(&mut buf)?,
+            ObjectReader::Chunked(mut chunks) => chunks.read_to_end(&mut buf)?,
+        };
         Ok(buf)
     }
 
@@ -516,8 +525,7 @@ impl CasStore {
         sync_shard_now: bool,
     ) -> Result<bool> {
         failpoint::hit(failpoint::CAS_TMP_PARTIAL);
-        self.seal_tmp(tmp_file)?;
-        self.commit_tmp_object(&mut guard, hash, sync_shard_now)
+        self.commit_tmp_object(tmp_file, &mut guard, hash, sync_shard_now)
     }
 
     /// Makes a finished temporary file read-only and syncs it. Only then may it get its name.
@@ -562,6 +570,7 @@ impl CasStore {
 
     fn commit_tmp_object(
         &self,
+        tmp_file: File,
         guard: &mut TempPartGuard,
         hash: &ContentHash,
         sync_shard_now: bool,
@@ -572,6 +581,9 @@ impl CasStore {
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
         fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
         if fsutil::is_regular_file(&obj_path)? {
+            // A streaming writer learns the digest only after copying. No caller will
+            // observe this redundant .part file, so it needs neither chmod nor fsync.
+            drop(tmp_file);
             if sync_shard_now {
                 self.sync_shard_if_dirty(hash)?;
             }
@@ -579,6 +591,7 @@ impl CasStore {
             return Ok(true);
         }
 
+        self.seal_tmp(tmp_file)?;
         let tmp_path = guard
             .path()
             .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
@@ -669,7 +682,7 @@ impl CasStore {
 }
 
 /// Opens `path` read-only without following symlinks, requiring a regular file.
-fn open_regular_source(path: &Path) -> Result<File> {
+fn open_regular_source(path: &Path) -> Result<(File, u64)> {
     let lmeta = fs::symlink_metadata(path)?;
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(EpochError::InvalidArgument(format!(
@@ -681,13 +694,14 @@ fn open_regular_source(path: &Path) -> Result<File> {
     opts.read(true);
     fsutil::open_nofollow(&mut opts);
     let src = opts.open(path)?;
-    if !src.metadata()?.is_file() {
+    let meta = src.metadata()?;
+    if !meta.is_file() {
         return Err(EpochError::InvalidArgument(format!(
             "cas put_file expects a regular file: {}",
             path.display()
         )));
     }
-    Ok(src)
+    Ok((src, meta.len()))
 }
 
 fn stream_copy_and_hash(
@@ -820,6 +834,25 @@ mod tests {
         assert!(store.contains(&first.hash));
         assert_eq!(count_files_recursive(store.cas_dir()), 1);
         assert_eq!(count_tmp_entries(&store), 0);
+    }
+
+    #[test]
+    fn medium_dedup_does_not_need_a_writable_tmp_directory() {
+        let dir = tempdir().unwrap();
+        let store = CasStore::open(dir.path(), CasConfig::default()).unwrap();
+        let src = dir.path().join("medium.bin");
+        let data = vec![0x3b; 1024 * 1024];
+        fs::write(&src, &data).unwrap();
+        let first = store.put_file(&src).unwrap();
+        assert!(!first.deduped);
+        // More reliable than chmod when running the tests as root.
+        fs::remove_dir(store.tmp_dir()).unwrap();
+        let hit = store.put_file(&src).unwrap();
+        assert!(hit.deduped && hit.stored);
+        assert_eq!((hit.hash, hit.size), (first.hash, first.size));
+        assert_eq!(store.get(&hit.hash).unwrap(), data);
+        fs::write(&src, vec![0x9c; data.len()]).unwrap();
+        assert!(store.put_file(&src).is_err());
     }
 
     #[test]

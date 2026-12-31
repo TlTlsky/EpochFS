@@ -367,26 +367,10 @@ impl StagingManager {
             }
             Err(_) => {
                 let mut dst = open_new_nofollow(&pending_path, false, true, 0o600)?;
-                let mut buf = [0u8; STAGE_COPY_BUF];
-                let mut offset = 0u64;
-                loop {
-                    match file_read_at(&staged.file, &mut buf, offset) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if let Err(werr) = dst.write_all(&buf[..n]) {
-                                drop(dst);
-                                let _ = fs::remove_file(&pending_path);
-                                return Err(werr);
-                            }
-                            offset += n as u64;
-                        }
-                        Err(rerr) if rerr.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(rerr) => {
-                            drop(dst);
-                            let _ = fs::remove_file(&pending_path);
-                            return Err(rerr);
-                        }
-                    }
+                if let Err(err) = copy_stage_range(&staged.file, 0, &mut dst, None) {
+                    drop(dst);
+                    let _ = fs::remove_file(&pending_path);
+                    return Err(err);
                 }
             }
         }
@@ -427,42 +411,10 @@ impl StagingManager {
         lower_file: &File,
         append_mode: bool,
     ) -> io::Result<StagedFile> {
-        let meta = lower_file.metadata()?;
-        let mode = metadata_mode(&meta);
-        let path = self.stage_path(fh);
-        let _ = fsutil::remove_if_exists(&path);
-        let mut stage_file = open_new_nofollow(&path, true, true, 0o600)?;
-
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut offset = 0u64;
-        loop {
-            match file_read_at(lower_file, &mut buf, offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = stage_file.write_all(&buf[..n]) {
-                        drop(stage_file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    drop(stage_file);
-                    let _ = fs::remove_file(&path);
-                    return Err(err);
-                }
-            }
-        }
-
-        Ok(StagedFile {
-            path,
-            file: stage_file,
-            staged_len: offset,
-            append_mode,
-            mode,
-            shared_with_deferred: false,
-        })
+        let mut stage =
+            self.create_empty(fh, append_mode, metadata_mode(&lower_file.metadata()?))?;
+        stage.staged_len = copy_stage_range(lower_file, 0, &mut stage.file, None)?;
+        Ok(stage)
     }
 
     /// Materializes a fresh append-mode [`StagedFile`] seeded from `base_file` (when `Some`)
@@ -474,71 +426,20 @@ impl StagingManager {
         delta_offset: u64,
         mode: u32,
     ) -> io::Result<(StagedFile, u64)> {
-        let stage_id = self.alloc_fh();
-        let path = self.stage_path(stage_id);
-        let _ = fsutil::remove_if_exists(&path);
-        let mut stage_file = open_new_nofollow(&path, true, true, 0o600)?;
-
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut base_len = 0u64;
-        if let Some(bf) = base_file {
-            loop {
-                match file_read_at(bf, &mut buf, base_len) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(err) = stage_file.write_all(&buf[..n]) {
-                            drop(stage_file);
-                            let _ = fs::remove_file(&path);
-                            return Err(err);
-                        }
-                        base_len += n as u64;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        drop(stage_file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        let old_len = old_staged.len();
-        let mut delta_pos = delta_offset.min(old_len);
-        let mut total_len = base_len;
-        while delta_pos < old_len {
-            let want = ((old_len - delta_pos) as usize).min(STAGE_COPY_BUF);
-            match file_read_at(&old_staged.file, &mut buf[..want], delta_pos) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = stage_file.write_all(&buf[..n]) {
-                        drop(stage_file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                    delta_pos += n as u64;
-                    total_len += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    drop(stage_file);
-                    let _ = fs::remove_file(&path);
-                    return Err(err);
-                }
-            }
-        }
-
-        Ok((
-            StagedFile {
-                path,
-                file: stage_file,
-                staged_len: total_len,
-                append_mode: true,
-                mode: mode & 0o7777,
-                shared_with_deferred: false,
-            },
-            base_len,
-        ))
+        let mut stage = self.create_empty(self.alloc_fh(), true, mode)?;
+        let base_len = match base_file {
+            Some(base) => copy_stage_range(base, 0, &mut stage.file, None)?,
+            None => 0,
+        };
+        let delta_len = old_staged.len().saturating_sub(delta_offset);
+        let copied = copy_stage_range(
+            &old_staged.file,
+            delta_offset,
+            &mut stage.file,
+            Some(delta_len),
+        )?;
+        stage.staged_len = base_len + copied;
+        Ok((stage, base_len))
     }
 
     /// Atomically truncates or extends `target_path` to `new_len` via `.epochfs-promote.<pid>.<seq>`.
@@ -620,31 +521,18 @@ impl StagingManager {
         let _dir_guard = fsutil::TempWritableDirGuard::acquire(parent)?;
         let seq = self.next_promote_seq();
         let tmp_path = parent.join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, initial_mode)?;
         let mut tmp_guard = PromoteTmpGuard {
             path: Some(tmp_path.clone()),
         };
-
-        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, initial_mode)?;
         if metadata_mode(&tmp_file.metadata()?) != initial_mode {
             set_file_permissions_io(&tmp_file, initial_mode)?;
         }
 
-        let mut offset = 0u64;
-        if let Some(ref src_file) = src {
-            let mut buf = [0u8; STAGE_COPY_BUF];
-            while offset < copy_len {
-                let want = ((copy_len - offset) as usize).min(STAGE_COPY_BUF);
-                match file_read_at(src_file, &mut buf[..want], offset) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        tmp_file.write_all(&buf[..n])?;
-                        offset += n as u64;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
-                }
-            }
-        }
+        let offset = match &src {
+            Some(file) => copy_stage_range(file, 0, &mut tmp_file, Some(copy_len))?,
+            None => 0,
+        };
         if new_len > offset {
             tmp_file.set_len(new_len)?;
         }
@@ -689,9 +577,15 @@ pub struct StagedFile {
 impl StagedFile {
     /// Breaks any hardlink shared with a deferred `.pending` snapshot before mutating `<fh>.stage`.
     pub fn ensure_exclusive(&mut self) -> io::Result<()> {
-        if !self.shared_with_deferred {
-            return Ok(());
+        if self.shared_with_deferred {
+            self.detach_snapshot(self.staged_len)?;
         }
+        Ok(())
+    }
+
+    /// Copy only the prefix retained by a truncation. Finish all fallible changes to
+    /// the new inode before switching the stage away from the deferred snapshot.
+    fn detach_snapshot(&mut self, new_len: u64) -> io::Result<()> {
         static STAGE_COW_SEQ: AtomicU64 = AtomicU64::new(1);
         let cow_id = STAGE_COW_SEQ.fetch_add(1, Ordering::Relaxed);
         let parent = self.path.parent().ok_or_else(|| {
@@ -704,40 +598,16 @@ impl StagedFile {
             .unwrap_or("fh.stage");
         let tmp_cow = parent.join(format!(".cow-{cow_id}-{stem}"));
         let mut new_file = open_new_nofollow(&tmp_cow, true, true, 0o600)?;
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut offset = 0u64;
-        while offset < self.staged_len {
-            let want = ((self.staged_len - offset) as usize).min(STAGE_COPY_BUF);
-            match file_read_at(&self.file, &mut buf[..want], offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(err) = new_file.write_all(&buf[..n]) {
-                        drop(new_file);
-                        let _ = fs::remove_file(&tmp_cow);
-                        return Err(err);
-                    }
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    drop(new_file);
-                    let _ = fs::remove_file(&tmp_cow);
-                    return Err(err);
-                }
-            }
+        let mut guard = PromoteTmpGuard {
+            path: Some(tmp_cow.clone()),
+        };
+        let kept = self.staged_len.min(new_len);
+        let copied = copy_stage_range(&self.file, 0, &mut new_file, Some(kept))?;
+        if copied < new_len {
+            new_file.set_len(new_len)?;
         }
-        if offset < self.staged_len
-            && let Err(err) = new_file.set_len(self.staged_len)
-        {
-            drop(new_file);
-            let _ = fs::remove_file(&tmp_cow);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp_cow, &self.path) {
-            drop(new_file);
-            let _ = fs::remove_file(&tmp_cow);
-            return Err(err);
-        }
+        fs::rename(&tmp_cow, &self.path)?;
+        guard.path = None;
         self.file = new_file;
         self.shared_with_deferred = false;
         Ok(())
@@ -785,7 +655,8 @@ impl StagedFile {
 
     /// Reads up to `size` bytes starting at `offset` from `<fh>.stage`.
     pub fn read_at(&self, offset: u64, size: u32) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; size as usize];
+        let available = self.staged_len.saturating_sub(offset);
+        let mut buf = vec![0u8; available.min(u64::from(size)) as usize];
         let mut total = 0usize;
         while total < buf.len() {
             match file_read_at(&self.file, &mut buf[total..], offset + total as u64) {
@@ -801,6 +672,9 @@ impl StagedFile {
 
     /// Writes `data` at `offset` (or at `staged_len` when `append_mode` is `true`).
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         self.ensure_exclusive()?;
         let write_offset = if self.append_mode {
             self.staged_len
@@ -816,22 +690,25 @@ impl StagedFile {
                         "short write to staging file",
                     ));
                 }
-                Ok(n) => written += n,
+                Ok(n) => {
+                    written += n;
+                    // A subsequent syscall may fail after a successful short write.
+                    self.staged_len = self.staged_len.max(write_offset + written as u64);
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
-        }
-        let end = write_offset + written as u64;
-        if end > self.staged_len {
-            self.staged_len = end;
         }
         Ok(written)
     }
 
     /// Truncates or extends `<fh>.stage` to `new_len` bytes.
     pub fn set_len(&mut self, new_len: u64) -> io::Result<()> {
-        self.ensure_exclusive()?;
-        self.file.set_len(new_len)?;
+        if self.shared_with_deferred {
+            self.detach_snapshot(new_len)?;
+        } else {
+            self.file.set_len(new_len)?;
+        }
         self.staged_len = new_len;
         Ok(())
     }
@@ -890,28 +767,15 @@ impl StagedFile {
         // Saving a writable file needs no write permission on its directory; only this way of
         // replacing it does.
         let _dir_guard = fsutil::TempWritableDirGuard::acquire(lower_parent)?;
+        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
         let mut tmp_guard = PromoteTmpGuard {
             path: Some(tmp_path.clone()),
         };
-
-        let mut tmp_file = open_new_nofollow(&tmp_path, false, true, target_mode)?;
         if metadata_mode(&tmp_file.metadata()?) != target_mode {
             set_file_permissions_io(&tmp_file, target_mode)?;
         }
 
-        let mut buf = [0u8; STAGE_COPY_BUF];
-        let mut offset = 0u64;
-        loop {
-            match file_read_at(&self.file, &mut buf, offset) {
-                Ok(0) => break,
-                Ok(n) => {
-                    tmp_file.write_all(&buf[..n])?;
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
+        copy_stage_range(&self.file, 0, &mut tmp_file, None)?;
 
         let at = atime.into();
         let mt = mtime.into();
@@ -1007,6 +871,87 @@ pub(crate) fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
     opts.read(true);
     fsutil::open_nofollow(&mut opts);
     opts.open(path)
+}
+
+/// Copy a positional source to a private, sequential destination. Appending a
+/// delta must continue after the base, including after a partial kernel copy.
+fn copy_stage_range(src: &File, start: u64, dst: &mut File, limit: Option<u64>) -> io::Result<u64> {
+    // Full-file staging on ext4 is faster with sequential buffered writes.
+    // Reserve the kernel range path for explicit prefixes and append deltas.
+    let Some(limit) = limit else {
+        return copy_stage_buffered(src, start, dst, u64::MAX);
+    };
+    let mut copied = 0;
+    #[cfg(target_os = "linux")]
+    while copied < limit {
+        use std::os::fd::AsRawFd;
+        let Ok(mut offset) = i64::try_from(start + copied) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid copy offset",
+            ));
+        };
+        let len = (limit - copied).min(16 * 1024 * 1024) as usize;
+        // SAFETY: Both files stay open, offset is local, and only the private
+        // destination advances its cursor. The source may have other readers.
+        let n = unsafe {
+            libc::copy_file_range(
+                src.as_raw_fd(),
+                &mut offset,
+                dst.as_raw_fd(),
+                std::ptr::null_mut(),
+                len,
+                0,
+            )
+        };
+        if n > 0 {
+            copied += n as u64;
+            continue;
+        }
+        if n == 0 {
+            // Some filesystems return zero instead of reporting an unsupported
+            // operation on the first attempt. Verify with a normal read then.
+            if copied != 0 {
+                return Ok(copied);
+            }
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(
+                libc::EXDEV
+                | libc::ENOSYS
+                | libc::EINVAL
+                | libc::EOPNOTSUPP
+                | libc::EPERM
+                | libc::EBADF,
+            ) => break,
+            _ => return Err(err),
+        }
+    }
+    if copied < limit {
+        copied += copy_stage_buffered(src, start + copied, dst, limit - copied)?;
+    }
+    Ok(copied)
+}
+
+fn copy_stage_buffered(src: &File, start: u64, dst: &mut File, limit: u64) -> io::Result<u64> {
+    let mut buf = [0u8; STAGE_COPY_BUF];
+    let mut copied = 0;
+    while copied < limit {
+        let want = (limit - copied).min(STAGE_COPY_BUF as u64) as usize;
+        match file_read_at(src, &mut buf[..want], start + copied) {
+            Ok(0) => break,
+            Ok(n) => {
+                dst.write_all(&buf[..n])?;
+                copied += n as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(copied)
 }
 
 pub(crate) fn file_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -1253,6 +1198,105 @@ mod tests {
         let stage_path = staged.path().to_path_buf();
         staged.discard().unwrap();
         assert!(!stage_path.exists());
+    }
+
+    #[test]
+    fn zero_length_write_is_a_noop_even_past_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StagingManager::open(dir.path()).unwrap();
+        let mut stage = mgr.create_empty(mgr.alloc_fh(), false, 0o600).unwrap();
+        stage.write_at(0, b"hello").unwrap();
+        assert_eq!(stage.write_at(1024, b"").unwrap(), 0);
+        assert_eq!(stage.len(), 5);
+        assert_eq!(stage.len(), stage.file().metadata().unwrap().len());
+        assert_eq!(stage.read_at(4, 1024).unwrap(), b"o");
+        assert!(stage.read_at(5, 1024).unwrap().is_empty());
+    }
+
+    #[test]
+    fn promotion_and_truncate_do_not_unlink_an_existing_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StagingManager::open(dir.path()).unwrap();
+        let target = dir.path().join("lower");
+        fs::write(&target, b"previous").unwrap();
+        let stage = mgr.create_empty(mgr.alloc_fh(), false, 0o600).unwrap();
+        for seq in 1..=2 {
+            let other = dir
+                .path()
+                .join(format!("{PROMOTE_PREFIX}{}.{seq}", std::process::id()));
+            fs::write(&other, b"other").unwrap();
+            let err = if seq == 1 {
+                stage.promote_to_lower(&mgr, &target, None, false, None, None)
+            } else {
+                mgr.atomic_truncate_file(&target, 1, 0o600, false)
+            };
+            assert_eq!(err.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&other).unwrap(), b"other");
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
+        }
+    }
+
+    #[test]
+    fn buffered_copy_continues_at_both_offsets_and_honors_limit() {
+        let data: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let mut src = tempfile::tempfile().unwrap();
+        src.write_all(&data).unwrap();
+        let mut dst = tempfile::tempfile().unwrap();
+        dst.write_all(&data[10..31]).unwrap();
+        assert_eq!(
+            copy_stage_buffered(&src, 31, &mut dst, 80_000).unwrap(),
+            80_000
+        );
+        assert_eq!(dst.metadata().unwrap().len(), 80_021);
+        assert_eq!(
+            fsutil::hash_file_blake3(&dst).unwrap().0,
+            ContentHash::of(&data[10..80_031])
+        );
+    }
+
+    #[test]
+    fn staging_copies_preserve_offsets_append_delta_and_deferred_bytes() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StagingManager::open(dir.path()).unwrap();
+        let target = dir.path().join("lower");
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        fs::write(&target, &data).unwrap();
+        let mut src = File::open(&target).unwrap();
+        src.seek(SeekFrom::Start(111)).unwrap();
+        let mut stage = mgr
+            .materialize_from_file(mgr.alloc_fh(), &src, true)
+            .unwrap();
+        #[cfg(unix)]
+        assert_eq!(src.stream_position().unwrap(), 111);
+        let delta = &data[207..100_207];
+        stage.write_at(0, delta).unwrap();
+        let (mut rebased, base) = mgr
+            .rebase_append_stage(Some(&src), &stage, data.len() as u64, 0o640)
+            .unwrap();
+        #[cfg(unix)]
+        assert_eq!(src.stream_position().unwrap(), 111);
+        assert_eq!(base, data.len() as u64);
+        let mut expected = data;
+        expected.extend_from_within(207..100_207);
+        assert_eq!(fs::read(rebased.path()).unwrap(), expected);
+        let rel = RelPath::new("lower").unwrap();
+        let snapshot = mgr
+            .create_deferred_snapshot(
+                &mut rebased,
+                &rel,
+                ContentHash::of(&expected),
+                expected.len() as u64,
+            )
+            .unwrap();
+        rebased.set_len(100_000).unwrap();
+        rebased
+            .promote_to_lower(&mgr, &target, None, false, None, None)
+            .unwrap();
+        assert_eq!(fs::read(snapshot.pending_path()).unwrap(), expected);
+        assert_eq!(fs::read(target).unwrap(), &expected[..100_000]);
+        rebased.write_at(0, b"after").unwrap();
+        assert_eq!(fs::read(snapshot.pending_path()).unwrap(), expected);
     }
 
     #[test]

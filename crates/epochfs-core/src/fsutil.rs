@@ -30,9 +30,22 @@ pub fn now_unix_ms() -> i64 {
 
 /// Computes the BLAKE3 digest and byte length of `file` from offset `0` without mutating its cursor.
 pub fn hash_file_blake3(file: &File) -> io::Result<(ContentHash, u64)> {
+    // Most staged text files fit in one small buffer. A short read alone is
+    // not EOF, so keep filling it until the descriptor actually returns zero.
+    let mut first = [0u8; 16 * 1024];
+    let mut len = 0;
+    while len < first.len() {
+        match crate::staging::file_read_at(file, &mut first[len..], len as u64) {
+            Ok(0) => return Ok((ContentHash::of(&first[..len]), len as u64)),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     let mut hasher = blake3::Hasher::new();
+    hasher.update(&first);
     let mut buf = [0u8; 64 * 1024];
-    let mut offset = 0u64;
+    let mut offset = len as u64;
     loop {
         match crate::staging::file_read_at(file, &mut buf, offset) {
             Ok(0) => break,
@@ -828,6 +841,25 @@ pub(crate) fn open_recorded_unreadable_dirs(
 mod tests {
     #[cfg(unix)]
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_reads_whole_contents_across_buffer_boundaries_without_seeking() {
+        use std::io::{Seek, SeekFrom};
+
+        let data: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&data).unwrap();
+        file.seek(SeekFrom::Start(17)).unwrap();
+        for len in [100_000, 16385, 16384, 16383, 8193, 8192, 8191, 1, 0] {
+            file.set_len(len).unwrap();
+            assert_eq!(
+                hash_file_blake3(&file).unwrap(),
+                (ContentHash::of(&data[..len as usize]), len)
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
