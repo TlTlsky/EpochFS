@@ -58,7 +58,20 @@ const MAX_FUSE_THREADS: usize = 64;
 /// Returns the number of threads that serve each view.
 #[must_use]
 pub fn fuse_threads() -> usize {
-    parse_fuse_threads(std::env::var(FUSE_THREADS_ENV).ok().as_deref())
+    configured_threads(
+        std::env::var(FUSE_THREADS_ENV).ok().as_deref(),
+        std::env::var("EPOCHFS_FUSE_WORKERS").ok().as_deref(),
+    )
+}
+
+fn configured_threads(current: Option<&str>, legacy: Option<&str>) -> usize {
+    // Older launch scripts used 1..=32 workers with 1 as their parsing fallback.
+    if current.is_none()
+        && let Some(raw) = legacy
+    {
+        return raw.trim().parse::<usize>().map_or(1, |n| n.clamp(1, 32));
+    }
+    parse_fuse_threads(current)
 }
 
 fn parse_fuse_threads(value: Option<&str>) -> usize {
