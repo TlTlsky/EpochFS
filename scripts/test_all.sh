@@ -278,12 +278,15 @@ for m in re.finditer(
     assert status == "ok", f"Rust test suite status not ok: {m.group(0)}"
 
 assert rust_failed == 0, f"expected 0 Rust test failures, got {rust_failed}"
-# A benchmark and two comparisons that need a repository from outside. Nothing else may be skipped.
+# Only the named benchmarks and two comparisons requiring external data may be skipped.
 MANUAL_TESTS = {
     "bench_alternating_commits_by_wal_size",
     "replay_tests::replay",
     "text_tests::file_histories_merge_like_git",
 }
+# The large line-diff measurement is intended for a separate release build.
+if re.search(r"^test version::tests::side_by_side_cost \.\.\. ignored, measurement$", cargo_log, re.M):
+    MANUAL_TESTS.add("version::tests::side_by_side_cost")
 skipped = set(re.findall(r"^test (\S+) \.\.\. ignored", cargo_log, flags=re.MULTILINE))
 assert skipped <= MANUAL_TESTS and rust_ignored == len(skipped), (
     f"unexpected ignored Rust tests: {sorted(skipped - MANUAL_TESTS)} ({rust_ignored} in total)"
