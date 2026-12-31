@@ -374,7 +374,7 @@
     own.running = null;
     if (!current || current.id !== job.id) {
       own.problem = {
-        text: `${job.action === "execute" ? "合并" : "预览"}的结果已经查不到了。请重新预览，显示“不用合并”就说明已经合进去了。`,
+        text: job.action === "execute" ? "合并的结果已经查不到了。请重新预览，显示“不用合并”就说明已经合进去了。" : "这次预览的结果已经查不到了，可能有人又开始了一次预览。请重新预览。",
       };
       if (own.report) own.dirty = true;
       render();
