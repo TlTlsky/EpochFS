@@ -92,6 +92,31 @@ class MetadataCachePairingTests(_TempDirTest):
 
 
 class OtherUnequalSampleTests(_TempDirTest):
+    def test_invalid_perf_rounds_cannot_generate_a_ratio_or_publish_reports(self) -> None:
+        path = self.dir / "perf_raw.csv"
+        (self.dir / "bench_params.json").write_text(
+            json.dumps({"e3_e4": {"runs": 3, "ma2_runs": 1}}), encoding="utf-8"
+        )
+        for field, bad in (
+            ("run_id", "other"), ("run_id", ""), ("iteration", "unknown"),
+            ("iteration", "-1"), ("iteration", "0"), ("iteration", "1.0"),
+            ("iteration", ""), ("iteration", "2"), ("warmup", "1"),
+            ("warmup", ""), ("warmup", "unknown"),
+        ):
+            with self.subTest(field=field, bad=bad):
+                base = dict(run_id="test", experiment="E3", workload="MA-2", config="Baseline-0",
+                            iteration=1, warmup=0, metric="latency", value=100, unit="ms")
+                other = dict(base, config="EpochFS-Default", value=10)
+                # Matching invalid labels on both sides used to produce a plausible 0.100x.
+                if field != "run_id":
+                    base[field] = bad
+                other[field] = bad
+                eval_lib.write_csv(path, eval_lib.PERF_RAW_COLUMNS, [base, other])
+                with self.assertRaisesRegex(ValueError, "perf_raw.csv"):
+                    calc_stats.write_reports(self.dir, self.dir)
+                self.assertFalse((self.dir / "summary.json").exists())
+                self.assertFalse((self.dir / "summary.md").exists())
+
     def test_identical_duplicate_or_missing_ids_are_not_perf_pairs(self) -> None:
         samples = [(1, 2.0), (1, 5.0), (None, 7.0), (2, 3.0)]
         self.assertEqual(calc_stats.paired_samples(samples, samples), ([3.0], [3.0]))
