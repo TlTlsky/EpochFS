@@ -749,6 +749,30 @@ impl ActiveHandleRegistry {
         writers
     }
 
+    #[cfg(not(feature = "many-open-writers"))]
+    #[inline]
+    pub(crate) fn sibling_candidates(&self, _ino: u64) -> Vec<ActiveHandleEntry> {
+        self.snapshot()
+    }
+
+    /// Candidates for the caller's sibling check. Small registries keep the
+    /// exact-size bulk clone. For larger ones, avoid allocating paths and
+    /// identities for unrelated inodes on every write. The caller still
+    /// checks inode, handle, session and live state outside the registry lock.
+    #[cfg(feature = "many-open-writers")]
+    pub(crate) fn sibling_candidates(&self, ino: u64) -> Vec<ActiveHandleEntry> {
+        const BULK_CLONE_LIMIT: usize = 16;
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() <= BULK_CLONE_LIMIT {
+            return guard.values().cloned().collect();
+        }
+        guard
+            .values()
+            .filter(|entry| entry.ino == ino)
+            .cloned()
+            .collect()
+    }
+
     /// Returns a cloned snapshot of all currently registered entries.
     #[must_use]
     pub fn snapshot(&self) -> Vec<ActiveHandleEntry> {

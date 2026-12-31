@@ -276,7 +276,7 @@ impl ViewSessionCore {
 
         let mut siblings: Vec<_> = shared
             .active_handles
-            .snapshot()
+            .sibling_candidates(ino)
             .into_iter()
             .filter(|entry| {
                 entry.fh != fh
@@ -384,7 +384,7 @@ fn refresh_sibling_handles_after_seal_shared(
 ) {
     let entries: Vec<_> = shared
         .active_handles
-        .snapshot()
+        .sibling_candidates(ino)
         .into_iter()
         .filter(|entry| {
             entry.fh != sealed_fh

@@ -4100,6 +4100,54 @@ fn same_session_concurrent_o_append_handles_preserve_all_appended_lines_without_
 }
 
 #[test]
+fn fsync_seals_and_refreshes_only_siblings_on_the_same_inode() {
+    for idle in [0, 16] {
+        check_sibling_fsync(idle);
+    }
+}
+
+fn check_sibling_fsync(idle: usize) {
+    let (_dir, _state, lower, shared) = setup_runtime();
+    let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");
+    let target = create_and_seal(&mut view, 101, "target.txt", b"seed");
+    let other = create_and_seal(&mut view, 101, "other.txt", b"base");
+    shared.flush_coalescer().unwrap();
+
+    let open = |ino| {
+        view.open_existing(101, 1000, ino, open_flags::O_RDWR)
+            .unwrap()
+    };
+    let (writer, _) = open(target);
+    let (sibling, _) = open(target);
+    let (pending, _) = open(other);
+    let (observer, _) = open(other);
+    // Exercise both registry paths, including a large set of unrelated writers.
+    let background: Vec<_> = (0..idle).map(|_| open(other).0).collect();
+    view.write_handle(101, pending, 0, b"held").unwrap();
+    view.write_handle(101, writer, 0, b"ne").unwrap();
+    view.write_handle(101, writer, 2, b"xt").unwrap();
+    assert_eq!(fs::read(lower.join("target.txt")).unwrap(), b"seed");
+
+    // Sync via the clean handle. Only the target's dirty writer should be sealed.
+    view.fsync_handle(101, 1000, sibling, false).unwrap();
+    assert_eq!(fs::read(lower.join("target.txt")).unwrap(), b"next");
+    assert_eq!(view.read_handle(sibling, 0, 8).unwrap(), b"next");
+    assert_eq!(fs::read(lower.join("other.txt")).unwrap(), b"base");
+    assert_eq!(view.read_handle(observer, 0, 8).unwrap(), b"base");
+    assert_eq!(view.read_handle(pending, 0, 8).unwrap(), b"held");
+
+    view.fsync_handle(101, 1000, pending, false).unwrap();
+    assert_eq!(view.read_handle(observer, 0, 8).unwrap(), b"held");
+    assert_eq!(view.read_handle(sibling, 0, 8).unwrap(), b"next");
+    for fh in background
+        .into_iter()
+        .chain([writer, sibling, pending, observer])
+    {
+        view.release_handle(101, 1000, fh).unwrap();
+    }
+}
+
+#[test]
 fn clean_sibling_retries_parent_sync_after_the_writers_rename() {
     let (_dir, _state, lower, shared) = setup_runtime();
     let mut view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "primary");

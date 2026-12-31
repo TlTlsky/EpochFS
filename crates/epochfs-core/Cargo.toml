@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# For sustained small writes with many unrelated writable files held open.
+# cargo build --release -p epochfs-cli --features epochfs-core/many-open-writers
+many-open-writers = []
+
 [dependencies]
 blake3.workspace = true
 crc32c.workspace = true
