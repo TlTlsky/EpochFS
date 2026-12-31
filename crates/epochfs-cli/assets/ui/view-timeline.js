@@ -44,6 +44,7 @@
   let checkpoints = null;
   const mergePaths = new Map(); // 合并事件的 seq → 改到的路径
   const diffs = new Map(); // 最近看过的差异
+  let shownWork = null; // 只用来重画当前比较的文件列表，切换比较后丢弃
 
   // 看到哪了;除 sel 以外都由 look 决定画法,全部能写进地址
   let sel = null;
@@ -94,12 +95,16 @@
     return { list, older: data.next_before_seq ?? null, next: data.next_after_seq, more: data.has_more, head: Number(data.head_seq) || 0 };
   }
 
-  // 带筛选时一页可能是空的却还有更早的,最多接着翻几页
+  // 筛选按扫描窗口分页，空页不代表没有符合条件的事件。
   async function fetchBack(before, turn) {
     let page = await fetchPage({ before });
     const top = page.head;
-    for (let i = 0; i < 5 && !page.list.length && page.older && turn.current; i += 1) page = await fetchPage({ before: page.older });
-    page.head = Math.max(top, page.head);
+    while (!page.list.length && page.older && turn.current) {
+      if (before !== undefined && page.older >= before) throw new Error("读取更早改动时分页位置没有前移。");
+      before = page.older;
+      page = await fetchPage({ before });
+    }
+    page.head = top; // 翻页期间写入的事件留给下一次轮询
     return page;
   }
 
@@ -212,7 +217,7 @@
     showDetail(false);
     chartRegion.empty(
       filtered()
-        ? { title: "没有符合筛选条件的改动", hint: older ? "已经往前翻了很多页。换个条件，或继续往前找。" : "", action: { label: "清除筛选", run: resetFilters } }
+        ? { title: "没有符合筛选条件的改动", action: { label: "清除筛选", run: resetFilters } }
         : {
             title: "还没有任何改动",
             hint: "挂载工作区以后，在里面改任何一个文件，这里就会出现第一条线。",
@@ -253,15 +258,24 @@
   async function loadNewer() {
     const turn = listGate.next();
     try {
-      const page = await fetchPage({ after: events.at(-1).seq });
+      let after = events.at(-1).seq;
+      let page = await fetchPage({ after });
+      const top = page.head;
+      while (turn.current && !page.list.length && page.more) {
+        if (!(page.next > after)) throw new Error("读取后续改动时分页位置没有前进。");
+        after = page.next;
+        if (after >= top) break;
+        page = await fetchPage({ after });
+      }
       if (!turn.current) return;
+      if (page.head > top) page.list = page.list.filter((e) => e.seq <= top);
       const first = page.list[0]?.seq;
       let list = [...events, ...page.list];
       if (list.length > KEEP) {
         list = list.slice(-KEEP);
         older = list[0].seq;
       }
-      atHead = !page.more;
+      atHead = !page.more || page.next >= top;
       setEvents(list);
       paint();
       if (first) pick(first);
@@ -873,7 +887,11 @@
     chartRegion.loading();
     try {
       const page = await fetchBack(bucket.last_seq + 1, turn);
-      if (!turn.current || !page.list.length) return;
+      if (!turn.current) return;
+      if (!page.list.length) {
+        chartRegion.ready();
+        return UI.toast("这一段没有符合筛选条件的改动。");
+      }
       setEvents(page.list);
       older = page.older;
       atHead = page.list.at(-1).seq >= head;
@@ -909,6 +927,7 @@
       look.file = quiet ? look.file : "";
     }
     sel = seq;
+    shownWork = null;
     if (geo && (e.t < geo.a || e.t > geo.b)) {
       // 走出了画面:把时间窗移过去
       const half = (geo.b - geo.a) / 2;
@@ -933,6 +952,7 @@
   const isOpen = (e) => (conflicts.get(e.seq) ? conflicts.get(e.seq).status === "Open" : Boolean(e.conflict_open));
 
   function syncUrl() {
+    if (state.view !== "timeline") return;
     UI.setParams({
       seq: sel, culprit: culprit ? 1 : null, session: look.session, actor: look.actor, op: look.op, path: look.path, in: look.dir,
       others: look.others ? null : 0, range: look.win || look.range === easyRange() ? null : look.range || "all", vs: look.vs, file: look.file,
@@ -1008,7 +1028,7 @@
     box.dataset.seq = String(sel);
     if (moved) box.scrollTop = 0;
     if (back) box.querySelector(back)?.focus({ preventScroll: true });
-    const old = diffs.get(diffKey());
+    const old = look.vs === "@work" ? shownWork : diffs.get(diffKey());
     if (old) moreFacts(e, old);
   }
 
@@ -1055,6 +1075,8 @@
     const key = diffKey();
     const turn = diffGate.next();
     const pane = $("tl-diff");
+    // 工作目录即使没有新历史也可能变化。每次打开比较都重新读取，历史版本仍可复用。
+    shownWork = null;
     let data = diffs.get(key);
     if (!data) {
       diffRegion.loading("正在读取改动内容…");
@@ -1081,9 +1103,12 @@
         clearTimeout(slow);
         if (turn.current) pane.classList.remove("tl-wait");
       }
-      diffs.set(key, data);
-      if (diffs.size > 40) diffs.delete(diffs.keys().next().value);
-      if (!turn.current) return;
+      if (!turn.current || key !== diffKey()) return;
+      if (look.vs === "@work") shownWork = data;
+      else {
+        diffs.set(key, data);
+        if (diffs.size > 40) diffs.delete(diffs.keys().next().value);
+      }
     }
     diffRegion.ready();
     pane.innerHTML = diffHtml(e, data);
@@ -1506,6 +1531,7 @@
   function setVersus(value) {
     look.vs = value;
     look.file = "";
+    shownWork = null;
     facts();
     settle();
   }
@@ -1567,7 +1593,7 @@
     }
     const seq = Number(params.seq) || undefined;
     culprit = params.culprit && seq ? seq : keep ? culprit : null;
-    diffs.clear(); // “现在的内容”和裁决状态可能已经变了
+    diffs.clear(); // 裁决状态可能已经变了
     await loadTimeline(keep ? seq || sel : seq, { keep });
     if (keep && !given && sel) syncUrl();
   }
@@ -1587,6 +1613,7 @@
     checkpoints = null;
     mergePaths.clear();
     diffs.clear();
+    shownWork = null;
     sel = null;
     culprit = null;
     look = blankLook();

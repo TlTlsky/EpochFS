@@ -201,7 +201,7 @@
     const rev = target.cp || `@seq:${target.seq}`;
     const paths = target.file ? [target.file] : [];
     const whole = target.cp && !paths.length;
-    UI.setParams({ cp: target.cp, seq: target.seq, file: target.file });
+    if (state.view === "checkpoints") UI.setParams({ cp: target.cp, seq: target.seq, file: target.file });
     previewRegion.reset();
     previewRegion.loading(`正在核对恢复到${toTarget(target)} 会改动什么…`);
     try {
@@ -480,23 +480,31 @@
     const lost = Number(rep.dangling_refs) || 0;
     const bad = Number(cas.hash_mismatches) || 0;
     const drift = Number(work.drifted_paths) || 0;
+    const unstored = Number(cas.unstored_refs) || 0;
+    const cleared = Number(rep.tombstoned_refs) || 0;
+    // 快速检查只数内容齐全的对象，引用里还包括仅存哈希、已清除、缺失和分块不全的对象。
+    const present = Math.max(0, (Number(cas.referenced_hashes) || 0) - unstored - cleared - lost - bad);
     const problems = [];
     if (bad) problems.push(`${bad} 份内容和记录的不一样，可能已损坏。`);
     if (lost) problems.push(`历史里有 ${lost} 处用到的内容找不到了。`);
     if (damaged.length) problems.push(`这些检查点已经不能完整恢复：${damaged.map((n) => esc(n)).join("、")}。`);
-    if (!rep.ok && !problems.length) problems.push("历史记录本身有问题，见下面的原文。");
+    // 离线检查时，只有工作区与历史不一致也会返回 ok=false。
+    const driftOnly = drift > 0 && !errors.length && !problems.length;
+    if (!rep.ok && !driftOnly && !problems.length) problems.push("检查未通过，见下面的原文。");
     const facts = [
       ["历史日志", `${Number(wal.frames) || 0} 条，${rep.incremental_used ? "上次之后的部分" : "全部"}`],
-      ["文件内容", full ? `重新计算了 ${Number(cas.objects_verified) || 0} 份，${bad} 份不符` : `${Number(cas.referenced_hashes) || 0} 份都在，没有重新计算`],
+      ["文件内容", full ? `重新计算了 ${Number(cas.objects_verified) || 0} 份，${bad} 份不符` : `找到 ${present} 份内容，没有重新计算哈希`],
       ["工作目录", `${Number(work.checked_paths) || 0} 个路径，${drift ? `${drift} 个和历史对不上` : "和历史一致"}`],
     ];
-    if (lost) facts[1][1] = `${lost} 处找不到${full ? `，重新计算了 ${Number(cas.objects_verified) || 0} 份` : ""}`;
-    if (rep.tombstoned_refs) facts.push(["主动清除的内容", `${rep.tombstoned_refs} 处，不算问题`]);
+    if (lost) facts[1][1] += `，${lost} 处找不到`;
+    if (unstored) facts[1][1] += `，${unstored} 份只保存了哈希`;
+    if (cleared) facts.push(["主动清除的内容", `${cleared} 处，不算问题`]);
     const raw = [...errors, ...warnings];
     const quote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
     const repair = `epochfs fsck --state-dir ${rep.state_dir ? quote(rep.state_dir) : "<状态目录>"}${rep.branch === "main" ? "" : ` --branch ${quote(String(rep.branch))}`}`;
-    return `${rep.ok
-      ? `<p><b>${drift || warnings.length ? "存储完好，但有要留意的地方。" : "通过，没有发现问题。"}</b>用了 ${Number(rep.elapsed_ms) || 0} 毫秒。</p>`
+    const summary = driftOnly ? "工作目录和历史记录不一致，请先核对并保留工作目录中的改动。" : warnings.length ? "检查通过，请留意下面的提示。" : "通过，没有发现问题。";
+    return `${rep.ok || driftOnly
+      ? `<p><b>${summary}</b>用了 ${Number(rep.elapsed_ms) || 0} 毫秒。</p>`
       : `<div class="note"><p><b>发现问题。</b>${problems.join("")}</p><p>先不要恢复或清理。这里只检查，不会修复。要修复，先卸载全部分支，再在终端运行下面的命令。损坏的内容不一定找得回来：</p><code class="cmd">${esc(repair)}</code></div>`}
       <dl class="kv">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
       ${raw.length ? `<details${rep.ok ? "" : " open"}><summary class="link">自检原文 ${raw.length} 条</summary><ul class="raw">${raw.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></details>` : ""}`;
@@ -630,7 +638,7 @@
     const events = loadEvents();
     // 断线又连上:屏幕上的清单留着,有没有过时由 loadEvents 和服务端判断
     if (!(await loadList()) || (reason === "reconnect" && own.shown)) return events;
-    if (own.target !== keep) return events; // 读取期间用户已经选了别的
+    if (state.view !== "checkpoints" || own.target !== keep) return events; // 读取期间用户已经选了别的
     const target = wanted(params) || keep || (own.checkpoints[0] && { cp: own.checkpoints[0].name });
     if (target) await openPreview(target);
     else {

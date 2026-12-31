@@ -24,7 +24,7 @@
     running: null, // 正在进行的任务
     output: null, // 测试输出
     problem: null, // 请求本身失败 { text, watch }
-    asked: null, // 发出了请求但没收到答复 { action, body, after }
+    asked: null, // 发出了请求但没收到答复 { action, after }
     lastJob: 0,
     part: "cf",
   };
@@ -145,7 +145,7 @@
   // 改了选项或选择：屏幕上的预览作废，在重新预览之前不能合并
   function touch() {
     own.plan = null;
-    if (own.report) own.dirty = true;
+    if (own.report || own.running || own.asked) own.dirty = true;
     save();
   }
 
@@ -195,7 +195,7 @@
       return;
     }
     root.ready();
-    UI.setParams({ from: own.src, into: own.dst });
+    if (state.view === "merge") UI.setParams({ from: own.src, into: own.dst });
     resume(info);
     render();
     drawGraph();
@@ -237,19 +237,17 @@
     const asked = own.asked;
     if (asked && same && job.action === asked.action && job.id > asked.after) {
       own.problem = null;
-      follow(job, asked.body);
+      // 没有收到启动答复，不能确认找到的预览就是这个页面发出的。
+      follow(job, null);
       return;
     }
     const kept = saved();
     const mine = kept && kept.id === job.id && kept.src === own.src && kept.dst === own.dst && same;
     if (!own.report && mine) {
-      Object.assign(own, { conflicts: kept.conflicts, runTest: kept.runTest, reintroduce: kept.reintroduce });
+      Object.assign(own, { conflicts: kept.conflicts, runTest: kept.runTest, reintroduce: kept.reintroduce, dirty: kept.dirty });
       own.choices = new Map(kept.choices);
       if (job.state === "running") follow(job, kept.body);
-      else {
-        finish(job, kept.body);
-        if (kept.dirty) touch();
-      }
+      else finish(job, kept.body);
     } else if (job.state === "running") {
       follow(job, null);
     }
@@ -304,31 +302,38 @@
       if (choice !== "union") resolve.push({ path, choice, token });
       else if (trusted) union.push(path);
     });
-    return { source: own.src, target: own.dst, union, resolve, allow_reintroduce: own.reintroduce };
+    return { source: own.src, target: own.dst, union, resolve, allow_reintroduce: own.reintroduce, run_test: own.runTest && Boolean(own.testCommand) };
   }
+
+  // 请求按固定顺序从选项和冲突选择构造。预览期间即使改了又改回，也要重新核对。
+  const matchesPreview = (body) => !own.dirty && JSON.stringify(body) === JSON.stringify(requestBody());
 
   function preview() {
     if (own.running) return;
     const body = requestBody();
-    const test = own.runTest && Boolean(own.testCommand);
-    start("preview", { run_test: test, ...body }, body);
+    start("preview", body, body);
   }
 
   function execute() {
-    // 只提交屏幕上这份预览，不读取表单。刚出现的按键不接受连点，免得双击“预览”变成合并
+    // 只提交屏幕上这份预览。刚出现的按键不接受连点，免得双击“预览”变成合并
     const ready = own.plan;
     if (!ready || own.running || performance.now() - own.readyAt < 700) return;
-    start("execute", { plan_token: ready.token, ...ready.body }, ready.body);
+    const { run_test, ...body } = ready.body; // 执行时服务端按配置运行测试，不接受 run_test
+    if (!matchesPreview(ready.body) || $("merge-source").value !== body.source || $("merge-target").value !== body.target ||
+        $("merge-run-test").checked !== run_test || $("merge-reintroduce").checked !== body.allow_reintroduce) {
+      touch();
+      render();
+      return;
+    }
+    start("execute", { plan_token: ready.token, ...body }, ready.body);
   }
 
   async function start(action, payload, body) {
     const turn = jobGate.next();
     const before = own.lastJob;
-    Object.assign(own, { plan: null, problem: null, asked: null, output: null });
+    Object.assign(own, { plan: null, problem: null, asked: null, output: null, dirty: false });
     own.running = { action, test: action === "execute" ? Boolean(own.testCommand) : payload.run_test };
-    renderNotes();
-    renderBar();
-    paintGraph();
+    render();
     try {
       const started = await api(`/api/merge/${action}`, { method: "POST", body: payload, timeoutMs: 15000 });
       if (turn.current) follow(started.job, body);
@@ -337,7 +342,7 @@
       own.running = null;
       if (own.report) own.dirty = true; // 这份预览已经用掉，要重新预览
       if (err.offline) {
-        own.asked = { action, body, after: before };
+        own.asked = { action, after: before };
         own.problem = {
           text: `没有收到工作台的答复，不能确定${action === "execute" ? "合并" : "预览"}是否已经开始。连上以后会自动接着看；也可以重新预览，显示“不用合并”就说明已经合进去了。`,
         };
@@ -353,7 +358,8 @@
     own.running = { action: job.action, test: Boolean(job.test_output) || (job.action === "execute" && Boolean(own.testCommand)) || Boolean(own.running?.test) };
     own.asked = null;
     own.lastJob = job.id;
-    if (body) own.body = body;
+    own.body = body;
+    own.plan = null;
     save();
     if (own.running.test) own.part = "ts";
     let current = job;
@@ -400,7 +406,7 @@
     const executed = job.action === "execute";
     own.lastJob = job.id;
     own.output = job.test_output;
-    own.dirty = false;
+    own.plan = null;
     if (job.state === "failed") {
       own.problem = { text: `${executed ? "合并" : "预览"}时出错：${job.error}` };
       if (own.report) own.dirty = true;
@@ -419,13 +425,16 @@
     Object.assign(own, { report: rep, body, stale: null, problem: null });
     keepConflicts(rep, body);
     const union = [...own.choices.values()].some((v) => v.choice === "union");
-    if (wasStale && union && rep.status === "conflict" && !unchosen()) {
+    if (!own.dirty && wasStale && union && rep.status === "conflict" && !unchosen()) {
       // 内容核对过，还是用户看过的那份：把“两边都留”带上，再预览一次
       save();
       preview();
       return true;
     }
-    own.plan = rep.status === "ready" && rep.plan_token && body ? { body, token: rep.plan_token } : null;
+    if (!executed && rep.status === "ready" && rep.plan_token && body) {
+      if (matchesPreview(body)) own.plan = { body, token: rep.plan_token };
+      else own.dirty = true;
+    }
     own.readyAt = performance.now();
     if (rep.status === "conflict") own.part = "cf";
     else if (rep.status === "test_failed") own.part = "ts";
@@ -763,6 +772,8 @@
       : own.part === "no" ? othersHtml(rep)
       : filesHtml(rep);
     $("merge-body").innerHTML = html;
+    const swap = $("merge-body").querySelector("[data-swap]");
+    if (swap) swap.disabled = Boolean(own.running);
     const out = $("merge-output");
     if (out) out.scrollTop = out.scrollHeight;
   }
@@ -856,13 +867,14 @@
 
   /* ---- 操作 ---- */
   function setPair(src, dst) {
+    if (own.running) return renderFacts();
     if (src === own.src && dst === own.dst) return;
     forget();
     // 两个选成一样的：另一个让到原来的位置，等于换个方向
     if (src === dst) [src, dst] = [own.dst, own.src];
     own.src = src;
     own.dst = dst;
-    UI.setParams({ from: src, into: dst });
+    if (state.view === "merge") UI.setParams({ from: src, into: dst });
     render();
   }
 
@@ -896,6 +908,7 @@
     const b = e.target.closest("button");
     if (!b) return;
     const d = b.dataset;
+    if (own.running && !d.part && !d.compare) return;
     if (d.part) {
       own.part = d.part;
       renderTodo();
@@ -917,9 +930,11 @@
   async function watch() {
     try {
       const { job } = await api("/api/merge");
+      if (own.running) return;
       if (job?.state === "running") {
         setPair(job.source, job.target);
         follow(job, null);
+        render();
       } else {
         own.problem = null;
         render();

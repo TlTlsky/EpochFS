@@ -251,6 +251,7 @@
 
   /* ---- 下半部 ---- */
   function remember() {
+    if (state.view !== "claims") return;
     const reads = own.mode === "reads";
     UI.setParams({
       tab: reads ? "reads" : null,
@@ -393,16 +394,27 @@
     diffRegion.reset();
     diffRegion.loading("正在找它读过以后的改动…");
     try {
-      const data = await api(query("/api/timeline", { branch: state.branch, file: r.rel_path, after_seq: r.first_seq, limit: EVENT_LIMIT }), { timeoutMs: 15000 });
-      if (!turn.current) return;
-      const later = (data.events || []).filter((e) => e.timestamp_ns >= r.last_read_ns);
-      const last = later.at(-1);
-      if (!last) return showDiff(null, "内容已经不是它读到的那一版，但查不到是哪次改动。");
+      // 一页覆盖的是整个分支的事件，按文件筛选后可能一条都没有。只追到第一页的末端版本。
+      let after = r.first_seq;
+      let head;
+      let count = 0;
+      let later = [];
+      for (;;) {
+        const data = await api(query("/api/timeline", { branch: state.branch, file: r.rel_path, after_seq: after, limit: EVENT_LIMIT }), { timeoutMs: 15000 });
+        if (!turn.current) return;
+        head ??= data.head_seq;
+        const hits = (data.events || []).filter((e) => e.seq <= head && e.timestamp_ns >= r.last_read_ns);
+        count += hits.length;
+        later = later.concat(hits).slice(-50);
+        if (!data.has_more || data.next_after_seq >= head) break;
+        if (!(data.next_after_seq > after)) throw new Error("读取改动时分页位置没有前进。");
+        after = data.next_after_seq;
+      }
+      if (!count) return showDiff(null, "内容已经不是它读到的那一版，但查不到是哪次改动。");
       $("claims-later").innerHTML = `<h3>它读过以后的改动</h3><ul class="deps">${later
-        .slice(-50)
         .reverse()
         .map((e) => `<li><button type="button" class="pick ${UI.who(e.actor_id)}" data-seq="${e.seq}" data-lead="${esc(`${when(e.timestamp_ns)} ${e.session_id} ${opName(e.op)}`)}"><svg viewBox="0 0 20 20" aria-hidden="true"><circle class="dot" cx="10" cy="10" r="4"/></svg><span>${esc(`${when(e.timestamp_ns)} ${e.session_id} ${opName(e.op)}`)}</span></button></li>`)
-        .join("")}</ul>${later.length > 50 ? `<p class="d">只列出最近 50 次，共 ${later.length} 次。</p>` : ""}`;
+        .join("")}</ul>${count > 50 ? `<p class="d">只列出最近 50 次，共 ${count} 次。</p>` : ""}`;
       pickLater($("claims-later").querySelector("[data-seq]"));
     } catch (err) {
       if (turn.current) diffRegion.error("读过以后的改动", err, showRead);
