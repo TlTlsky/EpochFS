@@ -3416,15 +3416,86 @@ mod tests {
         let a_fh = open_as(&mut a, 1001, r"\keep.txt", 0, DEL_ACCESS);
         let b_fh = open_as(&mut b, 1001, r"\keep.txt", 0, DEL_ACCESS);
         a.set_delete(a_fh, true).unwrap();
+        assert!(locks.is_delete_pending("keep.txt"));
         b.set_delete(b_fh, false).unwrap();
+        assert!(!locks.is_delete_pending("keep.txt"));
         finish(&mut a, 1001, a_fh, 0);
         finish(&mut b, 1001, b_fh, 0);
-        assert!(lower_dir.join("keep.txt").exists());
+        assert_eq!(std::fs::read(lower_dir.join("keep.txt")).unwrap(), b"x");
 
         drop((a, b));
         shared.shutdown();
         assert_eq!(sole_session(&state_dir, OpKind::Unlink, "again.txt"), "s-b");
         assert_eq!(sole_session(&state_dir, OpKind::Unlink, "both.txt"), "s-a");
+    }
+
+    #[test]
+    fn third_view_can_rearm_a_cancelled_delete_and_owns_the_event() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut a = view(&shared, &locks, "view-a");
+        let mut b = view(&shared, &locks, "view-b");
+        let mut c = view(&shared, &locks, "view-shared");
+        let name = r"\rearm.txt";
+        seed(&mut a, name, false);
+        let first = open_as(&mut a, 1001, name, 0, DEL_ACCESS);
+        let other = open_as(&mut b, 1001, name, 0, DEL_ACCESS);
+        a.set_delete(first, true).unwrap();
+        b.set_delete(other, false).unwrap();
+        let third = open_as(&mut c, 2001, name, 0, DEL_ACCESS);
+        c.set_delete(third, true).unwrap();
+        finish(&mut c, 2001, third, 0);
+        finish(&mut a, 1001, first, 0);
+        assert!(lower_dir.join("rearm.txt").exists());
+        finish(&mut b, 1001, other, create_options::FSP_CLEANUP_DELETE);
+        assert!(!lower_dir.join("rearm.txt").exists());
+        drop((a, b, c));
+        shared.shutdown();
+        assert_eq!(
+            sole_session(&state_dir, OpKind::Unlink, "rearm.txt"),
+            "s-job-a"
+        );
+    }
+
+    #[test]
+    fn deferred_rmdir_rechecks_emptiness_at_last_close() {
+        let (_dir, lower_dir, state_dir, shared, locks) = setup_test_runtime();
+        let mut disp = view(&shared, &locks, "view-a");
+        let caller = WinCallerContext::new(1001);
+        let name = r"\pending";
+        let dir = create_options::FILE_DIRECTORY_FILE;
+        seed(&mut disp, name, true);
+        let fh = open_as(&mut disp, 1001, name, dir, DEL_ACCESS);
+        disp.set_delete(fh, true).unwrap();
+        disp.cleanup(caller, fh, 0).unwrap();
+        let child = lower_dir.join("pending/child.txt");
+        std::fs::write(&child, b"x").unwrap();
+        assert_eq!(
+            disp.close(caller, fh),
+            Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY)
+        );
+        assert_eq!(std::fs::read(&child).unwrap(), b"x");
+
+        // A failed deferred deletion must release the pending state and leave no rmdir event.
+        let next = open_as(&mut disp, 1001, name, dir, DEL_ACCESS);
+        assert_eq!(
+            disp.can_delete(caller, next),
+            Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY)
+        );
+        assert_eq!(
+            disp.set_delete(next, true),
+            Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY)
+        );
+        finish(&mut disp, 1001, next, 0);
+        drop(disp);
+        shared.shutdown();
+        let db = MetaDb::open_read_only(state_dir.join("meta.db")).unwrap();
+        let events = db
+            .query_history(&HistoryFilter {
+                limit: 200,
+                ..HistoryFilter::default()
+            })
+            .unwrap();
+        assert!(!events.iter().any(|e| e.op == OpKind::Rmdir));
     }
 
     /// On a shared view the requesting process has typically exited by the time a bystander drops

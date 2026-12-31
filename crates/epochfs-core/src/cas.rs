@@ -285,7 +285,7 @@ impl CasStore {
             }
             return self.put_file_inner(path, sync_shard_now);
         }
-        if fsutil::is_regular_file(&self.object_path(&hash))? {
+        if reusable_object(&self.object_path(&hash))? {
             if sync_shard_now {
                 self.sync_shard_if_dirty(&hash)?;
             }
@@ -301,7 +301,34 @@ impl CasStore {
     }
 
     fn put_file_inner(&self, path: &Path, sync_shard_now: bool) -> Result<PutOutcome> {
-        let (mut src, len) = open_regular_source(path)?;
+        let (src, meta) = open_regular_source(path)?;
+        self.put_open_file(src, meta.len(), sync_shard_now)
+    }
+
+    /// Read through a fresh descriptor (independent cursor), but bind it to the stage
+    /// used for promotion. A replacement at the same pathname must not supply the CAS bytes.
+    #[cfg(unix)]
+    pub(crate) fn put_staged_file(&self, path: &Path, stage: &File) -> Result<PutOutcome> {
+        use std::os::unix::fs::MetadataExt;
+
+        let (src, meta) = open_regular_source(path)?;
+        let held = stage.metadata()?;
+        if (meta.dev(), meta.ino()) != (held.dev(), held.ino()) {
+            return Err(EpochError::Storage("staging file was replaced".into()));
+        }
+        self.put_open_file(src, meta.len(), true)
+    }
+
+    // The stage is locked during a seal. Use its actual file object even if
+    // the name was replaced. Staging I/O always specifies an explicit offset.
+    #[cfg(not(unix))]
+    pub(crate) fn put_staged_file(&self, _path: &Path, stage: &File) -> Result<PutOutcome> {
+        let mut src = stage.try_clone()?;
+        src.seek(SeekFrom::Start(0))?;
+        self.put_open_file(src, stage.metadata()?.len(), true)
+    }
+
+    fn put_open_file(&self, mut src: File, len: u64, sync_shard_now: bool) -> Result<PutOutcome> {
         if len <= SMALL_FILE_MAX as u64 && len <= self.cfg.large_file_threshold {
             // Leave room for the EOF probe, even for files exactly as long as reported.
             let mut data = Vec::with_capacity(len as usize + 1);
@@ -356,7 +383,7 @@ impl CasStore {
             return self.put_large(&mut &data[..], size);
         }
         let hash = ContentHash::of(data);
-        if fsutil::is_regular_file(&self.object_path(&hash))? {
+        if reusable_object(&self.object_path(&hash))? {
             if sync_shard_now {
                 self.sync_shard_if_dirty(&hash)?;
             }
@@ -487,7 +514,7 @@ impl CasStore {
             let path = entry.path();
             let is_part = path.extension().and_then(|e| e.to_str()) == Some("part");
             if is_part && entry.file_type()?.is_file() {
-                match fs::remove_file(&path) {
+                match crate::staging::remove_file_clearing_readonly(&path) {
                     Ok(()) => removed += 1,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(EpochError::Io(err)),
@@ -549,7 +576,7 @@ impl CasStore {
         let tmp_path = guard
             .path()
             .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
-        match fs::symlink_metadata(path) {
+        let replacing = match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() && keep(&meta) => return guard.remove_now(),
             Ok(meta) if !meta.is_file() => {
                 return Err(EpochError::Storage(format!(
@@ -557,13 +584,30 @@ impl CasStore {
                     path.display()
                 )));
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
             Err(err) => return Err(EpochError::Io(err)),
-        }
+        };
         // Everything under this name has the same content, so replacing a file that another writer
         // linked in the meantime is harmless.
-        fs::rename(tmp_path, path)?;
+        // If a Windows peer won the race, its freshly sealed object is read-only.
+        // Do not clear its attributes to replace it: validate the winner and dedup.
+        let result = if replacing {
+            crate::staging::replace_file_atomic(tmp_path, path)
+        } else {
+            fs::rename(tmp_path, path)
+        };
+        if let Err(err) = result {
+            #[cfg(not(unix))]
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && keep(&meta))
+            {
+                return guard.remove_now();
+            }
+            return Err(EpochError::Io(err));
+        }
         guard.disarm();
         Ok(())
     }
@@ -580,7 +624,7 @@ impl CasStore {
             .parent()
             .ok_or_else(|| EpochError::Storage("CAS object path missing shard parent".into()))?;
         fsutil::ensure_child_dir(shard_dir, &self.cas_dir, DIR_MODE)?;
-        if fsutil::is_regular_file(&obj_path)? {
+        if reusable_object(&obj_path)? {
             // A streaming writer learns the digest only after copying. No caller will
             // observe this redundant .part file, so it needs neither chmod nor fsync.
             drop(tmp_file);
@@ -591,12 +635,12 @@ impl CasStore {
             return Ok(true);
         }
 
-        self.seal_tmp(tmp_file)?;
-        let tmp_path = guard
-            .path()
-            .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
         #[cfg(unix)]
         {
+            self.seal_tmp(tmp_file)?;
+            let tmp_path = guard
+                .path()
+                .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
             match fs::hard_link(tmp_path, &obj_path) {
                 Ok(()) => {
                     if sync_shard_now {
@@ -608,7 +652,7 @@ impl CasStore {
                     Ok(false)
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if fsutil::is_regular_file(&obj_path)? {
+                    if reusable_object(&obj_path)? {
                         if sync_shard_now {
                             self.sync_shard_if_dirty(hash)?;
                         }
@@ -626,63 +670,91 @@ impl CasStore {
         }
         #[cfg(not(unix))]
         {
-            match fs::hard_link(tmp_path, &obj_path) {
-                Ok(()) => {
-                    if sync_shard_now {
-                        fsutil::fsync_dir(shard_dir)?;
-                    } else {
-                        self.mark_shard_dirty(hash);
-                    }
-                    guard.remove_now()?;
-                    Ok(false)
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            let deduped = commit_cas_tmp_non_unix(
+                guard,
+                &obj_path,
+                |src, dst| fs::hard_link(src, dst),
+                |src, dst| fs::rename(src, dst),
+            )?;
+            if deduped {
+                if sync_shard_now {
+                    self.sync_shard_if_dirty(hash)?;
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if fsutil::is_regular_file(&obj_path)? {
-                        if sync_shard_now {
-                            self.sync_shard_if_dirty(hash)?;
-                        }
-                        guard.remove_now()?;
-                        Ok(true)
-                    } else {
-                        Err(EpochError::Storage(format!(
-                            "CAS object path is not a regular file: {}",
-                            obj_path.display()
-                        )))
-                    }
-                }
-                // Fallback to atomic rename only on filesystems without hardlink support (e.g. FAT/exFAT).
-                Err(err)
-                    if err.kind() == io::ErrorKind::Unsupported
-                        || matches!(err.raw_os_error(), Some(1 | 50)) =>
-                {
-                    match fs::rename(tmp_path, &obj_path) {
-                        Ok(()) => {
-                            guard.disarm();
-                            if sync_shard_now {
-                                fsutil::fsync_dir(shard_dir)?;
-                            } else {
-                                self.mark_shard_dirty(hash);
-                            }
-                            Ok(false)
-                        }
-                        Err(_) if fsutil::is_regular_file(&obj_path)? => {
-                            if sync_shard_now {
-                                self.sync_shard_if_dirty(hash)?;
-                            }
-                            guard.remove_now()?;
-                            Ok(true)
-                        }
-                        Err(rerr) => Err(EpochError::Io(rerr)),
-                    }
-                }
-                Err(err) => Err(EpochError::Io(err)),
+            } else if sync_shard_now {
+                fsutil::fsync_dir(shard_dir)?;
+            } else {
+                self.mark_shard_dirty(hash);
             }
+            Ok(deduped)
         }
     }
 }
 
+/// Repair older Windows objects, including a write interrupted between
+/// unlinking the temporary hardlink and setting the final attribute.
+fn reusable_object(path: &Path) -> Result<bool> {
+    let regular = fsutil::is_regular_file(path)?;
+    #[cfg(not(unix))]
+    if regular && !fs::symlink_metadata(path)?.permissions().readonly() {
+        fsutil::set_path_mode(path, OBJECT_FILE_MODE)?;
+    }
+    Ok(regular)
+}
+
+/// Windows shares FILE_ATTRIBUTE_READONLY across hardlinks. Publish synced bytes,
+/// unlink the writable .part alias, then protect the object. A v3 chunk or manifest
+/// instead uses link_tmp, which renames the already protected file without aliasing.
+#[cfg(any(not(unix), test))]
+fn commit_cas_tmp_non_unix(
+    guard: &mut TempPartGuard,
+    obj: &Path,
+    hard_link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<bool> {
+    let tmp = guard
+        .path()
+        .ok_or_else(|| EpochError::Storage("temporary CAS staging path disarmed".into()))?;
+    match hard_link(tmp, obj) {
+        Ok(()) => {
+            let removed = guard.remove_now();
+            // A failed cleanup must not leave a published object writable.
+            fsutil::set_path_mode(obj, OBJECT_FILE_MODE)?;
+            removed?;
+            return Ok(false);
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if !reusable_object(obj)? {
+                return Err(EpochError::Storage(format!(
+                    "CAS object path is not a regular file: {}",
+                    obj.display()
+                )));
+            }
+        }
+        // FAT/exFAT do not support hardlinks.
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                || matches!(err.raw_os_error(), Some(1 | 50)) =>
+        {
+            match rename(tmp, obj) {
+                Ok(()) => {
+                    guard.disarm();
+                    fsutil::set_path_mode(obj, OBJECT_FILE_MODE)?;
+                    return Ok(false);
+                }
+                Err(_) if reusable_object(obj)? => {}
+                Err(err) => return Err(EpochError::Io(err)),
+            }
+        }
+        Err(err) => return Err(EpochError::Io(err)),
+    }
+    guard.remove_now()?;
+    Ok(true)
+}
+
 /// Opens `path` read-only without following symlinks, requiring a regular file.
-fn open_regular_source(path: &Path) -> Result<(File, u64)> {
+fn open_regular_source(path: &Path) -> Result<(File, fs::Metadata)> {
     let lmeta = fs::symlink_metadata(path)?;
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(EpochError::InvalidArgument(format!(
@@ -701,7 +773,7 @@ fn open_regular_source(path: &Path) -> Result<(File, u64)> {
             path.display()
         )));
     }
-    Ok((src, meta.len()))
+    Ok((src, meta))
 }
 
 fn stream_copy_and_hash(
@@ -762,10 +834,10 @@ impl TempPartGuard {
     }
 
     pub(crate) fn remove_now(&mut self) -> Result<()> {
-        if let Some(path) = self.path.take() {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        if let Some(path) = self.path.as_ref() {
+            match crate::staging::remove_file_clearing_readonly(path) {
+                Ok(()) => self.disarm(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => self.disarm(),
                 Err(err) => return Err(EpochError::Io(err)),
             }
         }
@@ -776,7 +848,7 @@ impl TempPartGuard {
 impl Drop for TempPartGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            let _ = crate::staging::remove_file_clearing_readonly(&path);
         }
     }
 }
@@ -1142,5 +1214,58 @@ mod tests {
             store.put_bytes(payload),
             Err(EpochError::Storage(_))
         ));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_dedup_repairs_unprotected_cas_object() {
+        let dir = tempdir().unwrap();
+        let store = CasStore::open(dir.path(), CasConfig::default()).unwrap();
+        let obj = store.object_path(&ContentHash::of(b"content"));
+        fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        fs::write(&obj, b"content").unwrap();
+        assert!(store.put_bytes(b"content").unwrap().deduped);
+        assert!(fs::metadata(obj).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn non_unix_cas_commit_removes_tmp_before_setting_readonly_and_handles_dedup_and_rename_fallback()
+     {
+        let dir = tempdir().unwrap();
+        let obj = dir.path().join("obj");
+        let tmp = dir.path().join("tmp.part");
+        for (fallback, existing) in [(false, false), (false, true), (true, true), (true, false)] {
+            if !existing {
+                fsutil::remove_if_exists(&obj).unwrap();
+            }
+            fs::write(&tmp, b"object").unwrap();
+            let mut guard = TempPartGuard::new(tmp.clone());
+            let dedup = commit_cas_tmp_non_unix(
+                &mut guard,
+                &obj,
+                |src, dst| {
+                    assert!(!fs::metadata(src)?.permissions().readonly());
+                    if fallback {
+                        Err(io::ErrorKind::Unsupported.into())
+                    } else {
+                        fs::hard_link(src, dst)
+                    }
+                },
+                |src, dst| {
+                    assert!(fallback);
+                    if existing {
+                        Err(io::ErrorKind::AlreadyExists.into())
+                    } else {
+                        fs::rename(src, dst)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(dedup, existing);
+            assert!(guard.path().is_none());
+            assert!(!tmp.exists());
+            assert!(fs::metadata(&obj).unwrap().permissions().readonly());
+            assert_eq!(fs::read(&obj).unwrap(), b"object");
+        }
     }
 }

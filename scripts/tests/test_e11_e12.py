@@ -1,0 +1,240 @@
+"""Standalone benchmark provenance (E11) and planned cache rounds (E12)."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+import json
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS))
+import bench_perf_storage  # noqa: E402
+import calc_stats  # noqa: E402
+import eval_lib  # noqa: E402
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("EPOCHFS_MCP_BIN", None)
+
+    def executable(self, name, payload):
+        path = self.root / name
+        path.write_bytes(payload)
+        path.chmod(0o755)
+        return path
+
+    def test_explicit_binary_overrides_environment_without_build(self):
+        cli = self.executable("custom cli", b"v1")
+        os.environ["EPOCHFS_BIN"] = str(self.root / "missing")
+        with patch.object(eval_lib, "_cargo_build_release", side_effect=AssertionError):
+            self.assertEqual(eval_lib.resolve_epochfs_bin(cli), cli)
+            with self.assertRaises(FileNotFoundError):
+                eval_lib.resolve_epochfs_bin()
+            os.environ["EPOCHFS_BIN"] = str(cli)
+            with self.assertRaises(FileNotFoundError):
+                eval_lib.resolve_epochfs_bin(self.root / "bad")
+            with self.assertRaises(FileNotFoundError):
+                eval_lib.get_mcp_bin()
+            mcp = self.executable("external mcp", b"mcp")
+            os.environ["EPOCHFS_MCP_BIN"] = str(mcp)
+            self.assertEqual(eval_lib.get_mcp_bin(), mcp)
+            os.environ["EPOCHFS_MCP_BIN"] = str(self.root / "missing")
+            with self.assertRaises(FileNotFoundError):
+                eval_lib.get_mcp_bin()
+
+    def test_standalone_help_advertises_both_binary_flags(self):
+        for name in ("attribution", "perf_storage", "scaling", "metadata_cache", "shadow_git_inotify"):
+            result = subprocess.run([sys.executable, str(SCRIPTS / f"bench_{name}.py"), "--help"],
+                                    text=True, capture_output=True, check=True)
+            self.assertIn("--bin", result.stdout)
+            self.assertIn("--epochfs-bin", result.stdout)
+
+    def test_partial_rerun_cannot_relabel_prior_storage_samples(self):
+        # A failed SQLite-only rerun must leave no old E4 rows under its new manifest.
+        sample = self.root / "storage_metrics.csv"
+        sample.write_text("older sample", encoding="utf-8")
+        manifest = self.root / "env_manifest.json"
+        manifest.write_text("old build", encoding="utf-8")
+        scaling = self.root / "scaling_raw.csv"
+        scaling.touch()
+
+        def replace_manifest(*args, **kwargs):
+            self.assertFalse(sample.exists())
+            manifest.write_text("new build", encoding="utf-8")
+
+        with (patch.object(eval_lib, "ensure_run_dir", return_value=self.root),
+              patch.object(eval_lib, "ensure_scratch_dir", return_value=self.root / "scratch"),
+              patch.object(eval_lib, "write_env_manifest", side_effect=replace_manifest),
+              patch.object(eval_lib, "list_active_fuse_mounts", return_value=[]),
+              patch.object(eval_lib, "is_mounted", return_value=False),
+              patch.object(bench_perf_storage, "bench_sqlite", side_effect=RuntimeError("stopped")),
+              self.assertRaisesRegex(RuntimeError, "stopped")):
+            bench_perf_storage._run(bench_perf_storage.parse_args(
+                ["--run-id", "partial", "--only", "SQLITE-4K"]))
+        archive, = self.root.glob("previous-e3-e4-*")
+        self.assertTrue(scaling.exists())
+        self.assertEqual((archive / sample.name).read_text(encoding="utf-8"), "older sample")
+        self.assertEqual((archive / manifest.name).read_text(encoding="utf-8"), "old build")
+        self.assertEqual(manifest.read_text(encoding="utf-8"), "new build")
+
+    def test_mcp_drift_between_named_stages_blocks_reports_until_rerun(self):
+        cli = self.executable("epochfs", b"v1")
+        mcp = self.executable("epochfs-mcp", b"a")
+        with (patch.object(eval_lib, "CACHE_EVAL_ROOT", self.root),
+              patch.object(eval_lib, "check_ext4", return_value="ext4"),
+              patch.object(eval_lib, "_cmd_stdout", return_value="test"),
+              patch.object(eval_lib, "collect_git_dirty_status", return_value=(False, [], None))):
+            def snapshot(stage):
+                path = eval_lib.write_env_manifest(self.root, bin_path=cli, stage=stage)
+                return json.loads(path.read_text(encoding="utf-8"))
+
+            first = snapshot("e2")
+            self.assertEqual(first["stage_snapshots"][0]["epochfs_mcp_sha256"],
+                             eval_lib._sha256_file(mcp))
+            mcp.write_bytes(b"b")
+            mixed = snapshot("e3_e4")
+            self.assertFalse(mixed["provenance_consistent"])
+            self.assertFalse(eval_lib.verify_env_manifest_binary_consistency(mixed)[0])
+            out = self.root / "report"
+            with self.assertRaisesRegex(ValueError, "epochfs-mcp.*SHA256"):
+                calc_stats.write_reports(self.root, out)
+            self.assertFalse((out / "summary.json").exists())
+            self.assertTrue(snapshot("e2")["provenance_consistent"])
+            calc_stats.write_reports(self.root, out)
+
+            # On upgrade the only record of the old MCP may be at top level.
+            old = first["stage_snapshots"][0]
+            old.pop("stage")
+            old.pop("epochfs_mcp_sha256")
+            (self.root / "env_manifest.json").write_text(json.dumps(first), encoding="utf-8")
+            self.assertFalse(snapshot("e6")["provenance_consistent"])
+
+    def test_metadata_and_stage_ledger_are_checked_even_without_manifest(self):
+        ledger = self.root / "stage_binaries.jsonl"
+        ledger.write_text(json.dumps({"stage": "e2", "path": "cli", "sha256": "a",
+                                      "epochfs_mcp_sha256": "b"}), encoding="utf-8")
+        for cli, mcp in (("x", "b"), ("a", "x")):
+            with self.subTest(cli=cli, mcp=mcp):
+                with self.assertRaisesRegex(ValueError, "SHA256"):
+                    self.report(self.rows(1), self.rows(1), planned_rounds=1,
+                                epochfs_sha256=cli, epochfs_mcp_sha256=mcp)
+
+    def test_legacy_manifest_mcp_and_shadow_summary_must_agree(self):
+        (self.root / "env_manifest.json").write_text(
+            json.dumps({"epochfs_sha256": "a", "epochfs_mcp_sha256": "b"}), encoding="utf-8")
+        shadow = self.root / "shadow_inotify.json"
+        shadow.write_text(json.dumps({"epochfs_sha256": "a", "epochfs_mcp_sha256": "c",
+                                      "shadow": {}, "epochfs": {}}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "epochfs-mcp.*SHA256"):
+            calc_stats.build_summary(self.root)
+        shadow.write_text(json.dumps({"epochfs_sha256": "a", "shadow": {}, "epochfs": {}}),
+                          encoding="utf-8")
+        calc_stats.build_summary(self.root)
+
+    def test_speed_only_producer_preserves_legacy_fields_and_hashes_cli(self):
+        import bench_metadata_cache as cache
+        cli = self.executable("epochfs", b"v1")
+        out = self.root / "metadata_cache.json"
+        args = ["cache", "--epochfs-bin", str(cli), "--only", "speed", "--runs", "2",
+                "--files", "1", "--scratch", str(self.root), "--out", str(out)]
+
+        def make_seed(path, count, seed):
+            path.mkdir()
+            (path / "a").write_bytes(b"a" * 1024)
+            return ["a"]
+
+        # Exercise the producer's real warmup/round recording without a mount.
+        def fake_mount(mount, *, lower, **kwargs):
+            shutil.copytree(lower, mount)
+            return nullcontext()
+
+        with (patch.object(sys, "argv", args),
+              patch.object(cache, "_create_git_template", side_effect=make_seed),
+              patch.object(cache.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"")),
+              patch.object(cache.time, "sleep"),
+              patch.object(cache.eval_lib, "epochfs_mount", side_effect=fake_mount),
+              patch.object(eval_lib, "check_ext4", return_value="ext4"),
+              patch("builtins.print")):
+            cache.main()
+        raw = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(raw["epochfs_sha256"], eval_lib._sha256_file(cli))
+        self.assertEqual(raw["epochfs_mcp_sha256"], "")
+        self.assertEqual(raw["planned_rounds"], raw["runs"])
+        for cell in raw["cells"].values():
+            self.assertEqual([r["round_idx"] for r in cell["rows"]], [1, 1, 2, 2])
+            self.assertTrue(all(r["iteration"] == r["round_idx"] for r in cell["rows"]))
+        self.assertTrue(calc_stats.analyze_metadata_cache(out)["headline_allowed"])
+
+    @staticmethod
+    def rows(*indices):
+        return [{"round_idx": i, "git_ms": 2 * i, "stat_ms": i} for i in indices]
+
+    def report(self, base, target, **params):
+        data = dict(params, cells={"ttl0": {"rows": base}, "ttl1000": {"rows": target}})
+        raw = self.root / "metadata_cache.json"
+        raw.write_text(json.dumps(data), encoding="utf-8")
+        out, md = calc_stats.write_reports(self.root, self.root / "out")
+        return (json.loads(out.read_text(encoding="utf-8"))["metadata_cache"],
+                md.read_text(encoding="utf-8"))
+
+    def test_duplicate_rounds_on_either_or_both_sides_withhold_headline(self):
+        for duplicate_both in (False, True):
+            target = self.rows(1, 1, 2) if duplicate_both else self.rows(1, 2)
+            base = [{"round_idx": 1, "git_ms": 999, "stat_ms": 99}, *self.rows(1, 2)]
+            mc, md = self.report(base, target, planned_rounds=2)
+            self.assertEqual(mc["duplicate_rounds"]["ttl0"], [1])
+            self.assertEqual(mc["modes"]["ttl0"]["git_ms"]["mean"], 3)
+            self.assertFalse(mc["headline_allowed"])
+            self.assertIn("INCOMPLETE", md)
+            self.assertIn("Duplicate", md)
+            self.assertNotIn("Speedup (Mean)", md)
+            self.assertIsNone(mc["comparisons"]["git_ms"]["speedup_mean"])
+
+    def test_round_ids_metrics_and_denominator_must_be_complete(self):
+        for base, params in (
+            (self.rows(1, 3), {"planned_rounds": 2}),
+            (self.rows(1, 2, 3), {"planned_rounds": 2}),
+            (self.rows(1, 2), {"planned_rounds": True}),
+            (self.rows(1, 2, 0), {"planned_rounds": 2}),
+            (self.rows(1, 2), {"planned_rounds": 5, "runs": 2}),
+            (self.rows(1, 2), {}),
+            ([*self.rows(1), {"round_idx": 2, "git_ms": 3}], {"runs": 2}),
+            ([*self.rows(1), {"round_idx": 2, "git_ms": 3, "stat_ms": float("nan")}], {"runs": 2}),
+        ):
+            with self.subTest(base=base, params=params):
+                mc, md = self.report(base, self.rows(1, 2), **params)
+                self.assertEqual(mc["completion_status"], "INCOMPLETE")
+                self.assertFalse(mc["headline_allowed"])
+                self.assertNotIn("Speedup (Mean)", md)
+
+    def test_matching_gaps_on_both_sides_do_not_satisfy_plan(self):
+        mc, _ = self.report(self.rows(1, 3), self.rows(1, 3), planned_rounds=2)
+        self.assertEqual(mc["paired_round_count"], 2)
+        self.assertFalse(mc["headline_allowed"])
+
+    def test_legacy_iteration_pairs_with_new_round_idx_and_ignores_warmup(self):
+        base = [{"iteration": 1, "git_ms": 8, "stat_ms": 4}]
+        target = [dict(self.rows(1)[0], warmup=True), *self.rows(1)]
+        mc, md = self.report(base, target, planned_rounds=1)
+        self.assertEqual(mc["completed_rounds"], {"ttl0": 1, "ttl1000": 1})
+        self.assertEqual(mc["paired_rounds"], [1])
+        self.assertTrue(mc["headline_allowed"])
+        self.assertEqual(mc["comparisons"]["git_ms"]["speedup_mean"], 4)
+        self.assertIn("Measured Runs", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

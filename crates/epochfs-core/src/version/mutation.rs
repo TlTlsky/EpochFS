@@ -13,7 +13,9 @@ use std::sync::atomic::Ordering;
 
 use crate::fsutil;
 use crate::model::{EpochError, Result};
-use crate::staging::{PROMOTE_PREFIX, metadata_mode};
+use crate::staging::{
+    PROMOTE_PREFIX, metadata_mode, remove_file_clearing_readonly, replace_file_atomic,
+};
 
 use super::materialize::MATERIALIZE_TMP_COUNTER;
 
@@ -68,7 +70,7 @@ impl MutationLog {
     pub(super) fn remove_file(&mut self, path: &Path, backup_dir: &Path) -> Result<()> {
         fault::hit()?;
         if !self.reversible {
-            return Ok(fs::remove_file(path)?);
+            return Ok(remove_file_clearing_readonly(path)?);
         }
         let backup = undo_path(backup_dir);
         fs::rename(path, &backup)?;
@@ -96,7 +98,7 @@ impl MutationLog {
             }
             fault::hit()?;
         }
-        Ok(fs::rename(tmp, dst)?)
+        Ok(replace_file_atomic(tmp, dst)?)
     }
 
     pub(super) fn create_dir(&mut self, path: &Path) -> Result<()> {
@@ -148,7 +150,7 @@ impl MutationLog {
             {
                 let _ = fault::hit_ending();
                 let _guard = fsutil::TempWritableDirGuard::acquire(parent);
-                let _ = fs::remove_file(&backup);
+                let _ = remove_file_clearing_readonly(&backup);
             }
         }
     }
@@ -197,14 +199,14 @@ impl MutationLog {
 fn undo_one(entry: Undo) -> Result<()> {
     fault::hit_ending()?;
     match entry {
-        Undo::RemoveFile(path) => match fs::remove_file(&path) {
+        Undo::RemoveFile(path) => match remove_file_clearing_readonly(&path) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(EpochError::Io(e)),
             _ => Ok(()),
         },
         Undo::PutBack { backup, path } => {
-            fs::rename(&backup, &path)?;
+            replace_file_atomic(&backup, &path)?;
             // Renaming one link of an inode over another is a no-op that leaves both names.
-            match fs::remove_file(&backup) {
+            match remove_file_clearing_readonly(&backup) {
                 Err(e) if e.kind() != ErrorKind::NotFound => Err(EpochError::Io(e)),
                 _ => Ok(()),
             }
@@ -221,6 +223,37 @@ fn undo_one(entry: Undo) -> Result<()> {
 fn undo_path(dir: &Path) -> PathBuf {
     let seq = MATERIALIZE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!("{PROMOTE_PREFIX}undo.{}.{seq}", std::process::id()))
+}
+
+#[test]
+fn w1_rollback_restores_readonly_original_and_keeps_hardlink_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let alias = dir.path().join("alias");
+    let tmp = dir.path().join("new");
+    fs::write(&path, b"original").unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    fsutil::set_path_mode(&path, 0o444).unwrap();
+    for restore in [true, false] {
+        let mut log = MutationLog::reversible();
+        fs::write(&tmp, b"replacement").unwrap();
+        fsutil::set_path_mode(&tmp, 0o444).unwrap();
+        log.replace_file(&tmp, &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert!(fs::metadata(&alias).unwrap().permissions().readonly());
+        if restore {
+            log.rollback().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        } else {
+            log.finish();
+            assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        }
+        assert_eq!(fs::read(&alias).unwrap(), b"original");
+        for name in [&path, &alias] {
+            assert!(fs::metadata(name).unwrap().permissions().readonly());
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
 
 /// Fault injection for unit tests: fail, or die, at the n-th mutation on this thread.

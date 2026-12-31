@@ -41,9 +41,9 @@ Shared Data Contract
 - `env_manifest.json`:
   OS, kernel, fs type of every workspace dir (must be `ext2/ext3`; abort if
   `9p`/`v9fs`/`drvfs`), CPU, RAM, `rustc`, `fusermount3` version, git commit,
-  `epochfs` binary sha.
+  CLI and optional MCP binary paths and SHA256 digests by stage.
 - `stage_binaries.jsonl`:
-  `{stage, path, sha256}`, appended by `eval_all.sh` before each benchmark stage.
+  `{stage, path, sha256}` plus optional `epochfs_mcp_bin` and `epochfs_mcp_sha256`.
 - `bench_params.json`:
   N, seed, coalesce_ms, bypass rules, workload parameters.
 """
@@ -275,58 +275,58 @@ def _cargo_build_release() -> None:
     )
 
 
-def _binary_override() -> Path | None:
-    """Return the resolved `EPOCHFS_BIN`, or None when unset.
-
-    An unusable override is an error: falling back to `target/release` would silently
-    benchmark a different program from the one that was asked for.
-    """
-    raw = os.environ.get("EPOCHFS_BIN")
-    if not raw:
-        return None
-    path = Path(raw).expanduser().resolve()
-    if not (path.is_file() and os.access(path, os.X_OK)):
-        raise FileNotFoundError(f"EPOCHFS_BIN is not an executable file: {path}")
+def _validate_executable(path: Path, label: str) -> Path:
+    path = path.expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} is not a file: {path}")
+    if not os.access(path, os.X_OK):
+        raise PermissionError(f"{label} is not executable: {path}")
     return path
 
 
-def find_release_binaries(build_if_missing: bool = True) -> tuple[Path, Path]:
-    """Locate `epochfs` and its sibling `epochfs-mcp`.
-
-    `EPOCHFS_BIN` selects the pair when set and is never built. Otherwise use
-    `target/release`, building if missing.
-    """
-    override = _binary_override()
-    if override is not None:
-        sibling = override.parent / "epochfs-mcp"
-        if not sibling.is_file():
-            raise FileNotFoundError(f"no epochfs-mcp next to EPOCHFS_BIN: {sibling}")
-        return override, sibling
-    epochfs_bin = REPO_ROOT / "target" / "release" / "epochfs"
-    mcp_bin = REPO_ROOT / "target" / "release" / "epochfs-mcp"
-    if not (epochfs_bin.is_file() and mcp_bin.is_file()):
-        if not build_if_missing:
-            raise FileNotFoundError(
-                f"Release binaries not found at {epochfs_bin} / {mcp_bin}"
-            )
+def resolve_epochfs_bin(
+    explicit_bin: Path | str | None = None, build_if_missing: bool = True,
+) -> Path:
+    """Select the requested CLI without requiring an MCP server for CLI-only stages."""
+    if explicit_bin is not None:
+        return _validate_executable(Path(explicit_bin), "--epochfs-bin")
+    override = os.environ.get("EPOCHFS_BIN")
+    if override:
+        if not override.strip():
+            raise ValueError("EPOCHFS_BIN is whitespace")
+        return _validate_executable(Path(override), "EPOCHFS_BIN")
+    default = REPO_ROOT / "target" / "release" / "epochfs"
+    if build_if_missing and not default.is_file():
         _cargo_build_release()
-    if not epochfs_bin.is_file():
-        raise FileNotFoundError(f"epochfs binary missing after build: {epochfs_bin}")
-    if not mcp_bin.is_file():
-        raise FileNotFoundError(f"epochfs-mcp binary missing after build: {mcp_bin}")
-    return epochfs_bin, mcp_bin
+    return _validate_executable(default, "epochfs")
+
+
+def _companion_mcp(cli: Path) -> Path | None:
+    override = os.environ.get("EPOCHFS_MCP_BIN")
+    if override:
+        return _validate_executable(Path(override), "EPOCHFS_MCP_BIN")
+    sibling = cli.with_name("epochfs-mcp")
+    return _validate_executable(sibling, "epochfs-mcp") if sibling.exists() else None
+
+
+def find_release_binaries(build_if_missing: bool = True) -> tuple[Path, Path]:
+    """Resolve a CLI/MCP pair. Never build a replacement for an override."""
+    if (build_if_missing and not os.environ.get("EPOCHFS_BIN")
+            and not os.environ.get("EPOCHFS_MCP_BIN")
+            and not (REPO_ROOT / "target/release/epochfs-mcp").is_file()):
+        _cargo_build_release()
+    cli = resolve_epochfs_bin(build_if_missing=build_if_missing)
+    mcp = _companion_mcp(cli)
+    if mcp is None:
+        raise FileNotFoundError(f"no epochfs-mcp next to {cli}")
+    return cli, mcp
 
 
 def get_epochfs_bin(build_if_missing: bool = True) -> Path:
-    """Return `EPOCHFS_BIN` when set, else `target/release/epochfs`."""
-    override = _binary_override()
-    if override is not None:
-        return override
-    return find_release_binaries(build_if_missing=build_if_missing)[0]
+    return resolve_epochfs_bin(build_if_missing=build_if_missing)
 
 
 def get_mcp_bin(build_if_missing: bool = True) -> Path:
-    """Return the `epochfs-mcp` belonging to `get_epochfs_bin`."""
     return find_release_binaries(build_if_missing=build_if_missing)[1]
 
 
@@ -508,6 +508,35 @@ def collect_git_dirty_status(
     return bool(sorted_dirty), sorted_dirty, None
 
 
+def binary_fingerprints(cli: Path | None) -> dict[str, str]:
+    """Fingerprint the selected pair without borrowing an unrelated default MCP."""
+    mcp = _companion_mcp(cli) if cli else None
+    return {
+        "epochfs_bin": str(cli) if cli else "",
+        "epochfs_sha256": _sha256_file(cli) if cli else "",
+        "epochfs_mcp_bin": str(mcp) if mcp else "",
+        "epochfs_mcp_sha256": _sha256_file(mcp) if mcp else "",
+    }
+
+
+def verify_env_manifest_binary_consistency(
+    manifest: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Compare all known fingerprints, including legacy and CLI-only records."""
+    snapshots = manifest.get("stage_snapshots") or []
+    for name, key in (("epochfs", "epochfs_sha256"), ("epochfs-mcp", "epochfs_mcp_sha256")):
+        grouped: dict[str, list[str]] = {}
+        for idx, snap in enumerate([manifest, *snapshots]):
+            label = snap.get("stage") or (f"snapshot#{idx}" if idx else "manifest")
+            digest = snap.get(key)
+            if digest:
+                grouped.setdefault(digest, []).append(label)
+        if len(grouped) > 1:
+            detail = ", ".join(f"{sha[:12]} ({', '.join(labels)})" for sha, labels in grouped.items())
+            return False, f"cross-stage {name} binary SHA256 mismatch: {detail}"
+    return True, None
+
+
 def collect_env_manifest(
     workspace_dirs: Sequence[Path] | None = None,
     bin_path: Path | None = None,
@@ -518,13 +547,9 @@ def collect_env_manifest(
 ) -> dict[str, Any]:
     """Collect hardware, OS, filesystem, toolchain, and binary fingerprint metadata."""
     effective_repo = Path(repo_root) if repo_root is not None else REPO_ROOT
-    if not include_epochfs:
-        epochfs_bin = mcp_bin = None
-    else:
-        epochfs_bin = Path(bin_path) if bin_path is not None else get_epochfs_bin()
-        # Only a sibling belongs to this build; never report an unrelated MCP server.
-        sibling_mcp = epochfs_bin.parent / "epochfs-mcp"
-        mcp_bin = sibling_mcp if sibling_mcp.is_file() else None
+    epochfs_bin = None
+    if include_epochfs:
+        epochfs_bin = Path(bin_path).resolve() if bin_path is not None else get_epochfs_bin()
 
     dirs_to_check: list[Path] = [effective_repo, CACHE_EVAL_ROOT]
     CACHE_EVAL_ROOT.mkdir(parents=True, exist_ok=True)
@@ -557,10 +582,7 @@ def collect_env_manifest(
         "git_branch": _cmd_stdout(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=effective_repo),
         "git_dirty": git_dirty,
         "git_dirty_paths": git_dirty_paths,
-        "epochfs_bin": str(epochfs_bin) if epochfs_bin else "",
-        "epochfs_sha256": _sha256_file(epochfs_bin) if epochfs_bin and epochfs_bin.is_file() else "",
-        "epochfs_mcp_bin": str(mcp_bin) if mcp_bin else "",
-        "epochfs_mcp_sha256": _sha256_file(mcp_bin) if mcp_bin and mcp_bin.is_file() else "",
+        **binary_fingerprints(epochfs_bin),
         "blake3_backend": blake3_backend(),
         "limits_disclosed": [
             "No sudo available; Linux kernel page cache is not dropped between iterations."
@@ -578,6 +600,7 @@ def write_env_manifest(
     repo_root: Path | None = None,
     *,
     include_epochfs: bool = True,
+    stage: str | None = None,
 ) -> Path:
     """Validate ext4 on workspace dirs and write/merge `env_manifest.json` in `run_dir`."""
     run_dir = Path(run_dir)
@@ -611,6 +634,9 @@ def write_env_manifest(
         "git_dirty_paths": manifest["git_dirty_paths"],
         "epochfs_bin": manifest["epochfs_bin"],
         "epochfs_sha256": manifest["epochfs_sha256"],
+        "epochfs_mcp_bin": manifest["epochfs_mcp_bin"],
+        "epochfs_mcp_sha256": manifest["epochfs_mcp_sha256"],
+        "stage": stage,
         "workspace_dirs": ws_dirs_resolved,
     }
 
@@ -621,7 +647,13 @@ def write_env_manifest(
 
         prior_snaps = existing.get("stage_snapshots")
         if isinstance(prior_snaps, list) and prior_snaps:
-            snapshots = [*prior_snaps, current_snapshot]
+            # Older manifests kept the last MCP digest only at the top level.
+            if existing.get("epochfs_mcp_sha256"):
+                prior_snaps[-1].setdefault("epochfs_mcp_sha256", existing["epochfs_mcp_sha256"])
+            # A named stage replaces its own outputs on rerun. Unnamed legacy
+            # snapshots cannot safely be attributed to any particular stage.
+            snapshots = [s for s in prior_snaps if not stage or s.get("stage") != stage]
+            snapshots.append(current_snapshot)
         else:
             legacy_snap: dict[str, Any] = {
                 "collected_at_utc": existing.get("collected_at_utc", ""),
@@ -629,6 +661,7 @@ def write_env_manifest(
                 "git_dirty": existing.get("git_dirty", False),
                 "git_dirty_paths": existing.get("git_dirty_paths", []),
                 "epochfs_sha256": existing.get("epochfs_sha256", ""),
+                "epochfs_mcp_sha256": existing.get("epochfs_mcp_sha256", ""),
                 "workspace_dirs": sorted((prior_fs_types or {}).keys())
                 if isinstance(prior_fs_types, dict)
                 else [],
@@ -638,9 +671,9 @@ def write_env_manifest(
         snapshots = [current_snapshot]
 
     commits = {str(s.get("git_commit", "")) for s in snapshots}
-    bin_shas = {str(s.get("epochfs_sha256", "")) for s in snapshots}
     manifest["stage_snapshots"] = snapshots
-    manifest["provenance_consistent"] = len(commits) <= 1 and len(bin_shas) <= 1
+    binaries_match, _ = verify_env_manifest_binary_consistency(manifest)
+    manifest["provenance_consistent"] = len(commits) <= 1 and binaries_match
 
     out_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -648,12 +681,14 @@ def write_env_manifest(
     return out_path
 
 
-def record_stage_binary(run_dir: str | Path, stage: str, path: str, sha256: str) -> None:
-    """Append the binary used by one `eval_all.sh` stage to `stage_binaries.jsonl`."""
-    append_jsonl(
-        Path(run_dir) / "stage_binaries.jsonl",
-        {"stage": stage, "path": path, "sha256": sha256},
-    )
+def record_stage_binary(
+    run_dir: str | Path, stage: str, path: str, sha256: str, mcp_path: str = "", mcp_sha: str = "",
+) -> None:
+    """Preserve the legacy ledger format when the stage has no MCP companion."""
+    row = {"stage": stage, "path": path, "sha256": sha256}
+    if mcp_sha:
+        row.update(epochfs_mcp_bin=mcp_path, epochfs_mcp_sha256=mcp_sha)
+    append_jsonl(Path(run_dir) / "stage_binaries.jsonl", row)
 
 
 def write_bench_params(

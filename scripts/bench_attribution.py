@@ -1201,6 +1201,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run small counts for fast smoke testing",
     )
+    parser.add_argument(
+        "--bin",
+        "--epochfs-bin",
+        dest="bin",
+        type=Path,
+        default=None,
+        help="Explicit path to epochfs binary (defaults to EPOCHFS_BIN or target/release/epochfs)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1222,7 +1230,7 @@ def _run(args: argparse.Namespace) -> int:
 
     run_dir = eval_lib.ensure_run_dir(args.run_id)
     scratch_root = eval_lib.ensure_scratch_dir(args.run_id, "e2")
-    bin_path = eval_lib.get_epochfs_bin(build_if_missing=True)
+    bin_path = eval_lib.resolve_epochfs_bin(args.bin, build_if_missing=True)
 
     gt_path = run_dir / "attribution_gt.jsonl"
     pred_path = run_dir / "attribution_pred.jsonl"
@@ -1232,7 +1240,7 @@ def _run(args: argparse.Namespace) -> int:
             p.unlink()
 
     eval_lib.write_env_manifest(
-        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path
+        run_dir, workspace_dirs=[scratch_root], bin_path=bin_path, stage="e2"
     )
     eval_lib.write_bench_params(
         run_dir,

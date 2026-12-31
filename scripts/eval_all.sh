@@ -7,6 +7,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 if [[ -n "${EPOCHFS_BIN:-}" && "$EPOCHFS_BIN" != /* ]]; then
     EPOCHFS_BIN="$PWD/$EPOCHFS_BIN"
 fi
+if [[ -n "${EPOCHFS_MCP_BIN:-}" && "$EPOCHFS_MCP_BIN" != /* ]]; then
+    EPOCHFS_MCP_BIN="$PWD/$EPOCHFS_MCP_BIN"
+fi
 cd "$REPO_ROOT"
 source "$SCRIPT_DIR/mount_paths.sh"
 
@@ -41,6 +44,8 @@ Environment:
   EPOCHFS_BIN       Benchmark this epochfs executable in every stage. It must already
                     exist; the default build is then skipped unless '--only build' asks
                     for it. Defaults to target/release/epochfs, built on demand.
+  EPOCHFS_MCP_BIN   Optional companion. Otherwise fingerprint a sibling epochfs-mcp
+                    when available. A CLI-only build is sufficient for these stages.
 EOF
 }
 
@@ -235,6 +240,20 @@ fi
 if [[ "$NEEDS_BIN" -eq 1 ]]; then
     EPOCHFS_BIN="$(realpath -e -- "$EPOCHFS_BIN")"
     export EPOCHFS_BIN
+    MCP_SHA=""
+    sibling="$(dirname -- "$EPOCHFS_BIN")/epochfs-mcp"
+    if [[ -z "${EPOCHFS_MCP_BIN:-}" && -e "$sibling" ]]; then
+        EPOCHFS_MCP_BIN="$sibling"
+    fi
+    if [[ -n "${EPOCHFS_MCP_BIN:-}" ]]; then
+        if [[ ! ( -f "$EPOCHFS_MCP_BIN" && -x "$EPOCHFS_MCP_BIN" ) ]]; then
+            echo "error: EPOCHFS_MCP_BIN is not an executable file: $EPOCHFS_MCP_BIN" >&2
+            exit 1
+        fi
+        EPOCHFS_MCP_BIN="$(realpath -e -- "$EPOCHFS_MCP_BIN")"
+        export EPOCHFS_MCP_BIN
+        MCP_SHA="$(sha256sum < "$EPOCHFS_MCP_BIN" | cut -d' ' -f1)"
+    fi
     BIN_SHA="$(sha256sum < "$EPOCHFS_BIN" | cut -d' ' -f1)"
     echo "[eval_all] Benchmarking ${EPOCHFS_BIN} (sha256=${BIN_SHA})"
 fi
@@ -244,17 +263,21 @@ run_stage() {
     shift
     PYTHONPATH="$SCRIPT_DIR" python3 -c \
         'import sys, eval_lib; eval_lib.record_stage_binary(*sys.argv[1:])' \
-        "$RUN_DIR" "$stage" "$EPOCHFS_BIN" "$BIN_SHA"
+        "$RUN_DIR" "$stage" "$EPOCHFS_BIN" "$BIN_SHA" "${EPOCHFS_MCP_BIN:-}" "$MCP_SHA"
     "$@"
     if [[ "$(sha256sum < "$EPOCHFS_BIN" | cut -d' ' -f1)" != "$BIN_SHA" ]]; then
         echo "error: $EPOCHFS_BIN changed during the run (stage $stage)" >&2
+        exit 1
+    fi
+    if [[ -n "$MCP_SHA" && "$(sha256sum < "$EPOCHFS_MCP_BIN" | cut -d' ' -f1)" != "$MCP_SHA" ]]; then
+        echo "error: $EPOCHFS_MCP_BIN changed during the run (stage $stage)" >&2
         exit 1
     fi
 }
 
 if stage_enabled e2; then
     echo "[eval_all] Step 2/7: Running E2 attribution benchmark..."
-    run_stage e2 python3 scripts/bench_attribution.py --run-id "$RUN_ID" "${QUICK_ARGS[@]}"
+    run_stage e2 python3 scripts/bench_attribution.py --run-id "$RUN_ID" --epochfs-bin "$EPOCHFS_BIN" "${QUICK_ARGS[@]}"
 fi
 
 if stage_enabled e3; then

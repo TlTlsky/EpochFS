@@ -172,6 +172,7 @@ impl TrackedWritableState {
         staging: &StagingManager,
         abs: &Path,
         fsync_requested: bool,
+        hasher: Option<&mut blake3::Hasher>,
     ) -> std::result::Result<std::result::Result<(), VfsErrno>, VfsErrno> {
         let st = self.staged.as_mut().ok_or(errno::EIO)?;
         let outcome = st
@@ -180,8 +181,8 @@ impl TrackedWritableState {
                 abs,
                 Some(st.mode()),
                 fsync_requested,
-                self.pending_atime,
-                self.pending_mtime,
+                (self.pending_atime, self.pending_mtime),
+                hasher,
             )
             .map_err(|e| io_errno(&e))?;
         self.staged_base_len = st.len();
@@ -213,7 +214,8 @@ impl TrackedWritableState {
             .ensure_staged(staging, fh, false)
             .map_err(|e| io_errno(&e))?;
         st.set_mode(mode);
-        let dir_sync_res = self.promote_staged_and_refresh_lower(staging, abs, fsync_requested)?;
+        let dir_sync_res =
+            self.promote_staged_and_refresh_lower(staging, abs, fsync_requested, None)?;
         self.clear_dirty_flags();
         dir_sync_res
     }
@@ -457,13 +459,15 @@ impl Drop for SealingGuard<'_> {
 #[derive(Debug)]
 pub(crate) struct LocalHandle {
     pub(crate) ino: u64,
+    /// Access of this descriptor, including passthrough and bypassed opens.
+    pub(crate) read_only: bool,
     /// Content hash a `TrackedReadOnly` handle was opened on; `None` for the other kinds.
     pub(crate) read_only_hash: Option<Option<ContentHash>>,
     state: RwLock<OpenHandle>,
 }
 
 impl LocalHandle {
-    fn new(handle: OpenHandle) -> Self {
+    fn new(handle: OpenHandle, read_only: bool) -> Self {
         let read_only_hash = match &handle.kind {
             HandleKind::TrackedReadOnly {
                 committed_state, ..
@@ -472,6 +476,7 @@ impl LocalHandle {
         };
         Self {
             ino: handle.ino,
+            read_only: read_only || read_only_hash.is_some(),
             read_only_hash,
             state: RwLock::new(handle),
         }
@@ -1025,6 +1030,16 @@ impl ViewSessionCore {
         handle: OpenHandle,
         may_cache: bool,
     ) -> bool {
+        self.insert_handle_with_access(fh, handle, may_cache, false)
+    }
+
+    pub(crate) fn insert_handle_with_access(
+        &self,
+        fh: u64,
+        handle: OpenHandle,
+        may_cache: bool,
+        read_only: bool,
+    ) -> bool {
         let ino = handle.ino;
         self.inodes.pin(ino);
         let (table_entry, reg_entry) = match handle.kind {
@@ -1048,7 +1063,10 @@ impl ViewSessionCore {
                 (HandleEntry::SharedWritable(Arc::new(shared)), Some(active))
             }
             kind => (
-                HandleEntry::Local(Arc::new(LocalHandle::new(OpenHandle { ino, kind }))),
+                HandleEntry::Local(Arc::new(LocalHandle::new(
+                    OpenHandle { ino, kind },
+                    read_only,
+                ))),
                 None,
             ),
         };

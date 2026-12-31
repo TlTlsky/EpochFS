@@ -52,34 +52,48 @@ pub const DEFAULT_READSET_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
+struct InodeEntry {
+    rel: PathBuf,
+    pins: AtomicU64,
+}
+
+#[derive(Debug)]
 struct InodeTableInner {
-    ino_to_rel: HashMap<u64, PathBuf>,
+    ino_to_entry: HashMap<u64, InodeEntry>,
     rel_to_ino: BTreeMap<PathBuf, u64>,
-    pin_counts: HashMap<u64, u64>,
-    next_ino: u64,
+    // Always take this leaf mutex inside the table read lock. Allocation holds the
+    // table write lock and transfers any earlier pins without acquiring the mutex.
+    unmapped_pins: Mutex<HashMap<u64, u64>>,
 }
 
 impl InodeTableInner {
     fn new() -> Self {
         Self {
-            ino_to_rel: HashMap::from([(ROOT_INODE_ID, PathBuf::new())]),
+            ino_to_entry: HashMap::from([(
+                ROOT_INODE_ID,
+                InodeEntry {
+                    rel: PathBuf::new(),
+                    pins: AtomicU64::new(0),
+                },
+            )]),
             rel_to_ino: BTreeMap::from([(PathBuf::new(), ROOT_INODE_ID)]),
-            pin_counts: HashMap::new(),
-            next_ino: ROOT_INODE_ID + 1,
+            unmapped_pins: Mutex::new(HashMap::new()),
         }
     }
 
     fn is_pinned(&self, ino: u64) -> bool {
-        self.pin_counts.get(&ino).copied().unwrap_or(0) > 0
+        self.ino_to_entry
+            .get(&ino)
+            .is_some_and(|e| e.pins.load(Ordering::Acquire) > 0)
     }
 
     fn is_live_in_tree(&self, ino: u64) -> bool {
         if ino == ROOT_INODE_ID {
             return true;
         }
-        self.ino_to_rel
+        self.ino_to_entry
             .get(&ino)
-            .is_some_and(|rel| self.rel_to_ino.get(rel) == Some(&ino))
+            .is_some_and(|entry| self.rel_to_ino.get(&entry.rel) == Some(&ino))
     }
 
     fn collect_live_prefix(&self, prefix: &Path) -> Vec<(u64, PathBuf)> {
@@ -96,7 +110,17 @@ impl InodeTableInner {
                 Ok(suffix) if !suffix.as_os_str().is_empty() => to.join(suffix),
                 _ => to.to_path_buf(),
             };
-            self.ino_to_rel.insert(ino, updated.clone());
+            if let Some(entry) = self.ino_to_entry.get_mut(&ino) {
+                entry.rel = updated.clone();
+            } else {
+                self.ino_to_entry.insert(
+                    ino,
+                    InodeEntry {
+                        rel: updated.clone(),
+                        pins: AtomicU64::new(0),
+                    },
+                );
+            }
             self.rel_to_ino.insert(updated, ino);
         }
     }
@@ -112,9 +136,14 @@ impl InodeTableInner {
 ///   unlinked or rename-overwritten orphaned inodes stay resolvable via `get_rel(ino)` as long as
 ///   any view pins them (`pin`/`unpin`) and are reclaimed automatically once their pin count
 ///   reaches zero.
+///
+/// Pure in-memory leaf lock: uses an `RwLock` for shared read-side path/inode lookups and
+/// decoupled per-entry atomic pin counts so `get_live_rel`/`get_ino`/`is_live`, existing-path
+/// `get_or_alloc`, `pin`, and live `unpin` never contend on a write lock.
 #[derive(Debug)]
 pub struct SharedInodeTable {
-    inner: Mutex<InodeTableInner>,
+    inner: RwLock<InodeTableInner>,
+    next_ino: AtomicU64,
 }
 
 impl Default for SharedInodeTable {
@@ -128,7 +157,8 @@ impl SharedInodeTable {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(InodeTableInner::new()),
+            inner: RwLock::new(InodeTableInner::new()),
+            next_ino: AtomicU64::new(ROOT_INODE_ID + 1),
         }
     }
 
@@ -136,12 +166,12 @@ impl SharedInodeTable {
     /// retained for diagnostic inspection).
     #[must_use]
     pub fn get_rel(&self, ino: u64) -> Option<PathBuf> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.ino_to_rel.get(&ino).cloned()
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.ino_to_entry.get(&ino).map(|e| e.rel.clone())
     }
 
     /// Returns `true` iff `ino` is [`ROOT_INODE_ID`] or is currently bound to a live path in the
-    /// workspace directory tree (`ino_to_rel[ino] == rel` and `rel_to_ino[rel] == ino`).
+    /// workspace directory tree (`ino_to_entry[ino].rel == rel` and `rel_to_ino[rel] == ino`).
     ///
     /// Returns `false` immediately across all VFS views as soon as any view unlinks `ino` or
     /// overwrites it via `rename`, even while open handles or kernel `nlookup` pins remain held.
@@ -150,7 +180,7 @@ impl SharedInodeTable {
         if ino == ROOT_INODE_ID {
             return true;
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.is_live_in_tree(ino)
     }
 
@@ -163,15 +193,15 @@ impl SharedInodeTable {
         if ino == ROOT_INODE_ID {
             return Some(PathBuf::new());
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rel = guard.ino_to_rel.get(&ino)?;
-        (guard.rel_to_ino.get(rel) == Some(&ino)).then(|| rel.clone())
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.ino_to_entry.get(&ino)?;
+        (guard.rel_to_ino.get(&entry.rel) == Some(&ino)).then(|| entry.rel.clone())
     }
 
     /// Resolves the live logical inode number currently bound to `rel` in the directory tree.
     #[must_use]
     pub fn get_ino(&self, rel: &Path) -> Option<u64> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.rel_to_ino.get(rel).copied()
     }
 
@@ -181,20 +211,44 @@ impl SharedInodeTable {
         if prefix.as_os_str().is_empty() {
             return Vec::new();
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.collect_live_prefix(prefix)
+    }
+
+    /// Returns the existing logical inode for `rel` (under a shared read lock with zero path
+    /// allocation), or allocates a fresh monotonically increasing one under a write lock.
+    #[must_use]
+    pub fn get_or_alloc_ref(&self, rel: &Path) -> u64 {
+        self.get_ino(rel)
+            .unwrap_or_else(|| self.allocate_after_miss(rel.to_path_buf()))
     }
 
     /// Returns the existing logical inode for `rel`, or allocates a fresh monotonically increasing one.
     #[must_use]
     pub fn get_or_alloc(&self, rel: PathBuf) -> u64 {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.get_ino(&rel)
+            .unwrap_or_else(|| self.allocate_after_miss(rel))
+    }
+
+    fn allocate_after_miss(&self, rel: PathBuf) -> u64 {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(&ino) = guard.rel_to_ino.get(&rel) {
             return ino;
         }
-        let ino = guard.next_ino;
-        guard.next_ino += 1;
-        guard.ino_to_rel.insert(ino, rel.clone());
+        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+        let pins = guard
+            .unmapped_pins
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ino)
+            .unwrap_or(0);
+        guard.ino_to_entry.insert(
+            ino,
+            InodeEntry {
+                rel: rel.clone(),
+                pins: AtomicU64::new(pins),
+            },
+        );
         guard.rel_to_ino.insert(rel, ino);
         ino
     }
@@ -203,95 +257,134 @@ impl SharedInodeTable {
     /// inserting into the path map (used by `readdir` entry enumeration prior to `lookup`).
     #[must_use]
     pub fn peek_or_alloc_ephemeral(&self, rel: &Path) -> u64 {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if let Some(&ino) = guard.rel_to_ino.get(rel) {
             return ino;
         }
-        let ino = guard.next_ino;
-        guard.next_ino += 1;
-        ino
+        self.next_ino.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns an inode number that belongs to no path and never will.
     pub(crate) fn alloc_unnamed(&self) -> u64 {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ino = guard.next_ino;
-        guard.next_ino += 1;
-        ino
+        self.next_ino.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Increments the active reference count for `ino` (e.g. when a view's `nlookup` transitions
-    /// `0 -> 1` or opens a file handle).
+    /// `0 -> 1` or opens a file handle) using a shared read lock and atomic counter.
     pub fn pin(&self, ino: u64) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.pin_counts.entry(ino).or_insert(0);
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.ino_to_entry.get(&ino) {
+            let mut cur = entry.pins.load(Ordering::Acquire);
+            while let Err(next) = entry.pins.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                cur = next;
+            }
+            return;
+        }
+        let mut unmapped = guard
+            .unmapped_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = unmapped.entry(ino).or_insert(0);
         *entry = entry.saturating_add(1);
     }
 
-    /// Decrements the active reference count for `ino`.
+    /// Decrements the active reference count for `ino` without taking a write lock on the common
+    /// live-inode or `pins > 1` path.
     ///
     /// When the pin count reaches `0`:
     /// - If `ino` is still bound to its path in `rel_to_ino`, the `rel <-> ino` mapping is
     ///   preserved so logical `InodeId`s remain stable across `FORGET`.
     /// - If `ino` was orphaned by `unlink`/`rmdir` or overwritten by `rename`, its entry in
-    ///   `ino_to_rel` is reclaimed automatically.
+    ///   `ino_to_entry` is reclaimed automatically under a double-checked write lock.
     pub fn unpin(&self, ino: u64) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now_unpinned = match guard.pin_counts.get_mut(&ino) {
-            Some(count) => {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    guard.pin_counts.remove(&ino);
-                    true
-                } else {
-                    false
+        let needs_reclaim = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.ino_to_entry.get(&ino) {
+                let mut cur = entry.pins.load(Ordering::Acquire);
+                while let Err(next) = entry.pins.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    cur = next;
                 }
+                let now_zero = cur <= 1;
+                now_zero && ino != ROOT_INODE_ID && !guard.is_live_in_tree(ino)
+            } else {
+                let mut unmapped = guard
+                    .unmapped_pins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(count) = unmapped.get_mut(&ino) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        unmapped.remove(&ino);
+                    }
+                }
+                return;
             }
-            None => true,
         };
-        if now_unpinned && ino != ROOT_INODE_ID && !guard.is_live_in_tree(ino) {
-            guard.ino_to_rel.remove(&ino);
+        if needs_reclaim {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            if !guard.is_pinned(ino) && !guard.is_live_in_tree(ino) {
+                guard.ino_to_entry.remove(&ino);
+            }
         }
     }
 
     /// Returns the current pin count of `ino`.
     #[must_use]
     pub fn pin_count(&self, ino: u64) -> u64 {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pin_counts.get(&ino).copied().unwrap_or(0)
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.ino_to_entry.get(&ino) {
+            return entry.pins.load(Ordering::Acquire);
+        }
+        guard
+            .unmapped_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ino)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Removes `rel` from `rel_to_ino` (on `unlink` or `rmdir`).
     ///
-    /// If the corresponding `ino` has `pin_counts == 0`, it is also removed from `ino_to_rel`
-    /// immediately; otherwise `ino_to_rel` is retained until the last holder calls [`Self::unpin`].
+    /// If the corresponding `ino` has `pins == 0`, it is also removed from `ino_to_entry`
+    /// immediately; otherwise `ino_to_entry` is retained until the last holder calls [`Self::unpin`].
     pub fn remove_path(&self, rel: &Path) -> Option<u64> {
         if rel.as_os_str().is_empty() {
             return None;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let ino = guard.rel_to_ino.remove(rel)?;
         if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
-            guard.ino_to_rel.remove(&ino);
+            guard.ino_to_entry.remove(&ino);
         }
         Some(ino)
     }
 
     /// Removes `rel` and any live descendants under `rel/...` from `rel_to_ino`.
     ///
-    /// Unpinned removed inodes are evicted from `ino_to_rel` immediately; pinned inodes remain
+    /// Unpinned removed inodes are evicted from `ino_to_entry` immediately; pinned inodes remain
     /// orphaned until their last holder calls [`Self::unpin`]. Returns removed inode numbers.
     pub fn remove_path_or_subtree(&self, rel: &Path) -> Vec<u64> {
         if rel.as_os_str().is_empty() {
             return Vec::new();
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let entries = guard.collect_live_prefix(rel);
         let mut removed = Vec::with_capacity(entries.len());
         for (ino, p) in entries {
             guard.rel_to_ino.remove(&p);
             if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
-                guard.ino_to_rel.remove(&ino);
+                guard.ino_to_entry.remove(&ino);
             }
             removed.push(ino);
         }
@@ -300,40 +393,40 @@ impl SharedInodeTable {
     }
 
     /// Removes `ino` (and its live `rel_to_ino` mapping, if still pointing to `ino`) iff `ino` is
-    /// not [`ROOT_INODE_ID`] and currently has `pin_counts == 0`.
+    /// not [`ROOT_INODE_ID`] and currently has `pins == 0`.
     pub fn remove_ino_if_unpinned(&self, ino: u64) {
         if ino == ROOT_INODE_ID {
             return;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.is_pinned(ino) {
             return;
         }
-        if let Some(path) = guard.ino_to_rel.remove(&ino)
-            && guard.rel_to_ino.get(&path) == Some(&ino)
+        if let Some(entry) = guard.ino_to_entry.remove(&ino)
+            && guard.rel_to_ino.get(&entry.rel) == Some(&ino)
         {
-            guard.rel_to_ino.remove(&path);
+            guard.rel_to_ino.remove(&entry.rel);
         }
     }
 
     /// Updates path mappings for file or directory subtree renames (including `RENAME_EXCHANGE`).
     ///
     /// When `exchange == false`, any existing entries under `new_rel` are detached from
-    /// `rel_to_ino` (and removed from `ino_to_rel` immediately if unpinned, or kept as orphans
+    /// `rel_to_ino` (and removed from `ino_to_entry` immediately if unpinned, or kept as orphans
     /// until unpinned) and their inode numbers are returned so views can mark open handles as
     /// unlinked.
     pub fn rename(&self, old_rel: &Path, new_rel: &Path, exchange: bool) -> Vec<u64> {
         if old_rel == new_rel || old_rel.as_os_str().is_empty() || new_rel.as_os_str().is_empty() {
             return Vec::new();
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let old_entries = guard.collect_live_prefix(old_rel);
         if !exchange {
             let mut overwritten = Vec::new();
             for (ino, p) in guard.collect_live_prefix(new_rel) {
                 guard.rel_to_ino.remove(&p);
                 if ino != ROOT_INODE_ID && !guard.is_pinned(ino) {
-                    guard.ino_to_rel.remove(&ino);
+                    guard.ino_to_entry.remove(&ino);
                 }
                 overwritten.push(ino);
             }
@@ -354,10 +447,16 @@ impl SharedInodeTable {
         Vec::new()
     }
 
-    /// Returns `true` when the internal inode-table mutex is not currently held.
+    /// Returns `true` when the internal inode-table RwLock is not currently held by any reader or writer.
     #[must_use]
     pub fn is_unlocked(&self) -> bool {
-        self.inner.try_lock().is_ok()
+        self.inner.try_write().is_ok()
+    }
+
+    #[cfg(test)]
+    fn with_read_lock_held<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        f()
     }
 }
 
@@ -2671,6 +2770,165 @@ mod tests {
                 ..EventMeta::default()
             },
         }
+    }
+
+    #[test]
+    fn shared_inode_table_transfers_future_pins_and_keeps_unnamed_ids_distinct() {
+        let table = SharedInodeTable::new();
+        let future = ROOT_INODE_ID + 1;
+        table.pin(future);
+        table.pin(future);
+        table.unpin(future);
+        assert_eq!(table.pin_count(future), 1);
+        let path = Path::new("future");
+        assert_eq!(table.get_or_alloc_ref(path), future);
+        assert_eq!(table.pin_count(future), 1);
+        assert_eq!(table.remove_path(path), Some(future));
+        assert_eq!(table.get_rel(future).as_deref(), Some(path));
+        table.unpin(future);
+        assert!(table.get_rel(future).is_none());
+        assert_eq!(table.pin_count(future), 0);
+
+        let unnamed = table.alloc_unnamed();
+        let ephemeral = table.peek_or_alloc_ephemeral(path);
+        table.pin(unnamed);
+        table.pin(ephemeral);
+        let live = table.get_or_alloc(path.to_path_buf());
+        assert!(future < unnamed && unnamed < ephemeral && ephemeral < live);
+        assert_eq!(table.pin_count(live), 0);
+        for ino in [unnamed, ephemeral] {
+            assert!(table.get_rel(ino).is_none());
+            assert_eq!(table.pin_count(ino), 1);
+            table.unpin(ino);
+            assert_eq!(table.pin_count(ino), 0);
+        }
+    }
+
+    #[test]
+    fn shared_inode_table_pin_unpin_racing_allocation_preserve_counts() {
+        let table = SharedInodeTable::new();
+        let ids = ROOT_INODE_ID + 1..=ROOT_INODE_ID + 256;
+        for ino in ids.clone() {
+            table.pin(ino);
+            table.pin(ino);
+        }
+        let start = std::sync::Barrier::new(3);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for ino in ids.clone() {
+                    table.pin(ino);
+                }
+            });
+            scope.spawn(|| {
+                start.wait();
+                for ino in ids.clone() {
+                    table.unpin(ino);
+                }
+            });
+            start.wait();
+            for ino in ids.clone() {
+                assert_eq!(table.get_or_alloc(PathBuf::from(ino.to_string())), ino);
+                assert!((1..=3).contains(&table.pin_count(ino)));
+            }
+        });
+        for ino in ids {
+            assert_eq!(table.pin_count(ino), 2);
+            table.unpin(ino);
+            table.unpin(ino);
+            assert_eq!(table.pin_count(ino), 0);
+        }
+        let inner = table.inner.read().unwrap();
+        assert!(inner.unmapped_pins.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_inode_table_read_paths_and_pin_unpin_share_read_lock_without_blocking() {
+        use std::sync::mpsc;
+
+        let table = Arc::new(SharedInodeTable::new());
+        let ino = table.get_or_alloc(PathBuf::from("src/hot.rs"));
+        table.pin(ino);
+        assert!(table.is_unlocked());
+
+        // Hold a shared read lock on this thread and verify a second thread can execute
+        // `get_live_rel`, `get_ino`, `is_live`, existing-path `get_or_alloc`,
+        // `peek_or_alloc_ephemeral`, `pin`, `unpin`, and `pin_count` concurrently without blocking.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let t2 = Arc::clone(&table);
+        let worker = thread::spawn(move || {
+            started_rx.recv().unwrap();
+            assert_eq!(t2.get_live_rel(ino), Some(PathBuf::from("src/hot.rs")));
+            assert_eq!(t2.get_ino(Path::new("src/hot.rs")), Some(ino));
+            assert!(t2.is_live(ino));
+            assert_eq!(t2.get_or_alloc(PathBuf::from("src/hot.rs")), ino);
+            assert_eq!(t2.peek_or_alloc_ephemeral(Path::new("src/hot.rs")), ino);
+            let eph = t2.peek_or_alloc_ephemeral(Path::new("src/new_ephemeral.rs"));
+            assert!(eph > ino);
+            t2.pin(ino);
+            assert_eq!(t2.pin_count(ino), 2);
+            t2.unpin(ino);
+            assert_eq!(t2.pin_count(ino), 1);
+            let _ = done_tx.send(());
+        });
+
+        let completed_while_read_locked = table.with_read_lock_held(|| {
+            assert!(!table.is_unlocked());
+            started_tx.send(()).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(3)).is_ok()
+        });
+        worker.join().unwrap();
+        assert!(
+            completed_while_read_locked,
+            "read-only lookups, existing-path get_or_alloc, and live pin/unpin must share RwLock read lock"
+        );
+        assert!(table.is_unlocked());
+        table.unpin(ino);
+        assert_eq!(table.pin_count(ino), 0);
+    }
+
+    #[test]
+    fn shared_inode_table_concurrent_pin_unpin_unlink_rename_stress_leaves_no_orphan_leaks() {
+        let table = Arc::new(SharedInodeTable::new());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+
+        for tid in 0..8usize {
+            let t = Arc::clone(&table);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for round in 0..200usize {
+                    let p_a = PathBuf::from(format!("d{}/f_{}.txt", tid % 2, round % 16));
+                    let p_b = PathBuf::from(format!("d{}/g_{}.txt", tid % 2, round % 16));
+                    let ino = t.get_or_alloc(p_a.clone());
+                    t.pin(ino);
+                    let _ = t.get_live_rel(ino);
+                    let _ = t.is_live(ino);
+                    let _ = t.get_ino(&p_a);
+                    if (tid + round) % 5 == 0 {
+                        let _ = t.rename(&p_a, &p_b, false);
+                    } else if (tid + round) % 7 == 0 {
+                        let _ = t.remove_path(&p_b);
+                    }
+                    t.unpin(ino);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(table.is_unlocked());
+        // Remove all remaining live subtrees and verify every inode's pin_count is 0 and reclaimed.
+        table.remove_path_or_subtree(Path::new("d0"));
+        table.remove_path_or_subtree(Path::new("d1"));
+        assert!(table.collect_prefix_entries(Path::new("d0")).is_empty());
+        assert!(table.collect_prefix_entries(Path::new("d1")).is_empty());
+        assert_eq!(table.get_rel(ROOT_INODE_ID), Some(PathBuf::new()));
+        let inner = table.inner.read().unwrap();
+        assert_eq!(inner.ino_to_entry.len(), 1);
+        assert!(inner.unmapped_pins.lock().unwrap().is_empty());
     }
 
     #[test]

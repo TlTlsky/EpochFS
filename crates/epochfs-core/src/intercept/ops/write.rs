@@ -280,6 +280,7 @@ impl ViewSessionCore {
                 return Ok(());
             }
             let handle = self.handles.get_local(fh).ok_or(errno::EBADF)?;
+            let read_only = handle.read_only;
             let handle = handle.write();
             let live_abs = self
                 .inodes
@@ -288,7 +289,8 @@ impl ViewSessionCore {
             let Some(file) = handle.raw_lower_file() else {
                 return Err(errno::EBADF);
             };
-            sync_file_compat(file, live_abs.as_deref(), datasync).map_err(|e| io_errno(&e))
+            sync_file_compat(file, live_abs.as_deref(), datasync, read_only, true)
+                .map_err(|e| io_errno(&e))
         })();
         if let Some(ref shared) = barrier {
             inval.dispatch(shared);

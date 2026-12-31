@@ -110,12 +110,12 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result
         set_file_mode(&f, eff_mode)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)?;
+        crate::staging::replace_file_atomic(&tmp, path)?;
         fsync_dir(parent)?;
         Ok(())
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_if_exists(&tmp);
     }
     res
 }
@@ -284,6 +284,16 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Flushes an existing private copy without creating or truncating it. On Windows
+/// FlushFileBuffers requires write access even after fs::copy has finished.
+pub(crate) fn sync_existing_file(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
 /// Writes everything below `dir`, and the rest of its filesystem, to disk.
 ///
 /// Files get their final names by rename and, unless the application asked for it, without `fsync`.
@@ -325,7 +335,57 @@ fn fsync_existing_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sets permissions on an open [`File`] on Unix; no-op on non-Unix.
+/// Returns whether a Unix permission mode represents a read-only file on non-Unix platforms
+/// (no write bits set for owner, group, or others).
+#[cfg(any(not(unix), test))]
+#[must_use]
+pub(crate) const fn non_unix_readonly_from_mode(mode: u32) -> bool {
+    (mode & 0o222) == 0
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_non_unix_readonly_file(file: &File, mode: u32) -> Result<()> {
+    let mut perms = file.metadata()?.permissions();
+    let target_ro = non_unix_readonly_from_mode(mode);
+    if perms.readonly() != target_ro {
+        perms.set_readonly(target_ro);
+        file.set_permissions(perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_non_unix_readonly_path(path: &Path, mode: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    let target_ro = non_unix_readonly_from_mode(mode);
+    if perms.readonly() != target_ro {
+        perms.set_readonly(target_ro);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+#[allow(clippy::permissions_set_readonly_false)]
+pub(crate) fn clear_non_unix_readonly_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.permissions().readonly() => {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(EpochError::Io(err)),
+    }
+    Ok(())
+}
+
+/// Sets permissions on an open [`File`] (`chmod` on Unix; `readonly` bit on non-Unix).
 pub(crate) fn set_file_mode(file: &File, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -333,11 +393,11 @@ pub(crate) fn set_file_mode(file: &File, mode: u32) -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (file, mode);
+    apply_non_unix_readonly_file(file, mode)?;
     Ok(())
 }
 
-/// Sets permissions on a path on Unix; no-op on non-Unix.
+/// Sets the Unix permissions or non-Unix read-only attribute without following symlinks on non-Unix.
 pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -353,7 +413,7 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    apply_non_unix_readonly_path(path, mode)?;
     Ok(())
 }
 
@@ -388,7 +448,7 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(EpochError::Io(err)),
     }
-    match fs::remove_file(path) {
+    match crate::staging::remove_file_clearing_readonly(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(EpochError::Io(err)),
@@ -396,7 +456,12 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
 }
 
 /// Best-effort grants owner `rwx` (`0o700`) recursively across non-symlink directories under `dir`.
+/// For cleanup on non-Unix the files must also be writable for remove_dir_all.
 pub(crate) fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
+    make_dir_writable_recursive_impl(dir, cfg!(not(unix)))
+}
+
+fn make_dir_writable_recursive_impl(dir: &Path, clear_file_readonly: bool) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
@@ -407,8 +472,15 @@ pub(crate) fn make_dir_writable_recursive(dir: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(dir)? {
         let p = entry?.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
-            let _ = make_dir_writable_recursive(&p);
+        let child = fs::symlink_metadata(&p)?;
+        if child.file_type().is_symlink() {
+            continue;
+        }
+        if child.is_dir() {
+            let _ = make_dir_writable_recursive_impl(&p, clear_file_readonly);
+        } else if clear_file_readonly && child.is_file() {
+            #[cfg(any(not(unix), test))]
+            let _ = clear_non_unix_readonly_path(&p);
         }
     }
     Ok(())
@@ -566,15 +638,15 @@ pub(crate) fn break_hardlink_if_shared_with_fallback(
         if let Some(mut reader) = src_file {
             io::copy(&mut reader, &mut tmp_file)?;
         }
-        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
         crate::staging::apply_file_times(&tmp_file, orig_atime, orig_mtime)?;
+        set_file_mode(&tmp_file, cur_mode).map_err(crate::staging::epoch_error_to_io)?;
         drop(tmp_file);
-        fs::rename(&tmp_path, path)?;
+        crate::staging::replace_file_atomic(&tmp_path, path)?;
         Ok(())
     })();
 
     if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_if_exists(&tmp_path);
     }
     res.map(|()| true)
 }
@@ -839,7 +911,6 @@ pub(crate) fn open_recorded_unreadable_dirs(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]
@@ -916,5 +987,75 @@ mod tests {
         assert_eq!(meta_b.mtime(), 1_700_234_567);
         assert_eq!(meta_b.mtime_nsec(), 123_456_789);
         assert_eq!(fs::read(&b).unwrap(), b"shared-payload\n");
+    }
+
+    #[test]
+    fn w1_sync_existing_file_preserves_bytes_and_does_not_create_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("backup");
+        assert_eq!(
+            sync_existing_file(&file).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!file.exists());
+        fs::write(&file, b"payload").unwrap();
+        sync_existing_file(&file).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn w1_non_unix_readonly_from_mode_and_permission_roundtrip() {
+        for mode in [0o444, 0o400, 0o555, 0] {
+            assert!(non_unix_readonly_from_mode(mode));
+        }
+        for mode in [0o644, 0o600, 0o755, 0o020, 0o002] {
+            assert!(!non_unix_readonly_from_mode(mode));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roundtrip");
+        let file = File::create(&path).unwrap();
+        // The original write handle retains permission to update attributes on Windows.
+        for (mode, readonly) in [(0o444, true), (0o644, false)] {
+            apply_non_unix_readonly_file(&file, mode).unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().readonly(), readonly);
+        }
+        drop(file);
+        apply_non_unix_readonly_path(&path, 0o444).unwrap();
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        clear_non_unix_readonly_path(&path).unwrap();
+        assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn w1_make_dir_writable_and_atomic_write_cleanup_clear_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("nested");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("file");
+        write_private_file_atomic(&file, b"old", 0o444).unwrap();
+        assert!(fs::metadata(&file).unwrap().permissions().readonly());
+        write_private_file_atomic(&file, b"new", 0o444).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            fs::write(&outside, b"unchanged").unwrap();
+            set_path_mode(&outside, 0o444).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("symlink")).unwrap();
+            set_path_mode(&dir, 0o555).unwrap();
+            make_dir_writable_recursive(&dir).unwrap();
+            assert!(fs::metadata(&file).unwrap().permissions().readonly());
+            make_dir_writable_recursive_impl(&dir, true).unwrap();
+            assert!(fs::metadata(&outside).unwrap().permissions().readonly());
+        }
+        #[cfg(not(unix))]
+        make_dir_writable_recursive(&dir).unwrap();
+        assert!(!fs::metadata(&file).unwrap().permissions().readonly());
+        assert!(fs::read_dir(&dir).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".file.tmp.")
+        }));
     }
 }

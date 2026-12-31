@@ -954,6 +954,103 @@ fn conflict_count(shared: &SharedInterceptRuntime) -> usize {
 }
 
 #[test]
+fn immediate_and_deferred_seals_hash_actual_staged_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lower, shared) = shared_runtime_with_files(
+        dir.path(),
+        &[("sync", b"old"), ("deferred", b"old")],
+        Arc::new(PerViewProbe),
+    );
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+    for (name, immediate) in [("sync", true), ("deferred", false)] {
+        let ino = view.inodes.get_or_alloc(PathBuf::from(name));
+        let (fh, _) = view
+            .open_existing(10, 1000, ino, open_flags::O_RDWR | open_flags::O_TRUNC)
+            .unwrap();
+        let mut expected = vec![if immediate { 1 } else { 2 }; 1024 * 1024 + 13];
+        for (i, chunk) in expected.chunks(65_536).enumerate() {
+            view.write_handle(10, fh, (i * 65_536) as i64, chunk)
+                .unwrap();
+        }
+        // Neither the sequential write stream nor the tracked length proves the digest.
+        view.write_handle(10, fh, 65_534, b"patch").unwrap();
+        expected[65_534..65_539].copy_from_slice(b"patch");
+        view.handles
+            .with_handle_mut(fh, |handle| {
+                let HandleKind::TrackedWritable(tw) = &handle.kind else {
+                    panic!("expected tracked stage");
+                };
+                let file = tw.staged.as_ref().unwrap().file();
+                assert_eq!(
+                    crate::staging::file_write_at(file, b"hidden", 7).unwrap(),
+                    6
+                );
+            })
+            .unwrap();
+        expected[7..13].copy_from_slice(b"hidden");
+        if immediate {
+            view.fsync_handle(10, 1000, fh, false).unwrap();
+        }
+        view.release_handle(10, 1000, fh).unwrap();
+        shared.flush_coalescer().unwrap();
+        let hash = ContentHash::of(&expected);
+        let rel = RelPath::new(name).unwrap();
+        assert_eq!(
+            shared
+                .engine
+                .lookup_tree_hash(&shared.branch_id, &rel, expected.len() as u64),
+            Some(hash)
+        );
+        assert_eq!(fs::read(lower.join(name)).unwrap(), expected);
+        assert_eq!(shared.cas.get(&hash).unwrap(), expected);
+    }
+}
+
+#[test]
+fn same_size_replacement_of_pending_snapshot_cannot_mislabel_cas_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let lower = dir.path().join("lower");
+    fs::create_dir(&lower).unwrap();
+    fs::write(lower.join("tracked.bin"), b"old").unwrap();
+    let (journal, _) = Journal::open(&state_dir).unwrap();
+    let cas = CasStore::open(&state_dir, Default::default()).unwrap();
+    let shared = SharedInterceptRuntime::new(
+        lower.clone(),
+        journal,
+        cas,
+        InterceptConfig {
+            state_dir,
+            branch_id: BranchId::new("main"),
+            coalesce_window: Duration::from_secs(60),
+        },
+        Arc::new(PerViewProbe),
+    )
+    .unwrap();
+    let view = ViewSessionCore::with_shared_runtime(Arc::clone(&shared), "v");
+    let ino = view.inodes.get_or_alloc(PathBuf::from("tracked.bin"));
+    let (fh, _) = view
+        .open_existing(10, 1000, ino, open_flags::O_RDWR)
+        .unwrap();
+    let data = vec![7u8; 100_000];
+    view.write_handle(10, fh, 0, &data).unwrap();
+    view.release_handle(10, 1000, fh).unwrap();
+    let pending = fs::read_dir(shared.staging.deferred_dir())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(&pending).unwrap(), data);
+    fs::remove_file(&pending).unwrap();
+    fs::write(&pending, vec![8u8; data.len()]).unwrap();
+    assert!(shared.flush_coalescer().is_err());
+    assert!(shared.engine.has_error());
+    assert!(!shared.cas.contains(&ContentHash::of(&data)));
+    assert_eq!(fs::read(lower.join("tracked.bin")).unwrap(), data);
+}
+
+#[test]
 fn same_session_independent_handles_keep_fsynced_disjoint_writes_and_truncate() {
     let dir = tempfile::TempDir::new().unwrap();
     let (lower_dir, shared) = shared_runtime_with_files(

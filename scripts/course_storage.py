@@ -63,9 +63,11 @@ def event_sizes(state: Path) -> tuple[int, int, int]:
 
 def run_saves(path: Path, blocks: list[bytes], bin_path: Path, recovery: bool) -> dict:
     """One fsync only, followed by close. Recovery runs never yield elapsed samples."""
+    # Windows text-mode descriptors expand LF bytes in the random 4 KiB payload.
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0)
     start = time.perf_counter_ns()
     for i, block in enumerate(blocks, 1):
-        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        fd = os.open(path, flags)
         try:
             if os.write(fd, block) != BLOCK_SIZE:
                 raise OSError(f"short write at save {i}")

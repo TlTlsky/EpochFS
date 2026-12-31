@@ -601,7 +601,7 @@ pub(super) fn rebuild_meta_db(
     })?;
     db.checkpoint_wal_truncate()?;
     drop(db);
-    File::open(&tmp)?.sync_all()?;
+    fsutil::sync_existing_file(&tmp)?;
     failpoint::hit(failpoint::REBUILD_DB_READY);
 
     let mut manifest = manifest;
@@ -971,7 +971,7 @@ fn link_into_recovery(state_dir: &Path, files: &[PathBuf]) -> Result<PathBuf> {
         };
         if fs::hard_link(path, dir.join(name)).is_err() {
             fs::copy(path, dir.join(name))?;
-            File::open(dir.join(name))?.sync_all()?;
+            fsutil::sync_existing_file(&dir.join(name))?;
         }
     }
     fsutil::fsync_dir(&dir)?;
