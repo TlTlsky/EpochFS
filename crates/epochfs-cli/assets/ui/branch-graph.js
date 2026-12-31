@@ -60,6 +60,12 @@
     };
   }
 
+  // 不压空档的版本:线的长短本身有含义时用,例如一条结论有效了多久
+  const linear = (t0, t1, x0, x1) => {
+    const perMs = (x1 - x0) / (t1 - t0 || 1);
+    return { t0, t1, x0, x1, perMs, breaks: [], x: (t) => x0 + (t - t0) * perMs, t: (x) => t0 + (x - x0) / perMs };
+  };
+
   // [标数字的间隔, 中线, 细线],单位秒
   const STEPS = [
     [1, 1, 0.2], [2, 1, 0.5], [5, 5, 1], [10, 10, 2], [30, 10, 2], [60, 60, 10], [120, 60, 20], [300, 300, 60], [600, 600, 60],
@@ -112,7 +118,27 @@
     return `${Math.round(t / 1440 / MIN)} 天`;
   }
 
-  UI.timeAxis = { scale, ticks, span };
+  /* 标在图纸顶上的刻度,几个视图共用:文字在 y=15,线从 top 到 bottom。返回 { lines, labels } 两段 SVG */
+  function ruler(s, { minLabelPx = 150, top = 24, bottom, from = -Infinity } = {}) {
+    const axis = ticks(s, minLabelPx);
+    return {
+      lines: axis.lines
+        .filter((l) => l.level)
+        .map((l) => `<line class="bg-tick" x1="${l.x.toFixed(1)}" x2="${l.x.toFixed(1)}" y1="${top}" y2="${bottom}" stroke="var(${l.level === 2 ? "--rule2" : "--rule"})" stroke-width="${l.level === 2 ? 1.4 : 0.8}"/>`)
+        .join(""),
+      labels:
+        axis.labels
+          .filter((l) => l.x > from)
+          .map((l) => `<text class="${l.strong ? "" : "m"}" x="${l.x.toFixed(1)}" y="15" text-anchor="middle"${l.strong ? ' font-weight="600"' : ""}>${esc(l.text)}</text>`)
+          .join("") +
+        s.breaks
+          .filter((p) => p.x1 - p.x0 > 40)
+          .map((p) => `<text class="halo m" x="${(p.x0 + p.x1) / 2}" y="${bottom - 2}" text-anchor="middle">${span(p.t1 - p.t0)}</text>`)
+          .join(""),
+    };
+  }
+
+  UI.timeAxis = { scale, linear, ticks, ruler, span };
 
   /* ---- 分支图 ---- */
   const drawn = new WeakMap(); // 容器 → 最近一次的参数
@@ -187,10 +213,8 @@
     };
 
     let g = "";
-    const axis = ticks(s, small ? 90 : 150);
-    for (const l of axis.lines) if (l.level) g += `<line class="bg-tick" x1="${l.x.toFixed(1)}" x2="${l.x.toFixed(1)}" y1="24" y2="${H - 8}" stroke="var(${l.level === 2 ? "--rule2" : "--rule"})" stroke-width="${l.level === 2 ? 1.4 : 0.8}"/>`;
-    for (const l of axis.labels) if (l.x > 24) g += `<text class="${l.strong ? "" : "m"}" x="${l.x.toFixed(1)}" y="15" text-anchor="middle"${l.strong ? ' font-weight="600"' : ""}>${esc(l.text)}</text>`;
-    for (const p of s.breaks) if (p.x1 - p.x0 > 40) g += `<text class="halo m" x="${(p.x0 + p.x1) / 2}" y="${H - 10}" text-anchor="middle">${span(p.t1 - p.t0)}</text>`;
+    const axis = ruler(s, { minLabelPx: small ? 90 : 150, bottom: H - 8, from: 24 });
+    g += axis.lines + axis.labels;
 
     // 主线先画,分支压在上面
     for (const b of list) {

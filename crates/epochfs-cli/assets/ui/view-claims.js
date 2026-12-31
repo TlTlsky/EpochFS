@@ -200,20 +200,6 @@
     }
   }
 
-  const STEPS = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800, 604800, 2592000].map((s) => s * 1000);
-  function ticks(t0, t1, width) {
-    const step = STEPS.find((s) => (width * s) / (t1 - t0) >= 110) || STEPS.at(-1) * Math.ceil((110 * (t1 - t0)) / width / STEPS.at(-1));
-    const zone = new Date(t0).getTimezoneOffset() * 60000;
-    const out = [];
-    for (let t = Math.ceil((t0 - zone) / step) * step + zone; t <= t1; t += step) {
-      const d = new Date(t);
-      const day = step >= 86400000 || d.getHours() + d.getMinutes() + d.getSeconds() === 0;
-      const strong = day || (step < 3600000 && d.getMinutes() + d.getSeconds() === 0);
-      out.push({ t, strong, text: day ? `${d.getMonth() + 1}月${d.getDate()}日` : step < 60000 ? fmt.hms(d) : fmt.hm(d) });
-    }
-    return out;
-  }
-
   function drawLanes() {
     const rows = lanes();
     const first = rows[0]?.querySelector("svg");
@@ -227,17 +213,15 @@
     const t1 = Math.max(ms(own.last), ...starts, ...stops);
     const t0 = Math.min(...starts, t1 - 1000);
     const pad = (t1 - t0) * 0.02;
-    const X = (t) => L + ((t - t0 + pad) / (t1 - t0 + pad)) * (W - L - R);
-    const marks = ticks(t0 - pad, t1, W - L - R);
-    const grid = marks.map((m) => `<path class="tick${m.strong ? " strong" : ""}" d="M${X(m.t).toFixed(1)} 0V${H}"/>`).join("");
+    const s = UI.timeAxis.linear(t0 - pad, t1, L, W - R);
+    const X = s.x;
+    const marks = UI.timeAxis.ruler(s, { minLabelPx: small ? 90 : 150, top: 0, bottom: H });
 
     const axis = $("claims-lanes").querySelector(".axis");
     const shift = first.getBoundingClientRect().left - axis.getBoundingClientRect().left;
-    axis.innerHTML = `<g transform="translate(${shift} 0)">${marks
-      .map((m) => `<text class="${m.strong ? "" : "m"}" x="${X(m.t).toFixed(1)}" y="17" text-anchor="middle"${m.strong ? ' font-weight="600"' : ""}>${m.text}</text>`)
-      .join("")}</g>`;
+    axis.innerHTML = `<g transform="translate(${shift} 0)">${marks.labels}</g>`;
     rows.forEach((b) => {
-      b.querySelector("svg").innerHTML = grid + laneSVG(claims.get(b.dataset.claim), X, W, W - R, H);
+      b.querySelector("svg").innerHTML = marks.lines + laneSVG(claims.get(b.dataset.claim), X, W, W - R, H);
     });
   }
 
@@ -329,7 +313,7 @@
       const a = data.attribution || {};
       const note = a.op === "Rename" ? `<p class="say">文件改了名：${pathHTML(a.rel_path)} 变成 ${pathHTML(a.dst_path || "")}。</p>` : a.op === "Unlink" ? '<p class="say">文件被删除，下面是删除前的内容。</p>' : "";
       $("claims-diff").innerHTML = `<div class="why"><p>${esc(change.lead)}</p><button type="button" class="link" data-open-seq="${change.seq}">在时间线里看</button></div>${note}
-        ${a.op === "Rename" ? "" : `<div class="body">${UI.diff.html(data, { left: "改之前", right: "改之后" })}</div>`}`;
+        ${a.op === "Rename" ? "" : `<div class="body">${UI.diff.html(data, { left: "改动前", right: "改动后" })}</div>`}`;
       diffRegion.ready();
       $("claims-diff-region").scrollTop = 0;
     } catch (err) {

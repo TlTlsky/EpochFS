@@ -91,7 +91,7 @@ select.field{cursor:pointer}select.field option{background:var(--sheet);color:va
 [data-region=loading]>:not(.state),[data-region=empty]>:not(.state),[data-region=error]>:not(.state){display:none!important}
 
 /* 确认栏:贴住滚动区底边,后果写在左,动作在右 */
-.confirm{flex:none;position:sticky;bottom:var(--stick-bottom);z-index:3;display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3) var(--s5);padding:var(--s3) var(--s4);background:var(--sheet);box-shadow:0 -1px 0 var(--rule2),0 -4px 8px var(--s)}
+.confirm{flex:none;position:sticky;bottom:var(--stick-bottom);z-index:3;display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3) var(--s5);padding:var(--s3) var(--gutter);background:var(--sheet);box-shadow:0 -1px 0 var(--rule2),0 -4px 8px var(--s)}
 .confirm-text{flex:1 1 280px;min-width:0;overflow-wrap:anywhere}.confirm-acts{display:flex;flex-wrap:wrap;gap:var(--s3);margin-left:auto}
 
 /* 下拉面板:<details class="menu"> */

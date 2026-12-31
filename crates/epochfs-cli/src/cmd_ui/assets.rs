@@ -32,7 +32,6 @@ const ASSETS: &[Asset] = assets![
     "tokens.css",
     "components.css",
     "layout.css",
-    "legacy.css",
     "shell.css",
     "diff.css",
     "branch-graph.css",

@@ -501,22 +501,6 @@
   }
 
   /* ---- 轨道图 ---- */
-  const STEPS = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800, 604800, 2592000].map((s) => s * 1000);
-  function axis(X, t0, t1, width, top, bottom) {
-    const step = STEPS.find((s) => (width * s) / (t1 - t0) >= 120) || STEPS.at(-1) * Math.ceil((120 * (t1 - t0)) / width / STEPS.at(-1));
-    const zone = new Date(t0).getTimezoneOffset() * 60000;
-    let out = "";
-    for (let t = Math.ceil((t0 - zone) / step) * step + zone; t <= t1; t += step) {
-      const x = X(t).toFixed(1);
-      const d = new Date(t);
-      const day = step >= 86400000 || d.getHours() + d.getMinutes() + d.getSeconds() === 0;
-      const strong = day || (step < 3600000 && d.getMinutes() + d.getSeconds() === 0);
-      const text = day ? `${d.getMonth() + 1}月${d.getDate()}日` : step < 60000 ? fmt.hms(d) : fmt.hm(d);
-      out += `<path class="tick${strong ? " strong" : ""}" d="M${x} ${top}V${bottom}"/><text class="${strong ? "" : "m"}" x="${x}" y="${top - 8}" text-anchor="middle"${strong ? ' font-weight="600"' : ""}>${text}</text>`;
-    }
-    return out;
-  }
-
   function drawTrack() {
     const svg = $("cp-track");
     const [W, H] = [svg.clientWidth, svg.clientHeight];
@@ -538,7 +522,8 @@
       t1 = Math.max(t1, t);
     }
     if (t1 - t0 < 1000) t0 = t1 - 1000;
-    const X = (t) => L + ((t - t0) / (t1 - t0)) * (W - L - R);
+    const s = UI.timeAxis.scale(times, t0 - (t1 - t0) * 0.02, t1, L, W - R);
+    const X = s.x;
     const y = Math.round(H * 0.6);
     const now = W - R;
     const shown = own.shown;
@@ -548,7 +533,8 @@
     const undone = (e) => back && !partial && e.seq > seq && !isMark(e);
     const known = events.length ? X(ms(events[0].timestamp_ns)) : now;
 
-    let g = axis(X, t0, t1, W - L - R, 26, H - 8);
+    const axis = UI.timeAxis.ruler(s, { minLabelPx: small ? 90 : 150, bottom: H - 8 });
+    let g = axis.lines + axis.labels;
     g += `<g class="trunk">${own.older && known > L ? `<path class="run un" d="M${L} ${y}H${known}"/>` : ""}<path class="bleed" d="M${own.older ? known : L} ${y}H${now}"/><path class="run" d="M${own.older ? known : L} ${y}H${now}"/></g>`;
     // 要撤掉的放进同一组再变淡,挤在一起时不会叠深
     const nick = (e) => `<path class="nick ${UI.who(e.actor_id)}" d="M${X(ms(e.timestamp_ns)).toFixed(1)} ${y + 9}v${small ? 8 : 12}"/>`;

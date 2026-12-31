@@ -202,13 +202,13 @@
   }
 
   /* ---- 主题:跟随系统 → 亮色 → 暗色 ---- */
-  const THEMES = [["", "跟随系统"], ["light", "亮色"], ["dark", "暗色"]];
+  const THEMES = [["", "自动"], ["light", "亮"], ["dark", "暗"]];
   function renderTheme() {
     const now = document.documentElement.dataset.theme || "";
     const label = THEMES.find(([t]) => t === now)[1];
     document.querySelectorAll("[data-theme-toggle]").forEach((b) => {
-      b.textContent = label;
-      b.setAttribute("aria-label", `界面主题：${label}，点击切换`);
+      b.textContent = `外观：${label}`;
+      b.setAttribute("aria-label", `外观：${label}，点击切换`);
     });
   }
   function nextTheme() {

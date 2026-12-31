@@ -16,7 +16,6 @@ ul{margin:0;padding:0;list-style:none}
 .lane[aria-pressed=true] b{font-weight:600}
 .lane svg{width:100%;height:64px;overflow:hidden}
 .lane .run{stroke-width:2.6;transition:stroke-width var(--d-move) var(--out)}.lane .run.cut{stroke-width:1.8}.lane[aria-pressed=true] .run:not(.un,.cut){stroke-width:4}
-.tick{stroke:var(--rule);stroke-width:1}.tick.strong{stroke:var(--rule2);stroke-width:1.6}
 .key .run,.matrix .run,.deps .run{stroke-width:2.6}.run.thin{stroke-width:1.6!important}.key svg{width:20px;height:20px}
 .more{padding:var(--s3) 0}
 

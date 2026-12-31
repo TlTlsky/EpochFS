@@ -17,9 +17,8 @@ epochfs ui --workspace <ws> --dev-assets crates/epochfs-cli/assets/ui
 | `tokens.css` | 颜色、字号、间距、阴影、时长 | 公共,冻结 |
 | `theme.js`、`core.js`、`components.js`、`shell.js` | 首帧主题;取数和共享状态;公共组件;导航、地址、轮询 | 公共,冻结 |
 | `components.css`、`layout.css`、`shell.css` | 公共组件;上图下文和图线;外壳 | 公共,冻结 |
-| `legacy.css` | 旧视图的过渡样式 | 重做视图时不再使用它;五个都做完后删除 |
 | `diff.js`、`diff.css` | 并排差异 `UI.diff` | 差异组件任务;`UI.diff.html` 有两个视图在用,改签名要兼容 |
-| `branch-graph.js`、`branch-graph.css` | 预留给分支图 | 分支图任务 |
+| `branch-graph.js`、`branch-graph.css` | 时间刻度 `UI.timeAxis`(四个视图共用)和分支图 `UI.branchGraph` | 公共 |
 | `view-<id>.js`、`view-<id>.css` | 五个视图:timeline、conflicts、claims、checkpoints、merge | 各视图任务 |
 
 公共文件需要改动时,先找负责人合并一个最小改动,不要在自己的视图里复制一份公共组件。
