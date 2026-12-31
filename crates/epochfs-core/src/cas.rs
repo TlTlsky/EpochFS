@@ -239,7 +239,7 @@ impl CasStore {
         Ok(())
     }
 
-    pub(crate) fn mark_shard_dirty(&self, hash: &ContentHash) {
+    fn mark_shard_dirty(&self, hash: &ContentHash) {
         let shard = hash.as_bytes()[0] as usize;
         self.dirty_shards[shard / 64].fetch_or(1u64 << (shard % 64), Ordering::Release);
     }

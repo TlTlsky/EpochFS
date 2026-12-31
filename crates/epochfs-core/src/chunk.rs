@@ -357,7 +357,20 @@ impl CasStore {
         let Ok(Some(m)) = self.load_manifest(hash) else {
             return Ok(false);
         };
-        self.reuse_manifest(hash, &m)
+        if !self.reuse_manifest(hash, &m)? {
+            return Ok(false);
+        }
+        // A repair can have linked a missing chunk after publishing the original manifest.
+        self.sync_chunk_shards(&m.chunks)?;
+        Ok(true)
+    }
+
+    fn sync_chunk_shards(&self, chunks: &[ContentHash]) -> Result<()> {
+        let shards: BTreeSet<u8> = chunks.iter().map(|c| c.as_bytes()[0]).collect();
+        for shard in shards {
+            self.sync_shard(shard)?;
+        }
+        Ok(())
     }
 
     fn reuse_manifest(&self, _hash: &ContentHash, m: &ChunkManifest) -> Result<bool> {
@@ -453,10 +466,7 @@ impl CasStore {
         let file_hash = ContentHash::from_bytes(*whole.finalize().as_bytes());
         // Also for chunks that were already there: whoever linked them may not have synced the
         // directory yet, and the manifest must not become durable before they are.
-        let shards: BTreeSet<u8> = chunks.iter().map(|c| c.as_bytes()[0]).collect();
-        for shard in shards {
-            self.sync_shard(shard)?;
-        }
+        self.sync_chunk_shards(&chunks)?;
         failpoint::hit(failpoint::CHUNK_BEFORE_MANIFEST);
 
         let manifest = ChunkManifest {
@@ -483,7 +493,8 @@ impl CasStore {
             self.link_tmp(&mut guard, &self.object_path(&hash), |existing| {
                 existing.len() == len
             })?;
-            self.mark_shard_dirty(&hash);
+            // The complete shard set is synced before the manifest, independently
+            // of any WAL group that might also need one of those directories.
             failpoint::hit(failpoint::CHUNK_LINKED);
         }
         Ok(())
@@ -494,7 +505,13 @@ impl CasStore {
         let hash = &manifest.file_hash;
         // A damaged manifest is replaced even if a single object makes it redundant: it blocks gc.
         let existed = match self.load_manifest(hash) {
-            Ok(Some(m)) => self.reuse_manifest(hash, &m)?,
+            Ok(Some(m)) => {
+                let reusable = self.reuse_manifest(hash, &m)?;
+                if reusable && m.chunks != manifest.chunks {
+                    self.sync_chunk_shards(&m.chunks)?;
+                }
+                reusable
+            }
             Ok(None) => crate::cas::reusable_object(&self.object_path(hash))?,
             Err(_) => false,
         };
