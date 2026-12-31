@@ -1,0 +1,2 @@
+/* 结论溯源。只写 #panel-claims 内的样式。 */
+#panel-claims .table td{overflow-wrap:anywhere;min-width:88px}

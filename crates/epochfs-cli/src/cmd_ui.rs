@@ -47,12 +47,8 @@ use crate::cmd_workspace::{
     try_send_branch_daemon_request, validate_ws_name,
 };
 
+mod assets;
 mod merge;
-
-const EMBEDDED_INDEX_HTML: &str = include_str!("../assets/ui/index.html");
-const EMBEDDED_STYLES_CSS: &str = include_str!("../assets/ui/styles.css");
-const EMBEDDED_APP_JS: &str = include_str!("../assets/ui/app.js");
-const EMBEDDED_FAVICON_SVG: &str = "<svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\"><rect x=\"2\" y=\"2\" width=\"20\" height=\"20\" rx=\"5\" fill=\"#0f766e\"/><path d=\"M7 8h10M7 12h7M7 16h10\" stroke=\"#ffffff\" stroke-width=\"2.2\" stroke-linecap=\"round\"/></svg>";
 
 const WORKER_THREADS: usize = 8;
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
@@ -74,7 +70,7 @@ pub struct UiArgs {
     /// Bind host address (defaults to loopback 127.0.0.1)
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
-    /// Serve index.html / styles.css / app.js directly from a local directory on each request
+    /// Serve the page, styles and scripts from a local copy of assets/ui on each request
     #[arg(long, value_name = "DIR")]
     pub dev_assets: Option<PathBuf>,
     /// Shell command that must succeed on a private copy before a merge is committed. It cannot be
@@ -457,8 +453,15 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Resul
         _ => "Response",
     };
 
+    // Fonts never change under the same name; everything else must be fresh after an upgrade.
+    let cache = match resp.content_type {
+        "font/woff2" => "private, max-age=604800",
+        _ => "no-store",
+    };
+    // The page only ever talks to this server. Views set style attributes, hence unsafe-inline.
+    let policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nContent-Security-Policy: {policy}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         resp.status,
         reason,
         resp.content_type,
@@ -717,84 +720,7 @@ fn dispatch_request(
         return HttpResponse::json_error(405, "静态资源仅支持 GET 或 HEAD 请求");
     }
 
-    serve_static_asset(app, &req.path)
-}
-
-fn serve_static_asset(app: &UiAppState, path: &str) -> HttpResponse {
-    match path {
-        "/" | "/index.html" => {
-            let raw_html = match &app.dev_assets {
-                Some(dir) => match fs::read_to_string(dir.join("index.html")) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return HttpResponse::json_error(
-                            500,
-                            format!("读取 --dev-assets index.html 失败：{e}"),
-                        );
-                    }
-                },
-                None => EMBEDDED_INDEX_HTML.to_string(),
-            };
-            let rendered =
-                inject_ui_bootstrap_html(&raw_html, &app.csrf_token, &app.default_branch);
-            HttpResponse::text(200, "text/html; charset=utf-8", rendered.into_bytes())
-        }
-        "/styles.css" => {
-            let css = match &app.dev_assets {
-                Some(dir) => match fs::read(dir.join("styles.css")) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return HttpResponse::json_error(
-                            500,
-                            format!("读取 --dev-assets styles.css 失败：{e}"),
-                        );
-                    }
-                },
-                None => EMBEDDED_STYLES_CSS.as_bytes().to_vec(),
-            };
-            HttpResponse::text(200, "text/css; charset=utf-8", css)
-        }
-        "/app.js" => {
-            let js = match &app.dev_assets {
-                Some(dir) => match fs::read(dir.join("app.js")) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return HttpResponse::json_error(
-                            500,
-                            format!("读取 --dev-assets app.js 失败：{e}"),
-                        );
-                    }
-                },
-                None => EMBEDDED_APP_JS.as_bytes().to_vec(),
-            };
-            HttpResponse::text(200, "application/javascript; charset=utf-8", js)
-        }
-        "/favicon.svg" => HttpResponse::text(
-            200,
-            "image/svg+xml",
-            EMBEDDED_FAVICON_SVG.as_bytes().to_vec(),
-        ),
-        "/favicon.ico" => HttpResponse::empty(204),
-        _ => HttpResponse::json_error(404, format!("未找到页面资源：{path}")),
-    }
-}
-
-fn inject_ui_bootstrap_html(raw_html: &str, csrf_token: &str, default_branch: &str) -> String {
-    let esc_token = escape_html_attr(csrf_token);
-    let esc_branch = escape_html_attr(default_branch);
-    let mut html = raw_html
-        .replace("{{EPOCHFS_UI_TOKEN}}", &esc_token)
-        .replace("{{EPOCHFS_DEFAULT_BRANCH}}", &esc_branch);
-
-    if !html.contains("epochfs-ui-token")
-        && let Some(pos) = html.find("</head>")
-    {
-        let meta_tags = format!(
-            "  <meta name=\"epochfs-ui-token\" content=\"{esc_token}\">\n  <meta name=\"epochfs-default-branch\" content=\"{esc_branch}\">\n"
-        );
-        html.insert_str(pos, &meta_tags);
-    }
-    html
+    assets::serve(app, &req.path)
 }
 
 #[derive(Debug)]
@@ -2489,21 +2415,6 @@ mod tests {
         let mut rest = Cursor::new(Vec::<u8>::new());
         let err = parse_http_request_from_buffer(raw.to_vec(), end, &mut rest).unwrap_err();
         assert_eq!(err.status, 400);
-    }
-
-    #[test]
-    fn embedded_static_assets_contain_zero_external_http_urls() {
-        for (name, content) in [
-            ("index.html", EMBEDDED_INDEX_HTML),
-            ("styles.css", EMBEDDED_STYLES_CSS),
-            ("app.js", EMBEDDED_APP_JS),
-            ("favicon.svg", EMBEDDED_FAVICON_SVG),
-        ] {
-            assert!(
-                !content.contains("http://") && !content.contains("https://"),
-                "embedded asset '{name}' must not contain any external http(s) URL"
-            );
-        }
     }
 
     #[test]

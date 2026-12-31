@@ -1,0 +1,36 @@
+/* 多个视图共用的版面和图线:上图下文、图纸、运行图的线与点。画法见 README.md。只引用令牌。 */
+/* 图纸在上,工作面在下;--top 由分栏手柄改 */
+.two{display:grid;grid-template-rows:var(--top,57%) minmax(0,1fr)}
+.chart{position:relative;display:flex;flex-direction:column;min-width:0;padding:0 var(--gutter) var(--s3);--red2:var(--red-desk)}
+.bar{flex:none;display:flex;align-items:center;gap:var(--s5);height:40px}.bar .end{margin-left:auto}
+.key{display:flex;gap:var(--s4);color:var(--mute);font:var(--t-note)}.key span{display:flex;gap:var(--s1);align-items:center;white-space:nowrap}.key svg{width:20px;height:12px}
+/* 图纸画在 ::before 上并外扩,图的坐标不受内边距影响;写成 class="plan sheetof" */
+.sheetof{flex:1;min-height:0;position:relative;isolation:isolate}.sheetof::before{content:"";position:absolute;inset:-3px -12px 0;z-index:-1;border-radius:var(--rad-leaf);background:var(--grain,none),var(--paper);box-shadow:var(--leaf)}.plan.sheetof{background:none;box-shadow:none}
+body[data-state=offline] .plan{outline:1.5px dashed var(--mute);outline-offset:3px}
+.detail{position:relative;display:grid;grid-template-columns:320px minmax(0,1fr);grid-template-rows:minmax(0,1fr);min-width:0;background:var(--sheet);box-shadow:inset 0 1px 0 var(--glow),0 -1px 0 var(--edge),0 -3px 8px var(--s)}
+.detail>.split[data-axis=y]{position:absolute;left:0;right:0;top:-6px;z-index:3}
+.facts{padding:var(--s4) var(--s5);overflow:auto;min-width:0}.facts .line{margin-top:var(--s2)}.facts :is(.note,.said){margin-top:var(--s3)}
+.facts h3,.pane h3{font:var(--t-body);font-weight:600;margin:var(--s4) 0 var(--s1)}
+.pane{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid var(--rule)}
+.scroll{flex:1;min-height:0;overflow:auto;padding:var(--s4) var(--s5)}
+/* “3 条新改动,显示”:浮在图纸右上角 */
+.btn.fresh{position:absolute;right:var(--gutter);top:52px;z-index:2;box-shadow:var(--lift)}
+/* 长路径:先省略目录,文件名尽量完整。要删的路径在手机上必须换行显示 */
+.path{display:inline-flex;max-width:100%;font:var(--t-code)}.path .dir{color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}.path .file{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* 图。svg 文字不要用 font 简写,否则会盖掉 font-weight 属性 */
+.chart svg,.plan svg{display:block}
+.plan svg text{font-family:var(--ui);font-size:13px;fill:var(--ink)}.plan svg .m{fill:var(--mute)}.plan svg .halo{paint-order:stroke;stroke:var(--paper);stroke-width:4px;stroke-linejoin:round}
+/* 线:实线=main,虚线 .br=其他分支,点线 .un=已被撤销 */
+.run{fill:none;stroke:var(--c);stroke-width:2.2;stroke-linejoin:round}.run.br{stroke-dasharray:6 3;stroke-width:1.5}.run.un{stroke-dasharray:1 4;stroke-linecap:round;opacity:.8}
+.dot{fill:var(--c);stroke:var(--c);stroke-width:1.5}.dot.new{fill:var(--paper)}.dim{opacity:.14}
+.bleed{fill:none;stroke:var(--c);stroke-width:5.5;opacity:.1}.hi{fill:var(--shine);opacity:.62}.dot.new~.hi,path.dot~.hi{display:none}.sh{fill:var(--cast);opacity:.26}.ring{fill:none;stroke:var(--acc);stroke-width:1.6}
+
+@media(max-width:820px){
+.two{display:block}.chart{height:auto}
+.detail{grid-template-columns:minmax(0,1fr);grid-template-rows:none}.detail>.split{display:none}
+.detail>.pane{border-left:0;border-top:1px solid var(--rule)}.scroll{overflow:visible}
+.bar{height:auto;min-height:44px;flex-wrap:wrap;gap:var(--s2) var(--s4);padding:var(--s1) 0 var(--s2)}.key{flex-wrap:wrap}
+}
+@media(max-width:600px){.facts,.scroll{padding-inline:var(--gutter)}.confirm .btn{flex:1 1 auto}.confirm-acts{flex:1 1 100%}}
+@media print{.two{display:block}.scroll,.facts{overflow:visible}}

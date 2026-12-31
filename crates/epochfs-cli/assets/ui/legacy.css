@@ -1,0 +1,26 @@
+/* 过渡样式:旧视图共用的版式,换成新令牌后原样保留。
+   每个视图重做时不要再用这里的类;五个视图都换完后删除本文件(index.html 和 assets.rs 各一行)。 */
+.section-card,.timeline-sidebar,.diff-viewer-pane{min-width:0;background:var(--sheet);border-radius:var(--rad-leaf);box-shadow:0 0 0 1px var(--rule2)}
+.section-card{padding:var(--s4);margin-bottom:var(--s4)}
+.pane-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s2);padding:var(--s3) var(--s4);border-bottom:1px solid var(--rule)}
+.section-card>.pane-header{padding:0 0 var(--s3);margin-bottom:var(--s3)}
+.pane-header h2,.pane-header h3{font:var(--t-lead);font-weight:600}
+.section-desc{color:var(--mute)}
+.inline-controls,.filter-actions,.conflict-btn-group,.conflict-view-toggle,.fsck-actions-row,.attr-title-row,.tl-item-top,.tl-sub,.merge-options{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2)}
+.split-workspace{display:grid;grid-template-columns:var(--list-w,28%) 12px minmax(0,1fr);align-items:start}
+.timeline-list{list-style:none;margin:0;padding:var(--s2);max-height:calc(100dvh - 220px);overflow-y:auto}
+.timeline-item{padding:var(--s2) var(--s3);border-radius:var(--rad);cursor:pointer;outline-offset:-2px}
+.timeline-item.selected{background:var(--keydown)}
+.timeline-item.culprit-highlight{box-shadow:inset 3px 0 var(--acc)}
+.tl-item-top time{margin-left:auto}.tl-item-top time,.tl-seq,.tl-sub{color:var(--mute);font:var(--t-note)}
+.tl-op-tag{font-weight:600}.tl-path{font:var(--t-code);overflow-wrap:anywhere}
+.attribution-card{padding:var(--s4);border-bottom:1px solid var(--rule);overflow-wrap:anywhere}
+.attr-title-row{justify-content:space-between;margin-bottom:var(--s3)}
+.attr-grid,.fsck-kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--s3) var(--s5)}
+.attr-cell-label{display:block;color:var(--mute);font:var(--t-note)}.attr-cell-val{overflow-wrap:anywhere}
+.empty-placeholder,.empty-cell{padding:var(--s5) var(--s4);text-align:center;color:var(--mute)}
+.table td.empty-cell{text-align:center}
+.cp-create-form{display:flex;flex-wrap:wrap;align-items:end;gap:var(--s3);margin-bottom:var(--s4)}
+@media(max-width:820px){.split-workspace{grid-template-columns:minmax(0,1fr);gap:var(--s3)}.split-workspace>.split{display:none}.timeline-list{max-height:320px}}
+@media(hover:hover) and (pointer:fine){.timeline-item:not(.selected):hover{background:var(--rule)}}
+@media print{.split-workspace{display:block}.timeline-list,.sbs-diff-container{max-height:none;overflow:visible}.filter-toolbar,.inline-controls,.cp-create-form{display:none}}

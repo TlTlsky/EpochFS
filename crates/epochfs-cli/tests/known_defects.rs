@@ -1353,35 +1353,42 @@ fn a5_workbench_rejects_foreign_host_and_origin() {
     );
 }
 
-/// Runs the real `app.js` against a minimal DOM and a scripted server. Every preview response
+/// Runs the page's real scripts, in the order `index.html` loads them, against a minimal DOM and a
+/// scripted server. Every preview response
 /// lists one file named `<branch>~<checkpoint>`, so the page itself says what is on screen when
 /// "confirm" is clicked. Prints one JSON line per scenario.
 const E02_DRIVER: &str = r#"
-const fs = require("fs"), vm = require("vm");
-const source = fs.readFileSync(process.argv[2], "utf8");
+const fs = require("fs"), vm = require("vm"), path = require("path");
+const assets = process.argv[2];
+const index = fs.readFileSync(path.join(assets, "index.html"), "utf8");
+const scripts = [...index.matchAll(/<script src="\/([^"]+)"/g)]
+  .map((m) => new vm.Script(fs.readFileSync(path.join(assets, m[1]), "utf8"), { filename: m[1] }));
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
 function page() {
   const elements = new Map(), previews = [], posts = [];
   const element = (id) => ({
     id, hidden: id === "restore-preview-panel", disabled: false, checked: false, value: "",
-    textContent: "", innerHTML: "", style: {}, dataset: {}, children: [], listeners: {},
+    textContent: "", innerHTML: "", style: { setProperty() {} }, dataset: {}, children: [], listeners: {},
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
     setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k] ?? null; },
     removeAttribute(k) { delete this[k]; },
-    appendChild(c) { this.children.push(c); return c; }, removeChild() {}, focus() {},
+    append(...c) { this.children.push(...c); }, prepend(...c) { this.children.unshift(...c); },
+    remove() {}, replaceChildren(...c) { this.children = c; }, focus() {},
+    get parentElement() { return element(); },
     querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
   const $ = (id) => { if (!elements.has(id)) elements.set(id, element(id)); return elements.get(id); };
   const document = {
     readyState: "complete", getElementById: $, createElement: element, body: element("body"),
+    documentElement: element("html"),
     querySelector: (s) => s.includes("default-branch") ? { getAttribute: () => "main" } : null,
     querySelectorAll: () => [], addEventListener() {},
   };
   const reply = (status, data) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
-  const fetch = (path, opts) => {
-    const url = new URL(path, "http://ui");
+  const fetch = (target, opts) => {
+    const url = new URL(target, "http://ui");
     if (opts && opts.method === "POST") {
       if (url.pathname === "/api/restore") posts.push(JSON.parse(opts.body));
       return Promise.resolve(reply(200, {}));
@@ -1398,12 +1405,14 @@ function page() {
       fail: () => resolve(reply(500, { error: "scripted failure" })),
     }));
   };
-  const window = { addEventListener() {}, location: { hash: "", search: "", href: "http://ui/" } };
-  vm.runInNewContext(source, {
+  const window = { addEventListener() {}, history: { replaceState() {}, pushState() {} },
+    location: { hash: "", search: "", pathname: "/", href: "http://ui/" } };
+  const context = vm.createContext({
     document, window, fetch, console, URLSearchParams, URL, AbortController,
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
-    location: window.location, history: { replaceState() {} },
+    location: window.location, history: window.history,
   });
+  for (const script of scripts) script.runInContext(context);
   const fire = async (id, type, target) => {
     const event = { target: target || $(id), preventDefault() {}, stopPropagation() {} };
     for (const fn of $(id).listeners[type] || []) fn(event);
@@ -1458,10 +1467,10 @@ fn e02_confirmed_restore_matches_the_preview_on_screen() {
     let ws = Workspace::new("e02");
     let driver = ws.root.join("driver.js");
     put(&driver, E02_DRIVER);
-    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/app.js");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui");
     let out = Command::new("node")
         .arg(&driver)
-        .arg(&app)
+        .arg(&assets)
         .output()
         .unwrap_or_else(|e| panic!("SETUP: `node` is required for this test: {e}"));
     assert!(out.status.success(), "SETUP: driver: {}", describe(&out));

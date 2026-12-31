@@ -1,49 +1,143 @@
-# EpochFS 中文图形工作台前端资源（`crates/epochfs-cli/assets/ui/`）
+# 工作台前端资源与接口约定
 
-> 本目录融合了 **WHL-01**（王洪亮：纯本地中文设计体系、顶部概览监控栏、黄色断线告警横幅、无障碍与全页签打印样式）与 **WHT-06**（吴昊天：零外部依赖内嵌 HTTP/1.1 服务 `cmd_ui.rs`、五大视图实时状态机 `app.js` 与双栏行级并排 Diff 引擎）的完整成果。
+`epochfs ui` 的页面。没有构建步骤、不联网:文件由 `src/cmd_ui/assets.rs` 编进程序。脚本是普通 `<script>`,按 `index.html` 里的顺序加载,只有一个全局名 `UI`。
 
-## 文件说明
-
-| 文件 | 作用 | 说明 |
-| :--- | :--- | :--- |
-| `index.html` | 中文图形工作台单页骨架 | 全部静态资源纯本地内嵌（**零外网请求、零 CDN 外链、零静态假数据**）；服务端启动时自动向 `<meta name="epochfs-ui-token">` 与 `<meta name="epochfs-default-branch">` 注入 64 位随机 CSRF 令牌与默认分支 |
-| `styles.css` | 模块化纯本地样式表（模块 A ~ H） | 含纯本地 CJK 中文字体栈、`.skip-link` 无障碍跳转、状态指示圆点徽章（`.status-badge::before`）、双栏并排差异高亮（`.sbs-diff-table`）及 `@media print` 全页签自动展开打印样式 |
-| `app.js` | 原生 JS 前端交互状态机 | 驱动 2 秒概览心跳轮询、断线时间冻结告警、键盘 `ArrowLeft`/`ArrowRight` 页签切换、时间线 `before_seq` 分页“加载更多历史”、过期结论跨页联动定位 `@culprit_seq` 并排差异、在线冲突裁决与检查点恢复/自检 |
-| `README.md` | 前端资源与接口契约说明 | 记录样式模块划分、联调热加载方式及真实 DOM ID 与 15 个 `/api/*` 端点的对应关系 |
-
-## 本地热加载联调命令
-
-默认编译时 `cmd_ui.rs` 通过 `include_str!` 将 `index.html`、`styles.css`、`app.js` 直接内嵌进单一 `epochfs` 二进制文件（完全断网可用）。在前端样式与交互迭代期间，可通过 `--dev-assets` 开启免重编实时热加载：
+开发时不用重新编译,改完刷新浏览器即可:
 
 ```bash
 epochfs ui --workspace <ws> --dev-assets crates/epochfs-cli/assets/ui
 ```
 
-- 修改本目录下的 `index.html`、`styles.css` 或 `app.js` 后，浏览器刷新页面即可立即生效（服务端每次请求仍会自动注入最新 CSRF `<meta name="epochfs-ui-token">`）。
+## 文件
 
-## `styles.css` 模块划分（A ~ H）
+| 文件 | 内容 | 谁改 |
+| --- | --- | --- |
+| `tokens.css` | 颜色、字号、间距、阴影、时长 | 公共,冻结 |
+| `theme.js`、`core.js`、`components.js`、`shell.js` | 首帧主题;取数和共享状态;公共组件;导航、地址、轮询 | 公共,冻结 |
+| `components.css`、`layout.css`、`shell.css` | 公共组件;上图下文和图线;外壳 | 公共,冻结 |
+| `legacy.css` | 旧视图的过渡样式 | 重做视图时不再使用它;五个都做完后删除 |
+| `diff.js`、`diff.css` | 并排差异 `UI.diff` | 差异组件任务;`UI.diff.html` 有两个视图在用,改签名要兼容 |
+| `branch-graph.js`、`branch-graph.css` | 预留给分支图 | 分支图任务 |
+| `view-<id>.js`、`view-<id>.css` | 五个视图:timeline、conflicts、claims、checkpoints、merge | 各视图任务 |
 
-- **模块 A（WHL-01）**：`:root` 设计令牌、`color-scheme: light`、纯本地中文字体栈（`Noto Sans CJK SC` / `Noto Sans SC` / `WenQuanYi Zen Hei` / `SimHei` / `Noto Sans Mono CJK SC` 等）、键盘焦点环与 `.skip-link` 无障碍跳转链接。
-- **模块 B（WHL-01）**：视图 1 顶部工作区概览监控栏（`#workspace-overview-bar`、分支切换器、活跃挂载视图标签条、5 张核心运行指标卡片）。
-- **模块 C（WHL-01）**：黄色断线重连告警横幅（`#disconnect-banner`，仅在 `/api/overview` 轮询超时或服务断开时展示，严格冻结 `#disconnect-frozen-time`）。
-- **模块 D（WHL-01）**：通用状态徽章（`.status-badge` 及其 `::before` 状态圆点：有效/在线绿、已过期/待裁决红、离线/已裁决灰、L3/L2/L1 可信等级）与数据表格（`.data-table`）。
-- **模块 E（WHT-06）**：主功能页签导航栏（`.main-tabs-bar`、`.main-tab-btn`）、工作区主体容器（`#workbench-main`）、筛选工具栏、时间线列表（`#timeline-list` 与 `.timeline-more-bar` 分页栏）及六要素归因卡片（`.attribution-card`）。
-- **模块 F（WHT-06）**：左右双栏行级并排差异对照表（`.sbs-diff-table`，对齐 `/api/diff` 与 `/api/conflicts` 的 `equal` / `modify` / `add` / `delete` 行状态）。
-- **模块 G（WHT-06 + WHL-01）**：并发冲突一键裁决栏（`#conflict-actions-bar`）、检查点恢复前受影响文件核对面板（`#restore-preview-panel`）、`fsck` 一致性巡检卡片（`#fsck-result-card`）、全局吐司通知（`#toast-container`）、响应式断点与 `@media print` 全页签展开打印样式。
-- **模块 H**：安全合并（`.merge-*`）：冲突内容、接口变化提醒、裁决选项和确认栏。
+公共文件需要改动时,先找负责人合并一个最小改动,不要在自己的视图里复制一份公共组件。
 
-## 真实 DOM ID 与 `/api/*` 契约映射
+视图样式一律写在 `#panel-<id>` 之内,不要写裸的全局选择器。视图内的 id 带自己的前缀,全页唯一。
 
-| 视图区域 | 关联后端端点 | 关键 DOM ID |
-| :--- | :--- | :--- |
-| 顶部工作区概览栏（视图 1） | `GET /api/overview`、`GET /api/branches` | `#workspace-overview-bar`、`#ov-workspace-id`、`#branch-select`、`#ov-mount-status`、`#last-refresh-time`、`#btn-refresh-now`、`#ov-views-list` |
-| 核心运行指标卡片（视图 1） | `GET /api/overview`（2 秒轻量轮询，仅刷齐 `FlushReadSets` 不打断写合并窗口） | `#ov-total-events`、`#ov-coalesce-sub`、`#ov-dedup-pct`、`#ov-cas-sub`、`#ov-lock-wait`、`#ov-lock-sub`、`#metric-card-conflicts`（`#ov-open-conflicts`）、`#metric-card-claims`（`#ov-stale-claims`、`#ov-claims-sub`） |
-| 黄色断线告警横幅 | `/api/overview` 请求失败或超时触发 | `#disconnect-banner`、`#disconnect-frozen-time`、`#btn-reconnect` |
-| 主页签导航与主体区 | 键盘 `ArrowLeft` / `ArrowRight` 或点击切换 | `#workbench-main`、`#tab-btn-timeline`、`#tab-btn-claims`（`#tab-badge-claims`）、`#tab-btn-conflicts`（`#tab-badge-conflicts`）、`#tab-btn-checkpoints` |
-| 修改时间线与并排差异（视图 2） | `GET /api/history`（支持 `path`/`session`/`actor`/`op`/`before_seq`/`limit`）、`GET /api/diff` | `#panel-timeline`、`#tl-filter-path`、`#tl-filter-session`、`#tl-filter-actor`、`#tl-filter-op`、`#tl-sort-order`、`#timeline-list`、`#timeline-load-more-wrap`、`#btn-tl-load-more`、`#diff-attribution-card`、`#restore-delta-files-bar`、`#diff-sbs-container` |
-| 测试结论过期溯源与 ReadSet（视图 3） | `GET /api/claims`、`GET /api/readsets` | `#panel-claims`、`#claims-filter-status`、`#claims-filter-session`、`#claims-tbody`（点击 `[data-jump-seq]` 自动跨页加载并定位时间线 `@culprit_seq`）、`#readsets-filter-session`、`#readsets-tbody` |
-| 并发冲突检视与在线裁决（视图 4） | `GET /api/conflicts`、`POST /api/conflicts/resolve` | `#panel-conflicts`、`#cfl-filter-status`、`#conflicts-list`、`#conflict-header-card`、`#conflict-actions-bar`、`#btn-resolve-prev`、`#btn-resolve-curr`、`#btn-resolve-base`、`#cfl-diff-container` |
-| 检查点恢复与一致性自检（视图 5） | `GET /api/checkpoints`（含 `preview_cp`）、`POST /api/checkpoints`、`POST /api/restore`、`POST /api/fsck` | `#panel-checkpoints`、`#form-create-checkpoint`、`#cp-name-input`、`#cp-note-input`、`#checkpoints-tbody`、`#restore-preview-panel`、`#restore-preview-tbody`、`#restore-error-box`、`#restore-force-checkbox`、`#btn-confirm-restore`、`#btn-fsck-incremental`、`#btn-fsck-full`、`#fsck-result-card` |
-| 安全合并（视图 6） | `POST /api/merge/preview`、`POST /api/merge/execute`（必须带预览给出的 `plan_token`）、`GET /api/merge`（查询后台合并的进度和结果，同一时间只有一个） | `#panel-merge`、`#form-merge`、`#merge-source`、`#merge-target`、`#merge-run-test`、`#merge-reintroduce`、`#merge-result`、`#merge-status[data-status]`、`#merge-confirm-bar`、`#btn-merge-execute` |
+新增文件要改两处:`assets.rs` 的 `ASSETS` 和 `index.html`。漏了哪一处,单元测试会失败。
 
-- **安全约束**：全部 6 个修改/巡检端点（`POST /api/merge/preview`、`POST /api/merge/execute`、`POST /api/checkpoints`、`POST /api/restore`、`POST /api/conflicts/resolve`、`POST /api/fsck`）均强制常量时间校验请求头 `X-EpochFS-UI-Token`，缺失或不匹配一律返回 `HTTP 403`。
+## 硬规则(都有测试或 CSP 把关)
+
+- html、css、js 里不能出现 `http://` 或 `https://`,SVG 命名空间也算。写内联 `<svg>` 时不加 `xmlns`,用 `innerHTML` 建节点,不用 `createElementNS`。
+- 颜色只写在 `tokens.css`,其他文件用 `var(--…)`。需要混色时用 `color-mix`。
+- 不能有内联脚本和 `onclick=`。CSP 只允许同源脚本;`style=""` 可以用。
+- 接口返回的任何文字放进 `innerHTML` 之前都要过 `UI.esc`。
+- 令牌只由 `UI.api` 放进请求头,不能写进地址、日志或页面。
+- 会改数据的按键都加 `data-write`:断线时自动停用。
+- 覆盖数据的操作,先预览再确认,确认时交回预览给的 `preview_token`;预览过期(`PREVIEW_STALE`)后重新预览,不能自动重试。
+
+## 视图接口
+
+```js
+UI.view({
+  id: "claims",              // 与 #panel-claims、#tab-btn-claims 对应
+  title: "结论溯源",         // 标签页标题和读屏标题
+  html: `…`,                 // 面板内容,启动时写入一次
+  fill: true,                // 可选:桌面宽度下占满窗口高度,由内部滚动;窄屏恢复整页滚动
+  mount(panel) {},           // 只调用一次:绑定事件
+  async load({ reason, params }) {},
+  reset() {},                // 换分支:作废在途请求、预览和选中项,清空画面
+  overview(ov, before) {},   // 可选:本视图在前台时,每次概览刷新后调用
+});
+```
+
+`reason` 的取值:
+
+| 值 | 何时 |
+| --- | --- |
+| `open` | 首次打开,或切到本视图 |
+| `branch` | 换了分支,`reset` 已先调用 |
+| `refresh` | 点了“刷新” |
+| `reconnect` | 断线后连上了。写过一半的输入和预览要保留 |
+| `history` | 浏览器前进、后退,按 `params` 恢复位置 |
+
+规则:
+
+- 只有前台视图会收到 `load` 和 `overview`。不要自己开定时器轮询;用 `overview` 比较 `ov` 与 `before`,发现变化再取数。
+- `load` 可能重叠,每个请求都用 `UI.gate()` 丢弃迟到的答复。
+- `load` 自己处理错误,不要向外抛。
+- 视图之间不互相调用,跳转用 `UI.go("timeline", { seq })`。
+
+## 地址
+
+`?view=<id>&branch=<名>&…`,默认视图和默认分支不写。其余参数归当前视图,换视图或换分支时清空。
+
+已在用的参数:timeline 的 `seq`、`culprit`(从过期结论跳来时标出的事件);conflicts 的 `id`。改名会让旧链接失效。
+
+## `UI` 的函数
+
+| 名称 | 用途 |
+| --- | --- |
+| `UI.$(id)` | `getElementById` |
+| `UI.esc(文字)` | 转义 |
+| `UI.fmt` | `hm`、`hms`、`datetime`(参数为 `Date` 或纳秒);`bytes`、`hash`(前 10 位)、`base`、`dir` |
+| `UI.who(actor_id)` | 返回表示操作者的类名,配合 `--c` 取色 |
+| `UI.api(路径, { method, body, timeoutMs })` | 返回 JSON。出错时抛 `err`:`message` 可直接显示,另有 `status`、`code`、`payload`;`offline` 为真表示没收到答复,此时 POST 可能已经执行,不能说成失败。默认 4.5 秒超时,慢操作自己加长 |
+| `UI.query(路径, 参数)` | 拼查询串,跳过空值 |
+| `UI.gate()` | `const turn = gate.next()`,等到答复后 `if (!turn.current) return` |
+| `UI.store.get/set(键, 值)` | 本机偏好;值为 `null` 时删除 |
+| `UI.state` | 只读:`branch`、`defaultBranch`、`branches`、`overview`、`connected`、`lastSuccess`、`view`、`params` |
+| `UI.go(id, params)` | 切换视图,替换地址参数 |
+| `UI.setParams(改动, { push })` | 记住看到哪了,不触发取数;`push` 会留下一条后退记录 |
+| `UI.setBranch(名)`、`UI.loadBranches()` | 换分支;重新读取分支列表 |
+| `UI.refreshOverview()` | 改了数据后调用,更新角标 |
+| `UI.diff.html(payload, { left, right })` | 并排差异的 HTML |
+
+`UI.go`、`setParams`、`setBranch`、`refreshOverview`、`loadBranches` 由最后加载的 `shell.js` 提供,只能在 `mount` 或之后使用。
+
+## 组件
+
+有行为的:
+
+- `const r = UI.region(el)`:一块要取数的区域。先 `r.loading()`,然后 `r.ready()`、`r.empty({ title, hint, cmd, action: { label, run } })` 或 `r.error("历史记录", err, 重试函数)`;换分支时 `r.reset()`。内容照常写在 `el` 的子元素里,不要用 `el.innerHTML =`,会抹掉状态框。加载超过 0.3 秒才显示;已有内容时出错,旧内容保留并标出时刻。
+- `UI.toast(文字, 是否出错)`:只报告离开当前位置后才完成的事。当场的结果写在原处。
+- `const set = UI.segmented(el, onChange)`:`<div class="seg"><button data-value="a" aria-pressed="true">`。
+- `UI.splitter(handle, { cssVar, initial, min, max, key, target, onResize })`:手柄是 `<div class="split" data-axis="x" aria-label="…">`,百分比写进 `target`(默认为父元素)的 `cssVar`;给 `key` 就记住位置。支持拖动、方向键、Home、End 和双击复位。
+- `<details class="menu"><summary>…</summary><div class="menu-panel">`:点外面或按 Escape 收起。
+
+只有样式的:
+
+| 类 | 说明 |
+| --- | --- |
+| `.btn` | 加 `.go`(每屏一个主操作)、`.danger`(只用于会丢东西的确认)、`.quiet`、`.sm`、`.icon`;选中用 `aria-pressed`,进行中用 `aria-busy` |
+| `.link`、`.link.need` | 正文里的动作 |
+| `.badge` | `.need` 要处理,`.whole` 仍有效,`.broken` 已过期,`.unknown` 无法确认;不加时是一般状态 |
+| `.count` | 数字角标 |
+| `.field`、`.labeled`、`.check` | 输入框和下拉框;带标题的输入;勾选框 |
+| `.pick` | 列表里可选的一行,选中用 `aria-current` 或 `aria-pressed` |
+| `.table`,外面包 `.table-wrap` | 外层加 `tabindex="0" role="region" aria-label`,键盘才能横向滚动 |
+| `.note`、`.said` | 要处理的说明;一般说明 |
+| `.confirm`(`.confirm-text`、`.confirm-acts`) | 贴底的确认栏,后果在左,动作在右 |
+| `.cmd` | 可整段选中的命令 |
+| `.who`、`.muted`、`.small`、`.sr-only` | 操作者;次要文字;小字;只给读屏 |
+
+版面和图线(`layout.css`):`.two` 上图下文,`.chart`、`.bar`、`.key`、`.plan.sheetof` 图纸,`.detail`、`.facts`、`.pane`、`.scroll` 下半部,`.path` 长路径。SVG 用 `.run`(`.br` 其他分支、`.un` 已撤销)、`.dot`、`.ring`、`.halo` 等。
+
+## 令牌
+
+只用第 2 层(按用途命名的,如 `--ink`、`--mute`、`--sheet`、`--red`、`--raise`)。第 1 层带数字的色阶不要直接引用,第 3 层只给公共组件。
+
+- 字号 `--t-note/body/lead/title/code`,间距 `--s1` 至 `--s7`。
+- 触感:`--raise` 平时、`--press` 按下、`--well` 凹陷、`--lift` 浮层;时长 `--d-down/hover/move`,曲线 `--out`。
+- 红色只表示要处理或会丢东西。操作者靠颜色、线形和文字一起区分,不能只靠颜色。
+- 暗色由 `light-dark()` 自动处理,视图里不写主题判断。
+- 减弱动态已统一处理;脚本驱动的动画要自己检查 `prefers-reduced-motion`。
+
+断点:1180、1080、820(上图下文改为顺排)、600(导航移到底部)。
+
+## 测试
+
+- `cargo test -p epochfs-cli --test ui_workbench`:静态文件和接口。
+- `cargo test -p epochfs-cli --test known_defects e02`:在简陋的假 DOM 里跑真实脚本,核对“确认的恢复就是屏幕上的预览”,共九个场景。需要装有 node。
+  - 它依赖这些 id 和属性:`checkpoints-tbody`、`restore-preview-panel`、`restore-preview-tbody`、`btn-confirm-restore`、`branch-select`、`data-preview-cp`。重做检查点视图时可以改驱动,九个场景不能减少。
+  - 假 DOM 的 `querySelector` 返回 `null`。`mount` 里按 id 取元素,新的浏览器接口先判断是否存在。

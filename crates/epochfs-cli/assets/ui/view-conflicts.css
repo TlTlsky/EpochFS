@@ -1,0 +1,6 @@
+/* 并发冲突。只写 #panel-conflicts 内的样式。 */
+#panel-conflicts .filter-toolbar{display:flex;align-items:end;gap:var(--s3);margin-bottom:var(--s3)}
+#panel-conflicts .split-workspace{column-gap:0}
+#panel-conflicts .diff-viewer-pane{grid-column:-2}
+#panel-conflicts .conflict-actions-bar{display:flex;flex-wrap:wrap;justify-content:space-between;gap:var(--s3);padding:var(--s3) var(--s4);border-bottom:1px solid var(--rule)}
+#panel-conflicts .base-text{margin:0;padding:var(--s4);white-space:pre-wrap;overflow-wrap:anywhere}

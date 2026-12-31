@@ -380,9 +380,8 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
     );
     assert!(
         ui.startup_html
-            .contains("<meta name=\"color-scheme\" content=\"light\">")
+            .contains("<meta name=\"color-scheme\" content=\"light dark\">")
     );
-    assert!(ui.startup_html.contains("id=\"btn-tl-load-more\""));
     assert!(ui.startup_html.contains("EpochFS 中文图形工作台"));
     assert!(
         !ui.startup_html.contains("addEventListener(\"offline\"")
@@ -394,52 +393,82 @@ fn ui_static_assets_csrf_stale_claims_conflicts_checkpoints_and_incremental_fsck
         "index.html must not reference any external http(s) URL"
     );
 
-    for (asset_path, expected_ct) in [
-        ("/styles.css", "text/css"),
-        ("/app.js", "application/javascript"),
-        ("/favicon.svg", "image/svg+xml"),
+    let fetch_text = |path: &str| {
+        let (st, bytes, ct) = http_raw_request(&ui.addr, "GET", path, None, None);
+        assert_eq!(st, 200, "GET {path}");
+        (String::from_utf8(bytes).unwrap(), ct)
+    };
+    // Everything the page loads must be served by this process, with the right type.
+    let mut loaded = Vec::new();
+    for (attr, expected_ct) in [
+        ("rel=\"stylesheet\" href=\"", "text/css"),
+        ("<script src=\"", "application/javascript"),
     ] {
-        let (st, bytes, ct) = http_raw_request(&ui.addr, "GET", asset_path, None, None);
-        assert_eq!(st, 200, "GET {asset_path}");
-        assert!(
-            ct.starts_with(expected_ct),
-            "unexpected ct for {asset_path}: {ct}"
-        );
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(
-            !text.contains("http://") && !text.contains("https://"),
-            "asset {asset_path} must not contain any external URL"
-        );
-        if asset_path == "/styles.css" {
-            for needle in [
-                "\"Noto Sans SC\"",
-                "\"WenQuanYi Zen Hei\"",
-                "\"SimHei\"",
-                "\"Noto Sans Mono CJK SC\"",
-                ".skip-link",
-                ".status-badge::before",
-                ".tab-panel[hidden]",
-                "break-before: page",
-            ] {
-                assert!(
-                    text.contains(needle),
-                    "styles.css missing merged WHL-01 rule '{needle}'"
-                );
-            }
-        }
-        if asset_path == "/app.js" {
-            for needle in ["ArrowLeft", "ArrowRight", "before_seq", "loadMoreTimeline"] {
-                assert!(
-                    text.contains(needle),
-                    "app.js missing keyboard tab nav or timeline before_seq pagination '{needle}'"
-                );
-            }
+        for rest in ui.startup_html.split(attr).skip(1) {
+            let path = rest.split('"').next().unwrap();
+            let (text, ct) = fetch_text(path);
+            assert!(ct.starts_with(expected_ct), "content type of {path}: {ct}");
+            assert!(
+                !text.contains("http://") && !text.contains("https://"),
+                "asset {path} must not contain any external URL"
+            );
             assert!(
                 !text.contains("addEventListener(\"offline\"")
                     && !text.contains("addEventListener('offline'"),
-                "app.js must not register window offline listener"
+                "{path} must not register window offline listener"
             );
+            loaded.push(path.to_string());
         }
+    }
+    for view in ["timeline", "conflicts", "claims", "checkpoints", "merge"] {
+        for ext in ["js", "css"] {
+            let path = format!("/view-{view}.{ext}");
+            assert!(loaded.contains(&path), "{path} is not loaded");
+        }
+    }
+    for (path, needles) in [
+        (
+            "/tokens.css",
+            &[
+                "\"PingFang SC\"",
+                "\"Microsoft YaHei\"",
+                "\"Noto Sans SC\"",
+                "\"SimHei\"",
+                "\"Noto Sans Mono CJK SC\"",
+                "[data-theme=dark]",
+            ][..],
+        ),
+        ("/components.css", &[".badge::before"][..]),
+        (
+            "/shell.css",
+            &[".skip-link", ".tab-panel[hidden]", "break-before:page"][..],
+        ),
+        ("/shell.js", &["ArrowLeft", "ArrowRight"][..]),
+        (
+            "/view-timeline.js",
+            &["before_seq", "loadMoreTimeline", "id=\"btn-tl-load-more\""][..],
+        ),
+    ] {
+        let (text, _) = fetch_text(path);
+        for needle in needles {
+            assert!(text.contains(needle), "{path} is missing '{needle}'");
+        }
+    }
+    for (path, expected_ct, magic) in [
+        ("/favicon.png", "image/png", &b"\x89PNG"[..]),
+        (
+            "/fonts/ibm-plex-mono-latin-400-normal.woff2",
+            "font/woff2",
+            &b"wOF2"[..],
+        ),
+    ] {
+        let (st, bytes, ct) = http_raw_request(&ui.addr, "GET", path, None, None);
+        assert_eq!((st, ct.as_str()), (200, expected_ct), "GET {path}");
+        assert!(bytes.starts_with(magic), "{path} is damaged");
+    }
+    for unknown in ["/README.md", "/fonts/../core.js", "/app.js"] {
+        let (st, _, _) = http_raw_request(&ui.addr, "GET", unknown, None, None);
+        assert_eq!(st, 404, "GET {unknown}");
     }
     let (ico_st, _, _) = http_raw_request(&ui.addr, "GET", "/favicon.ico", None, None);
     assert_eq!(ico_st, 204);
@@ -1048,26 +1077,25 @@ fn ui_dev_assets_hot_reload_and_live_fuse_online_restore_409_guard() {
     )
     .unwrap();
     fs::write(
-        custom_assets.join("styles.css"),
+        custom_assets.join("shell.css"),
         "#workspace-overview-bar { background: #112233; }\n",
     )
     .unwrap();
-    fs::write(custom_assets.join("app.js"), "console.log('local');\n").unwrap();
 
     {
         let dev_ui = env.spawn_ui(&["--dev-assets", custom_assets.to_str().unwrap()]);
         assert_eq!(dev_ui.csrf_token.len(), 64);
-        let (st1, css1, _) = http_raw_request(&dev_ui.addr, "GET", "/styles.css", None, None);
+        let (st1, css1, _) = http_raw_request(&dev_ui.addr, "GET", "/shell.css", None, None);
         assert_eq!(st1, 200);
         assert!(String::from_utf8(css1).unwrap().contains("#112233"));
 
-        // Edit styles.css on disk while server is running -> next GET immediately returns updated CSS!
+        // Edit shell.css on disk while server is running -> next GET immediately returns updated CSS!
         fs::write(
-            custom_assets.join("styles.css"),
+            custom_assets.join("shell.css"),
             "#workspace-overview-bar { background: #445566; }\n",
         )
         .unwrap();
-        let (st2, css2, _) = http_raw_request(&dev_ui.addr, "GET", "/styles.css", None, None);
+        let (st2, css2, _) = http_raw_request(&dev_ui.addr, "GET", "/shell.css", None, None);
         assert_eq!(st2, 200);
         assert!(String::from_utf8(css2).unwrap().contains("#445566"));
     }

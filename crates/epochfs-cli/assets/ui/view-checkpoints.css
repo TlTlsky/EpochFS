@@ -1,0 +1,9 @@
+/* 检查点。只写 #panel-checkpoints 内的样式。 */
+#panel-checkpoints .two-col-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:var(--s4);align-items:start}
+#panel-checkpoints .cp-note-field{flex:1 1 180px}
+#panel-checkpoints .restore-preview-panel{margin-top:var(--s4);border-top:1px solid var(--rule2)}
+#panel-checkpoints .restore-preview-panel .table td{overflow-wrap:anywhere}
+#panel-checkpoints .restore-preview-panel .confirm{margin:0 calc(-1*var(--s4)) calc(-1*var(--s4))}
+#panel-checkpoints .fsck-result-card{margin-top:var(--s4)}
+@media(max-width:1080px){#panel-checkpoints .two-col-grid{grid-template-columns:minmax(0,1fr)}}
+#panel-checkpoints #checkpoints-region td:nth-child(4){min-width:10em}

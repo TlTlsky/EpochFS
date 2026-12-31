@@ -1,0 +1,13 @@
+/* 合并。只写 #panel-merge 内的样式。 */
+#panel-merge .merge-options{flex-basis:100%;column-gap:var(--s4)}
+#panel-merge .merge-block{margin-top:var(--s4)}#panel-merge .merge-block h3{margin-bottom:var(--s2)}
+#panel-merge .merge-item{padding:var(--s3) 0;border-top:1px solid var(--rule);overflow-wrap:anywhere}#panel-merge .merge-item p{margin-top:var(--s2)}
+#panel-merge .merge-list{margin:0;padding-left:20px;max-height:260px;overflow:auto}
+#panel-merge .merge-choices{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);margin:var(--s3) 0 0;padding:0;border:0}
+#panel-merge .merge-text{margin-top:var(--s3);max-height:360px;overflow:auto;box-shadow:0 0 0 1px var(--rule2);font:var(--t-code)}
+#panel-merge .merge-text span{display:block;min-width:max-content;padding:0 var(--s3);white-space:pre}
+/* 两边各一种颜色:目标 --l2,来源 --l1,不用增删色 */
+#panel-merge .merge-line-target{box-shadow:inset 4px 0 var(--l2)}#panel-merge .merge-line-source{box-shadow:inset 4px 0 var(--l1)}
+#panel-merge .merge-text .merge-line-mark{color:var(--mute);background:var(--paper)}
+#panel-merge .confirm{margin:var(--s4) calc(-1*var(--s4)) calc(-1*var(--s4))}
+@media print{#panel-merge :is(.merge-list,.merge-text){max-height:none;overflow:visible}#panel-merge .merge-choices{display:none}}

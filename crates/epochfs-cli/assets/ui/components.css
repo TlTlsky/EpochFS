@@ -1,0 +1,123 @@
+/* 公共组件。类名和用法见 README.md。只引用令牌,不写色值。 */
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--desk);color:var(--ink);font:var(--t-body);font-variant-numeric:tabular-nums;text-autospace:normal;-webkit-text-size-adjust:100%}
+h1,h2,h3,p{margin:0;overflow-wrap:anywhere}
+h1,h2{font:var(--t-title);font-weight:600}h3{font:var(--t-lead);font-weight:600}b,strong{font-weight:600}
+code,pre,.mono{font-family:var(--code);font-size:13px;text-autospace:no-autospace}
+button,input,select{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation}
+button:disabled{cursor:default}
+svg{flex:none;vertical-align:middle}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+[hidden]{display:none!important}
+.sr-only,.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.muted,.d{color:var(--mute)}.small{font:var(--t-note)}
+
+/* 谁:只提供 --c,由图形和徽章取用 */
+.codex{--c:var(--l1)}.claude{--c:var(--l2)}.agy{--c:var(--l3)}.sys{--c:var(--mute)}
+.who{display:inline-flex;align-items:center;gap:var(--s2)}
+.who::before{content:"";flex:none;width:16px;height:3px;border-radius:2px;background:var(--c,var(--mute))}
+
+/* 按键:平时凸起,按下沉 1px,选中保持凹下 */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);flex:none;min-height:var(--btn-h);padding:0 var(--s4);white-space:nowrap;border-radius:var(--rad);
+background:var(--btn-bg);color:var(--btn-fg);box-shadow:var(--raise);transition:transform var(--d-move) var(--out),box-shadow var(--d-move) var(--out),background-color var(--d-hover) ease,color var(--d-hover) ease}
+.btn.go{background:var(--btn-go-bg);color:var(--btn-go-fg);font-weight:600}
+/* 只用于会丢东西的确认 */.btn.danger{background:var(--red);color:var(--onred);font-weight:600}
+.btn.quiet{background:none;box-shadow:none;color:var(--mute);padding:0 var(--s2)}
+.btn.sm{min-height:max(28px,var(--hit-sm));padding:0 var(--s3)}
+.btn.icon{width:var(--btn-h);padding:0}
+.btn[aria-pressed=true]{background:var(--btn-bg-on);color:var(--ink);box-shadow:var(--press);font-weight:600}
+.btn:disabled{background:none;box-shadow:inset 0 0 0 1px var(--rule2);color:var(--mute);font-weight:400}
+.btn.quiet:disabled{box-shadow:none}
+.btn[aria-busy=true]{cursor:progress}
+.btn:not(:disabled):active{transform:var(--dip);box-shadow:var(--press);transition-duration:var(--d-down)}
+@media(hover:hover) and (pointer:fine){
+.btn:not(:disabled,.go,.danger,.quiet,[aria-pressed=true]):hover{background:var(--btn-bg-hot)}
+.btn.go:not(:disabled):hover{background:var(--btn-go-hot)}.btn.danger:not(:disabled):hover{background:color-mix(in oklab,var(--red) 90%,var(--ink))}
+.btn.quiet:not(:disabled):hover,.link:hover{color:var(--ink)}
+}
+.link{color:var(--acc);text-decoration:underline;text-underline-offset:3px;border-radius:2px}
+.link.need{color:var(--red);font-weight:600}
+
+/* 分段控件:凹槽里一枚凸起的键 */
+.seg{display:inline-flex;gap:2px;padding:3px;border-radius:calc(var(--rad) + 3px);background:var(--seg-bg);box-shadow:var(--well)}
+.seg>button{min-height:calc(var(--hit) - 6px);padding:0 var(--s2);border-radius:var(--rad);white-space:nowrap;transition:transform var(--d-move) var(--out),box-shadow var(--d-move) var(--out),background-color var(--d-hover) ease}
+.seg>button[aria-pressed=true]{background:var(--seg-on);box-shadow:var(--raise)}
+.seg>button:not(:disabled):active{transform:var(--dip);transition-duration:var(--d-down)}
+
+/* 徽章:普通状态只用文字。形状先于颜色:方点=一般,红底=要处理,整线=仍有效,断线=已过期,空心圆=无法确认 */
+.badge{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font:var(--t-note);color:var(--mute)}
+.badge::before{content:"";flex:none;width:8px;height:8px;border-radius:2px;background:currentColor;opacity:.7}
+.badge.whole::before{width:16px;height:2px;border-radius:0;opacity:1}
+.badge.need{padding:0 6px;border-radius:2px;background:var(--red);color:var(--onred);font-weight:600}.badge.need::before{display:none}
+.badge.broken{color:var(--ink)}.badge.broken::before{width:16px;height:2px;border-radius:0;opacity:1;background:linear-gradient(90deg,currentColor 0 6px,transparent 6px 10px,currentColor 10px)}
+.badge.unknown::before{border-radius:50%;background:none;box-shadow:inset 0 0 0 1.5px currentColor;opacity:1}
+.count{display:inline-block;min-width:1ch;font-weight:600;color:var(--mute)}.count.need{color:var(--red)}
+
+/* 输入 */
+.field{min-height:var(--btn-h);min-width:0;max-width:100%;padding:0 var(--s2);border:1px solid var(--field-line);border-radius:var(--rad);background-color:var(--field-bg);color:var(--field-fg);box-shadow:var(--well)}
+.field::placeholder{color:var(--mute);opacity:1}
+select.field{cursor:pointer}select.field option{background:var(--sheet);color:var(--ink)}
+.labeled{display:grid;gap:var(--s1);min-width:0}.labeled>span,.labeled>label{color:var(--mute);font:var(--t-note)}
+.check{display:inline-flex;align-items:center;gap:var(--s2);min-height:24px;cursor:pointer}.check input{flex:none;width:16px;height:16px;margin:0;accent-color:var(--acc)}
+
+/* 列表里可选的一行:整行只变底色,不缩放。选中用 aria-current 或 aria-pressed */
+.pick{display:block;width:100%;padding:var(--s2) var(--s3);text-align:left;border-radius:var(--rad);cursor:pointer;overflow-wrap:anywhere;outline-offset:-2px}
+.pick:active{background:var(--rule2)}
+@media(hover:hover) and (pointer:fine){.pick:hover{background:var(--rule)}}
+.pick:is([aria-current=true],[aria-pressed=true]){background:var(--ink);color:var(--sheet);--mute:var(--rule2);--red:var(--red-on-ink)}
+.pick:is([aria-current=true],[aria-pressed=true]):focus-visible{outline-color:var(--sheet);outline-offset:-4px}
+
+/* 表格 */
+.table-wrap{overflow-x:auto}
+.table{width:100%;border-collapse:collapse}
+.table th,.table td{padding:var(--s2) var(--s3);text-align:left;vertical-align:top;border-bottom:1px solid var(--rule)}
+.table th{color:var(--mute);font:var(--t-note);white-space:nowrap;border-color:var(--rule2)}
+.table tbody tr:last-child td{border-bottom:0}
+
+/* 放在正文里的说明:.note 是“要处理或会丢东西”,.said 是一般说明 */
+.note,.said{padding:var(--s2) var(--s3);border-radius:3px;overflow-wrap:anywhere}.note{background:var(--redbg)}.said{background:var(--paper)}
+.note .link{color:var(--red);font-weight:600}
+
+/* 四种状态。UI.region 负责切换:没有内容时占满,有内容时只在顶上加一条 */
+.state{display:grid;align-content:center;justify-items:start;gap:var(--s2);max-width:560px;margin:0 auto;padding:var(--s5)}
+.state-title{font:var(--t-title);font-weight:600}.state-hint{max-width:34em;overflow-wrap:anywhere}.state-act{display:flex;flex-wrap:wrap;gap:var(--s2);margin-top:var(--s2)}
+.cmd{display:block;padding:var(--s2) var(--s3);border-radius:3px;background:var(--paper);box-shadow:var(--well);overflow-wrap:anywhere;user-select:all}
+/* 300ms 内有结果就不闪加载画面 */
+.state[data-kind=loading]{opacity:0;animation:state-in .01s .3s forwards}@keyframes state-in{to{opacity:1}}
+.state[data-kind=stale]{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s3);max-width:none;margin:var(--s2);padding:var(--s2) var(--s3);border:1px dashed var(--mute);border-radius:var(--rad-leaf)}
+.state[data-kind=stale] .state-title{font:var(--t-body);font-weight:600}.state[data-kind=stale] .state-act{margin:0 0 0 auto}
+[data-region=loading]>:not(.state),[data-region=empty]>:not(.state),[data-region=error]>:not(.state){display:none!important}
+
+/* 确认栏:贴住滚动区底边,后果写在左,动作在右 */
+.confirm{flex:none;position:sticky;bottom:var(--stick-bottom);z-index:3;display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3) var(--s5);padding:var(--s3) var(--s4);background:var(--sheet);box-shadow:0 -1px 0 var(--rule2),0 -4px 8px var(--s)}
+.confirm-text{flex:1 1 280px;min-width:0;overflow-wrap:anywhere}.confirm-acts{display:flex;flex-wrap:wrap;gap:var(--s3);margin-left:auto}
+
+/* 下拉面板:<details class="menu"> */
+.menu{position:relative}.menu>summary{list-style:none;cursor:pointer;display:flex;align-items:center;min-height:var(--hit);border-radius:var(--rad)}.menu>summary::-webkit-details-marker{display:none}
+.menu-panel{position:absolute;right:0;top:calc(100% + var(--s1));z-index:20;width:min(400px,calc(100vw - 2*var(--gutter)));max-height:70vh;overflow:auto;padding:var(--s4);background:var(--menu-bg);color:var(--ink);border-radius:var(--rad);box-shadow:var(--menu-shadow);transform-origin:top right;transition:opacity var(--d-hover) ease,transform var(--d-move) var(--out)}
+@starting-style{.menu[open]>.menu-panel{opacity:0;transform:scale(.97)}}
+
+/* 提示:只报告离开当前位置之后才完成的事 */
+.toasts{position:fixed;right:var(--gutter);bottom:calc(var(--stick-bottom) + var(--s4));z-index:30;display:grid;gap:var(--s2);justify-items:end;max-width:min(440px,calc(100vw - 2*var(--gutter)))}
+.toast{display:flex;align-items:start;gap:var(--s3);padding:var(--s2) var(--s2) var(--s2) var(--s3);background:var(--toast-bg);color:var(--toast-fg);border-radius:var(--rad);box-shadow:var(--lift);transition:opacity var(--d-hover) ease,transform var(--d-move) var(--out)}
+.toast p{padding:2px 0;overflow-wrap:anywhere}.toast button{flex:none;width:24px;height:24px;border-radius:var(--rad);color:inherit}.toast :focus-visible{outline-color:currentColor}
+@starting-style{.toast{opacity:0;transform:translateY(8px)}}
+
+/* 断线时,带 data-write 的按键停用(点击由 components.js 拦下) */
+body[data-state=offline] [data-write]{background:none;box-shadow:inset 0 0 0 1px var(--rule2);color:var(--mute);font-weight:400;cursor:not-allowed;transform:none}
+
+/* 分栏手柄:axis=x 左右拖,axis=y 上下拖。热区 12px,看得见的是中间一小条 */
+.split{position:relative;align-self:stretch;z-index:2;touch-action:none;user-select:none;border-radius:2px}
+.split[data-axis=x]{width:12px;cursor:col-resize}.split[data-axis=y]{height:12px;cursor:row-resize}
+.split::after{content:"";position:absolute;left:50%;top:50%;border-radius:2px;background:var(--mute);opacity:.6;transition:opacity var(--d-hover) ease,transform var(--d-move) var(--out)}
+.split[data-axis=x]::after{width:4px;height:44px;margin:-22px -2px}.split[data-axis=y]::after{width:44px;height:4px;margin:-2px -22px}
+.split:hover::after,.split.held::after{opacity:1}.split[data-axis=x]:hover::after,.split[data-axis=x].held::after{transform:scaleY(1.35)}.split[data-axis=y]:hover::after,.split[data-axis=y].held::after{transform:scaleX(1.35)}
+body.splitting,body.splitting *{user-select:none!important}
+@media(pointer:coarse){.split[data-axis=x]{width:24px}.split[data-axis=y]{height:24px}}
+
+@media(prefers-reduced-motion:reduce){
+*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important;animation-iteration-count:1!important}
+.split::after,.toast,.menu-panel{transform:none!important}
+}

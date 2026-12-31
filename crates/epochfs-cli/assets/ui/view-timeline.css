@@ -1,0 +1,12 @@
+/* 变更时间线。只写 #panel-timeline 内的样式。 */
+#panel-timeline .filter-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);margin-bottom:var(--s3)}
+#panel-timeline .filter-toolbar .labeled{flex:1 1 130px}#panel-timeline .filter-toolbar .labeled:first-child{flex-grow:2}
+#panel-timeline .filter-toolbar .field{width:100%}
+#panel-timeline .rev-compare-bar{margin-bottom:var(--s3);padding:var(--s3) var(--s4);background:var(--sheet);box-shadow:0 0 0 1px var(--rule2)}
+#panel-timeline .rev-compare-inputs{display:flex;flex-wrap:wrap;align-items:end;gap:var(--s3);margin-top:var(--s2)}
+#panel-timeline .rev-compare-inputs label{display:grid;flex:1 1 160px;gap:var(--s1)}
+#panel-timeline .delta-files-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);max-height:140px;overflow:auto;padding:var(--s2) var(--s4);border-bottom:1px solid var(--rule)}
+#panel-timeline .timeline-more-bar{padding:var(--s2);text-align:center;border-top:1px solid var(--rule)}
+#panel-timeline .diff-tools,#panel-timeline .diff-stats-pills{display:flex;align-items:center;gap:var(--s3)}
+#panel-timeline.wide .split-workspace{grid-template-columns:minmax(0,1fr)}
+#panel-timeline.wide :is(.timeline-sidebar,.split){display:none}

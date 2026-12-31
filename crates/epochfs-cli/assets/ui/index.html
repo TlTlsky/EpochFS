@@ -2,522 +2,83 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
   <meta name="epochfs-ui-token" content="{{EPOCHFS_UI_TOKEN}}">
   <meta name="epochfs-default-branch" content="{{EPOCHFS_DEFAULT_BRANCH}}">
-  <title>EpochFS 中文图形工作台 · 面向智能体的版本化文件系统</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css">
+  <title>EpochFS 中文图形工作台</title>
+  <link rel="icon" href="/favicon.png" type="image/png">
+  <script src="/theme.js"></script>
+  <link rel="preload" href="/fonts/barlow-semi-condensed-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/barlow-semi-condensed-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/components.css">
+  <link rel="stylesheet" href="/layout.css">
+  <link rel="stylesheet" href="/legacy.css">
+  <link rel="stylesheet" href="/shell.css">
+  <link rel="stylesheet" href="/diff.css">
+  <link rel="stylesheet" href="/branch-graph.css">
+  <link rel="stylesheet" href="/view-timeline.css">
+  <link rel="stylesheet" href="/view-conflicts.css">
+  <link rel="stylesheet" href="/view-claims.css">
+  <link rel="stylesheet" href="/view-checkpoints.css">
+  <link rel="stylesheet" href="/view-merge.css">
 </head>
 <body>
   <a class="skip-link" href="#workbench-main">跳到主要内容</a>
-  <aside class="rail" aria-label="工作台导航">
-    <div class="brand">
-      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
-        <path d="M1 27 20 16l19 11-19 11z" fill="#8576ff"/>
-        <path d="m1 20 19-11 19 11-19 11z" fill="#729bff" stroke="#131e38" stroke-width="1.6"/>
-        <path d="M1 13 20 2l19 11-19 11z" fill="#9ce6ff" stroke="#131e38" stroke-width="1.6"/>
-        <path d="m12 13 8-4.5 8 4.5-8 4.5z" fill="#162444"/>
-      </svg>
-      EpochFS
-    </div>
-    <div class="rail-label">工作台</div>
-    <nav class="main-tabs-bar" role="tablist" aria-label="功能视图切换" aria-orientation="vertical">
-      <button type="button" role="tab" id="tab-btn-timeline" class="main-tab-btn active" aria-selected="true" tabindex="0" aria-controls="panel-timeline" data-tab="timeline">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h3m5 0h8M4 12h3m5 0h8M4 18h3m5 0h8M5.5 6v12"/></svg>
-        <span>变更时间线</span>
-      </button>
-      <button type="button" role="tab" id="tab-btn-claims" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-claims" data-tab="claims">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5H4v16h16V5h-3M8 3h8v4H8zM8 14l3 3 5-6"/></svg>
-        <span>结论溯源</span><span id="tab-badge-claims" class="tab-count-badge" hidden>0</span>
-      </button>
-      <button type="button" role="tab" id="tab-btn-conflicts" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-conflicts" data-tab="conflicts">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 20h20L12 3zM12 9v4m0 3v.2"/></svg>
-        <span>并发冲突</span><span id="tab-badge-conflicts" class="tab-count-badge" hidden>0</span>
-      </button>
-      <button type="button" role="tab" id="tab-btn-checkpoints" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-checkpoints" data-tab="checkpoints">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5v5h5M3 10a9 9 0 1 1 1 7m8-10v5l3 2"/></svg>
-        <span>检查点与恢复</span>
-      </button>
-      <button type="button" role="tab" id="tab-btn-merge" class="main-tab-btn" aria-selected="false" tabindex="-1" aria-controls="panel-merge" data-tab="merge">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 7v10M18 17v-2C18 7 6 14 6 7M6 3a2 2 0 1 1 0 4 2 2 0 1 1 0-4M6 17a2 2 0 1 1 0 4 2 2 0 1 1 0-4M18 17a2 2 0 1 1 0 4 2 2 0 1 1 0-4"/></svg>
-        <span>分支合并</span>
-      </button>
-    </nav>
-    <div class="rail-base">
-      <svg class="strata" aria-hidden="true" viewBox="0 0 200 140" fill="none">
-        <defs>
-          <linearGradient id="vein"><stop stop-color="#8595ff"/><stop offset="1" stop-color="#51d9ff"/></linearGradient>
-          <path id="ridge" d="M-12 74C29 76 27 24 66 37S125 95 160 41Q180 8 216 8"/>
-        </defs>
-        <g stroke="url(#vein)" stroke-width="1">
-          <use href="#ridge" transform="translate(0 0) scale(1 1.000)" opacity="0.84"/>
-          <use href="#ridge" transform="translate(0 4) scale(1 0.976)" opacity="0.79"/>
-          <use href="#ridge" transform="translate(0 8) scale(1 0.952)" opacity="0.75"/>
-          <use href="#ridge" transform="translate(0 12) scale(1 0.928)" opacity="0.70"/>
-          <use href="#ridge" transform="translate(0 16) scale(1 0.904)" opacity="0.66"/>
-          <use href="#ridge" transform="translate(0 20) scale(1 0.880)" opacity="0.61"/>
-          <use href="#ridge" transform="translate(0 24) scale(1 0.856)" opacity="0.57"/>
-          <use href="#ridge" transform="translate(0 28) scale(1 0.832)" opacity="0.52"/>
-          <use href="#ridge" transform="translate(0 32) scale(1 0.808)" opacity="0.48"/>
-          <use href="#ridge" transform="translate(0 36) scale(1 0.784)" opacity="0.43"/>
-          <use href="#ridge" transform="translate(0 40) scale(1 0.760)" opacity="0.39"/>
-          <use href="#ridge" transform="translate(0 44) scale(1 0.736)" opacity="0.34"/>
-          <use href="#ridge" transform="translate(0 48) scale(1 0.712)" opacity="0.30"/>
-          <use href="#ridge" transform="translate(0 52) scale(1 0.688)" opacity="0.26"/>
-          <use href="#ridge" transform="translate(0 56) scale(1 0.664)" opacity="0.21"/>
-        </g>
-      </svg>
-      <div class="rail-caption"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v12H3zM8 20h8m-4-4v4"/></svg> 本地工作区</div>
-    </div>
-  </aside>
 
-  <header id="workspace-overview-bar" aria-label="工作区概览监控栏">
-    <div class="topbar">
-      <div class="context">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h7l2 2h9v13H3zM3 10h18"/></svg>
-        <code id="ov-workspace-id">加载中…</code>
-        <span class="slash">/</span>
-        <label class="branch"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3v12m0 0c0-5 11-2 11-8M6 15a3 3 0 1 0 0 6 3 3 0 1 0 0-6M17 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5"/></svg>
-          <select id="branch-select" aria-label="切换工作区分支"><option>main</option></select>
-        </label>
-      </div>
-      <div class="sync">
-        <details class="mount-picker">
-          <summary><span id="ov-mount-status" class="status-badge status-badge-offline">检测中</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
-          <div class="mount-panel"><strong>挂载路径与会话</strong><div id="ov-views-list">正在加载…</div></div>
-        </details>
-        <time id="last-refresh-time" title="上次刷新时间">--:--:--</time>
-        <button id="btn-refresh-now" type="button" class="btn refresh" title="刷新工作台" aria-label="刷新工作台"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg></button>
-      </div>
+  <header id="workspace-overview-bar" class="head">
+    <span class="brand">EpochFS</span>
+    <div class="where">
+      <span id="ov-workspace-id">加载中…</span>
+      <select id="branch-select" aria-label="切换分支"><option>main</option></select>
     </div>
-    <div class="page-title">
-      <h1 id="view-title">变更时间线</h1>
-      <button id="btn-toggle-compare" class="btn btn-primary" type="button" aria-controls="compare-panel" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16l-4-4m4 12H4l4 4"/></svg>版本对比</button>
+    <div class="tabs" role="tablist" aria-label="视图">
+      <button type="button" role="tab" id="tab-btn-timeline" class="tab" aria-selected="true" tabindex="0" aria-controls="panel-timeline" data-tab="timeline"><span class="long">变更时间线</span><span class="short">时间线</span></button>
+      <button type="button" role="tab" id="tab-btn-conflicts" class="tab" aria-selected="false" tabindex="-1" aria-controls="panel-conflicts" data-tab="conflicts"><span class="long">并发冲突</span><span class="short">冲突</span><span id="tab-badge-conflicts" class="count need" hidden>0</span></button>
+      <button type="button" role="tab" id="tab-btn-claims" class="tab" aria-selected="false" tabindex="-1" aria-controls="panel-claims" data-tab="claims"><span class="long">结论溯源</span><span class="short">结论</span><span id="tab-badge-claims" class="count" hidden>0</span></button>
+      <button type="button" role="tab" id="tab-btn-checkpoints" class="tab" aria-selected="false" tabindex="-1" aria-controls="panel-checkpoints" data-tab="checkpoints"><span class="long">检查点与恢复</span><span class="short">检查点</span></button>
+      <button type="button" role="tab" id="tab-btn-merge" class="tab" aria-selected="false" tabindex="-1" aria-controls="panel-merge" data-tab="merge"><span class="long">分支合并</span><span class="short">合并</span></button>
     </div>
-    <div class="metrics" role="region" aria-label="核心运行指标">
-      <div class="metric">
-        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>历史事件</span>
-        <strong id="ov-total-events">—</strong>
-        <span class="metric-sub" id="ov-coalesce-sub">正在读取</span>
-      </div>
-      <div class="metric">
-        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6c0-5 16-5 16 0s-16 5-16 0v12c0 5 16 5 16 0V6M4 12c0 5 16 5 16 0"/></svg>去重节省</span>
-        <strong id="ov-dedup-pct">—</strong>
-        <span class="metric-sub" id="ov-cas-sub">正在读取</span>
-      </div>
-      <div class="metric">
-        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 13a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 13l4-4M10 1h4"/></svg>平均锁等待</span>
-        <strong id="ov-lock-wait">—</strong>
-        <span class="metric-sub" id="ov-lock-sub">正在读取</span>
-      </div>
-      <button type="button" id="metric-card-conflicts" class="metric">
-        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 20h20L12 3zM12 9v4m0 3v.2"/></svg>待解决冲突</span>
-        <strong id="ov-open-conflicts">—</strong>
-        <span class="metric-sub">查看冲突记录 →</span>
-      </button>
-      <button type="button" id="metric-card-claims" class="metric">
-        <span class="metric-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13V4H4v16h7M8 9h8m-8 4h3M15 16l6 6m0-6-6 6"/></svg>过期结论</span>
-        <strong id="ov-stale-claims">—</strong>
-        <span class="metric-sub" id="ov-claims-sub">正在读取</span>
-      </button>
+    <div class="tools">
+      <details class="menu status">
+        <summary><span id="ov-mount-status">读取中…</span></summary>
+        <div class="menu-panel">
+          <ul id="ov-views-list" class="mounts"></ul>
+          <dl id="ov-facts" class="facts"></dl>
+          <button type="button" class="btn sm theme" data-theme-toggle></button>
+        </div>
+      </details>
+      <button id="btn-refresh-now" type="button" class="btn quiet">刷新</button>
+      <button type="button" class="btn quiet theme" data-theme-toggle></button>
     </div>
   </header>
 
-  <!-- 黄色断线重连告警横幅（仅在轮询超时或服务断开时显示，冻结上次成功刷新时刻） -->
-  <div id="disconnect-banner" class="whl-disconnect-banner" role="alert" aria-live="assertive" hidden>
-    <div class="whl-disconnect-content">
-      <span class="whl-disconnect-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2">
-          <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-          <line x1="12" y1="9" x2="12" y2="13"/>
-          <line x1="12" y1="17" x2="12.01" y2="17"/>
-        </svg>
-      </span>
-      <span>
-        查询服务连接已中断（上次成功刷新时间：<strong id="disconnect-frozen-time">--:--:--</strong>），界面已保留断线前最后状态，请检查 <code>epochfs ui</code> 服务进程后重试。
-      </span>
-    </div>
-    <button id="btn-reconnect" type="button" class="whl-reconnect-btn">重新连接</button>
+  <div id="disconnect-banner" class="offline" role="alert" hidden>
+    <span>连不上工作台服务，下面是 <strong id="disconnect-frozen-time">--:--:--</strong> 的内容，修改操作已暂停。请确认 <code>epochfs ui</code> 还在运行。</span>
+    <button id="btn-reconnect" type="button" class="btn sm">重新连接</button>
   </div>
 
-  <!-- 全局操作结果通知条 -->
-  <div id="toast-container" class="toast-container" aria-live="polite"></div>
-
-  <main id="workbench-main" class="workbench-main">
-    <!-- =================================================================== -->
-    <!-- 视图 2：修改时间线与左右并排差异页                                  -->
-    <!-- =================================================================== -->
-    <section id="panel-timeline" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-timeline">
-      <div class="filter-toolbar">
-        <span class="search-icon"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6"/></svg></span>
-        <div class="filter-field">
-          <label class="sr-only" for="tl-filter-path">路径筛选</label>
-          <input id="tl-filter-path" type="text" class="input-text" placeholder="搜索文件路径…">
-        </div>
-        <div class="filter-field">
-          <label class="sr-only" for="tl-filter-session">会话标识</label>
-          <select id="tl-filter-session" class="input-select">
-            <option value="">全部会话</option>
-          </select>
-        </div>
-        <div class="filter-field">
-          <label class="sr-only" for="tl-filter-actor">操作主体</label>
-          <select id="tl-filter-actor" class="input-select">
-            <option value="">全部主体</option>
-          </select>
-        </div>
-        <div class="filter-field">
-          <label class="sr-only" for="tl-filter-op">操作类型</label>
-          <select id="tl-filter-op" class="input-select">
-            <option value="">全部操作</option>
-            <option value="Create">新建文件 (Create)</option>
-            <option value="Write">改写文件 (Write)</option>
-            <option value="Truncate">截断文件 (Truncate)</option>
-            <option value="Unlink">删除文件 (Unlink)</option>
-            <option value="Rename">重命名/移动 (Rename)</option>
-            <option value="Chmod">修改权限 (Chmod)</option>
-            <option value="Checkpoint">创建检查点 (Checkpoint)</option>
-            <option value="Restore">检查点恢复/裁决 (Restore)</option>
-            <option value="Merge">合并分支 (Merge)</option>
-            <option value="Fork">派生分支 (Fork)</option>
-            <option value="GitTransition">Git 版本跃迁 (GitTransition)</option>
-            <option value="BypassWrite">构建旁路写入 (BypassWrite)</option>
-            <option value="RecoverySync">崩溃恢复隔离 (RecoverySync)</option>
-          </select>
-        </div>
-        <div class="filter-field">
-          <label class="sr-only" for="tl-sort-order">序号排序</label>
-          <select id="tl-sort-order" class="input-select">
-            <option value="desc">最新优先</option>
-            <option value="asc">最早优先</option>
-          </select>
-        </div>
-        <div class="filter-actions">
-          <button id="btn-tl-apply" type="button" class="btn btn-primary"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h4m4 0h10M7 5h4v4H7zM3 17h10m4 0h4M13 15h4v4h-4z"/></svg>筛选</button>
-          <button id="btn-tl-reset" type="button" class="btn btn-secondary">重置</button>
-        </div>
-      </div>
-
-      <!-- 任意两版本对比快捷栏 -->
-      <div id="compare-panel" class="rev-compare-bar" hidden>
-        <strong>对比版本</strong>　可输入检查点 <code>@cp:名称</code>、事件 <code>@seq:序号</code>、<code>@head</code> 或 <code>@work</code>
-        <div class="rev-compare-inputs">
-          <label>起始版本 <input id="rev-from-input" type="text" class="input-text" placeholder="如 @cp:cp-base 或 @seq:1"></label>
-          <label>目标版本 <input id="rev-to-input" type="text" class="input-text" value="@work" placeholder="如 @head 或 @work"></label>
-          <label>指定路径 <input id="rev-path-input" type="text" class="input-text" placeholder="可选，如 limit.conf"></label>
-          <button id="btn-rev-compare" type="button" class="btn btn-primary">对比两版本差异</button>
-        </div>
-      </div>
-
-      <div class="split-workspace">
-        <aside class="timeline-sidebar" aria-label="按序号排序的历史事件时间线">
-          <div class="pane-header">
-            <h2>变更记录</h2>
-            <span id="tl-count-label" class="muted-meta">0 条记录</span>
-          </div>
-          <ul id="timeline-list" class="timeline-list">
-            <li class="empty-placeholder">暂无匹配的历史事件</li>
-          </ul>
-          <div id="timeline-load-more-wrap" class="timeline-more-bar" hidden>
-            <button id="btn-tl-load-more" type="button" class="btn btn-secondary btn-sm">加载更多历史</button>
-          </div>
-        </aside>
-
-        <div class="diff-viewer-pane" aria-label="事件六要素归因与左右并排差异对照">
-          <div id="diff-attribution-card" class="attribution-card">
-            <div class="empty-placeholder">请从左侧时间线选择一条事件查看六要素归因证据与修改前后并排文本差异</div>
-          </div>
-
-          <div id="restore-delta-files-bar" class="delta-files-bar" hidden></div>
-
-          <div class="sbs-diff-wrapper">
-            <div class="pane-header">
-              <h3 id="diff-pane-title">修改前后并排文本对比</h3>
-              <div class="diff-tools">
-                <span id="diff-stats-summary" class="diff-stats-pills"></span>
-                <button class="btn btn-secondary btn-sm" id="diff-expand" aria-pressed="false" title="展开差异" aria-label="展开差异" type="button"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
-              </div>
-            </div>
-            <div id="diff-sbs-container" class="sbs-diff-container">
-              <div class="empty-placeholder">尚未选中事件</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- 视图 3：测试结果（Claim）与过期溯源页 + ReadSet 三级归因明细        -->
-    <!-- =================================================================== -->
-    <section id="panel-claims" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-claims" hidden>
-      <div class="section-card">
-        <div class="pane-header">
-          <div>
-            <h2>测试结论</h2>
-            <p class="section-desc">依赖文件发生变更后，已有结论会过期。点击过期标记可追溯对应的修改。</p>
-          </div>
-          <div class="inline-controls">
-            <label for="claims-filter-status" class="sr-only">按适用状态筛选</label>
-            <select id="claims-filter-status" class="input-select">
-              <option value="">全部适用状态</option>
-              <option value="Stale">仅看已过期 (Stale)</option>
-              <option value="Fresh">仅看有效 (Fresh)</option>
-            </select>
-            <input id="claims-filter-session" type="text" class="input-text" placeholder="按会话筛选，如 sess-alpha">
-            <button id="btn-claims-refresh" type="button" class="btn btn-primary">刷新核验</button>
-          </div>
-        </div>
-
-        <div class="data-table-wrap">
-          <table class="data-table" aria-label="测试结论与适用状态表">
-            <thead>
-              <tr>
-                <th>结论编号</th>
-                <th>结论类别</th>
-                <th>所属会话 / 主体</th>
-                <th>执行结果（登记摘要）</th>
-                <th>适用状态</th>
-                <th>绑定依赖</th>
-                <th>过期溯源与致失效差异定位</th>
-              </tr>
-            </thead>
-            <tbody id="claims-tbody">
-              <tr><td colspan="7" class="empty-cell">暂无已登记的测试结论</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="section-card">
-        <div class="pane-header">
-          <div>
-            <h2>读取记录</h2>
-            <p class="section-desc">记录各会话实际读取过的受控文件版本摘要、操作主体、最近读取工具及可信等级（L3/L2/L1）。</p>
-          </div>
-          <div class="inline-controls">
-            <input id="readsets-filter-session" type="text" class="input-text" placeholder="筛选会话 ID">
-            <button id="btn-readsets-refresh" type="button" class="btn btn-secondary">刷新读取依赖</button>
-          </div>
-        </div>
-
-        <div class="data-table-wrap">
-          <table class="data-table" aria-label="会话读取依赖集明细表">
-            <thead>
-              <tr>
-                <th>受控文件路径</th>
-                <th>所属会话</th>
-                <th>操作主体</th>
-                <th>读取工具</th>
-                <th>可信等级</th>
-                <th>读取绑定摘要</th>
-                <th>当前文件摘要</th>
-                <th>版本一致性</th>
-              </tr>
-            </thead>
-            <tbody id="readsets-tbody">
-              <tr><td colspan="8" class="empty-cell">暂无读取依赖记录</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- 视图 4：并发冲突副本检视与在线裁决页                                -->
-    <!-- =================================================================== -->
-    <section id="panel-conflicts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-conflicts" hidden>
-      <div class="filter-toolbar">
-        <div class="filter-field">
-          <label for="cfl-filter-status">冲突状态</label>
-          <select id="cfl-filter-status" class="input-select">
-            <option value="all">全部冲突（待裁决 + 已裁决）</option>
-            <option value="open">仅待裁决冲突 (Open)</option>
-            <option value="resolved">仅已裁决冲突 (Resolved)</option>
-          </select>
-        </div>
-        <div class="filter-actions">
-          <button id="btn-cfl-refresh" type="button" class="btn btn-primary">刷新冲突列表</button>
-        </div>
-      </div>
-
-      <div class="split-workspace">
-        <aside class="timeline-sidebar" aria-label="并发写冲突列表">
-          <div class="pane-header">
-            <h2>并发写冲突记录</h2>
-            <span id="cfl-count-label" class="muted-meta">0 条</span>
-          </div>
-          <ul id="conflicts-list" class="timeline-list">
-            <li class="empty-placeholder">当前分支无并发写冲突</li>
-          </ul>
-        </aside>
-
-        <div class="diff-viewer-pane" aria-label="冲突副本并排对比与在线裁决">
-          <div id="conflict-header-card" class="attribution-card">
-            <div class="empty-placeholder">请从左侧选择一条并发冲突记录，对比被覆盖保护的冲突副本与主文件当前内容并执行一键裁决</div>
-          </div>
-
-          <div id="conflict-actions-bar" class="conflict-actions-bar" hidden>
-            <div class="conflict-btn-group">
-              <button id="btn-resolve-prev" type="button" class="btn btn-warning">保留被覆盖副本（前版 prev）</button>
-              <button id="btn-resolve-curr" type="button" class="btn btn-primary">保留主文件当前版（curr）</button>
-              <button id="btn-resolve-base" type="button" class="btn btn-secondary">回退至共同基线（base）</button>
-            </div>
-            <div class="conflict-view-toggle">
-              <button id="btn-cfl-view-diff" type="button" class="btn btn-chip active">并排对比（冲突副本 vs 主文件）</button>
-              <button id="btn-cfl-view-base" type="button" class="btn btn-chip">查看共同打开基线文本</button>
-            </div>
-          </div>
-
-          <div class="sbs-diff-wrapper">
-            <div class="pane-header">
-              <h3 id="cfl-diff-title">冲突副本（左：前版 prev） vs 主文件（右：当前版 curr）</h3>
-            </div>
-            <div id="cfl-diff-container" class="sbs-diff-container">
-              <div class="empty-placeholder">尚未选中冲突记录</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- 视图 5：检查点差异预览恢复与一致性自检页                            -->
-    <!-- =================================================================== -->
-    <section id="panel-checkpoints" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-checkpoints" hidden>
-      <div class="two-col-grid">
-        <!-- 左栏：新建检查点、列表与恢复前核对差异 -->
-        <div class="section-card">
-          <div class="pane-header">
-            <div>
-              <h2>检查点</h2>
-              <p class="section-desc">确认前请核对受影响的文件。恢复会保留原有历史，并追加一条审计记录。</p>
-            </div>
-          </div>
-
-          <form id="form-create-checkpoint" class="cp-create-form">
-            <div class="filter-field">
-              <label for="cp-name-input">新建检查点名称</label>
-              <input id="cp-name-input" type="text" class="input-text" required pattern="[A-Za-z0-9._-]+" placeholder="如 cp-before-edit（字母/数字/._-）">
-            </div>
-            <div class="filter-field cp-note-field">
-              <label for="cp-note-input">中文备注（可选）</label>
-              <input id="cp-note-input" type="text" class="input-text" placeholder="如：批量重构前安全基线">
-            </div>
-            <div class="filter-actions">
-              <button id="btn-create-cp" type="submit" class="btn btn-primary">新建检查点</button>
-            </div>
-          </form>
-
-          <div class="data-table-wrap">
-            <table class="data-table" aria-label="命名检查点列表">
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>事件序号</th>
-                  <th>文件树根摘要</th>
-                  <th>备注</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="checkpoints-tbody">
-                <tr><td colspan="5" class="empty-cell">暂无命名检查点</td></tr>
-              </tbody>
-            </table>
-          </div>
-
-          <!-- 恢复前差异核对面板 -->
-          <div id="restore-preview-panel" class="restore-preview-panel" hidden>
-            <div class="pane-header">
-              <h3 id="restore-preview-title">恢复前受影响文件核对</h3>
-              <button id="btn-close-preview" type="button" class="btn btn-secondary">取消</button>
-            </div>
-            <div id="restore-error-box" class="inline-alert inline-alert-error" role="alert" hidden></div>
-            <div class="data-table-wrap">
-              <table class="data-table" aria-label="恢复受影响文件清单">
-                <thead>
-                  <tr>
-                    <th>受影响路径</th>
-                    <th>恢复变更动作</th>
-                    <th>当前工作树大小</th>
-                    <th>恢复目标大小</th>
-                  </tr>
-                </thead>
-                <tbody id="restore-preview-tbody"></tbody>
-              </table>
-            </div>
-            <div class="restore-confirm-bar">
-              <label class="checkbox-label">
-                <input id="restore-force-checkbox" type="checkbox">
-                <span>强制分离未关闭的写入文件句柄（<code>--force</code>，旧写句柄后续写入将返回 <code>ESTALE</code>）</span>
-              </label>
-              <button id="btn-confirm-restore" type="button" class="btn btn-danger">确认执行安全恢复</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 右栏：WAL / SQLite / CAS 一致性巡检 (fsck) -->
-        <div class="section-card">
-          <div class="pane-header">
-            <div>
-              <h2>一致性检查</h2>
-              <p class="section-desc">增量检查关注上次检查后的变化。全量检查会重新计算文件的内容摘要。</p>
-            </div>
-          </div>
-
-          <div class="fsck-actions-row">
-            <button id="btn-fsck-incremental" type="button" class="btn btn-primary">快速增量自检（--incremental）</button>
-            <button id="btn-fsck-full" type="button" class="btn btn-secondary">全量内容哈希自检（--verify-content）</button>
-          </div>
-
-          <div id="fsck-result-card" class="fsck-result-card">
-            <div class="empty-placeholder">点击上方按钮执行增量或全量一致性自检，核验 WAL 帧、SQLite 索引、CAS 对象仓与工作目录状态。</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- 视图 6：分支合并的预览与执行                                        -->
-    <!-- =================================================================== -->
-    <section id="panel-merge" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-merge" hidden>
-      <div class="section-card">
-        <div class="pane-header">
-          <div>
-            <h2>安全合并（<code>epochfs merge</code>）</h2>
-            <p class="section-desc">先预览，再确认。确认时只合并屏幕上的这一份预览；预览后任一分支有变化，都要重新预览。有冲突或测试失败时，目标分支不变。</p>
-          </div>
-        </div>
-        <form id="form-merge" class="cp-create-form">
-          <div class="filter-field">
-            <label for="merge-source">源分支（提供改动，不会被修改）</label>
-            <select id="merge-source" class="input-select"></select>
-          </div>
-          <div class="filter-field">
-            <label for="merge-target">目标分支（接收改动）</label>
-            <select id="merge-target" class="input-select"></select>
-          </div>
-          <div class="filter-actions">
-            <button id="btn-merge-preview" type="submit" class="btn btn-primary">预览合并</button>
-          </div>
-          <div class="merge-options">
-            <label class="checkbox-label"><input id="merge-run-test" type="checkbox" disabled> <span>预览时也运行测试</span></label>
-            <label class="checkbox-label"><input id="merge-reintroduce" type="checkbox"> <span>允许带回目标分支曾用恢复撤掉的改动</span></label>
-            <span id="merge-test-info" class="muted-meta"></span>
-          </div>
-        </form>
-        <div id="merge-result" aria-live="polite">
-          <div class="empty-placeholder">选择两个分支后点击“预览合并”。预览不会修改目标分支。</div>
-        </div>
-        <div id="merge-confirm-bar" class="restore-confirm-bar" hidden>
-          <span id="merge-confirm-text"></span>
-          <button id="btn-merge-execute" type="button" class="btn btn-danger" disabled>确认合并</button>
-        </div>
-      </div>
-    </section>
+  <main id="workbench-main" tabindex="-1">
+    <h1 id="view-title" class="sr-only">变更时间线</h1>
+    <section id="panel-timeline" class="tab-panel view" role="tabpanel" aria-labelledby="tab-btn-timeline" tabindex="0"></section>
+    <section id="panel-conflicts" class="tab-panel view" role="tabpanel" aria-labelledby="tab-btn-conflicts" tabindex="0" hidden></section>
+    <section id="panel-claims" class="tab-panel view" role="tabpanel" aria-labelledby="tab-btn-claims" tabindex="0" hidden></section>
+    <section id="panel-checkpoints" class="tab-panel view" role="tabpanel" aria-labelledby="tab-btn-checkpoints" tabindex="0" hidden></section>
+    <section id="panel-merge" class="tab-panel view" role="tabpanel" aria-labelledby="tab-btn-merge" tabindex="0" hidden></section>
   </main>
 
-  <script src="/app.js"></script>
+  <div id="toast-container" class="toasts" aria-live="polite"></div>
+
+  <script src="/core.js"></script>
+  <script src="/components.js"></script>
+  <script src="/diff.js"></script>
+  <script src="/branch-graph.js"></script>
+  <script src="/view-timeline.js"></script>
+  <script src="/view-conflicts.js"></script>
+  <script src="/view-claims.js"></script>
+  <script src="/view-checkpoints.js"></script>
+  <script src="/view-merge.js"></script>
+  <script src="/shell.js"></script>
 </body>
 </html>
