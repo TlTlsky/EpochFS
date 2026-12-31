@@ -17,6 +17,7 @@ use crate::fuse_fs::TtlPolicy;
 const ADAPTIVE_DEFAULT_BASE_TTL: Duration = Duration::from_millis(1000);
 const ADAPTIVE_STABLE_TTL: Duration = Duration::from_millis(3000);
 const CONTENTION_BACKOFF_WINDOW: Duration = Duration::from_millis(500);
+const NOTIFY_ACK_TIMEOUT: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Change {
@@ -40,7 +41,7 @@ struct Batch {
 struct SelfInval {
     target: Option<Notifier>,
     ino: u64,
-    done: mpsc::Sender<()>,
+    done: mpsc::Sender<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -139,8 +140,10 @@ impl LinuxFuseCacheInvalidator {
                         && !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTCONN))
                     {
                         eprintln!("epochfs: self page-cache invalidation failed: {e}");
+                        let _ = item.done.send(false);
+                        continue;
                     }
-                    let _ = item.done.send(());
+                    let _ = item.done.send(true);
                 }
             })?;
         Ok(Arc::new(Self {
@@ -273,7 +276,8 @@ impl LinuxFuseCacheInvalidator {
     }
 
     /// Evicts attributes and `[0, EOF]` page cache on `view_id` itself after a dirty handle seals.
-    /// Must only be called outside kernel `i_rwsem`-holding callbacks (`flush` / `fsync` / `release`).
+    /// The kernel may hold a page lock until another request completes. Only the worker waits
+    /// for the kernel, and the callback must be able to resume even if that worker is blocked.
     /// Returns `true` if the eviction completed synchronously within the timeout.
     pub(crate) fn invalidate_self_inode(&self, view_id: &str, ino: u64) -> bool {
         if ino == 0 {
@@ -306,12 +310,14 @@ impl LinuxFuseCacheInvalidator {
         }
         #[cfg(test)]
         self.dispatched_batches.fetch_add(1, Ordering::Relaxed);
-        if ack.recv_timeout(Duration::from_millis(20)).is_err() {
-            self.record_contention_backoff(&[ino], CONTENTION_BACKOFF_WINDOW);
-            eprintln!("epochfs: same-view page-cache invalidation delayed");
-            return false;
+        match ack.recv_timeout(NOTIFY_ACK_TIMEOUT) {
+            Ok(success) => success,
+            Err(_) => {
+                self.record_contention_backoff(&[ino], CONTENTION_BACKOFF_WINDOW);
+                eprintln!("epochfs: same-view page-cache invalidation delayed");
+                false
+            }
         }
-        true
     }
 
     fn advance_many(&self, exclude_views: &[Option<&str>]) {
@@ -445,8 +451,8 @@ impl LinuxFuseCacheInvalidator {
         #[cfg(test)]
         self.dispatched_batches.fetch_add(1, Ordering::Relaxed);
         // Concurrent operations can hold each other's kernel directory locks. Let
-        // the FUSE request loop make progress if a notification waits >20ms; the queued work still runs.
-        if ack.recv_timeout(Duration::from_millis(20)).is_err() {
+        // the FUSE request loop make progress after a bounded wait; the queued work still runs.
+        if ack.recv_timeout(NOTIFY_ACK_TIMEOUT).is_err() {
             self.record_contention_backoff(&affected_inos, CONTENTION_BACKOFF_WINDOW);
             eprintln!("epochfs: cross-view cache invalidation delayed");
         }

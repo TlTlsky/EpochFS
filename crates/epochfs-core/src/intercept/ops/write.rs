@@ -117,6 +117,20 @@ impl ViewSessionCore {
         caller_uid: u32,
         fh: u64,
     ) -> std::result::Result<(), VfsErrno> {
+        self.flush_handle_with_status(caller_pid, caller_uid, fh)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::flush_handle`], returning whether the caller ran the seal path.
+    /// A different process closing a duplicated descriptor may succeed without sealing.
+    /// Keep the adapter's dirty marker in that case. A successful seal does not rule out
+    /// a concurrent write after the session lock was dropped.
+    pub fn flush_handle_with_status(
+        &self,
+        caller_pid: u32,
+        caller_uid: u32,
+        fh: u64,
+    ) -> std::result::Result<bool, VfsErrno> {
         if self
             .handles
             .get_local(fh)
@@ -128,11 +142,11 @@ impl ViewSessionCore {
                 let _restore_guard = ctx.shared.read_restore_barrier();
                 self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             }
-            return Ok(());
+            return Ok(false);
         }
         let barrier = self.intercept.as_ref().map(|ctx| Arc::clone(&ctx.shared));
         let mut inval = CacheInvalidationBatch::default();
-        let res = (|| -> std::result::Result<(), VfsErrno> {
+        let res = (|| -> std::result::Result<bool, VfsErrno> {
             let _restore_guard = barrier.as_ref().map(|s| s.read_restore_barrier());
             let should_flush = {
                 let _session_lock = self.lock_handle_session_inode(barrier.as_ref(), fh);
@@ -157,7 +171,7 @@ impl ViewSessionCore {
             if should_flush {
                 self.poll_linked_worktree_git(caller_pid, caller_uid)?;
             }
-            Ok(())
+            Ok(should_flush)
         })();
         if let Some(ref shared) = barrier {
             inval.dispatch(shared);

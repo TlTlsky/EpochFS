@@ -141,14 +141,20 @@ const FUSE_FOPEN_NOFLUSH: u32 = FopenFlags::FOPEN_NOFLUSH.bits();
 /// Number of latest writer changes [`PageCacheState`] remembers by inode.
 const RECENT_WRITER_CHANGES: usize = 64;
 
+#[derive(Debug)]
+struct CachedWriter {
+    ino: u64,
+    dirty: bool,
+    writes: u64,
+}
+
 /// What this view's kernel page cache and metadata cache may hold.
 ///
 /// Its lock is never held across an operation on [`ViewSessionCore`] that can block, nor across a
 /// cache notification. Handle-table lookups may be made under it.
 #[derive(Debug, Default)]
 struct PageCacheState {
-    /// Maps open writable handle `fh` -> `(ino, needs_same_view_page_evict)`.
-    writer_fhs: HashMap<u64, (u64, bool)>,
+    writer_fhs: HashMap<u64, CachedWriter>,
     writing_inodes: HashMap<u64, usize>,
     /// Counts opens and releases of writable handles; `recent_writers` has the latest inodes.
     writer_changes: u64,
@@ -162,6 +168,8 @@ struct PageCacheState {
     /// Inodes whose cached pages may still be of older content than `cached_content_hash`, with the
     /// open handles that were told to drop them.
     outdated_pages: HashMap<u64, HashSet<u64>>,
+    /// An old notification must never disarm a newer invalidation.
+    evictions: u64,
 }
 
 impl PageCacheState {
@@ -170,11 +178,12 @@ impl PageCacheState {
     /// The kernel drops pages only when the opening process gets to run again. Another open answered
     /// after this one can be faster and must not trust the pages either, so all opens drop them until
     /// [`Self::note_read`] shows that one of them has.
-    fn may_keep_pages(&mut self, ino: u64, fh: u64, hash: ContentHash) -> bool {
-        let changed = self
-            .cached_content_hash
-            .insert(ino, hash)
-            .is_some_and(|cached| cached != hash);
+    fn may_keep_pages(&mut self, ino: u64, fh: u64, hash: Option<ContentHash>) -> bool {
+        let changed = hash.is_some_and(|hash| {
+            self.cached_content_hash
+                .insert(ino, hash)
+                .is_some_and(|cached| cached != hash)
+        });
         if changed {
             self.outdated_pages.insert(ino, HashSet::from([fh]));
         } else if let Some(dropping) = self.outdated_pages.get_mut(&ino) {
@@ -198,6 +207,25 @@ impl PageCacheState {
             .is_some_and(|dropping| dropping.contains(&fh))
         {
             self.outdated_pages.remove(&ino);
+        }
+    }
+
+    /// Block cache reuse before queuing a notification. If it times out or fails, every
+    /// subsequent cacheable open must discard pages until one of those handles reads.
+    fn begin_eviction(&mut self, ino: u64) -> Option<u64> {
+        if !self.page_cached_inodes.remove(&ino) {
+            return None;
+        }
+        self.outdated_pages.entry(ino).or_default().clear();
+        self.evictions = self.evictions.wrapping_add(1);
+        Some(self.evictions)
+    }
+
+    fn finish_eviction(&mut self, ino: u64, generation: u64) {
+        // An intervening open/read may have repopulated the cache. If any other eviction
+        // started, conservatively keep the guard until the next read.
+        if self.evictions == generation && !self.page_cached_inodes.contains(&ino) {
+            self.forget_pages(ino);
         }
     }
 
@@ -228,25 +256,55 @@ impl PageCacheState {
     }
 
     fn track_writer(&mut self, fh: u64, ino: u64, dirty: bool) {
-        if self.writer_fhs.insert(fh, (ino, dirty)).is_none() {
+        if self
+            .writer_fhs
+            .insert(
+                fh,
+                CachedWriter {
+                    ino,
+                    dirty,
+                    writes: 0,
+                },
+            )
+            .is_none()
+        {
             *self.writing_inodes.entry(ino).or_insert(0) += 1;
             self.note_writer_change(ino);
         }
     }
 
     fn mark_writer_dirty(&mut self, fh: u64) {
-        if let Some((_, dirty)) = self.writer_fhs.get_mut(&fh) {
-            *dirty = true;
+        if let Some(writer) = self.writer_fhs.get_mut(&fh) {
+            writer.dirty = true;
+            writer.writes = writer.writes.wrapping_add(1);
+            // Buffered writes can repopulate pages on the same fd after an earlier fsync.
+            if !self.direct_io_fhs.contains(&fh) {
+                self.page_cached_inodes.insert(writer.ino);
+            }
         }
     }
 
-    fn clear_writer_dirty(&mut self, fh: u64) -> Option<u64> {
-        let (ino, dirty) = self.writer_fhs.get_mut(&fh)?;
-        std::mem::take(dirty).then_some(*ino)
+    fn writer_stamp(&self, fh: u64) -> u64 {
+        self.writer_fhs.get(&fh).map_or(0, |writer| writer.writes)
+    }
+
+    fn clear_writer_dirty(&mut self, fh: u64, before: u64) -> Option<u64> {
+        let writer = self.writer_fhs.get_mut(&fh)?;
+        if !writer.dirty {
+            return None;
+        }
+        // A racing write may have landed after the seal. Evict now but keep that write
+        // armed for the next seal as well.
+        writer.dirty = writer.writes != before;
+        Some(writer.ino)
     }
 
     fn untrack_writer(&mut self, fh: u64) -> Option<(u64, bool)> {
-        let (ino, was_dirty) = self.writer_fhs.remove(&fh)?;
+        let CachedWriter {
+            ino,
+            dirty: was_dirty,
+            ..
+        } = self.writer_fhs.remove(&fh)?;
         if let Some(count) = self.writing_inodes.get_mut(&ino) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -387,20 +445,35 @@ impl EpochFuseFs {
     }
 
     fn evict_self_page_cache(&self, ino: u64) {
-        if !self.pages().page_cached_inodes.remove(&ino) {
+        let Some(cache) = &self.cache else {
             return;
-        }
-        let Some(cache) = self.cache.as_ref() else {
+        };
+        let Some(generation) = self.pages().begin_eviction(ino) else {
             return;
         };
         if cache.invalidate_self_inode(self.core.view_id(), ino) {
-            let mut pages = self.pages();
-            // An open or read that started meanwhile may have cached pages again; keep the hash
-            // they came from, so that a later open on other content drops them.
-            if !pages.page_cached_inodes.contains(&ino) {
-                pages.forget_pages(ino);
-            }
+            self.pages().finish_eviction(ino, generation);
         }
+    }
+
+    fn after_seal(&self, fh: u64, before: u64) {
+        let dirty_ino = self.pages().clear_writer_dirty(fh, before);
+        if let Some(ino) = dirty_ino {
+            self.evict_self_page_cache(ino);
+        }
+    }
+
+    fn flush_with_cache(
+        &self,
+        pid: u32,
+        uid: u32,
+        fh: u64,
+    ) -> std::result::Result<(), libc::c_int> {
+        let before = self.pages().writer_stamp(fh);
+        if self.core.flush_handle_with_status(pid, uid, fh)? {
+            self.after_seal(fh, before);
+        }
+        Ok(())
     }
 
     fn publish_with_parent(
@@ -820,8 +893,7 @@ impl Filesystem for EpochFuseFs {
                     // FOPEN_KEEP_CACHE so open() revalidates the inode's page cache.
                     reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 } else if (reply_flags & open_flags::VFS_FOPEN_KEEP_CACHE) != 0
-                    && let Some(live_hash) = self.core.handle_content_hash(fh)
-                    && !pages.may_keep_pages(ino, fh, live_hash)
+                    && !pages.may_keep_pages(ino, fh, self.core.handle_content_hash(fh))
                 {
                     reply_flags &= !open_flags::VFS_FOPEN_KEEP_CACHE;
                 }
@@ -938,14 +1010,8 @@ impl Filesystem for EpochFuseFs {
     fn flush(&self, req: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         let _turn = self.fence.turns().begin(req.pid());
         let fh = fh.0;
-        match self.core.flush_handle(req.pid(), req.uid(), fh) {
-            Ok(()) => {
-                let dirty_ino = self.pages().clear_writer_dirty(fh);
-                if let Some(ino) = dirty_ino {
-                    self.evict_self_page_cache(ino);
-                }
-                reply.ok();
-            }
+        match self.flush_with_cache(req.pid(), req.uid(), fh) {
+            Ok(()) => reply.ok(),
             Err(err) => reply.error(Errno::from_i32(err)),
         }
     }
@@ -986,12 +1052,10 @@ impl Filesystem for EpochFuseFs {
     fn fsync(&self, req: &Request, _: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
         let _turn = self.fence.turns().begin(req.pid());
         let fh = fh.0;
+        let before = self.pages().writer_stamp(fh);
         match self.core.fsync_handle(req.pid(), req.uid(), fh, datasync) {
             Ok(()) => {
-                let dirty_ino = self.pages().clear_writer_dirty(fh);
-                if let Some(ino) = dirty_ino {
-                    self.evict_self_page_cache(ino);
-                }
+                self.after_seal(fh, before);
                 reply.ok();
             }
             Err(err) => reply.error(Errno::from_i32(err)),
@@ -1178,24 +1242,130 @@ mod tests {
     fn all_opens_drop_changed_pages_until_one_of_them_reads() {
         let (old, new) = (ContentHash::of(b"old"), ContentHash::of(b"new"));
         let mut pages = PageCacheState::default();
-        assert!(pages.may_keep_pages(7, 1, old));
+        assert!(pages.may_keep_pages(7, 1, Some(old)));
         pages.note_read(7, 1, Some(old));
-        assert!(pages.may_keep_pages(7, 2, old));
+        assert!(pages.may_keep_pages(7, 2, Some(old)));
 
-        assert!(!pages.may_keep_pages(7, 3, new));
+        assert!(!pages.may_keep_pages(7, 3, Some(new)));
         assert!(
-            !pages.may_keep_pages(7, 4, new),
+            !pages.may_keep_pages(7, 4, Some(new)),
             "3 may not have dropped them yet"
         );
         pages.note_read(7, 4, Some(new));
-        assert!(pages.may_keep_pages(7, 5, new));
+        assert!(pages.may_keep_pages(7, 5, Some(new)));
 
         // A late read through an old handle brings old pages back.
         pages.note_read(7, 2, Some(old));
-        assert!(!pages.may_keep_pages(7, 6, new));
+        assert!(!pages.may_keep_pages(7, 6, Some(new)));
         // It does not count as proof that they are gone either.
         pages.note_read(7, 5, Some(new));
-        assert!(!pages.may_keep_pages(7, 8, new));
+        assert!(!pages.may_keep_pages(7, 8, Some(new)));
+    }
+
+    #[test]
+    fn pending_evictions_block_reuse_even_if_the_hash_matches_again() {
+        let hash = ContentHash::of(b"a");
+        let mut pages = PageCacheState::default();
+        pages.note_read(7, 1, Some(hash));
+        // A -> B -> A can leave B in the kernel even though our last recorded hash was A.
+        let first = pages.begin_eviction(7).unwrap();
+        assert!(!pages.may_keep_pages(7, 2, Some(hash)));
+        pages.note_read(7, 1, Some(hash));
+        assert!(!pages.may_keep_pages(7, 3, Some(hash)));
+        let second = pages.begin_eviction(7).unwrap();
+        pages.finish_eviction(7, first);
+        assert!(!pages.may_keep_pages(7, 4, Some(hash)));
+        // An older handle cannot vouch for the second invalidation. If its notification
+        // times out, only a read on a newly opened handle re-enables KEEP_CACHE.
+        pages.note_read(7, 2, Some(hash));
+        assert!(!pages.may_keep_pages(7, 5, Some(hash)));
+        pages.note_read(7, 5, Some(hash));
+        assert!(pages.may_keep_pages(7, 6, Some(hash)));
+        pages.finish_eviction(7, second);
+        assert!(!pages.may_keep_pages(7, 7, Some(ContentHash::of(b"b"))));
+
+        // Bypassed files have no content hash to fall back on.
+        pages.note_read(8, 8, None);
+        let generation = pages.begin_eviction(8).unwrap();
+        assert!(!pages.may_keep_pages(8, 9, None));
+        pages.finish_eviction(8, generation);
+        assert!(pages.may_keep_pages(8, 10, None));
+    }
+
+    #[test]
+    fn writes_racing_a_seal_still_require_a_later_eviction() {
+        let mut pages = PageCacheState::default();
+        pages.track_writer(1, 7, true);
+        let before = pages.writer_stamp(1);
+        pages.mark_writer_dirty(1);
+        assert_eq!(pages.clear_writer_dirty(1, before), Some(7));
+        assert!(pages.writer_fhs[&1].dirty);
+        let current = pages.writer_stamp(1);
+        assert_eq!(pages.clear_writer_dirty(1, current), Some(7));
+        assert!(!pages.writer_fhs[&1].dirty);
+        let generation = pages.begin_eviction(7).unwrap();
+        pages.finish_eviction(7, generation);
+        // Another buffered write through the same fd repopulates the page cache.
+        pages.mark_writer_dirty(1);
+        assert!(pages.begin_eviction(7).is_some());
+    }
+
+    #[test]
+    fn non_owner_flush_keeps_dirty_tracking_until_the_owner_seals() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        let lower = dir.path().join("lower");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("shared.txt"), b"old").unwrap();
+        let (mut journal, _) = Journal::open(&state_dir).unwrap();
+        let cas = CasStore::open(&state_dir, CasConfig::default()).unwrap();
+        let branch_id = BranchId::new("main");
+        let router = PathRouter::load(&lower).unwrap();
+        journal
+            .ensure_baseline_seeded(&lower, &cas, &router, &branch_id)
+            .unwrap();
+        let shared = SharedInterceptRuntime::new(
+            lower.clone(),
+            journal,
+            cas,
+            InterceptConfig {
+                state_dir,
+                branch_id,
+                coalesce_window: Duration::ZERO,
+            },
+            Arc::new(MockViewProbe),
+        )
+        .unwrap();
+        let cache = LinuxFuseCacheInvalidator::start(Duration::ZERO, TtlPolicy::Fixed).unwrap();
+        let view =
+            EpochFuseFs::with_shared_runtime(Arc::clone(&shared), "agy-s1").with_cache(Some(cache));
+        let ino = view
+            .core
+            .lookup_op(ROOT_INODE_ID, OsStr::new("shared.txt"))
+            .unwrap()
+            .ino;
+        view.pages()
+            .note_read(ino, 0, Some(ContentHash::of(b"old")));
+        let (fh, _) = view
+            .core
+            .open_existing(101, 1000, ino, libc::O_WRONLY)
+            .unwrap();
+        view.track_writer(fh, ino, false);
+        view.pages().direct_io_fhs.insert(fh);
+        view.core.write_handle(101, fh, 0, b"new").unwrap();
+        view.pages().mark_writer_dirty(fh);
+
+        view.flush_with_cache(999, 1000, fh).unwrap();
+        assert_eq!(fs::read(lower.join("shared.txt")).unwrap(), b"old");
+        assert!(view.pages().writer_fhs[&fh].dirty);
+        assert!(view.pages().page_cached_inodes.contains(&ino));
+        view.flush_with_cache(101, 1000, fh).unwrap();
+        assert_eq!(fs::read(lower.join("shared.txt")).unwrap(), b"new");
+        assert!(!view.pages().writer_fhs[&fh].dirty);
+        assert!(!view.pages().page_cached_inodes.contains(&ino));
+        view.core.release_handle(101, 1000, fh).unwrap();
+        drop(view);
+        shared.shutdown();
     }
 
     #[test]

@@ -1013,13 +1013,18 @@ impl ViewSessionCore {
     /// Inserts `handle` at `fh`, pinning its inode in `SharedInodeTable` and registering
     /// `TrackedWritable` handles in [`ActiveHandleRegistry`].
     pub fn insert_handle(&self, fh: u64, handle: OpenHandle) {
-        self.insert_handle_checked(fh, handle);
+        self.insert_handle_checked(fh, handle, false);
     }
 
-    /// Like [`Self::insert_handle`]; additionally reports whether this view already holds a
-    /// `TrackedReadOnly` handle on the same inode opened on different content. Checking and
-    /// inserting are one step, so of two concurrent opens at least the later one sees the other.
-    pub(crate) fn insert_handle_checked(&self, fh: u64, handle: OpenHandle) -> bool {
+    /// If this open could use the page cache, report a conflicting snapshot or writer on
+    /// the same inode in this view. Check and insert under the same leaf lock, so even if
+    /// a reader sampled the active-writer registry too early, the later open sees the first.
+    pub(crate) fn insert_handle_checked(
+        &self,
+        fh: u64,
+        handle: OpenHandle,
+        may_cache: bool,
+    ) -> bool {
         let ino = handle.ino;
         self.inodes.pin(ino);
         let (table_entry, reg_entry) = match handle.kind {
@@ -1047,20 +1052,26 @@ impl ViewSessionCore {
                 None,
             ),
         };
-        let (prev, diverges) = {
+        let (prev, conflict) = {
             let mut entries = self.handles.lock();
-            let diverges = match &table_entry {
-                HandleEntry::Local(new) if new.is_tracked_read_only() => {
-                    entries.values().any(|e| {
-                        matches!(e, HandleEntry::Local(h)
-                            if h.ino == ino
-                                && h.is_tracked_read_only()
-                                && h.read_only_hash != new.read_only_hash)
-                    })
-                }
-                _ => false,
-            };
-            (entries.insert(fh, table_entry), diverges)
+            let conflict = may_cache
+                && entries.values().any(|entry| {
+                    if entry.ino() != ino {
+                        return false;
+                    }
+                    match (&table_entry, entry) {
+                        (HandleEntry::Local(reader), HandleEntry::Local(other)) => {
+                            other.is_tracked_read_only()
+                                && reader.read_only_hash != other.read_only_hash
+                        }
+                        (HandleEntry::Local(_), HandleEntry::SharedWritable(_)) => true,
+                        (HandleEntry::SharedWritable(_), HandleEntry::Local(reader)) => {
+                            reader.is_tracked_read_only()
+                        }
+                        (HandleEntry::SharedWritable(_), HandleEntry::SharedWritable(_)) => false,
+                    }
+                });
+            (entries.insert(fh, table_entry), conflict)
         };
         if let Some(prev) = prev {
             self.release_entry(fh, &prev);
@@ -1070,7 +1081,7 @@ impl ViewSessionCore {
         {
             ctx.shared.active_handles.register(entry);
         }
-        diverges
+        conflict
     }
 
     fn release_entry(&self, fh: u64, entry: &HandleEntry) {

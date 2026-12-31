@@ -210,7 +210,7 @@ impl ViewSessionCore {
                     .config()
                     .large_file_threshold;
             let fh = self.alloc_fh();
-            let has_divergent_rdonly = self.insert_handle_checked(
+            let cache_conflict = self.insert_handle_checked(
                 fh,
                 OpenHandle {
                     ino,
@@ -224,12 +224,13 @@ impl ViewSessionCore {
                         inline_bytes,
                     },
                 },
+                !has_active_writer && !is_streaming_large,
             );
             // Keep FOPEN_DIRECT_IO if an unsealed writer exists, if another open O_RDONLY handle
             // on this view holds a different snapshot hash for `ino`, or for oversized streaming
             // blobs (> large_file_threshold, default 64 MiB) so Linux FUSE issues full 1 MiB
             // FUSE_MAX_PAGES reads instead of double-caching via 128 KiB readahead chunks.
-            let reply_flags = if has_active_writer || has_divergent_rdonly || is_streaming_large {
+            let reply_flags = if has_active_writer || cache_conflict || is_streaming_large {
                 open_flags::VFS_FOPEN_DIRECT_IO
             } else {
                 open_flags::VFS_FOPEN_KEEP_CACHE
@@ -464,7 +465,7 @@ impl ViewSessionCore {
         #[cfg(not(unix))]
         let explicit_fsynced = false;
 
-        self.insert_handle(
+        let cache_conflict = self.insert_handle_checked(
             fh,
             OpenHandle {
                 ino,
@@ -501,8 +502,12 @@ impl ViewSessionCore {
                     open_identity,
                 })),
             },
+            acc == open_flags::O_RDWR,
         );
-        let reply_flags = if acc == open_flags::O_RDWR {
+        // Retain buffered O_RDWR (including MAP_SHARED) when no snapshot is open.
+        // Otherwise buffered writes would expose staged bytes to a retained reader through
+        // the shared kernel page cache before the writer has even called fsync.
+        let reply_flags = if acc == open_flags::O_RDWR && !cache_conflict {
             0
         } else {
             open_flags::VFS_FOPEN_DIRECT_IO
