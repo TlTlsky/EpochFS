@@ -11,7 +11,8 @@ use crate::fsutil;
 use crate::model::{ContentHash, EpochError, FileKind, RelPath, Result};
 use crate::wal_meta::MetaDb;
 
-use super::{MAX_SIDE_BY_SIDE_DIFF_BYTES, TreeEntry};
+use super::TreeEntry;
+use super::diff::MAX_COMPARED_BYTES;
 
 pub(super) fn read_cas_object_ro(cas_dir: &Path, hash: &ContentHash) -> Result<Vec<u8>> {
     let hex = hash.to_hex();
@@ -37,14 +38,21 @@ pub(super) fn read_cas_object_ro(cas_dir: &Path, hash: &ContentHash) -> Result<V
     }
 }
 
-/// Reads the start of a chunked file, as much as the side-by-side diff looks at. One byte more is
-/// read, so that the diff reports the text as truncated.
-pub(super) fn read_large_prefix_ro(cas_dir: &Path, hash: &ContentHash) -> Result<Vec<u8>> {
+/// Content read for display.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredText {
+    pub bytes: Vec<u8>,
+    /// How many bytes follow that were not read, because the file is stored in chunks.
+    pub unread: u64,
+}
+
+/// Reads the start of a chunked file, as much as the side-by-side diff looks at.
+pub(super) fn read_large_prefix_ro(cas_dir: &Path, hash: &ContentHash) -> Result<StoredText> {
     let state_dir = cas_dir.parent().unwrap_or(cas_dir);
     let cas = CasStore::open_read_only(state_dir, CasConfig::default());
     let mut buf = Vec::new();
     cas.open_reader(hash)?
-        .take(MAX_SIDE_BY_SIDE_DIFF_BYTES as u64 + 1)
+        .take(MAX_COMPARED_BYTES as u64)
         .read_to_end(&mut buf)?;
     // Do not let a character cut in half make text look like a binary file.
     if let Err(err) = std::str::from_utf8(&buf)
@@ -52,7 +60,11 @@ pub(super) fn read_large_prefix_ro(cas_dir: &Path, hash: &ContentHash) -> Result
     {
         buf.truncate(err.valid_up_to());
     }
-    Ok(buf)
+    let size = cas.load_manifest(hash)?.map_or(0, |m| m.total_len());
+    Ok(StoredText {
+        unread: size.saturating_sub(buf.len() as u64),
+        bytes: buf,
+    })
 }
 
 /// Reads an optional CAS object read-only for display, substituting `b"[PURGED]\n"` when `hash` is
@@ -62,16 +74,26 @@ pub fn read_cas_or_tombstone_ro(
     db: &MetaDb,
     hash: Option<&ContentHash>,
 ) -> Result<Vec<u8>> {
+    Ok(read_stored_text_ro(state_dir, db, hash)?.bytes)
+}
+
+/// Like [`read_cas_or_tombstone_ro`], and tells how much of the file was not read.
+pub fn read_stored_text_ro(
+    state_dir: &Path,
+    db: &MetaDb,
+    hash: Option<&ContentHash>,
+) -> Result<StoredText> {
     let Some(h) = hash else {
-        return Ok(Vec::new());
+        return Ok(StoredText::default());
     };
+    let whole = |bytes| StoredText { bytes, unread: 0 };
     let cas_dir = state_dir.join("cas");
     match read_cas_object_ro(&cas_dir, h) {
-        Ok(bytes) => Ok(bytes),
+        Ok(bytes) => Ok(whole(bytes)),
         Err(EpochError::NotFound(_)) if has_manifest_in(&cas_dir, h) => {
             read_large_prefix_ro(&cas_dir, h)
         }
-        Err(EpochError::NotFound(_)) if db.is_tombstoned(h)? => Ok(b"[PURGED]\n".to_vec()),
+        Err(EpochError::NotFound(_)) if db.is_tombstoned(h)? => Ok(whole(b"[PURGED]\n".to_vec())),
         Err(err) => Err(err),
     }
 }

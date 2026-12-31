@@ -1,0 +1,58 @@
+/* 并发冲突。只写 #panel-conflicts 内的样式。上面是两条线相遇的图,下面三栏:先写入的、结果、后写入的。 */
+#panel-conflicts :is(.cfl-page,.cfl-body){height:100%;display:flex;flex-direction:column;min-height:0}
+#panel-conflicts .cfl-body{flex:1;height:auto}
+/* 等待、空和出错时仍认得出是那张图纸 */
+#panel-conflicts :is(.cfl-page,.cfl-body):is([data-region=loading],[data-region=empty],[data-region=error]){margin:var(--s3) var(--s3) var(--s5);height:auto;flex:1;min-height:320px;justify-content:center;border-radius:var(--rad-leaf);box-shadow:var(--leaf);
+--rule:var(--plan-rule);background:var(--grain,none),linear-gradient(var(--rule) 1px,transparent 1px) 0 -1px/100% 24px,linear-gradient(90deg,var(--rule) 1px,transparent 1px) -1px 0/48px 100%,var(--plan)}
+#panel-conflicts .cfl-page:is([data-region=loading],[data-region=empty],[data-region=error]){height:calc(100% - var(--s3) - var(--s5))}
+#panel-conflicts [data-region]:is([data-region=empty],[data-region=error],[data-region=loading])>.state>p{background:var(--plan);box-shadow:0 0 0 4px var(--plan)}
+/* 队列 */
+#panel-conflicts .cfl-queue{flex:none;position:relative;display:flex;align-items:center;gap:var(--s2) var(--s3);min-height:40px;padding:0 var(--gutter);--red:var(--red-desk)}
+#panel-conflicts .cfl-queue h2{flex:none;font:var(--t-lead);font-weight:600;margin-right:var(--s3);outline:none}
+#panel-conflicts .cfl-strip{flex:1 1 0;min-width:0;display:flex;gap:var(--s1);overflow-x:auto;scrollbar-width:thin}
+#panel-conflicts .cfl-strip .pick{flex:none;width:auto;min-height:var(--btn-h);max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#panel-conflicts .cfl-last{flex:0 1 auto;color:var(--ink)}
+#panel-conflicts .cfl-queue .menu{flex:none;position:static}#panel-conflicts .cfl-queue .menu>summary{padding:0 var(--s2);color:var(--mute);white-space:nowrap}
+#panel-conflicts .cfl-queue .menu.on>summary{color:var(--ink);font-weight:600}
+#panel-conflicts .cfl-queue .menu-panel{right:var(--gutter);top:calc(100% - var(--s1))}
+#panel-conflicts #cfl-old-list{list-style:none;margin:calc(-1*var(--s2));padding:0}#panel-conflicts #cfl-old-list .d{display:block;font:var(--t-note)}
+#panel-conflicts #cfl-facts dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--s2) var(--s4);margin:0 0 var(--s3)}#panel-conflicts #cfl-facts dt{color:var(--mute)}#panel-conflicts #cfl-facts dd{margin:0;overflow-wrap:anywhere}#panel-conflicts #cfl-facts .btn{margin-top:var(--s3)}
+#panel-conflicts .cfl-note{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s4);margin:0 var(--s3) var(--s2);--mute:var(--ink)}#panel-conflicts .cfl-note p{flex:1 1 320px}
+/* 相遇的那一段 */
+#panel-conflicts .cfl-meet{flex:none;height:188px;margin:-3px var(--s3) var(--s4);padding:0 var(--s3)}#panel-conflicts #cfl-meet{width:100%;height:100%}
+#panel-conflicts .big{stroke-width:4;transform-origin:0 104px;transition:transform var(--d-moment) var(--inout)}
+#panel-conflicts .lost .big{stroke-width:2;stroke-dasharray:1 6;stroke-linecap:round}#panel-conflicts .lost text{fill:var(--mute)}
+#panel-conflicts .join .big{transform:scaleY(.01)}#panel-conflicts .join text{opacity:.2;transition:opacity var(--d-hover) ease}
+/* 三栏:中间最亮,是裁决后的样子 */
+#panel-conflicts .cfl-tri{flex:1;min-height:0;display:grid;grid-template-rows:minmax(0,1fr);grid-template-columns:minmax(0,1fr) minmax(0,1.08fr) minmax(0,1fr);box-shadow:0 -1px 0 var(--edge),0 -3px 8px var(--s)}
+#panel-conflicts .cfl-col{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper)}
+#panel-conflicts .cfl-col[data-col=base]{background:var(--sheet);border-inline:1px solid var(--rule2)}
+#panel-conflicts .cfl-col h3{display:flex;padding:var(--s3) var(--s5) 0;outline:none}
+#panel-conflicts .cfl-sub{padding:0 var(--s5) var(--s3);color:var(--mute);min-height:52px}
+#panel-conflicts .cfl-code{flex:1;min-height:0;overflow:auto;padding:0 var(--s2);outline-offset:-2px}
+#panel-conflicts .cfl-say{padding:0 var(--s4) var(--s3);color:var(--mute)}
+#panel-conflicts .cfl-act{flex:none;display:flex;align-items:center;gap:var(--s2) var(--s3);min-height:68px;padding:var(--s3) var(--s5) var(--s4);box-shadow:0 -1px 0 var(--rule)}
+#panel-conflicts .cfl-act p{font:var(--t-note);color:var(--mute)}
+#panel-conflicts #cfl-act-base{flex-wrap:wrap}#panel-conflicts #cfl-loss{flex:1 1 190px}
+#panel-conflicts .cfl-act #cfl-commit{white-space:normal;overflow-wrap:anywhere;flex:none;max-width:70%}
+#panel-conflicts .cfl-pick{display:none}
+
+@media(max-width:1180px){#panel-conflicts .cfl-queue{flex-wrap:wrap}#panel-conflicts .cfl-last{order:9;flex:1 0 100%}}
+/* 窄屏:三份内容三选一,选完自动回到结果 */
+@media(max-width:820px){
+#panel-conflicts .cfl-page{height:auto;min-height:calc(100dvh - var(--stick-top) - var(--stick-bottom))}
+#panel-conflicts .cfl-page:is([data-region=loading],[data-region=empty],[data-region=error]){height:auto;min-height:60dvh}
+#panel-conflicts .cfl-queue{padding-block:var(--s1) var(--s3)}
+#panel-conflicts .cfl-pick{display:flex;justify-content:center;padding:0 var(--s3) var(--s3)}#panel-conflicts .cfl-pick .seg{min-width:0;max-width:100%}
+#panel-conflicts .cfl-pick button{min-width:0;overflow:hidden;text-overflow:ellipsis}#panel-conflicts #cfl-seg-base{flex:none}
+#panel-conflicts .cfl-tri{display:flex}#panel-conflicts .cfl-col{display:none;flex:1;min-height:340px}#panel-conflicts .cfl-col[data-col=base]{border:0}
+#panel-conflicts .cfl-tri[data-side=prev] [data-col=prev],#panel-conflicts .cfl-tri[data-side=base] [data-col=base],#panel-conflicts .cfl-tri[data-side=curr] [data-col=curr]{display:flex}
+#panel-conflicts .cfl-code{overflow:visible}
+#panel-conflicts .cfl-act{position:sticky;bottom:var(--stick-bottom);z-index:2;background:inherit;box-shadow:0 -1px 0 var(--rule2)}
+}
+@media(max-width:600px){
+#panel-conflicts .cfl-queue h2{flex:1 0 auto}#panel-conflicts .cfl-strip{order:5;flex:1 0 100%}#panel-conflicts .cfl-strip:empty{display:none}
+#panel-conflicts :is(.cfl-col h3,.cfl-sub,.cfl-act){padding-inline:var(--gutter)}
+#panel-conflicts .cfl-act{flex-wrap:wrap}#panel-conflicts .cfl-act .btn{flex:1 1 auto;max-width:none}#panel-conflicts .cfl-act p{flex:1 0 100%}#panel-conflicts .cfl-act p:empty{display:none}
+}
+@media print{#panel-conflicts :is(.cfl-page,.cfl-body){height:auto}#panel-conflicts .cfl-code{overflow:visible}}

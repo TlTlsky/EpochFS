@@ -1,0 +1,18 @@
+/* 分支图。类名以 bg- 开头;线和点的基本画法在 layout.css。 */
+.bg-svg{width:100%;height:100%;overflow:hidden}
+.bg-svg .run{stroke-width:2.2}.bg-svg .run.bg-strong{stroke-width:3.4}
+.bg-line[data-branch]{cursor:pointer;outline:none}.bg-hit{fill:none;stroke:transparent;stroke-width:28;pointer-events:stroke}
+.bg-line[data-branch] .run{transition:stroke-width var(--d-move) var(--out)}
+.bg-line:focus-visible .run{stroke-width:4.4}.bg-line:focus-visible text{text-decoration:underline 2px var(--acc);text-underline-offset:4px}
+.bg-line[data-branch]:active .run{stroke-width:4.4}
+.bg-plan,.bg-solid{fill:none;stroke:var(--c);stroke-width:3}.bg-plan{stroke-dasharray:7 5}
+.bg-solid{stroke-dasharray:1;stroke-dashoffset:1;opacity:0}
+.bg-go .bg-solid,.bg-join[data-state=merged] .bg-solid{stroke-dashoffset:0;opacity:1}.bg-go .bg-solid{transition:stroke-dashoffset var(--d-moment) var(--inout)}
+.bg-end{fill:var(--paper);stroke:var(--mute);stroke-width:2.6}
+.bg-check{fill:none;stroke:var(--acc);stroke-width:2.2}
+[data-state=ready]>.bg-end{stroke:var(--acc)}
+[data-state=merged]>.bg-plan{display:none}[data-state=failed]>.bg-end{stroke:var(--ink)}[data-state=failed]>.bg-check{stroke:var(--ink)}[data-state=idle]>.bg-end{stroke-width:2}
+[data-state=merged]>.bg-end{fill:var(--ink);stroke:var(--ink)}[data-state=merged]>.bg-check{stroke:var(--paper)}
+.bg-svg [data-state=conflict]>.bg-end{fill:var(--red);stroke:var(--red)}.bg-svg [data-state=conflict]>text:not(.halo){fill:var(--onred)}.bg-svg [data-state=conflict]>.bg-note{fill:var(--red)}
+[data-state=checking]>.bg-end{stroke-dasharray:4 3}
+@media(hover:hover) and (pointer:fine){.bg-line[data-branch]:hover .run{stroke-width:3.4}}

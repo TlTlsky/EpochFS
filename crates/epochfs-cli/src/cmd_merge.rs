@@ -121,6 +121,7 @@ pub fn run_merge(args: MergeArgs) -> Result<u8> {
                     command,
                     timeout: Duration::from_secs(args.test_timeout),
                     copy_paths: parse_rel_paths(&args.test_copy)?,
+                    output: None,
                 })
             })
             .transpose()?,

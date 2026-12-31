@@ -1,0 +1,90 @@
+/* EpochFS 设计令牌。全站的颜色、字号、间距、阴影、时长只在这个文件里取值。
+   第 1 层 原始色阶:名字是“色系-亮度×10”。只准第 2 层引用。
+   第 2 层 用途:组件和视图都用这一层,例如 --ink、--sheet、--raise。
+   第 3 层 组件:公共组件的专用值,只给 components.css 和 shell.css 用。
+   主题跟随系统;:root[data-theme=light|dark] 强制指定。亮色是压在灰蓝制图桌上的图纸,暗色是晒蓝图。 */
+@font-face{font-family:Barlow;font-weight:400;font-display:swap;src:url(fonts/barlow-semi-condensed-latin-400-normal.woff2) format("woff2")}
+@font-face{font-family:Barlow;font-weight:600;font-display:swap;src:url(fonts/barlow-semi-condensed-latin-600-normal.woff2) format("woff2")}
+@font-face{font-family:Plex;font-weight:400;font-display:swap;src:url(fonts/ibm-plex-mono-latin-400-normal.woff2) format("woff2")}
+
+/* ---- 第 1 层 原始色阶 oklch(亮度 彩度 色相) ---- */
+:root{
+--white:#fff;
+--slate-125:oklch(12.5% .02 258); --slate-165:oklch(16.5% .024 258); --slate-185:oklch(18.5% .026 258); --slate-200:oklch(20% .026 258); --slate-220:oklch(22% .028 258); --slate-220b:oklch(22% .03 260); --slate-230:oklch(23% .025 262); --slate-270:oklch(27% .02 262); --slate-290:oklch(29% .03 258); --slate-355:oklch(35.5% .03 258); --slate-400:oklch(40% .022 255); --slate-430:oklch(43% .03 250); --slate-670:oklch(67% .018 240); --slate-780:oklch(78% .02 240); --slate-790:oklch(79% .028 240); --slate-800:oklch(80% .012 240); --slate-830:oklch(83% .012 240); --slate-845:oklch(84.5% .016 240); --slate-890:oklch(89% .012 240); --slate-900:oklch(90% .018 235); --slate-915:oklch(91.5% .02 232); --slate-925:oklch(92.5% .011 238); --slate-930:oklch(93% .006 240); --slate-950:oklch(95% .012 235); --slate-955:oklch(95.5% .006 240); --slate-960:oklch(96% .01 230); --slate-976:oklch(97.6% .006 230); --slate-985:oklch(98.5% .004 240);
+--blue-200:oklch(20% .04 258); --blue-305:oklch(30.5% .06 235); --blue-310:oklch(31% .082 256); --blue-365:oklch(36.5% .08 254); --blue-410:oklch(41% .032 258); --blue-420:oklch(42% .045 255); --blue-420b:oklch(42% .13 262); --blue-430:oklch(43% .095 232); --blue-450:oklch(45% .155 262); --blue-460:oklch(46% .078 250); --blue-760:oklch(76% .035 238); --blue-770:oklch(77% .115 220); --blue-800:oklch(80% .042 235); --blue-830:oklch(83% .035 238); --blue-840:oklch(84% .085 225); --blue-850:oklch(85% .08 252); --blue-935:oklch(93.5% .032 252);
+--clay-570:oklch(57% .115 48); --clay-860:oklch(86% .075 55); --clay-935:oklch(93.5% .03 55);
+--brass-300:oklch(30% .03 80); --brass-425:oklch(42.5% .062 82); --brass-870:oklch(87% .115 92);
+--red-180:oklch(18% .04 25); --red-310:oklch(31% .06 25); --red-440:oklch(44% .18 27); --red-520:oklch(52% .21 27); --red-730:oklch(73% .165 30);
+--rose-940:oklch(94% .03 27);
+}
+
+/* ---- 第 2 层 用途 ---- */
+:root{color-scheme:light dark;
+/* 字体与字号:界面只用 400 和 600 两档粗细 */
+--ui:Barlow,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Noto Sans SC","Source Han Sans SC","WenQuanYi Micro Hei","SimHei",sans-serif;
+--code:Plex,"SFMono-Regular",Consolas,"PingFang SC","Noto Sans Mono CJK SC","Noto Sans CJK SC",monospace;
+--t-note:13px/18px var(--ui);--t-body:14px/20px var(--ui);--t-lead:16px/24px var(--ui);--t-title:22px/28px var(--ui);--t-code:13px/20px var(--code);
+/* 间距:4 的倍数 */
+--s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;
+/* 面:从低到高 桌面 desk < 页面底 paper < 工作面 sheet;图纸 --plan 只给图用 */
+--desk:light-dark(var(--slate-845),var(--slate-165));
+--paper:light-dark(var(--slate-925),var(--slate-185));
+--sheet:light-dark(var(--slate-976),var(--slate-220));
+--plan:light-dark(var(--slate-976),var(--blue-310));--plan-rule:light-dark(var(--slate-915),var(--blue-365));
+--trough:light-dark(var(--slate-780),var(--slate-125));
+/* 线:rule 是最细的分隔,rule2 是可见的边 */
+--rule:light-dark(var(--slate-900),var(--slate-290));--rule2:light-dark(var(--blue-760),var(--blue-420));
+/* 字 */
+--ink:light-dark(var(--slate-230),var(--slate-950));--mute:light-dark(var(--slate-400),var(--slate-790));
+/* 三个 agent:Codex 蓝、Claude 墨、Antigravity 赭。只表示“谁”,不表示状态 */
+--l1:light-dark(var(--blue-450),var(--blue-770));--l2:light-dark(var(--slate-270),var(--slate-960));--l3:light-dark(var(--clay-570),var(--brass-870));
+/* 主操作 */
+--acc:light-dark(var(--blue-420b),var(--blue-840));--onacc:light-dark(var(--white),var(--blue-200));
+/* 红只有两个意思:等你裁决,或会丢东西。放在桌面上的红字用 --red-desk */
+--red:light-dark(var(--red-520),var(--red-730));--red-desk:light-dark(var(--red-440),var(--red-730));--redbg:light-dark(var(--rose-940),var(--red-310));--red-on-ink:light-dark(var(--red-730),var(--red-440));--onred:light-dark(var(--white),var(--red-180));
+/* 差异:加是蓝、减是赭,不用红绿 */
+--add:light-dark(var(--blue-935),var(--blue-305));--addw:light-dark(var(--blue-850),var(--blue-430));
+--del:light-dark(var(--clay-935),var(--brass-300));--delw:light-dark(var(--clay-860),var(--brass-425));
+/* 按键 */
+--key:light-dark(var(--slate-955),var(--slate-355));--keyhot:light-dark(var(--slate-985),var(--blue-410));--keydown:light-dark(var(--slate-890),var(--slate-200));
+--metal:linear-gradient(light-dark(var(--slate-930),var(--slate-800)),light-dark(var(--slate-830),var(--slate-670)));--onmetal:var(--slate-220b);
+/* 光:一律从上方偏左来。s 是影,glow 是受光边,edge 是轮廓 */
+--s:light-dark(oklch(28% .05 250 / .17),oklch(4% .02 258 / .5));--edge:light-dark(oklch(30% .04 250 / .24),oklch(3% .02 258 / .7));--glow:light-dark(oklch(100% 0 0 / .95),oklch(100% 0 0 / .17));
+/* 四级高度:凹槽 well、按下 press、凸起 raise、拿起 lift;图纸 leaf */
+--well:inset 1px 2px 3px var(--s),inset 0 0 0 1px var(--s),0 1px 0 light-dark(oklch(100% 0 0 / .5),oklch(100% 0 0 / .07));
+--press:inset 1px 2px 4px var(--s),inset 1px 1px 1px var(--s),0 1px 0 var(--glow);
+--raise:inset 0 1px 0 var(--glow),inset 0 -1px 0 var(--s),0 0 0 1px var(--edge),.5px 1px 1px var(--s),1px 2px 2px var(--s),2px 4px 5px var(--s);
+--lift:inset 0 1px 0 var(--glow),inset 0 -1px 0 var(--s),0 0 0 1px var(--edge),1px 2px 2px var(--s),2px 4px 4px var(--s),4px 8px 9px var(--s),7px 14px 18px var(--s);
+--leaf:0 0 0 1px light-dark(oklch(35% .04 250 / .1),oklch(100% 0 0 / .06)),.5px 1px 1px var(--s),1px 2px 2px var(--s),2px 4px 5px var(--s),5px 10px 14px var(--s);
+/* 图上的点:高光和接触影 */
+--shine:var(--white);--cast:light-dark(oklch(28% .05 250),oklch(5% .03 258));
+/* 圆角:按键 4,纸 2 */
+--rad:4px;--rad-leaf:2px;
+/* 动效。只动 transform、opacity、box-shadow、background-color */
+--out:cubic-bezier(.23,1,.32,1);--inout:cubic-bezier(.5,0,.2,1);--d-down:50ms;--d-hover:120ms;--d-move:160ms;--d-glide:180ms;--d-moment:280ms;
+--dip:translateY(1px) scale(.975);
+/* 命中区:鼠标 32,触摸 44 */
+--hit:32px;--hit-sm:28px;
+/* 外壳占掉的上下边,吸顶、吸底的元素要让开它们 */
+--stick-top:0px;--stick-bottom:0px;
+/* 视图左右的留白 */
+--gutter:24px}
+
+/* ---- 第 3 层 组件 ---- */
+:root{
+--btn-h:max(36px,var(--hit));--btn-bg:var(--key);--btn-fg:var(--ink);--btn-bg-hot:var(--keyhot);--btn-bg-on:var(--keydown);--btn-go-bg:var(--acc);--btn-go-fg:var(--onacc);--btn-go-hot:color-mix(in oklab,var(--acc) 90%,var(--ink));
+--seg-bg:var(--trough);--seg-on:var(--key);
+--field-bg:var(--paper);--field-fg:var(--ink);--field-line:color-mix(in oklab,var(--mute) 70%,transparent);
+--menu-bg:var(--sheet);--menu-shadow:var(--lift);
+--toast-bg:var(--ink);--toast-fg:var(--sheet);
+--banner-bg:var(--ink);--banner-fg:var(--sheet);
+--head-h:48px;--dock-h:56px;
+}
+@media(pointer:coarse){:root{--hit:44px;--hit-sm:44px}}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+/* 图纸:给放图的容器加 .plan,里面的 --paper、--rule、--mute 会换成图纸上的值。
+   纸的颗粒 --grain 由脚本生成一次(见 TOKENS.md),没有它也能正常显示。 */
+.plan{--paper:var(--plan);--rule:var(--plan-rule);--rule2:light-dark(var(--blue-800),var(--blue-460));--mute:light-dark(var(--slate-430),var(--blue-830));
+background:var(--grain,none),var(--paper);box-shadow:var(--leaf);border-radius:var(--rad-leaf)}
+@media(prefers-reduced-motion:reduce){:root{--d-down:.01ms;--d-hover:.01ms;--d-move:.01ms;--d-glide:.01ms;--d-moment:.01ms;--dip:none}}
+@media(max-width:600px){:root{--gutter:16px}}

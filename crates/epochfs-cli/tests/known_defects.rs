@@ -1370,39 +1370,62 @@ fn a5_workbench_rejects_foreign_host_and_origin() {
     );
 }
 
-/// Runs the real `app.js` against a minimal DOM and a scripted server. Every preview response
+/// Runs the page's real scripts, in the order `index.html` loads them, against a minimal DOM and a
+/// scripted server. Every preview response
 /// lists one file named `<branch>~<checkpoint>`, so the page itself says what is on screen when
-/// "confirm" is clicked. Prints one JSON line per scenario.
+/// "confirm" is clicked. A preview of a single file adds `--<file>`. Prints one JSON line per scenario.
 const E02_DRIVER: &str = r#"
-const fs = require("fs"), vm = require("vm");
-const source = fs.readFileSync(process.argv[2], "utf8");
+const fs = require("fs"), vm = require("vm"), path = require("path");
+const assets = process.argv[2];
+const index = fs.readFileSync(path.join(assets, "index.html"), "utf8");
+const scripts = [...index.matchAll(/<script src="\/([^"]+)"/g)]
+  .map((m) => new vm.Script(fs.readFileSync(path.join(assets, m[1]), "utf8"), { filename: m[1] }));
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
 function page() {
   const elements = new Map(), previews = [], posts = [];
+  const server = { restore: [200, {}], timeline: {} };
   const element = (id) => ({
     id, hidden: id === "restore-preview-panel", disabled: false, checked: false, value: "",
-    textContent: "", innerHTML: "", style: {}, dataset: {}, children: [], listeners: {},
+    textContent: "", innerHTML: "", style: { setProperty() {} }, dataset: {}, children: [], listeners: {},
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
     setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k] ?? null; },
     removeAttribute(k) { delete this[k]; },
-    appendChild(c) { this.children.push(c); return c; }, removeChild() {}, focus() {},
+    append(...c) { this.children.push(...c); }, prepend(...c) { this.children.unshift(...c); },
+    remove() {}, replaceChildren(...c) { this.children = c; }, focus() {},
+    get parentElement() { return element(); },
     querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
   const $ = (id) => { if (!elements.has(id)) elements.set(id, element(id)); return elements.get(id); };
   const document = {
     readyState: "complete", getElementById: $, createElement: element, body: element("body"),
+    documentElement: element("html"),
     querySelector: (s) => s.includes("default-branch") ? { getAttribute: () => "main" } : null,
     querySelectorAll: () => [], addEventListener() {},
   };
+  const screen = () => $("restore-preview-panel").hidden ? null
+    : ($("restore-preview-tbody").innerHTML.match(/[\w-]+~[\w-]+/) || [null])[0];
   const reply = (status, data) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
-  const fetch = (path, opts) => {
-    const url = new URL(path, "http://ui");
+  const fetch = (target, opts) => {
+    const url = new URL(target, "http://ui");
     if (opts && opts.method === "POST") {
-      if (url.pathname === "/api/restore") posts.push(JSON.parse(opts.body));
-      return Promise.resolve(reply(200, {}));
+      const body = JSON.parse(opts.body);
+      if (url.pathname === "/api/restore") {
+        posts.push({ ...body, on_screen: screen() });
+        return Promise.resolve(reply(...server.restore));
+      }
+      if (url.pathname !== "/api/restore/preview") return Promise.resolve(reply(200, {}));
+      const shown = [body.branch + "~" + body.rev, ...body.paths].join("--");
+      return new Promise((resolve) => previews.push({
+        ok: (overrides = {}) => resolve(reply(200, {
+          ...body, preview_token: "token-" + shown,
+          affected_files: [{ rel_path: shown, delta_kind_zh: "", before_size: 1, after_size: 1 }],
+          ...overrides,
+        })),
+      }));
     }
+    if (url.pathname === "/api/timeline") return Promise.resolve(reply(200, server.timeline));
     const cp = url.searchParams.get("preview_cp");
     if (!cp) return Promise.resolve(reply(200, {}));
     const shown = url.searchParams.get("branch") + "~" + cp;
@@ -1415,30 +1438,39 @@ function page() {
       fail: () => resolve(reply(500, { error: "scripted failure" })),
     }));
   };
-  const window = { addEventListener() {}, location: { hash: "", search: "", href: "http://ui/" } };
-  vm.runInNewContext(source, {
+  const window = { addEventListener() {}, history: { replaceState() {}, pushState() {} },
+    location: { hash: "", search: "", pathname: "/", href: "http://ui/" } };
+  const context = vm.createContext({
     document, window, fetch, console, URLSearchParams, URL, AbortController,
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
-    location: window.location, history: { replaceState() {} },
+    location: window.location, history: window.history,
   });
+  for (const script of scripts) script.runInContext(context);
   const fire = async (id, type, target) => {
     const event = { target: target || $(id), preventDefault() {}, stopPropagation() {} };
     for (const fn of $(id).listeners[type] || []) fn(event);
     await settle();
   };
   return {
-    previews,
+    previews, server,
+    click: () => fire("btn-confirm-restore", "click"),
+    only: (file) => fire("restore-preview-tbody", "click", {
+      closest: (s) => s.includes("data-only") ? { getAttribute: () => file } : null }),
+    async pulse(now, before) {
+      context.pulseArgs = [now, before];
+      vm.runInContext('UI.views.get("checkpoints").pulse(...pulseArgs)', context);
+      await settle();
+    },
     preview: (cp) => fire("checkpoints-tbody", "click", {
       closest: (s) => s.includes("data-preview-cp") ? { getAttribute: () => cp } : null }),
     branch: (name) => { $("branch-select").value = name; return fire("branch-select", "change"); },
     async confirm() {
-      const onScreen = $("restore-preview-panel").hidden ? null
-        : ($("restore-preview-tbody").innerHTML.match(/[\w-]+~[\w-]+/) || [null])[0];
+      const before = screen();
       if (!$("btn-confirm-restore").disabled) await fire("btn-confirm-restore", "click");
       for (const p of posts) {
-        if (p.preview_token !== "token-" + onScreen) throw Error("wrong preview token");
+        if (p.preview_token !== "token-" + p.on_screen) throw Error("wrong preview token");
       }
-      return { on_screen: onScreen, submitted: posts.map((p) => p.branch + "~" + p.rev) };
+      return { on_screen: posts.length ? posts[0].on_screen : before, submitted: posts.map((p) => [p.branch + "~" + p.rev, ...p.paths].join("--")) };
     },
   };
 }
@@ -1461,6 +1493,25 @@ const scenarios = {
   async branch_switched_while_pending(p) {
     await p.preview("cp-A"); await p.branch("feature"); p.previews[0].ok();
   },
+  async single_file(p) {
+    await p.preview("cp-A"); p.previews[0].ok(); await settle(); await p.only("notes"); p.previews[1].ok();
+  },
+  async single_file_answered_for_everything(p) {
+    await p.preview("cp-A"); p.previews[0].ok(); await settle(); await p.only("notes"); p.previews[1].ok({ paths: [] });
+  },
+  async refused_as_stale(p) {
+    p.server.restore = [409, { error: "changed", code: "PREVIEW_STALE" }];
+    await p.preview("cp-A"); p.previews[0].ok(); await settle(); await p.click();
+  },
+  async clicked_twice(p) {
+    await p.preview("cp-A"); p.previews[0].ok(); await settle(); p.click(); await p.click();
+  },
+  async changed_while_on_screen(p) {
+    p.server.timeline = { events: [], head_seq: 5 };
+    await p.preview("cp-A"); p.previews[0].ok(); await settle();
+    p.server.timeline = { events: [{ seq: 6, op: "Write", rel_path: "x", timestamp_ns: 1 }], head_seq: 6 };
+    await p.pulse({ head_seq: 6 }, { head_seq: 5 });
+  },
 };
 (async () => {
   for (const [name, run] of Object.entries(scenarios)) {
@@ -1475,10 +1526,10 @@ fn e02_confirmed_restore_matches_the_preview_on_screen() {
     let ws = Workspace::new("e02");
     let driver = ws.root.join("driver.js");
     put(&driver, E02_DRIVER);
-    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/app.js");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui");
     let out = Command::new("node")
         .arg(&driver)
-        .arg(&app)
+        .arg(&assets)
         .output()
         .unwrap_or_else(|e| panic!("SETUP: `node` is required for this test: {e}"));
     assert!(out.status.success(), "SETUP: driver: {}", describe(&out));
@@ -1486,7 +1537,7 @@ fn e02_confirmed_restore_matches_the_preview_on_screen() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("SETUP: driver JSON"))
         .collect();
-    assert_eq!(results.len(), 9, "SETUP: driver: {}", describe(&out));
+    assert_eq!(results.len(), 14, "SETUP: driver: {}", describe(&out));
     for invalid in &results[1..=4] {
         assert!(invalid["on_screen"].is_null(), "{invalid}");
         assert_eq!(invalid["submitted"], json!([]), "{invalid}");
@@ -1496,6 +1547,16 @@ fn e02_confirmed_restore_matches_the_preview_on_screen() {
         json!({"name": "control", "on_screen": "main~cp-A", "submitted": ["main~cp-A"]}),
         "SETUP: a single preview must be submitted as shown"
     );
+    let submitted = |name: &str| {
+        let found = results.iter().find(|r| r["name"] == name);
+        found.unwrap_or_else(|| panic!("SETUP: no scenario {name}"))["submitted"].clone()
+    };
+    assert_eq!(submitted("single_file"), json!(["main~cp-A--notes"]));
+    assert_eq!(submitted("single_file_answered_for_everything"), json!([]));
+    // Once, and not again until the user has seen a new preview.
+    assert_eq!(submitted("refused_as_stale"), json!(["main~cp-A"]));
+    assert_eq!(submitted("clicked_twice"), json!(["main~cp-A"]));
+    assert_eq!(submitted("changed_while_on_screen"), json!([]));
     // Submitting nothing is fine (confirm disabled while loading); submitting something else is not.
     let wrong: Vec<_> = results
         .iter()
